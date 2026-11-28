@@ -1034,7 +1034,7 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
 
   if (isProd) {
     app.use(express.static(distDir));
-    app.get('/{*path}', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

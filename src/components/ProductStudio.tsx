@@ -226,9 +226,15 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
 
   const handleDelete = async (id: string) => {
     setDeletingId(id);
+    setFormFeedback(null);
     try {
       await deleteProduct(id);
       await onProductsChanged();
+    } catch (err) {
+      setFormFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo eliminar el producto.',
+      });
     } finally {
       setDeletingId(null);
     }
@@ -250,11 +256,28 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
     if (url.startsWith('data:') || url.includes('res.cloudinary.com')) {
       return url;
     }
-    if (
-      (url.startsWith('http://') || url.startsWith('https://')) &&
-      typeof window !== 'undefined' &&
-      !window.location.hostname.endsWith('github.io')
-    ) {
+    const isStaticPages =
+      typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+
+    if (url.startsWith('/api/image-proxy?url=')) {
+      if (!isStaticPages) return url;
+      try {
+        const inner = new URLSearchParams(url.split('?')[1] || '').get('url');
+        return inner || url;
+      } catch {
+        return url;
+      }
+    }
+    if (url.startsWith('/api/product-card-svg') && isStaticPages) {
+      const qs = new URLSearchParams(url.split('?')[1] || '');
+      const title = (qs.get('title') || 'Producto').slice(0, 34);
+      const sub = (qs.get('sub') || 'AlExpressVE').slice(0, 28);
+      const safe = (s: string) =>
+        s.replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="#FFF1F2"/><rect x="24" y="24" width="352" height="252" rx="16" fill="#FFFFFF" stroke="#E2E8F0"/><text x="200" y="140" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#0F172A">${safe(title)}</text><text x="200" y="172" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#64748B">${safe(sub)}</text></svg>`;
+      return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    }
+    if ((url.startsWith('http://') || url.startsWith('https://')) && !isStaticPages) {
       return `/api/image-proxy?url=${encodeURIComponent(url)}`;
     }
     return url;
@@ -599,12 +622,25 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
               >
                 <div>
                   <div className="aspect-[4/3] w-full bg-slate-50 border-b border-slate-100 flex items-center justify-center overflow-hidden">
-                    <img
-                      src={resolveCatalogImgSrc(p.imageUrl)}
-                      alt={p.name}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-contain p-3"
-                    />
+                    {p.imageUrl && !failedImages[p.id] ? (
+                      <img
+                        src={resolveCatalogImgSrc(p.imageUrl)}
+                        alt={p.name}
+                        referrerPolicy="no-referrer"
+                        onError={() =>
+                          setFailedImages((prev) => ({
+                            ...prev,
+                            [p.id]: true,
+                          }))
+                        }
+                        className="w-full h-full object-contain p-3"
+                      />
+                    ) : (
+                      <div className="flex flex-col items-center justify-center p-3 text-center text-slate-400">
+                        <Package className="w-8 h-8 mb-1" />
+                        <span className="text-[11px] font-medium line-clamp-2">{p.name}</span>
+                      </div>
+                    )}
                   </div>
                   <div className="p-4">
                     <p className="text-xs text-slate-500 truncate">

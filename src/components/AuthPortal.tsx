@@ -110,12 +110,16 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   );
   const qrScannerRef = useRef<Html5Qrcode | null>(null);
   const seniatReqIdRef = useRef(0);
+  const googleLogoUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     return () => {
       if (qrScannerRef.current) {
         qrScannerRef.current.stop().catch(() => undefined);
         qrScannerRef.current = null;
+      }
+      if (googleLogoUrlRef.current) {
+        URL.revokeObjectURL(googleLogoUrlRef.current);
       }
     };
   }, []);
@@ -130,6 +134,15 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       qrScannerRef.current = null;
     }
     setQrScanning(false);
+  };
+
+  const openSection = (target: 'login' | 'register') => {
+    setRegError(null);
+    setLoginError(null);
+    setShowAuthExistingShortcuts(false);
+    setShowOpenTabHint(false);
+    void stopQrScanner();
+    setActiveTab(target);
   };
 
   const toggleSection = (target: 'login' | 'register') => {
@@ -597,7 +610,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
               {!device.isAndroid && (
                 <button
                   type="button"
-                  onClick={() => setActiveTab('register')}
+                  onClick={() => openSection('register')}
                   className="hidden sm:inline-flex px-3.5 py-2 text-xs font-bold text-slate-200 border border-slate-700 hover:bg-slate-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Crear tienda
@@ -605,7 +618,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
               )}
               <button
                 type="button"
-                onClick={() => setActiveTab('login')}
+                onClick={() => openSection('login')}
                 className="px-4 py-2 text-xs sm:text-sm font-bold text-white bg-rose-600 rounded-lg hover:bg-rose-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Iniciar sesión
@@ -1423,8 +1436,18 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                         accept="image/*"
                                         onChange={(e) => {
                                           const file = e.target.files?.[0] || null;
+                                          if (googleLogoUrlRef.current) {
+                                            URL.revokeObjectURL(googleLogoUrlRef.current);
+                                            googleLogoUrlRef.current = null;
+                                          }
                                           setGoogleLogoFile(file);
-                                          setGoogleLogoPreview(file ? URL.createObjectURL(file) : '');
+                                          if (file) {
+                                            const url = URL.createObjectURL(file);
+                                            googleLogoUrlRef.current = url;
+                                            setGoogleLogoPreview(url);
+                                          } else {
+                                            setGoogleLogoPreview('');
+                                          }
                                         }}
                                         className="w-full text-xs text-slate-600 file:mr-2 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-rose-50 file:text-rose-700 file:font-semibold"
                                       />

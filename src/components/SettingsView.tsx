@@ -33,8 +33,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
   const [website, setWebsite] = useState(merchant.website);
   const [logoUrl, setLogoUrl] = useState(merchant.logoUrl);
   const [logoFile, setLogoFile] = useState<File | null>(null);
+  const previewUrlRef = useRef<string | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileMsg, setProfileMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    setPhone(merchant.phone);
+    setDescription(merchant.description);
+    setWebsite(merchant.website);
+    setLogoUrl(merchant.logoUrl);
+  }, [merchant.id, merchant.phone, merchant.description, merchant.website, merchant.logoUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+      }
+    };
+  }, []);
 
   const [newEmail, setNewEmail] = useState('');
   const [emailPassword, setEmailPassword] = useState('');
@@ -85,8 +101,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
       setLogoFile(null);
       return;
     }
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+    }
+    const nextUrl = URL.createObjectURL(file);
+    previewUrlRef.current = nextUrl;
     setLogoFile(file);
-    setLogoUrl(URL.createObjectURL(file));
+    setLogoUrl(nextUrl);
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {

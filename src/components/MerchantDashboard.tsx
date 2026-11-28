@@ -90,6 +90,13 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [orderProductId, setOrderProductId] = useState('');
   const [orderQty, setOrderQty] = useState(1);
   const [creatingOrder, setCreatingOrder] = useState(false);
+  const [orderMsg, setOrderMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    setAddress(merchant.address || '');
+    setStoreLocation(merchant.location);
+    setDeliveryEnabled(merchant.deliveryEnabled);
+  }, [merchant.id, merchant.address, merchant.location, merchant.deliveryEnabled]);
 
   const toggleView = (target: DashboardView) => {
     setView((prev) => (prev === target ? null : target));
@@ -100,13 +107,14 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
       const [prodRes, ordRes] = await Promise.all([getProducts(merchant.id), getOrders(merchant.id)]);
       setProducts(prodRes.products);
       setOrders(ordRes.orders);
-      if (prodRes.products.length > 0 && !orderProductId) {
-        setOrderProductId(prodRes.products[0].id);
-      }
+      setOrderProductId((prev) => {
+        if (prev && prodRes.products.some((p) => p.id === prev)) return prev;
+        return prodRes.products[0]?.id || '';
+      });
     } finally {
       setLoadingData(false);
     }
-  }, [merchant.id, orderProductId]);
+  }, [merchant.id]);
 
   useEffect(() => {
     loadAllData();
@@ -182,6 +190,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     const product = products.find((p) => p.id === orderProductId);
     if (!product) return;
     setCreatingOrder(true);
+    setOrderMsg(null);
     try {
       await createOrder({
         merchantId: merchant.id,
@@ -194,15 +203,29 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
       setOrderAddress('');
       setOrderQty(1);
       setShowOrderForm(false);
+      setOrderMsg({ type: 'success', text: 'Pedido registrado correctamente.' });
       await loadAllData();
+    } catch (err) {
+      setOrderMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo registrar el pedido.',
+      });
     } finally {
       setCreatingOrder(false);
     }
   };
 
   const handleStatusChange = async (orderId: string, nextStatus: OrderStatus) => {
-    await updateOrderStatus(orderId, nextStatus);
-    setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status: nextStatus } : o)));
+    setOrderMsg(null);
+    try {
+      await updateOrderStatus(orderId, nextStatus);
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? { ...o, status: nextStatus } : o)));
+    } catch (err) {
+      setOrderMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo actualizar el estado del pedido.',
+      });
+    }
   };
 
   const navItems: {
@@ -676,6 +699,24 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                           </button>
                         </div>
                       </form>
+                    )}
+
+                    {orderMsg && (
+                      <div
+                        role="status"
+                        className={`mt-4 p-3 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+                          orderMsg.type === 'success'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                            : 'bg-red-50 border-red-200 text-red-900'
+                        }`}
+                      >
+                        {orderMsg.type === 'success' ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 shrink-0" />
+                        )}
+                        <span>{orderMsg.text}</span>
+                      </div>
                     )}
 
                     <div className="mt-6 space-y-3">

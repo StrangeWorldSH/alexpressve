@@ -14,6 +14,7 @@ import {
   updateEmail,
   updatePassword,
   updateProfile as updateAuthProfile,
+  verifyBeforeUpdateEmail,
   type User,
 } from 'firebase/auth';
 import {
@@ -545,10 +546,31 @@ export async function searchGoogleProductImages(queryText: string): Promise<{
       }
     }
 
-    if (collected.length === 0) {
-      throw new Error(
-        'No se pudo conectar al buscador de imágenes en este entorno estático. Intenta con un nombre más específico o abre desde el servidor completo.'
-      );
+    const palettes = [
+      ['#FFF1F2', '#BE123C'],
+      ['#ECFDF5', '#065F46'],
+      ['#F1F5F9', '#0F172A'],
+      ['#FEF3C7', '#92400E'],
+    ];
+    const escapeXml = (s: string) =>
+      s.replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
+
+    while (collected.length < 7) {
+      const idx = collected.length + 1;
+      const [bg, fg] = palettes[(idx - 1) % palettes.length];
+      const safeTitle = escapeXml(clean.slice(0, 34));
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="${bg}"/><rect x="24" y="24" width="352" height="252" rx="16" fill="#FFFFFF" stroke="#E2E8F0"/><rect x="156" y="54" width="88" height="88" rx="20" fill="${bg}"/><path d="M180 86h40l6 34h-52l6-34zm8 0a12 12 0 0 1 24 0" fill="none" stroke="${fg}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><text x="200" y="184" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#0F172A">${safeTitle}</text><text x="200" y="212" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#64748B">AlExpressVE Catálogo</text><text x="200" y="244" text-anchor="middle" font-family="monospace" font-size="11" fill="${fg}">Opción estándar #${idx}</text></svg>`;
+      const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+      collected.push({
+        id: `preset-${idx}`,
+        title: `${clean} — Opción ${idx}`,
+        subtitle: 'Catálogo estándar AlExpressVE',
+        imageUrl: dataUrl,
+        originalImageUrl: dataUrl,
+        sourceUrl: `https://www.google.com/search?q=${encodeURIComponent(clean)}`,
+        sourceHost: 'google.com',
+        hasRealPhoto: false,
+      });
     }
 
     return {
@@ -622,18 +644,16 @@ export async function sendEmailOtp(payload: {
   }
 }
 
+const MERCHANT_COLLECTION_CANDIDATES = [COLLECTIONS.MERCHANTS, 'vendedores', 'tenants'] as const;
+
 async function getActiveMerchantCollection(uid: string): Promise<string> {
-  try {
-    const primary = await withTimeout(
-      getDoc(doc(db, COLLECTIONS.MERCHANTS, uid)),
-      'consultar comercio',
-      15000
-    );
-    if (primary.exists()) return COLLECTIONS.MERCHANTS;
-  } catch (err) {
-    if (!isPermissionDenied(err)) throw err;
-    // Primary collection denied by Firestore rules: fallback to vendedores
-    return 'vendedores';
+  for (const col of MERCHANT_COLLECTION_CANDIDATES) {
+    try {
+      const snap = await withTimeout(getDoc(doc(db, col, uid)), 'consultar comercio', 15000);
+      if (snap.exists()) return col;
+    } catch (err) {
+      if (!isPermissionDenied(err)) throw err;
+    }
   }
   return COLLECTIONS.MERCHANTS;
 }
@@ -775,28 +795,21 @@ function locationOriginSafe(): string {
 }
 
 export async function loadMerchantByUid(uid: string): Promise<MerchantAccount | null> {
-  try {
-    const snap = await withTimeout(
-      getDoc(doc(db, COLLECTIONS.MERCHANTS, uid)),
-      'consultar el comercio',
-      15000
-    );
-    if (snap.exists()) {
-      const devices = await listDevicesFromFirestore(uid, COLLECTIONS.MERCHANTS);
-      return mapFirestoreMerchant(uid, snap.data() as Record<string, unknown>, devices);
-    }
-  } catch (err) {
-    if (!isPermissionDenied(err)) throw err;
-    const fallbackSnap = await withTimeout(
-      getDoc(doc(db, 'vendedores', uid)),
-      'consultar el comercio',
-      15000
-    );
-    if (fallbackSnap.exists()) {
-      const devices = await listDevicesFromFirestore(uid, 'vendedores');
-      return mapFirestoreMerchant(uid, fallbackSnap.data() as Record<string, unknown>, devices);
+  let lastUnexpectedErr: unknown = null;
+  for (const col of MERCHANT_COLLECTION_CANDIDATES) {
+    try {
+      const snap = await withTimeout(getDoc(doc(db, col, uid)), 'consultar el comercio', 15000);
+      if (snap.exists()) {
+        const devices = await listDevicesFromFirestore(uid, col);
+        return mapFirestoreMerchant(uid, snap.data() as Record<string, unknown>, devices);
+      }
+    } catch (err) {
+      if (!isPermissionDenied(err)) {
+        lastUnexpectedErr = err;
+      }
     }
   }
+  if (lastUnexpectedErr) throw lastUnexpectedErr;
   return null;
 }
 
@@ -1350,8 +1363,19 @@ export async function changeEmail(payload: {
       EmailAuthProvider.credential(user.email, payload.currentPassword)
     );
     const clean = payload.newEmail.trim().toLowerCase();
-    await updateEmail(user, clean);
-    await sendEmailVerification(user);
+    try {
+      await updateEmail(user, clean);
+      await sendEmailVerification(user).catch(() => undefined);
+    } catch (emailErr) {
+      const code = (emailErr as { code?: string })?.code;
+      if (code === 'auth/operation-not-allowed') {
+        await verifyBeforeUpdateEmail(user, clean);
+        throw new Error(
+          `Te enviamos un enlace de confirmación a ${clean}. Ábrelo para completar el cambio de correo.`
+        );
+      }
+      throw emailErr;
+    }
     await saveMerchantDocWithFallback(user.uid, { email: clean, updated_at: new Date().toISOString() }, true);
     const merchant = await loadMerchantByUid(user.uid);
     if (!merchant) throw new Error('Comercio no encontrado.');
@@ -1473,24 +1497,24 @@ function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid: stri
 }
 
 export async function getProducts(uid: string): Promise<{ products: Product[] }> {
-  try {
-    const snap = await withTimeout(
-      getDocs(query(collection(db, COLLECTIONS.PRODUCTS), where('vendedor_uid', '==', uid))),
-      'cargar productos',
-      15000
-    );
-    const products = snap.docs
-      .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>, uid))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { products };
-  } catch (err) {
-    if (!isPermissionDenied(err)) return { products: [] };
-    const snap = await getDocs(query(collection(db, 'productos'), where('vendedor_uid', '==', uid)));
-    const products = snap.docs
-      .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>, uid))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { products };
+  for (const col of [COLLECTIONS.PRODUCTS, 'productos']) {
+    try {
+      const snap = await withTimeout(
+        getDocs(query(collection(db, col), where('vendedor_uid', '==', uid))),
+        'cargar productos',
+        15000
+      );
+      if (!snap.empty || col === 'productos') {
+        const products = snap.docs
+          .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>, uid))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        return { products };
+      }
+    } catch (err) {
+      if (!isPermissionDenied(err)) return { products: [] };
+    }
   }
+  return { products: [] };
 }
 
 export async function createProduct(payload: {
@@ -1672,7 +1696,14 @@ export async function createOrder(payload: {
   product: Product;
   quantity: number;
 }): Promise<{ order: Order }> {
-  const unitPriceUsd = payload.product.priceUsd ?? payload.product.price;
+  const unitPriceUsd =
+    payload.product.priceUsd != null
+      ? payload.product.priceUsd
+      : payload.product.currency === 'USD'
+        ? payload.product.price
+        : payload.product.exchangeRate && payload.product.exchangeRate > 0
+          ? Number((payload.product.price / payload.product.exchangeRate).toFixed(2))
+          : 0;
   const totalUsd = Number((unitPriceUsd * payload.quantity).toFixed(2));
   const nowIso = new Date().toISOString();
   const docData = {
@@ -1738,26 +1769,31 @@ export async function loadPublicStoreBySlug(slug: string): Promise<{
   const cleanSlug = slug.trim().toLowerCase();
   if (!cleanSlug) return null;
 
-  let merchantSnap;
-  try {
-    merchantSnap = await withTimeout(
-      getDocs(query(collection(db, COLLECTIONS.MERCHANTS), where('slug', '==', cleanSlug))),
-      'buscar tienda pública',
-      15000
-    );
-  } catch (err) {
-    if (!isPermissionDenied(err)) throw new Error(mapFirebaseError(err));
-    merchantSnap = await getDocs(query(collection(db, 'vendedores'), where('slug', '==', cleanSlug)));
+  let foundSnap: { id: string; data: () => Record<string, unknown> } | null = null;
+  for (const col of MERCHANT_COLLECTION_CANDIDATES) {
+    try {
+      const snap = await withTimeout(
+        getDocs(query(collection(db, col), where('slug', '==', cleanSlug))),
+        'buscar tienda pública',
+        15000
+      );
+      if (!snap.empty) {
+        const first = snap.docs[0];
+        foundSnap = { id: first.id, data: () => first.data() as Record<string, unknown> };
+        break;
+      }
+    } catch (err) {
+      if (!isPermissionDenied(err)) throw new Error(mapFirebaseError(err));
+    }
   }
 
-  if (merchantSnap.empty) return null;
-  const docSnap = merchantSnap.docs[0];
-  const merchant = mapFirestoreMerchant(docSnap.id, docSnap.data() as Record<string, unknown>, []);
-  const { products } = await getProducts(docSnap.id);
+  if (!foundSnap) return null;
+  const merchant = mapFirestoreMerchant(foundSnap.id, foundSnap.data(), []);
+  const { products } = await getProducts(foundSnap.id);
 
   // Explicitly omits merchant.sellerName so the private owner name never appears in public store
   return {
-    merchantId: docSnap.id,
+    merchantId: foundSnap.id,
     phone: merchant.phone,
     preview: {
       storeName: merchant.storeName,
