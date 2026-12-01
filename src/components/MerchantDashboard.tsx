@@ -1387,13 +1387,13 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                                 </div>
 
                                 <div className="flex items-center gap-4 shrink-0">
-                                  <span className="text-lg font-extrabold text-emerald-700 tabular-nums">
-                                    $
-                                    {order.totalUsd.toLocaleString('es-VE', {
-                                      minimumFractionDigits: 2,
-                                      maximumFractionDigits: 2,
-                                    })}
-                                  </span>
+                                  <div className="text-right">
+                                    <p className="text-lg font-extrabold text-slate-900 tabular-nums">
+                                      ${order.totalUsd.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                    </p>
+                                    <p className="text-[11px] text-slate-500 tabular-nums">Comisión 20%: ${(order.totalUsd * 0.2).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
+                                    <p className="text-xs font-bold text-emerald-700 tabular-nums">Tu 80%: ${(order.totalUsd * 0.8).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
+                                  </div>
                                   <select
                                     aria-label="Cambiar estado del pedido"
                                     value={order.status}
