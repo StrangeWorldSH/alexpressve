@@ -11,16 +11,13 @@ import {
 import {
   doc,
   getDoc,
+  getDocFromServer,
   serverTimestamp,
   setDoc,
 } from 'firebase/firestore';
 
-import {
-  auth,
-  db,
-  firebaseApp,
-  FIRESTORE_DATABASE_ID,
-} from '../lib/firebase';
+import { auth, db } from '../lib/firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 
 // ==================================================
 // TIPOS
@@ -57,16 +54,15 @@ export const EMPTY_PAYMENT_METHODS: PaymentMethodsConfig = {
 };
 
 // ==================================================
-// RUTAS
+// CONFIGURACIÓN
 // ==================================================
 
 const PAYMENT_COLLECTION = 'configuracion_alexpress';
 const PAYMENT_DOCUMENT = 'metodos_pago';
 const MERCHANT_COLLECTION = 'comercios_alexpress';
 
-// ==================================================
-// ESTILOS
-// ==================================================
+const PAYMENT_PATH =
+  `${PAYMENT_COLLECTION}/${PAYMENT_DOCUMENT}`;
 
 const inputClass =
   'w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100';
@@ -104,7 +100,7 @@ const toConfig = (
 });
 
 // ==================================================
-// ERRORES
+// DIAGNÓSTICO FIREBASE
 // ==================================================
 
 function getFirebaseError(error: unknown): string {
@@ -116,7 +112,10 @@ function getFirebaseError(error: unknown): string {
   switch (err?.code) {
     case 'permission-denied':
     case 'firestore/permission-denied':
-      return 'Firestore rechazó la operación por permisos insuficientes.';
+      return (
+        'Firestore rechazó esta operación por permisos insuficientes. ' +
+        'Comprueba las reglas publicadas en la base de datos utilizada.'
+      );
 
     case 'unauthenticated':
       return 'Tu sesión expiró. Inicia sesión nuevamente.';
@@ -134,18 +133,34 @@ function logDiagnostic(
   error: unknown,
   user?: User | null
 ) {
-  console.error(`[PaymentSettingsPanel] ${operation}`, {
-    error,
-    firebase: {
-      projectId: firebaseApp.options.projectId,
-      databaseId: FIRESTORE_DATABASE_ID,
-    },
-    user: {
-      uid: user?.uid ?? null,
-      email: user?.email ?? null,
+  const err = error as {
+    code?: string;
+    message?: string;
+  };
+
+  console.error(
+    `[PaymentSettingsPanel] ${operation}`,
+    {
+      errorCode: err?.code || 'unknown',
+      errorMessage: err?.message || String(error),
+
+      projectId: firebaseConfig.projectId,
+
+      databaseId: firebaseConfig.firestoreDatabaseId,
+
+      collection: PAYMENT_COLLECTION,
+
+      document: PAYMENT_DOCUMENT,
+
+      uid: user?.uid || null,
+
+      email: user?.email || null,
+
       emailVerified: user?.emailVerified ?? null,
-    },
-  });
+
+      authenticated: Boolean(user),
+    }
+  );
 }
 
 // ==================================================
@@ -171,37 +186,35 @@ async function verifyAdministrator(
 }
 
 // ==================================================
-// LEER MÉTODOS DE PAGO
+// LEER CONFIGURACIÓN DE PAGOS
 // ==================================================
 
-export async function loadPublicPaymentMethods(): Promise<PaymentMethodsConfig> {
+export async function loadPublicPaymentMethods():
+  Promise<PaymentMethodsConfig> {
+
   const reference = doc(
     db,
     PAYMENT_COLLECTION,
     PAYMENT_DOCUMENT
   );
 
-  try {
-    const snapshot = await getDoc(reference);
+  // Lectura directamente desde el servidor.
+  // Así evitamos confundir datos de caché con datos actuales.
+  const snapshot = await getDocFromServer(reference);
 
-    if (!snapshot.exists()) {
-      return EMPTY_PAYMENT_METHODS;
-    }
-
-    return toConfig(snapshot.data());
-  } catch (error) {
-    logDiagnostic(
-      `FALLO DE LECTURA: ${PAYMENT_COLLECTION}/${PAYMENT_DOCUMENT}`,
-      error,
-      auth.currentUser
+  if (!snapshot.exists()) {
+    console.warn(
+      `[PaymentSettingsPanel] El documento ${PAYMENT_PATH} todavía no existe.`
     );
 
-    throw error;
+    return EMPTY_PAYMENT_METHODS;
   }
+
+  return toConfig(snapshot.data());
 }
 
 // ==================================================
-// COMPONENTE
+// COMPONENTE PRINCIPAL
 // ==================================================
 
 export const PaymentSettingsPanel: React.FC = () => {
@@ -222,22 +235,25 @@ export const PaymentSettingsPanel: React.FC = () => {
   const [config, setConfig] =
     useState<PaymentMethodsConfig>(EMPTY_PAYMENT_METHODS);
 
-  // ------------------------------------------------
-  // SESIÓN
-  // ------------------------------------------------
+  // ==================================================
+  // DETECTAR SESIÓN
+  // ==================================================
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setCurrentUser(user);
-      setAuthReady(true);
-    });
+    const unsubscribe = onAuthStateChanged(
+      auth,
+      (user) => {
+        setCurrentUser(user);
+        setAuthReady(true);
+      }
+    );
 
     return () => unsubscribe();
   }, []);
 
-  // ------------------------------------------------
-  // CARGAR CONFIGURACIÓN
-  // ------------------------------------------------
+  // ==================================================
+  // VERIFICAR ADMINISTRADOR Y CARGAR PAGOS
+  // ==================================================
 
   useEffect(() => {
     let active = true;
@@ -253,14 +269,17 @@ export const PaymentSettingsPanel: React.FC = () => {
         return;
       }
 
-      // PRUEBA 1: verificar documento del administrador.
+      // ----------------------------------------------
+      // PASO 1: verificar administrador
+      // ----------------------------------------------
+
       let administrator = false;
 
       try {
         administrator = await verifyAdministrator(currentUser);
       } catch (error) {
         logDiagnostic(
-          'ERROR VERIFICANDO comercios_alexpress/{uid}',
+          'ERROR VERIFICANDO DOCUMENTO DEL ADMINISTRADOR',
           error,
           currentUser
         );
@@ -269,9 +288,11 @@ export const PaymentSettingsPanel: React.FC = () => {
           setNotice({
             type: 'error',
             text:
-              'No se pudo verificar tu documento de administrador. ' +
+              'No se pudo verificar tu documento en ' +
+              'comercios_alexpress. ' +
               getFirebaseError(error),
           });
+
           setLoadingConfig(false);
         }
 
@@ -294,7 +315,10 @@ export const PaymentSettingsPanel: React.FC = () => {
         return;
       }
 
-      // PRUEBA 2: leer configuración pública de pagos.
+      // ----------------------------------------------
+      // PASO 2: leer métodos de pago
+      // ----------------------------------------------
+
       try {
         const loaded = await loadPublicPaymentMethods();
 
@@ -305,9 +329,10 @@ export const PaymentSettingsPanel: React.FC = () => {
         console.info(
           '[PaymentSettingsPanel] Configuración cargada correctamente.',
           {
-            projectId: firebaseApp.options.projectId,
-            databaseId: FIRESTORE_DATABASE_ID,
-            path: `${PAYMENT_COLLECTION}/${PAYMENT_DOCUMENT}`,
+            projectId: firebaseConfig.projectId,
+            databaseId: firebaseConfig.firestoreDatabaseId,
+            path: PAYMENT_PATH,
+            administrator: true,
           }
         );
       } catch (error) {
@@ -321,7 +346,7 @@ export const PaymentSettingsPanel: React.FC = () => {
           setNotice({
             type: 'error',
             text:
-              'No se pudo leer la configuración de pagos. ' +
+              'No se pudo leer la configuración de métodos de pago. ' +
               getFirebaseError(error),
           });
         }
@@ -339,9 +364,9 @@ export const PaymentSettingsPanel: React.FC = () => {
     };
   }, [currentUser]);
 
-  // ------------------------------------------------
+  // ==================================================
   // ACTUALIZAR CAMPOS
-  // ------------------------------------------------
+  // ==================================================
 
   const update = (
     field: keyof PaymentMethodsConfig,
@@ -353,9 +378,9 @@ export const PaymentSettingsPanel: React.FC = () => {
     }));
   };
 
-  // ------------------------------------------------
+  // ==================================================
   // GUARDAR CONFIGURACIÓN
-  // ------------------------------------------------
+  // ==================================================
 
   const save = async () => {
     const user = auth.currentUser;
@@ -365,24 +390,28 @@ export const PaymentSettingsPanel: React.FC = () => {
         type: 'error',
         text: 'Tu sesión no está activa. Inicia sesión nuevamente.',
       });
+
       return;
     }
 
     if (!isAdmin) {
       setNotice({
         type: 'error',
-        text: 'No tienes permisos para modificar los métodos de pago.',
+        text:
+          'No tienes permisos para modificar los métodos de pago.',
       });
+
       return;
     }
 
     setBusy(true);
     setNotice(null);
 
-    const path = `${PAYMENT_COLLECTION}/${PAYMENT_DOCUMENT}`;
-
     try {
-      // Verificar nuevamente al administrador.
+      // ----------------------------------------------
+      // Verificar nuevamente los permisos
+      // ----------------------------------------------
+
       const administrator = await verifyAdministrator(user);
 
       if (!administrator) {
@@ -392,6 +421,10 @@ export const PaymentSettingsPanel: React.FC = () => {
           'Tu cuenta ya no tiene permisos de administrador.'
         );
       }
+
+      // ----------------------------------------------
+      // Preparar información
+      // ----------------------------------------------
 
       const reference = doc(
         db,
@@ -420,31 +453,51 @@ export const PaymentSettingsPanel: React.FC = () => {
         updated_at: serverTimestamp(),
       };
 
-      await setDoc(reference, paymentData, { merge: true });
+      // ----------------------------------------------
+      // Guardar en Firestore
+      // ----------------------------------------------
+
+      await setDoc(
+        reference,
+        paymentData,
+        { merge: true }
+      );
 
       setNotice({
         type: 'success',
         text: '¡Métodos de pago actualizados correctamente!',
       });
+
+      console.info(
+        '[PaymentSettingsPanel] Configuración guardada.',
+        {
+          path: PAYMENT_PATH,
+          uid: user.uid,
+          projectId: firebaseConfig.projectId,
+          databaseId: firebaseConfig.firestoreDatabaseId,
+        }
+      );
     } catch (error) {
       logDiagnostic(
-        `ERROR GUARDANDO ${path}`,
+        'ERROR GUARDANDO MÉTODOS DE PAGO',
         error,
         user
       );
 
       setNotice({
         type: 'error',
-        text: `${getFirebaseError(error)} Ruta: ${path}`,
+        text:
+          `No se pudo guardar la configuración. ` +
+          `${getFirebaseError(error)} Ruta: ${PAYMENT_PATH}`,
       });
     } finally {
       setBusy(false);
     }
   };
 
-  // ------------------------------------------------
-  // ESTADOS DE CARGA
-  // ------------------------------------------------
+  // ==================================================
+  // ESTADO DE CARGA
+  // ==================================================
 
   if (!authReady || loadingConfig) {
     return (
@@ -458,9 +511,9 @@ export const PaymentSettingsPanel: React.FC = () => {
     );
   }
 
-  // ------------------------------------------------
+  // ==================================================
   // SIN SESIÓN
-  // ------------------------------------------------
+  // ==================================================
 
   if (!currentUser) {
     return (
@@ -484,9 +537,9 @@ export const PaymentSettingsPanel: React.FC = () => {
     );
   }
 
-  // ------------------------------------------------
-  // SIN PERMISOS
-  // ------------------------------------------------
+  // ==================================================
+  // SIN PERMISOS DE ADMINISTRADOR
+  // ==================================================
 
   if (!isAdmin) {
     return (
@@ -511,24 +564,28 @@ export const PaymentSettingsPanel: React.FC = () => {
         )}
 
         <p className="break-all text-xs text-slate-500">
-          Proyecto: {firebaseApp.options.projectId}
+          Proyecto: {firebaseConfig.projectId}
           <br />
-          Base de datos: {FIRESTORE_DATABASE_ID}
+          Base de datos: {firebaseConfig.firestoreDatabaseId}
         </p>
       </section>
     );
   }
 
-  // ------------------------------------------------
-  // PANEL ADMINISTRADOR
-  // ------------------------------------------------
+  // ==================================================
+  // PANEL DE ADMINISTRACIÓN
+  // ==================================================
 
   return (
     <section className="space-y-5">
+
+      {/* ENCABEZADO */}
+
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
             <ShieldCheck className="h-4 w-4" />
+
             Administrador: {currentUser.email || currentUser.uid}
           </div>
 
@@ -539,23 +596,30 @@ export const PaymentSettingsPanel: React.FC = () => {
           <p className="text-xs text-slate-500">
             Configuración almacenada en{' '}
             <code className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-800">
-              {PAYMENT_COLLECTION}/{PAYMENT_DOCUMENT}
+              {PAYMENT_PATH}
             </code>
           </p>
 
           <p className="mt-1 break-all text-xs text-slate-400">
-            Proyecto: {firebaseApp.options.projectId}
+            Proyecto: {firebaseConfig.projectId}
             {' · '}
-            Base: {FIRESTORE_DATABASE_ID}
+            Base de datos: {firebaseConfig.firestoreDatabaseId}
           </p>
         </div>
       </div>
 
+      {/* FORMULARIOS */}
+
       <div className="grid gap-4 lg:grid-cols-2">
-        {/* PAGO MÓVIL */}
+
+        {/* ==========================================
+            PAGO MÓVIL
+        ========================================== */}
+
         <div className={sectionClass}>
           <label className="flex items-center gap-2 text-sm font-bold text-slate-900">
             <Banknote className="h-4 w-4" />
+
             Pago móvil
 
             <input
@@ -605,10 +669,14 @@ export const PaymentSettingsPanel: React.FC = () => {
           />
         </div>
 
-        {/* TRANSFERENCIA */}
+        {/* ==========================================
+            TRANSFERENCIA
+        ========================================== */}
+
         <div className={sectionClass}>
           <label className="flex items-center gap-2 text-sm font-bold text-slate-900">
             <Building2 className="h-4 w-4" />
+
             Transferencia bancaria
 
             <input
@@ -637,8 +705,13 @@ export const PaymentSettingsPanel: React.FC = () => {
               update('transferAccountType', event.target.value)
             }
           >
-            <option value="Corriente">Corriente</option>
-            <option value="Ahorro">Ahorro</option>
+            <option value="Corriente">
+              Corriente
+            </option>
+
+            <option value="Ahorro">
+              Ahorro
+            </option>
           </select>
 
           <input
@@ -670,7 +743,8 @@ export const PaymentSettingsPanel: React.FC = () => {
         </div>
       </div>
 
-      {/* GUARDAR */}
+      {/* BOTÓN GUARDAR */}
+
       <div className="flex flex-wrap items-center gap-3">
         <button
           type="button"
@@ -679,7 +753,10 @@ export const PaymentSettingsPanel: React.FC = () => {
           className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white disabled:opacity-60"
         >
           <Save className="h-4 w-4" />
-          {busy ? 'Guardando...' : 'Guardar métodos de pago'}
+
+          {busy
+            ? 'Guardando...'
+            : 'Guardar métodos de pago'}
         </button>
 
         {notice && (
@@ -698,3 +775,5 @@ export const PaymentSettingsPanel: React.FC = () => {
     </section>
   );
 };
+
+export default PaymentSettingsPanel;
