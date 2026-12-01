@@ -3758,4 +3758,3 @@ export async function adminUnsuspendMerchant(
     throw new Error(mapFirebaseError(err));
   }
 }
-```[cite: 6]
