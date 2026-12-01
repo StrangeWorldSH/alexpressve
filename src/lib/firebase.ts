@@ -10,54 +10,57 @@ import { getFunctions } from 'firebase/functions';
 
 import firebaseConfig from '../../firebase-applet-config.json';
 
-// --------------------------------------------------
-// CONFIGURACIÓN DE FIREBASE
-// --------------------------------------------------
+// ==================================================
+// FIREBASE APP
+// ==================================================
 
-const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
+export const FIRESTORE_DATABASE_ID =
+  firebaseConfig.firestoreDatabaseId;
 
 if (!FIRESTORE_DATABASE_ID) {
   throw new Error(
-    'No se encontró firestoreDatabaseId en firebase-applet-config.json.'
+    'Falta firestoreDatabaseId en firebase-applet-config.json'
   );
 }
 
-// Reutiliza la aplicación si ya fue inicializada.
-export const firebaseApp =
-  getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+export const firebaseApp = getApps().length
+  ? getApp()
+  : initializeApp(firebaseConfig);
 
-// Conecta Firestore a la base de datos personalizada.
+// IMPORTANTE: utilizar la base de datos personalizada.
 export const db = getFirestore(
   firebaseApp,
   FIRESTORE_DATABASE_ID
 );
 
-// Firebase Authentication.
 export const auth = getAuth(firebaseApp);
 
-// Cloud Functions.
 export const functions = getFunctions(
   firebaseApp,
   'us-central1'
 );
 
-// Persistencia de sesión.
+// ==================================================
+// AUTENTICACIÓN
+// ==================================================
+
 export const persistenceReady = setPersistence(
   auth,
   browserLocalPersistence
 ).catch((error) => {
-  console.warn(
-    'No se pudo activar la persistencia local de Firebase Auth:',
+  console.error(
+    '[Firebase Auth] No se pudo activar la persistencia:',
     error
   );
 });
 
-// --------------------------------------------------
-// COLECCIONES DE AL EXPRESS
-// --------------------------------------------------
+// ==================================================
+// COLECCIONES
+// ==================================================
 
 export const COLLECTIONS = {
   MERCHANTS: 'comercios_alexpress',
+  BUYERS: 'compradores_alexpress',
   PUBLIC_STORES: 'tiendas_publicas',
   PRODUCTS: 'productos_alexpress',
   ORDERS: 'pedidos_alexpress',
@@ -69,20 +72,21 @@ export const COLLECTIONS = {
   SUPPORT_MESSAGES: 'mensajes',
   AI_QUESTIONS: 'preguntas_ia_alexpress',
   PAYMENT_CONFIG: 'configuracion_alexpress',
+  ADMINS: 'admins_alexpress',
 } as const;
 
-// --------------------------------------------------
+// ==================================================
 // CLOUDINARY
-// --------------------------------------------------
+// ==================================================
 
 export const CLOUDINARY_CONFIG = {
   CLOUD_NAME: 'llrgc17y',
   UPLOAD_PRESET: 'AlExpressVE',
 } as const;
 
-// --------------------------------------------------
+// ==================================================
 // EMAILJS
-// --------------------------------------------------
+// ==================================================
 
 export const EMAILJS_CONFIG = {
   PUBLIC_KEY: 'kUMoXPTvNIFpnuekx',
@@ -90,9 +94,9 @@ export const EMAILJS_CONFIG = {
   TEMPLATE_ID: 'template_m6xtrpp',
 } as const;
 
-// --------------------------------------------------
-// ERRORES DE FIRESTORE
-// --------------------------------------------------
+// ==================================================
+// ERRORES FIRESTORE
+// ==================================================
 
 export enum OperationType {
   CREATE = 'create',
@@ -127,35 +131,38 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
-  const currentUser = auth.currentUser;
+  const user = auth.currentUser;
 
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+  const errorInfo: FirestoreErrorInfo = {
+    error:
+      error instanceof Error
+        ? error.message
+        : String(error),
+
+    operationType,
+    path,
 
     authInfo: {
-      userId: currentUser?.uid,
-      email: currentUser?.email,
-      emailVerified: currentUser?.emailVerified,
-      isAnonymous: currentUser?.isAnonymous,
-      tenantId: currentUser?.tenantId,
+      userId: user?.uid,
+      email: user?.email,
+      emailVerified: user?.emailVerified,
+      isAnonymous: user?.isAnonymous,
+      tenantId: user?.tenantId,
 
       providerInfo:
-        currentUser?.providerData.map((provider) => ({
+        user?.providerData.map((provider) => ({
           providerId: provider.providerId,
           displayName: provider.displayName,
           email: provider.email,
           photoUrl: provider.photoURL,
         })) || [],
     },
-
-    operationType,
-    path,
   };
 
   console.error(
-    'Firestore Error:',
-    JSON.stringify(errInfo, null, 2)
+    '[Firestore Error]',
+    JSON.stringify(errorInfo, null, 2)
   );
 
-  throw new Error(JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errorInfo));
 }
