@@ -286,7 +286,7 @@ export const PaymentSettingsPanel: React.FC = () => {
       <section className="max-w-xl space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <div className="flex items-center gap-3">
           <span className="rounded-xl bg-slate-950 p-3 text-white">
-            <LockKeyhole className="h-5 w-5" />
+            <LockKeyhole className="h-5 w-5"/>
           </span>
 
           <div>
@@ -325,7 +325,7 @@ export const PaymentSettingsPanel: React.FC = () => {
             disabled={busy}
             className="inline-flex items-center gap-2 rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-60"
           >
-            <ShieldCheck className="h-4 w-4" />
+            <ShieldCheck className="h-4 w-4"/>
             {busy ? 'Verificando...' : 'Desbloquear configuración'}
           </button>
         </form>
@@ -383,7 +383,7 @@ export const PaymentSettingsPanel: React.FC = () => {
 
         <div className={sectionClass}>
           <label className="flex items-center gap-2 text-sm font-bold text-slate-900">
-            <Banknote className="h-4 w-4" />
+            <Banknote className="h-4 w-4"/>
             Pago móvil
 
             <input
@@ -437,7 +437,7 @@ export const PaymentSettingsPanel: React.FC = () => {
 
         <div className={sectionClass}>
           <label className="flex items-center gap-2 text-sm font-bold text-slate-900">
-            <Building2 className="h-4 w-4" />
+            <Building2 className="h-4 w-4"/>
             Transferencia bancaria
 
             <input
@@ -508,7 +508,7 @@ export const PaymentSettingsPanel: React.FC = () => {
           disabled={busy}
           className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white disabled:opacity-60"
         >
-          <Save className="h-4 w-4" />
+          <Save className="h-4 w-4"/>
           {busy ? 'Guardando...' : 'Guardar métodos de pago'}
         </button>
 
@@ -528,6 +528,3 @@ export const PaymentSettingsPanel: React.FC = () => {
     </section>
   );
 };
-```[cite: 1]
-
-Si pegas aquí el contenido de `../lib/api` o el código del endpoint `/api/admin/payment-settings/unlock`, revisamos exactamente por qué responde `405` a ese `POST`.
