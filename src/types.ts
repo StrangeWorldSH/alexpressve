@@ -62,6 +62,9 @@ export interface MerchantAccount {
   seniatStatus: SeniatStatus;
   seniatTaxpayerName: string | null;
   phone: string;
+  payoutBank: string;
+  payoutPhone: string;
+  payoutDocument: string;
   email: string;
   description: string;
   website: string;
