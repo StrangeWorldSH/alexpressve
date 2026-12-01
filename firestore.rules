@@ -46,6 +46,15 @@ service cloud.firestore {
         && lng >= -73.5 && lng <= -59.7;
     }
 
+    // Configuración pública de métodos de pago: lectura para compradores,
+    // escritura únicamente para cuentas administradoras autenticadas.
+    match /configuracion_alexpress/{configId} {
+      allow get: if configId == 'metodos_pago';
+      allow list: if false;
+      allow create, update: if isAdmin() && configId == 'metodos_pago';
+      allow delete: if false;
+    }
+
     // --- Validation Blueprints ---
     function isValidMerchant(data, merchantId) {
       return data.keys().hasAll([
@@ -54,7 +63,7 @@ service cloud.firestore {
           'slug', 'url_tienda', 'tipo_comercio', 'rol', 'pais', 'ubicacion_lat',
           'ubicacion_lng', 'ubicacion_fuente', 'verificado', 'cuenta_suspendida',
           'solicitud_eliminacion', 'estado_cuenta', 'delivery_habilitado', 'direccion',
-          'foto_perfil', 'pagina_web', 'secret_key_hash', 'secret_key_version',
+          'foto_perfil', 'pagina_web', 'banco_receptor', 'telefono_pago', 'cedula_titular_pago', 'secret_key_hash', 'secret_key_version',
           'created_at', 'updated_at'
         ])
         && data.keys().hasOnly([
@@ -64,7 +73,7 @@ service cloud.firestore {
           'ubicacion_lng', 'ubicacion_fuente', 'verificado', 'fecha_verificacion',
           'verificacion_resumen', 'cuenta_suspendida', 'suspension_motivo', 'suspension_hasta',
           'solicitud_eliminacion', 'estado_cuenta', 'delivery_habilitado', 'direccion',
-          'foto_perfil', 'pagina_web', 'secret_key_hash', 'secret_key_version',
+          'foto_perfil', 'pagina_web', 'banco_receptor', 'telefono_pago', 'cedula_titular_pago', 'secret_key_hash', 'secret_key_version',
           'created_at', 'updated_at'
         ])
         && data.uid == merchantId
@@ -97,6 +106,9 @@ service cloud.firestore {
         && data.direccion is string && data.direccion.size() <= 300
         && data.foto_perfil is string && data.foto_perfil.size() <= 150000
         && data.pagina_web is string && data.pagina_web.size() <= 300
+        && data.banco_receptor is string && data.banco_receptor.size() >= 2 && data.banco_receptor.size() <= 80
+        && data.telefono_pago is string && data.telefono_pago.size() >= 7 && data.telefono_pago.size() <= 25
+        && data.cedula_titular_pago is string && data.cedula_titular_pago.size() >= 5 && data.cedula_titular_pago.size() <= 20
         && data.secret_key_hash is string && data.secret_key_hash.size() >= 16 && data.secret_key_hash.size() <= 128
         && data.secret_key_version is int && data.secret_key_version >= 1
         && data.created_at is timestamp
