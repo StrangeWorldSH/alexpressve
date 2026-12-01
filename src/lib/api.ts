@@ -1194,6 +1194,9 @@ function mapFirestoreMerchant(
         ? data.seniat_razon_social
         : null,
     phone: String(data.telefono || ''),
+    payoutBank: String(data.banco_receptor || ''),
+    payoutPhone: String(data.telefono_pago || ''),
+    payoutDocument: String(data.cedula_titular_pago || ''),
     email: String(data.email || auth.currentUser?.email || ''),
     description: String(data.descripcion || ''),
     website: String(data.pagina_web || ''),
@@ -1323,6 +1326,9 @@ export async function registerMerchant(payload: {
   docType: DocType;
   docNumber: string;
   phone: string;
+  payoutBank: string;
+  payoutPhone: string;
+  payoutDocument: string;
   email: string;
   password: string;
   description: string;
@@ -1348,6 +1354,9 @@ export async function registerMerchant(payload: {
   const cleanWebsite = (payload.website || '').trim().slice(0, 300);
   const cleanAddress = payload.address.trim().slice(0, 300);
   const normalizedPhone = normalizePhoneVE(payload.phone);
+  const normalizedPayoutPhone = normalizePhoneVE(payload.payoutPhone);
+  const cleanPayoutDocument = payload.payoutDocument.trim().toUpperCase().slice(0, 20);
+  if (!payload.payoutBank.trim() || !normalizedPayoutPhone || cleanPayoutDocument.length < 5) throw new Error('Completa correctamente los datos bancarios para recibir pagos.');
 
   if (cleanSeller.length < 2) throw new Error('Introduce el nombre completo del vendedor.');
   if (cleanStore.length < 2) throw new Error('Introduce el nombre de la tienda.');
@@ -1452,6 +1461,9 @@ export async function registerMerchant(payload: {
       seniat_status: seniat.status,
       seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
       telefono: normalizedPhone,
+      banco_receptor: payload.payoutBank.trim().slice(0, 80),
+      telefono_pago: normalizedPayoutPhone,
+      cedula_titular_pago: cleanPayoutDocument,
       email: cleanEmail,
       descripcion: cleanDesc,
       slug,
@@ -1647,6 +1659,9 @@ export async function completeGoogleMerchantRegistration(payload: {
   docType: DocType;
   docNumber: string;
   phone: string;
+  payoutBank: string;
+  payoutPhone: string;
+  payoutDocument: string;
   password: string;
   description: string;
   website?: string;
@@ -1670,6 +1685,9 @@ export async function completeGoogleMerchantRegistration(payload: {
   const cleanAddress = payload.address.trim().slice(0, 300);
   const cleanEmail = user.email.trim().toLowerCase().slice(0, 150);
   const normalizedPhone = normalizePhoneVE(payload.phone);
+  const normalizedPayoutPhone = normalizePhoneVE(payload.payoutPhone);
+  const cleanPayoutDocument = payload.payoutDocument.trim().toUpperCase().slice(0, 20);
+  if (!payload.payoutBank.trim() || !normalizedPayoutPhone || cleanPayoutDocument.length < 5) throw new Error('Completa correctamente los datos bancarios para recibir pagos.');
 
   if (cleanSeller.length < 2) throw new Error('Introduce el nombre del vendedor.');
   if (cleanStore.length < 2) throw new Error('Introduce el nombre de la tienda.');
@@ -1726,6 +1744,9 @@ export async function completeGoogleMerchantRegistration(payload: {
       seniat_status: seniat.status,
       seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
       telefono: normalizedPhone,
+      banco_receptor: payload.payoutBank.trim().slice(0, 80),
+      telefono_pago: normalizedPayoutPhone,
+      cedula_titular_pago: cleanPayoutDocument,
       email: cleanEmail,
       descripcion: cleanDesc,
       slug,
