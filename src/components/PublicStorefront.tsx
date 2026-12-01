@@ -23,6 +23,7 @@ import {
   resolveApiUrl,
 } from '../lib/api';
 import type { ExchangeRateInfo, Product, PublicStorePreview } from '../types';
+import { loadPublicPaymentMethods, EMPTY_PAYMENT_METHODS, type PaymentMethodsConfig } from './PaymentSettingsPanel';
 
 interface PublicStorefrontProps {
   slug: string;
@@ -40,6 +41,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const [store, setStore] = useState<PublicStorePreview | null>(null);
   const [merchantId, setMerchantId] = useState('');
   const [merchantPhone, setMerchantPhone] = useState('');
+  const [paymentMethods, setPaymentMethods] = useState<PaymentMethodsConfig>(EMPTY_PAYMENT_METHODS);
   const [categoryFilter, setCategoryFilter] = useState('Todas');
 
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
@@ -62,6 +64,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     let active = true;
     setLoading(true);
     setError(null);
+    loadPublicPaymentMethods().then(setPaymentMethods).catch(() => setPaymentMethods(EMPTY_PAYMENT_METHODS));
     loadPublicStoreBySlug(slug)
       .then((res) => {
         if (!active) return;
@@ -593,6 +596,35 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                         className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-xl tabular-nums"
                       />
                     </div>
+                    {(paymentMethods.mobileEnabled || paymentMethods.transferEnabled) && (
+                      <div className="md:col-span-4 rounded-xl border border-emerald-200 bg-emerald-50/60 p-4 space-y-3">
+                        <div>
+                          <p className="text-xs font-bold text-slate-900">Métodos de pago disponibles</p>
+                          <p className="text-[11px] text-slate-600">Realiza el pago usando uno de estos métodos. Confirma los datos con la tienda antes de transferir.</p>
+                        </div>
+                        <div className="grid gap-3 sm:grid-cols-2">
+                          {paymentMethods.mobileEnabled && (paymentMethods.mobileBank || paymentMethods.mobilePhone || paymentMethods.mobileDocument || paymentMethods.mobileHolder) && (
+                            <div className="rounded-lg border border-emerald-200 bg-white p-3 text-xs space-y-1">
+                              <p className="font-bold text-slate-900">Pago móvil</p>
+                              {paymentMethods.mobileBank && <p>Banco: {paymentMethods.mobileBank}</p>}
+                              {paymentMethods.mobilePhone && <p>Teléfono: {paymentMethods.mobilePhone}</p>}
+                              {paymentMethods.mobileDocument && <p>Cédula/RIF: {paymentMethods.mobileDocument}</p>}
+                              {paymentMethods.mobileHolder && <p>Titular: {paymentMethods.mobileHolder}</p>}
+                            </div>
+                          )}
+                          {paymentMethods.transferEnabled && (paymentMethods.transferBank || paymentMethods.transferAccountNumber || paymentMethods.transferDocument || paymentMethods.transferHolder) && (
+                            <div className="rounded-lg border border-emerald-200 bg-white p-3 text-xs space-y-1">
+                              <p className="font-bold text-slate-900">Transferencia bancaria</p>
+                              {paymentMethods.transferBank && <p>Banco: {paymentMethods.transferBank}</p>}
+                              {paymentMethods.transferAccountType && <p>Tipo: {paymentMethods.transferAccountType}</p>}
+                              {paymentMethods.transferAccountNumber && <p>Número de cuenta: {paymentMethods.transferAccountNumber}</p>}
+                              {paymentMethods.transferDocument && <p>Cédula/RIF: {paymentMethods.transferDocument}</p>}
+                              {paymentMethods.transferHolder && <p>Titular: {paymentMethods.transferHolder}</p>}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
                     <div className="md:col-span-4 flex flex-wrap items-center justify-between gap-3 pt-1">
                       {orderMessage ? (
                         <div
