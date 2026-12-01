@@ -1,4 +1,3 @@
-
 import React, { useEffect, useState } from 'react';
 import {
   Banknote,
@@ -173,24 +172,31 @@ export const PaymentSettingsPanel: React.FC = () => {
 
     try {
       const token = await user.getIdToken();
+      const endpoint = resolveApiUrl('/api/admin/payment-settings/unlock');
 
-      const response = await fetch(
-        resolveApiUrl('/api/admin/payment-settings/unlock'),
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ key }),
-        }
-      );
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ key }),
+      });
 
-      const result = await response.json();
+      const rawText = await response.text();
+      let result: { error?: string } = {};
+
+      try {
+        result = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(
+          `El servidor devolvió HTML/texto en lugar de JSON (HTTP ${response.status}) en "${endpoint}". Verifica la ruta de la API o la variable de entorno.`
+        );
+      }
 
       if (!response.ok) {
         throw new Error(
-          result.error || 'No se pudo validar la clave.'
+          result.error || `No se pudo validar la clave (HTTP ${response.status}).`
         );
       }
 
