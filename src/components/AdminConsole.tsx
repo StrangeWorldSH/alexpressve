@@ -35,6 +35,7 @@ import {
   subscribeAllMerchantsForAdmin,
   subscribeSupportMessages,
 } from '../lib/api';
+import { PaymentSettingsPanel } from './PaymentSettingsPanel';
 import type {
   AiQuestionLog,
   HelpChatMessage,
@@ -49,7 +50,7 @@ interface AdminConsoleProps {
   supportChats: SupportChatSession[];
 }
 
-type AdminTab = 'soporte' | 'cuentas' | 'preguntas' | 'ia_admin';
+type AdminTab = 'soporte' | 'cuentas' | 'preguntas' | 'pagos' | 'ia_admin';
 
 const ADMIN_AI_PROMPTS = [
   'Explícame el código interno de /server.ts y la rotación Gemini/Groq',
@@ -518,6 +519,16 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         >
           <MessageSquareText className="w-4 h-4 shrink-0" />
           Preguntas IA ({aiQuestions.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('pagos')}
+          className={`flex-1 min-w-[160px] py-2.5 px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+            tab === 'pagos' ? 'bg-rose-600 text-white' : 'text-slate-700 hover:bg-slate-100'
+          }`}
+        >
+          <LockOpen className="w-4 h-4 shrink-0" />
+          Métodos de pago
         </button>
         <button
           type="button"
@@ -1139,6 +1150,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           )}
         </section>
       )}
+
+      {tab === 'pagos' && <PaymentSettingsPanel />}
 
       {/* TAB 4: IA TÉCNICA SIN RESTRICCIONES PARA ADMINISTRADOR */}
       {tab === 'ia_admin' && (
