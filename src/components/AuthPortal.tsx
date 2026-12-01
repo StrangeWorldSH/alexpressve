@@ -3,10 +3,12 @@ import { Html5Qrcode } from 'html5-qrcode';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   AlertCircle,
+  ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Eye,
   EyeOff,
+  FileText,
   Globe2,
   ImagePlus,
   KeyRound,
@@ -17,7 +19,9 @@ import {
   QrCode,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Store,
+  Truck,
   UserPlus,
 } from 'lucide-react';
 import {
@@ -25,6 +29,7 @@ import {
   completeGoogleMerchantRegistration,
   loginMerchant,
   logoutFirebase,
+  normalizePhoneVE,
   redeemSecretKeyLogin,
   registerMerchant,
   sendEmailOtp,
@@ -34,6 +39,7 @@ import {
   verifySeniat,
 } from '../lib/api';
 import { detectDeviceContext } from '../lib/device';
+import { isInsideVenezuela } from '../lib/venezuela';
 import type {
   DocType,
   ExchangeRateInfo,
@@ -42,6 +48,7 @@ import type {
   SeniatVerificationResult,
   StoreLocation,
 } from '../types';
+import { TermsDocument, TermsModal } from './TermsModal';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 
 interface AuthPortalProps {
@@ -59,8 +66,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   // Los apartados inician ocultos; al presionar uno aparece y desaparece el anterior
   const [activeTab, setActiveTab] = useState<'login' | 'register' | null>(null);
 
-  // Sub-modo dentro de Crear tienda: formulario clásico, paso OTP 6 dígitos o "Completa tu comercio" con Google
+  // Sub-modo dentro de Crear tienda: formulario por secciones, paso OTP 6 dígitos o "Completa tu comercio" con Google
   const [regMode, setRegMode] = useState<'form' | 'otp' | 'google_complete'>('form');
+  const [regStep, setRegStep] = useState<1 | 2 | 3 | 4>(1);
 
   // Registration state
   const [sellerName, setSellerName] = useState('');
@@ -69,13 +77,20 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [docNumber, setDocNumber] = useState('');
   const [seniatResult, setSeniatResult] = useState<SeniatVerificationResult | null>(null);
   const [checkingSeniat, setCheckingSeniat] = useState(false);
+  const [regLogoFile, setRegLogoFile] = useState<File | null>(null);
+  const [regLogoPreview, setRegLogoPreview] = useState<string>('');
+  const [regWebsite, setRegWebsite] = useState('');
   const [storeLocation, setStoreLocation] = useState<StoreLocation | null>(null);
+  const [regAddress, setRegAddress] = useState('');
+  const [regStreetBadge, setRegStreetBadge] = useState('');
+  const [regDeliveryEnabled, setRegDeliveryEnabled] = useState(false);
   const [phone, setPhone] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
   const [description, setDescription] = useState('');
   const [acceptedTerms, setAcceptedTerms] = useState(false);
+  const [showTermsModal, setShowTermsModal] = useState(false);
   const [regLoading, setRegLoading] = useState(false);
   const [regError, setRegError] = useState<string | null>(null);
   const [showAuthExistingShortcuts, setShowAuthExistingShortcuts] = useState(false);
@@ -89,8 +104,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
   // Google "Completa tu comercio" state
   const [googleEmail, setGoogleEmail] = useState('');
-  const [googleLogoFile, setGoogleLogoFile] = useState<File | null>(null);
-  const [googleLogoPreview, setGoogleLogoPreview] = useState<string>('');
   const [googleMessage, setGoogleMessage] = useState<string | null>(null);
 
   // Login state
@@ -110,7 +123,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   );
   const qrScannerRef = useRef<Html5Qrcode | null>(null);
   const seniatReqIdRef = useRef(0);
-  const googleLogoUrlRef = useRef<string | null>(null);
+  const regLogoUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -118,8 +131,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         qrScannerRef.current.stop().catch(() => undefined);
         qrScannerRef.current = null;
       }
-      if (googleLogoUrlRef.current) {
-        URL.revokeObjectURL(googleLogoUrlRef.current);
+      if (regLogoUrlRef.current) {
+        URL.revokeObjectURL(regLogoUrlRef.current);
       }
     };
   }, []);
@@ -183,6 +196,106 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }
   };
 
+  const handleRegLogoChange = (file: File | null) => {
+    if (regLogoUrlRef.current) {
+      URL.revokeObjectURL(regLogoUrlRef.current);
+      regLogoUrlRef.current = null;
+    }
+    setRegLogoFile(file);
+    if (file) {
+      const url = URL.createObjectURL(file);
+      regLogoUrlRef.current = url;
+      setRegLogoPreview(url);
+    } else {
+      setRegLogoPreview('');
+    }
+  };
+
+  const handleNextSection = async () => {
+    setRegError(null);
+    if (regStep === 1) {
+      if (sellerName.trim().length < 2) {
+        setRegError('Introduce el nombre completo del vendedor (mínimo 2 caracteres).');
+        return;
+      }
+      if (storeName.trim().length < 2) {
+        setRegError('Introduce el nombre comercial de tu tienda.');
+        return;
+      }
+      if (!regLogoFile && !regLogoPreview.trim()) {
+        setRegError('La foto de perfil o logo del comercio es obligatoria para continuar.');
+        return;
+      }
+      const cleanWeb = regWebsite.trim();
+      if (cleanWeb && !/^https?:\/\/.+/i.test(cleanWeb)) {
+        setRegError('La página web opcional debe iniciar con https:// o http://.');
+        return;
+      }
+      if (!docNumber.trim()) {
+        setRegError(`Introduce el número de ${docType === 'RIF' ? 'RIF' : 'Cédula'}.`);
+        return;
+      }
+      let currentSeniat = seniatResult;
+      if (!currentSeniat) {
+        setCheckingSeniat(true);
+        try {
+          currentSeniat = await verifySeniat(docType, docNumber.trim());
+          setSeniatResult(currentSeniat);
+        } catch (err) {
+          setRegError(err instanceof Error ? err.message : 'No se pudo consultar el SENIAT.');
+          setCheckingSeniat(false);
+          return;
+        }
+        setCheckingSeniat(false);
+      }
+      if (!currentSeniat.valid) {
+        setRegError(currentSeniat.message);
+        return;
+      }
+      setRegStep(2);
+      return;
+    }
+
+    if (regStep === 2) {
+      if (!storeLocation || !isInsideVenezuela(storeLocation.lat, storeLocation.lng)) {
+        setRegError('Marca la ubicación de tu tienda dentro del mapa de Venezuela.');
+        return;
+      }
+      if (regAddress.trim().length < 4) {
+        setRegError(
+          'Verifica la dirección en Calle, Carrera o Avenida (la IA la genera al tocar el mapa, y puedes ajustarla).'
+        );
+        return;
+      }
+      setRegStep(3);
+      return;
+    }
+
+    if (regStep === 3) {
+      if (!normalizePhoneVE(phone)) {
+        setRegError('Teléfono venezolano inválido. Usa formato +58 / 0412 / 0414 / 0424 / 0416 / 0426.');
+        return;
+      }
+      if (regMode === 'form' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(regEmail.trim().toLowerCase())) {
+        setRegError('Introduce un correo electrónico válido.');
+        return;
+      }
+      if (regPassword.length < 8) {
+        setRegError('La contraseña debe tener al menos 8 caracteres.');
+        return;
+      }
+      if (regPassword !== regConfirmPassword) {
+        setRegError('Las contraseñas no coinciden.');
+        return;
+      }
+      if (description.trim().length < 5) {
+        setRegError('Agrega una descripción breve de tu comercio (mínimo 5 caracteres).');
+        return;
+      }
+      setRegStep(4);
+    }
+  };
+
   const finalizeEmailRegistration = async (verifiedSeniat?: SeniatVerificationResult | null) => {
     const res = await registerMerchant({
       sellerName,
@@ -193,6 +306,11 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       email: regEmail,
       password: regPassword,
       description,
+      website: regWebsite,
+      address: regAddress,
+      deliveryEnabled: regDeliveryEnabled,
+      logoFile: regLogoFile,
+      logoUrl: regLogoPreview && !regLogoPreview.startsWith('blob:') ? regLogoPreview : '',
       location: storeLocation,
       verifiedSeniat: verifiedSeniat || undefined,
     });
@@ -201,7 +319,12 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setStoreName('');
     setDocNumber('');
     setSeniatResult(null);
+    handleRegLogoChange(null);
+    setRegWebsite('');
     setStoreLocation(null);
+    setRegAddress('');
+    setRegStreetBadge('');
+    setRegDeliveryEnabled(false);
     setPhone('');
     setRegEmail('');
     setRegPassword('');
@@ -212,6 +335,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setOtpInput('');
     setOtpStatus(null);
     setRegMode('form');
+    setRegStep(1);
     setShowAuthExistingShortcuts(false);
 
     setLoginEmail(res.email);
@@ -228,18 +352,31 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setRegError(null);
     setShowAuthExistingShortcuts(false);
 
+    if (!regLogoFile && !regLogoPreview.trim()) {
+      setRegError('La foto de perfil del comercio es obligatoria.');
+      setRegStep(1);
+      return;
+    }
     if (!storeLocation) {
       setRegError(
         'Debes marcar la ubicación de tu tienda en el mapa de Venezuela (usa "Ubicarme" o haz clic sobre el mapa).'
       );
+      setRegStep(2);
+      return;
+    }
+    if (regAddress.trim().length < 4) {
+      setRegError('Indica la calle, carrera o avenida para mostrar a tus clientes.');
+      setRegStep(2);
       return;
     }
     if (regPassword !== regConfirmPassword) {
       setRegError('Las contraseñas no coinciden.');
+      setRegStep(3);
       return;
     }
     if (!acceptedTerms) {
-      setRegError('Debes aceptar los términos y condiciones del portal de comercios.');
+      setRegError('Debes leer y aceptar los Términos y Condiciones de AlExpressVE.');
+      setRegStep(4);
       return;
     }
 
@@ -262,6 +399,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         email: regEmail,
         password: regPassword,
         description,
+        website: regWebsite,
+        address: regAddress,
+        hasLogo: Boolean(regLogoFile || regLogoPreview.trim()),
         location: storeLocation,
       });
 
@@ -357,21 +497,17 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         return;
       }
 
-      if (device.isAndroid) {
-        await logoutFirebase();
-        setLoginError(
-          'Esta cuenta de Google aún no tiene una tienda creada. Regístrate primero desde Windows o escritorio.'
-        );
-        return;
-      }
-
       setGoogleEmail(res.user.email || '');
       if (!sellerName && res.user.displayName) setSellerName(res.user.displayName);
+      if (!regLogoFile && !regLogoPreview && res.user.photoURL) {
+        setRegLogoPreview(res.user.photoURL);
+      }
       setGoogleMessage(
-        'Cuenta de Google validada sin OTP. Completa los datos de tu tienda y marca tu ubicación en Venezuela.'
+        'Cuenta de Google validada sin OTP. Completa las 4 secciones (incluyendo foto de perfil, calle/avenida IA, delivery y términos).'
       );
       setActiveTab('register');
       setRegMode('google_complete');
+      setRegStep(1);
     } catch (err) {
       const e2 = err as Error & { code?: string };
       const msg = e2.message || 'No se pudo conectar con Google.';
@@ -393,16 +529,29 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const handleCompleteGoogleRegistration = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegError(null);
+    if (!regLogoFile && !regLogoPreview.trim()) {
+      setRegError('La foto de perfil o logo del comercio es obligatoria.');
+      setRegStep(1);
+      return;
+    }
     if (!storeLocation) {
       setRegError('Marca la ubicación de tu comercio en el mapa de Venezuela.');
+      setRegStep(2);
+      return;
+    }
+    if (regAddress.trim().length < 4) {
+      setRegError('Indica la calle, carrera o avenida de tu comercio para tus clientes.');
+      setRegStep(2);
       return;
     }
     if (regPassword !== regConfirmPassword) {
       setRegError('Las contraseñas no coinciden.');
+      setRegStep(3);
       return;
     }
     if (!acceptedTerms) {
-      setRegError('Debes aceptar los términos de AlExpressVE.');
+      setRegError('Debes leer y aceptar los Términos y Condiciones de AlExpressVE.');
+      setRegStep(4);
       return;
     }
 
@@ -424,8 +573,12 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         phone,
         password: regPassword,
         description,
+        website: regWebsite,
+        address: regAddress,
+        deliveryEnabled: regDeliveryEnabled,
         location: storeLocation,
-        logoFile: googleLogoFile,
+        logoFile: regLogoFile,
+        logoUrl: regLogoPreview && !regLogoPreview.startsWith('blob:') ? regLogoPreview : '',
         deviceName: device.deviceName,
       });
       if (res.photoWarning) {
@@ -444,9 +597,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const handleCancelGoogleRegistration = async () => {
     await logoutFirebase().catch(() => undefined);
     setRegMode('form');
+    setRegStep(1);
     setGoogleMessage(null);
-    setGoogleLogoFile(null);
-    setGoogleLogoPreview('');
+    handleRegLogoChange(null);
     setRegError(null);
   };
 
@@ -464,14 +617,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       });
       if (res.status === 'authenticated') {
         onAuthenticated(res.merchant);
-        return;
-      }
-
-      if (device.isAndroid) {
-        await logoutFirebase();
-        setLoginError(
-          'Tu cuenta existe en Firebase Auth, pero no tiene tienda creada en AlExpressVE. Regístrala desde Windows o escritorio.'
-        );
         return;
       }
 
@@ -607,15 +752,13 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             </nav>
 
             <div className="flex items-center gap-2.5 shrink-0">
-              {!device.isAndroid && (
-                <button
-                  type="button"
-                  onClick={() => openSection('register')}
-                  className="hidden sm:inline-flex px-3.5 py-2 text-xs font-bold text-slate-200 border border-slate-700 hover:bg-slate-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  Crear tienda
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => openSection('register')}
+                className="px-3.5 py-2 text-xs font-bold text-slate-200 border border-slate-700 hover:bg-slate-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Crear tienda
+              </button>
               <button
                 type="button"
                 onClick={() => openSection('login')}
@@ -753,52 +896,48 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
                     <h2 className="font-display text-xl sm:text-2xl font-extrabold text-slate-950">
-                      {device.isAndroid ? 'Acceso desde Android' : 'Comienza en AlExpressVE'}
+                      Comienza en AlExpressVE
                     </h2>
                     <p className="text-sm text-slate-600 mt-1">
-                      {device.isAndroid
-                        ? 'En dispositivos Android solo está habilitado el inicio de sesión.'
-                        : 'Presiona un apartado para desplegarlo. Al elegir otro, el anterior se ocultará.'}
+                      Disponible en teléfonos y computadoras. Presiona un apartado para desplegarlo.
                     </p>
                   </div>
                 </div>
 
                 {/* Section selector cards */}
-                <div className={`grid gap-3.5 ${device.isAndroid ? 'grid-cols-1' : 'grid-cols-1 sm:grid-cols-2'}`}>
-                  {!device.isAndroid && (
-                    <button
-                      type="button"
-                      onClick={() => toggleSection('register')}
-                      className={`p-4 rounded-2xl border text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
-                        activeTab === 'register'
-                          ? 'bg-rose-600 text-white border-rose-600 shadow-md'
-                          : 'bg-slate-50 text-slate-900 border-slate-200 hover:bg-white hover:border-rose-300'
-                      }`}
-                    >
-                      <div className="flex items-center gap-3 min-w-0">
-                        <span
-                          className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                            activeTab === 'register'
-                              ? 'bg-white/20 text-white'
-                              : 'bg-rose-50 text-rose-600 border border-rose-100'
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                  <button
+                    type="button"
+                    onClick={() => toggleSection('register')}
+                    className={`p-4 rounded-2xl border text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
+                      activeTab === 'register'
+                        ? 'bg-rose-600 text-white border-rose-600 shadow-md'
+                        : 'bg-slate-50 text-slate-900 border-slate-200 hover:bg-white hover:border-rose-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                          activeTab === 'register'
+                            ? 'bg-white/20 text-white'
+                            : 'bg-rose-50 text-rose-600 border border-rose-100'
+                        }`}
+                      >
+                        <UserPlus className="w-5 h-5" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="font-bold text-sm">Crear tienda</p>
+                        <p
+                          className={`text-xs truncate ${
+                            activeTab === 'register' ? 'text-rose-100' : 'text-slate-500'
                           }`}
                         >
-                          <UserPlus className="w-5 h-5" />
-                        </span>
-                        <div className="min-w-0">
-                          <p className="font-bold text-sm">Crear tienda</p>
-                          <p
-                            className={`text-xs truncate ${
-                              activeTab === 'register' ? 'text-rose-100' : 'text-slate-500'
-                            }`}
-                          >
-                            RIF o Cédula + Mapa VE
-                          </p>
-                        </div>
+                          RIF o Cédula + Mapa VE
+                        </p>
                       </div>
-                      <ArrowRight className="w-4 h-4 shrink-0" />
-                    </button>
-                  )}
+                    </div>
+                    <ArrowRight className="w-4 h-4 shrink-0" />
+                  </button>
 
                   <button
                     type="button"
@@ -840,9 +979,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                       Los formularios permanecen ocultos hasta que selecciones uno
                     </p>
                     <p className="text-xs text-slate-500 max-w-md mx-auto">
-                      {device.isAndroid
-                        ? 'Toca "Iniciar sesión" arriba para abrir el acceso de tu comercio.'
-                        : 'Elige "Crear tienda" para registrar un comercio nuevo en Venezuela o "Iniciar sesión" si ya tienes cuenta.'}
+                      Elige "Crear tienda" para registrar un comercio nuevo en Venezuela desde teléfono o PC, o "Iniciar sesión" si ya tienes cuenta.
                     </p>
                   </div>
                 )}
@@ -1060,21 +1197,19 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         >
                           ¿Olvidaste tu contraseña?
                         </button>
-                        {!device.isAndroid && (
-                          <button
-                            type="button"
-                            onClick={() => setActiveTab('register')}
-                            className="text-slate-600 hover:text-slate-900 font-semibold cursor-pointer"
-                          >
-                            ¿No tienes cuenta? Crear tienda
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('register')}
+                          className="text-slate-600 hover:text-slate-900 font-semibold cursor-pointer"
+                        >
+                          ¿No tienes cuenta? Crear tienda
+                        </button>
                       </div>
                     </motion.div>
                   )}
 
-                  {/* APARTADO: CREAR TIENDA (Solo Windows / Escritorio) */}
-                  {activeTab === 'register' && !device.isAndroid && (
+                  {/* APARTADO: CREAR TIENDA (Disponible en teléfonos y PC) */}
+                  {activeTab === 'register' && (
                     <motion.div
                       key="register-panel"
                       initial={{ opacity: 0, y: 8 }}
@@ -1257,282 +1392,487 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                             }
                             className="space-y-5"
                           >
-                            {/* Bloque 1: Identidad y SENIAT */}
-                            <div className="space-y-4">
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                <div>
-                                  <label htmlFor="reg-seller" className="block text-sm font-semibold text-slate-800">
-                                    1. Nombre del vendedor
-                                  </label>
+                            {/* Indicador de Secciones (1..4) */}
+                            <nav
+                              aria-label="Secciones de registro"
+                              className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                            >
+                              {(
+                                [
+                                  { id: 1, label: '1. Comercio y Foto' },
+                                  { id: 2, label: '2. Ubicación y Delivery' },
+                                  { id: 3, label: '3. Acceso y Datos' },
+                                  { id: 4, label: '4. Términos' },
+                                ] as const
+                              ).map((sec) => {
+                                const active = regStep === sec.id;
+                                const passed = regStep > sec.id;
+                                return (
+                                  <button
+                                    key={sec.id}
+                                    type="button"
+                                    onClick={() => {
+                                      if (sec.id <= regStep) {
+                                        setRegError(null);
+                                        setRegStep(sec.id);
+                                      }
+                                    }}
+                                    className={`px-3 py-2 rounded-xl border text-left text-xs font-bold transition-colors ${
+                                      active
+                                        ? 'bg-slate-950 border-slate-950 text-white'
+                                        : passed
+                                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900 hover:bg-emerald-100 cursor-pointer'
+                                          : 'bg-slate-50 border-slate-200 text-slate-400 cursor-default'
+                                    }`}
+                                  >
+                                    {sec.label}
+                                  </button>
+                                );
+                              })}
+                            </nav>
+
+                            {/* SECCIÓN 1: Comercio, SENIAT, Foto de Perfil Obligatoria y Web Opcional */}
+                            {regStep === 1 && (
+                              <div className="space-y-4">
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                  <div>
+                                    <label htmlFor="reg-seller" className="block text-sm font-semibold text-slate-800">
+                                      Nombre completo del vendedor
+                                    </label>
+                                    <input
+                                      id="reg-seller"
+                                      type="text"
+                                      required
+                                      maxLength={100}
+                                      value={sellerName}
+                                      onChange={(e) => setSellerName(e.target.value)}
+                                      placeholder="Ej. Carlos Pérez"
+                                      className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600"
+                                    />
+                                    <p className="mt-1 text-xs text-slate-500">
+                                      Privado: nunca se muestra a los clientes.
+                                    </p>
+                                  </div>
+
+                                  <div>
+                                    <label htmlFor="reg-store" className="block text-sm font-semibold text-slate-800">
+                                      Nombre de la tienda
+                                    </label>
+                                    <input
+                                      id="reg-store"
+                                      type="text"
+                                      required
+                                      maxLength={100}
+                                      value={storeName}
+                                      onChange={(e) => setStoreName(e.target.value)}
+                                      placeholder="Ej. Bodega La Esquina"
+                                      className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600"
+                                    />
+                                  </div>
+                                </div>
+
+                                {/* Foto de perfil obligatoria + Página web opcional */}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200">
+                                  <div>
+                                    <label htmlFor="reg-logo" className="block text-sm font-semibold text-slate-800">
+                                      Foto de perfil / Logo <span className="text-rose-600">*</span>
+                                    </label>
+                                    <div className="mt-1.5 flex items-center gap-3">
+                                      {regLogoPreview ? (
+                                        <img
+                                          src={regLogoPreview}
+                                          alt="Foto de perfil de tienda"
+                                          className="w-12 h-12 rounded-xl object-cover border border-slate-300 shrink-0"
+                                        />
+                                      ) : (
+                                        <div className="w-12 h-12 rounded-xl bg-white border border-dashed border-slate-300 flex items-center justify-center text-slate-400 shrink-0">
+                                          <ImagePlus className="w-5 h-5" />
+                                        </div>
+                                      )}
+                                      <input
+                                        id="reg-logo"
+                                        type="file"
+                                        accept="image/*"
+                                        onChange={(e) => handleRegLogoChange(e.target.files?.[0] || null)}
+                                        className="w-full text-xs text-slate-600 file:mr-2 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-rose-50 file:text-rose-700 file:font-semibold"
+                                      />
+                                    </div>
+                                    <p className="mt-1 text-[11px] text-slate-500">
+                                      Obligatoria sin importar si te registras con correo o con Google.
+                                    </p>
+                                  </div>
+
+                                  <div>
+                                    <label htmlFor="reg-website" className="block text-sm font-semibold text-slate-800">
+                                      Página web (opcional)
+                                    </label>
+                                    <div className="relative mt-1.5">
+                                      <Globe2 className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                                      <input
+                                        id="reg-website"
+                                        type="url"
+                                        maxLength={300}
+                                        value={regWebsite}
+                                        onChange={(e) => setRegWebsite(e.target.value)}
+                                        placeholder="https://mitienda.com"
+                                        className="w-full pl-9 pr-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600"
+                                      />
+                                    </div>
+                                    <p className="mt-1 text-[11px] text-slate-500">
+                                      Opcional: enlace web o catálogo externo de tu comercio.
+                                    </p>
+                                  </div>
+                                </div>
+
+                                {/* Documento SENIAT */}
+                                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                    <div>
+                                      <label htmlFor="reg-doctype" className="block text-sm font-semibold text-slate-800">
+                                        Documento fiscal / identidad
+                                      </label>
+                                      <select
+                                        id="reg-doctype"
+                                        value={docType}
+                                        onChange={(e) => {
+                                          setDocType(e.target.value as DocType);
+                                          setSeniatResult(null);
+                                        }}
+                                        className="mt-1.5 w-full px-3.5 py-2.5 text-sm font-medium bg-white border border-slate-300 rounded-xl"
+                                      >
+                                        <option value="RIF">RIF de la tienda (Empresa)</option>
+                                        <option value="CEDULA">Cédula (Negocio sin RIF)</option>
+                                      </select>
+                                    </div>
+
+                                    <div>
+                                      <label htmlFor="reg-docnum" className="block text-sm font-semibold text-slate-800">
+                                        {docType === 'RIF' ? 'Número de RIF' : 'Número de Cédula'}
+                                      </label>
+                                      <div className="mt-1.5 flex gap-2">
+                                        <input
+                                          id="reg-docnum"
+                                          type="text"
+                                          required
+                                          value={docNumber}
+                                          onChange={(e) => {
+                                            setDocNumber(e.target.value.toUpperCase());
+                                            setSeniatResult(null);
+                                          }}
+                                          onBlur={() => {
+                                            if (!seniatResult) {
+                                              void handleVerifySeniat(false);
+                                            }
+                                          }}
+                                          placeholder={docType === 'RIF' ? 'J-12345678-9' : 'V-12345678'}
+                                          className="w-full px-3.5 py-2.5 text-sm font-mono uppercase bg-white border border-slate-300 rounded-xl"
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleVerifySeniat(true)}
+                                          disabled={checkingSeniat || !docNumber.trim()}
+                                          className="px-3 py-2 text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+                                        >
+                                          {checkingSeniat ? 'Revisando...' : 'Revisar SENIAT'}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  </div>
+
+                                  <p className="text-xs text-slate-600">
+                                    {docType === 'RIF'
+                                      ? 'Con RIF podrás subir fotografías propias de tus productos.'
+                                      : 'Sin RIF (Cédula): tus productos usarán imágenes predeterminadas eligiendo entre 7 resultados de Google.'}
+                                  </p>
+
+                                  {seniatResult && (
+                                    <div
+                                      className={`text-xs p-3 rounded-lg border flex items-start gap-2 ${
+                                        seniatResult.valid
+                                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                          : 'bg-red-50 border-red-200 text-red-900'
+                                      }`}
+                                    >
+                                      {seniatResult.valid ? (
+                                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                                      ) : (
+                                        <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                                      )}
+                                      <div>
+                                        <p className="font-semibold">{seniatResult.message}</p>
+                                        {seniatResult.derivedRif && (
+                                          <p className="mt-0.5 font-mono text-emerald-800">
+                                            RIF personal consultado: {seniatResult.derivedRif}
+                                          </p>
+                                        )}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            {/* SECCIÓN 2: Mapa de Venezuela + Análisis IA de Calle/Carrera/Avenida + Delivery */}
+                            {regStep === 2 && (
+                              <div className="space-y-4">
+                                <VenezuelaMapPicker
+                                  value={storeLocation}
+                                  onChange={setStoreLocation}
+                                  onAddressAnalyzed={(analysis) => {
+                                    setRegAddress(analysis.streetAddress);
+                                    setRegStreetBadge(`${analysis.streetType} · ${analysis.city}`);
+                                  }}
+                                  title="Ubicación en Venezuela (Coordenadas privadas + Calle pública por IA)"
+                                />
+
+                                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <label htmlFor="reg-street-addr" className="text-sm font-semibold text-slate-800 flex items-center gap-1.5">
+                                      <Sparkles className="w-4 h-4 text-rose-600 shrink-0" />
+                                      Dirección en Calle / Carrera / Avenida para clientes
+                                    </label>
+                                    {regStreetBadge && (
+                                      <span className="text-[11px] font-semibold text-slate-600">
+                                        {regStreetBadge}
+                                      </span>
+                                    )}
+                                  </div>
                                   <input
-                                    id="reg-seller"
+                                    id="reg-street-addr"
                                     type="text"
                                     required
-                                    maxLength={100}
-                                    value={sellerName}
-                                    onChange={(e) => setSellerName(e.target.value)}
-                                    placeholder="Ej. Carlos Pérez"
-                                    className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600"
+                                    maxLength={300}
+                                    value={regAddress}
+                                    onChange={(e) => setRegAddress(e.target.value)}
+                                    placeholder="Ej. Carrera 19 entre Calles 24 y 25, Centro, Barquisimeto"
+                                    className="w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600"
                                   />
-                                  <p className="mt-1 text-xs text-slate-500">
-                                    Privado: no aparecerá en la app pública.
+                                  <p className="text-[11px] text-slate-500">
+                                    La base de datos guarda tus coordenadas exactas y a tus clientes se les mostrará esta dirección en calle/carrera/avenida.
                                   </p>
                                 </div>
 
-                                <div>
-                                  <label htmlFor="reg-store" className="block text-sm font-semibold text-slate-800">
-                                    Nombre de la tienda
-                                  </label>
-                                  <input
-                                    id="reg-store"
-                                    type="text"
-                                    required
-                                    maxLength={100}
-                                    value={storeName}
-                                    onChange={(e) => setStoreName(e.target.value)}
-                                    placeholder="Ej. Bodega La Esquina"
-                                    className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600"
-                                  />
+                                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                                  <p className="text-sm font-semibold text-slate-800 flex items-center gap-2">
+                                    <Truck className="w-4 h-4 text-rose-600" />
+                                    ¿Tu comercio cuenta con servicio de delivery?
+                                  </p>
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <button
+                                      type="button"
+                                      onClick={() => setRegDeliveryEnabled(true)}
+                                      className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                                        regDeliveryEnabled
+                                          ? 'bg-emerald-50 border-emerald-500 text-emerald-950'
+                                          : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300'
+                                      }`}
+                                    >
+                                      <p className="text-xs font-bold">Sí, delivery habilitado</p>
+                                      <p className="text-[11px] text-slate-500 mt-0.5">
+                                        Realizamos envíos a domicilio a nuestros compradores.
+                                      </p>
+                                    </button>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => setRegDeliveryEnabled(false)}
+                                      className={`p-3 rounded-xl border text-left transition-colors cursor-pointer ${
+                                        !regDeliveryEnabled
+                                          ? 'bg-slate-950 border-slate-950 text-white'
+                                          : 'bg-white border-slate-200 text-slate-700 hover:border-slate-300'
+                                      }`}
+                                    >
+                                      <p className="text-xs font-bold">No, solo retiro en tienda</p>
+                                      <p
+                                        className={`text-[11px] mt-0.5 ${
+                                          !regDeliveryEnabled ? 'text-slate-300' : 'text-slate-500'
+                                        }`}
+                                      >
+                                        Los clientes retiran pedidos y reservas en tu local.
+                                      </p>
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
+                            )}
 
-                              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                            {/* SECCIÓN 3: Teléfono, Correo, Contraseña y Descripción */}
+                            {regStep === 3 && (
+                              <div className="space-y-4">
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                   <div>
-                                    <label htmlFor="reg-doctype" className="block text-sm font-semibold text-slate-800">
-                                      Documento fiscal / identidad
-                                    </label>
-                                    <select
-                                      id="reg-doctype"
-                                      value={docType}
-                                      onChange={(e) => {
-                                        setDocType(e.target.value as DocType);
-                                        setSeniatResult(null);
-                                      }}
-                                      className="mt-1.5 w-full px-3.5 py-2.5 text-sm font-medium bg-white border border-slate-300 rounded-xl"
-                                    >
-                                      <option value="RIF">RIF de la tienda (Empresa)</option>
-                                      <option value="CEDULA">Cédula (Negocio sin RIF)</option>
-                                    </select>
-                                  </div>
-
-                                  <div>
-                                    <label htmlFor="reg-docnum" className="block text-sm font-semibold text-slate-800">
-                                      {docType === 'RIF' ? 'Número de RIF' : 'Número de Cédula'}
-                                    </label>
-                                    <div className="mt-1.5 flex gap-2">
-                                      <input
-                                        id="reg-docnum"
-                                        type="text"
-                                        required
-                                        value={docNumber}
-                                        onChange={(e) => {
-                                          setDocNumber(e.target.value.toUpperCase());
-                                          setSeniatResult(null);
-                                        }}
-                                        onBlur={() => {
-                                          if (!seniatResult) {
-                                            void handleVerifySeniat(false);
-                                          }
-                                        }}
-                                        placeholder={docType === 'RIF' ? 'J-12345678-9' : 'V-12345678'}
-                                        className="w-full px-3.5 py-2.5 text-sm font-mono uppercase bg-white border border-slate-300 rounded-xl"
-                                      />
-                                      <button
-                                        type="button"
-                                        onClick={() => void handleVerifySeniat(true)}
-                                        disabled={checkingSeniat || !docNumber.trim()}
-                                        className="px-3 py-2 text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl hover:bg-rose-100 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
-                                      >
-                                        {checkingSeniat ? 'Revisando...' : 'Revisar SENIAT'}
-                                      </button>
-                                    </div>
-                                  </div>
-                                </div>
-
-                                <p className="text-xs text-slate-600">
-                                  {docType === 'RIF'
-                                    ? 'Con RIF podrás subir fotografías propias de tus productos.'
-                                    : 'Sin RIF (Cédula): tus productos usarán imágenes predeterminadas eligiendo entre 7 resultados de Google.'}
-                                </p>
-
-                                {seniatResult && (
-                                  <div
-                                    className={`text-xs p-3 rounded-lg border flex items-start gap-2 ${
-                                      seniatResult.valid
-                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                                        : 'bg-red-50 border-red-200 text-red-900'
-                                    }`}
-                                  >
-                                    {seniatResult.valid ? (
-                                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                                    ) : (
-                                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                                    )}
-                                    <div>
-                                      <p className="font-semibold">{seniatResult.message}</p>
-                                      {seniatResult.derivedRif && (
-                                        <p className="mt-0.5 font-mono text-emerald-800">
-                                          RIF personal consultado: {seniatResult.derivedRif}
-                                        </p>
-                                      )}
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-
-                            {/* Bloque 2: Mapa de Google + Ubicarme */}
-                            <VenezuelaMapPicker
-                              value={storeLocation}
-                              onChange={setStoreLocation}
-                              title="2. Ubicación exacta en Google Maps (Solo Venezuela)"
-                            />
-
-                            {/* Bloque 3: Contacto y acceso */}
-                            <div className="space-y-4">
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                <div>
-                                  <label htmlFor="reg-phone" className="block text-sm font-semibold text-slate-800">
-                                    3. Teléfono venezolano (+58)
-                                  </label>
-                                  <input
-                                    id="reg-phone"
-                                    type="tel"
-                                    required
-                                    autoComplete="tel"
-                                    value={phone}
-                                    onChange={(e) => setPhone(e.target.value)}
-                                    placeholder="04121234567"
-                                    className="mt-1.5 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-xl"
-                                  />
-                                </div>
-
-                                {regMode === 'form' ? (
-                                  <div>
-                                    <label htmlFor="reg-email" className="block text-sm font-semibold text-slate-800">
-                                      Correo electrónico
+                                    <label htmlFor="reg-phone" className="block text-sm font-semibold text-slate-800">
+                                      Teléfono venezolano (+58)
                                     </label>
                                     <input
-                                      id="reg-email"
-                                      type="email"
+                                      id="reg-phone"
+                                      type="tel"
                                       required
-                                      autoComplete="email"
-                                      value={regEmail}
-                                      onChange={(e) => setRegEmail(e.target.value)}
-                                      placeholder="tienda@correo.com"
+                                      autoComplete="tel"
+                                      value={phone}
+                                      onChange={(e) => setPhone(e.target.value)}
+                                      placeholder="04121234567"
+                                      className="mt-1.5 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-xl"
+                                    />
+                                  </div>
+
+                                  {regMode === 'form' ? (
+                                    <div>
+                                      <label htmlFor="reg-email" className="block text-sm font-semibold text-slate-800">
+                                        Correo electrónico
+                                      </label>
+                                      <input
+                                        id="reg-email"
+                                        type="email"
+                                        required
+                                        autoComplete="email"
+                                        value={regEmail}
+                                        onChange={(e) => setRegEmail(e.target.value)}
+                                        placeholder="tienda@correo.com"
+                                        className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                                      />
+                                    </div>
+                                  ) : (
+                                    <div>
+                                      <label className="block text-sm font-semibold text-slate-800">
+                                        Correo verificado con Google
+                                      </label>
+                                      <input
+                                        type="email"
+                                        disabled
+                                        value={googleEmail}
+                                        className="mt-1.5 w-full px-3.5 py-2.5 text-sm bg-slate-100 text-slate-600 border border-slate-200 rounded-xl"
+                                      />
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                  <div>
+                                    <label htmlFor="reg-pass" className="block text-sm font-semibold text-slate-800">
+                                      Contraseña {regMode === 'google_complete' ? '(para acceso directo)' : ''}
+                                    </label>
+                                    <input
+                                      id="reg-pass"
+                                      type="password"
+                                      required
+                                      minLength={8}
+                                      autoComplete="new-password"
+                                      value={regPassword}
+                                      onChange={(e) => setRegPassword(e.target.value)}
+                                      placeholder="Mínimo 8 caracteres"
                                       className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                                     />
                                   </div>
-                                ) : (
+
                                   <div>
-                                    <label htmlFor="google-logo" className="block text-sm font-semibold text-slate-800">
-                                      Logo de tienda (opcional · Cloudinary)
+                                    <label htmlFor="reg-pass2" className="block text-sm font-semibold text-slate-800">
+                                      Confirmar contraseña
                                     </label>
-                                    <div className="mt-1.5 flex items-center gap-2">
-                                      <input
-                                        id="google-logo"
-                                        type="file"
-                                        accept="image/*"
-                                        onChange={(e) => {
-                                          const file = e.target.files?.[0] || null;
-                                          if (googleLogoUrlRef.current) {
-                                            URL.revokeObjectURL(googleLogoUrlRef.current);
-                                            googleLogoUrlRef.current = null;
-                                          }
-                                          setGoogleLogoFile(file);
-                                          if (file) {
-                                            const url = URL.createObjectURL(file);
-                                            googleLogoUrlRef.current = url;
-                                            setGoogleLogoPreview(url);
-                                          } else {
-                                            setGoogleLogoPreview('');
-                                          }
-                                        }}
-                                        className="w-full text-xs text-slate-600 file:mr-2 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-rose-50 file:text-rose-700 file:font-semibold"
-                                      />
-                                      <ImagePlus className="w-4 h-4 text-slate-400 shrink-0" />
-                                    </div>
-                                    {googleLogoPreview && (
-                                      <img
-                                        src={googleLogoPreview}
-                                        alt="Vista previa logo"
-                                        className="mt-2 h-14 w-14 rounded-xl object-cover border border-slate-200"
-                                      />
-                                    )}
+                                    <input
+                                      id="reg-pass2"
+                                      type="password"
+                                      required
+                                      minLength={8}
+                                      autoComplete="new-password"
+                                      value={regConfirmPassword}
+                                      onChange={(e) => setRegConfirmPassword(e.target.value)}
+                                      placeholder="Repite la contraseña"
+                                      className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                                    />
                                   </div>
-                                )}
-                              </div>
-
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                <div>
-                                  <label htmlFor="reg-pass" className="block text-sm font-semibold text-slate-800">
-                                    Contraseña {regMode === 'google_complete' ? '(para acceder con correo)' : ''}
-                                  </label>
-                                  <input
-                                    id="reg-pass"
-                                    type="password"
-                                    required
-                                    minLength={8}
-                                    autoComplete="new-password"
-                                    value={regPassword}
-                                    onChange={(e) => setRegPassword(e.target.value)}
-                                    placeholder="Mínimo 8 caracteres"
-                                    className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
-                                  />
                                 </div>
 
                                 <div>
-                                  <label htmlFor="reg-pass2" className="block text-sm font-semibold text-slate-800">
-                                    Confirmar contraseña
+                                  <label htmlFor="reg-desc" className="block text-sm font-semibold text-slate-800">
+                                    Descripción breve de la tienda o negocio
                                   </label>
-                                  <input
-                                    id="reg-pass2"
-                                    type="password"
+                                  <textarea
+                                    id="reg-desc"
                                     required
-                                    minLength={8}
-                                    autoComplete="new-password"
-                                    value={regConfirmPassword}
-                                    onChange={(e) => setRegConfirmPassword(e.target.value)}
-                                    placeholder="Repite la contraseña"
+                                    rows={3}
+                                    maxLength={500}
+                                    value={description}
+                                    onChange={(e) => setDescription(e.target.value)}
+                                    placeholder="¿Qué productos o servicios ofreces en Venezuela?"
                                     className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                                   />
                                 </div>
                               </div>
+                            )}
 
-                              <div>
-                                <label htmlFor="reg-desc" className="block text-sm font-semibold text-slate-800">
-                                  Descripción breve de la tienda o negocio
+                            {/* SECCIÓN 4: Términos y Condiciones + Envío Final */}
+                            {regStep === 4 && (
+                              <div className="space-y-4">
+                                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <h4 className="font-display text-sm font-bold text-slate-900 flex items-center gap-2">
+                                      <FileText className="w-4 h-4 text-rose-600" />
+                                      Términos y Condiciones de AlExpressVE
+                                    </h4>
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowTermsModal(true)}
+                                      className="text-xs font-bold text-rose-700 hover:underline cursor-pointer"
+                                    >
+                                      Ver documento ampliado
+                                    </button>
+                                  </div>
+                                  <div className="p-3.5 rounded-xl bg-white border border-slate-200">
+                                    <TermsDocument compact />
+                                  </div>
+                                </div>
+
+                                <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer p-3 rounded-xl bg-white border border-slate-200">
+                                  <input
+                                    type="checkbox"
+                                    checked={acceptedTerms}
+                                    onChange={(e) => setAcceptedTerms(e.target.checked)}
+                                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                                  />
+                                  <span className="font-medium">
+                                    Confirmo que mi comercio opera en Venezuela y he leído y aceptado los Términos y Condiciones de AlExpressVE.
+                                  </span>
                                 </label>
-                                <textarea
-                                  id="reg-desc"
-                                  required
-                                  rows={2}
-                                  maxLength={500}
-                                  value={description}
-                                  onChange={(e) => setDescription(e.target.value)}
-                                  placeholder="¿Qué productos o servicios ofreces en Venezuela?"
-                                  className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
-                                />
                               </div>
+                            )}
 
-                              <label className="flex items-start gap-2.5 text-xs text-slate-600 cursor-pointer pt-1">
-                                <input
-                                  type="checkbox"
-                                  checked={acceptedTerms}
-                                  onChange={(e) => setAcceptedTerms(e.target.checked)}
-                                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
-                                />
-                                <span>
-                                  Confirmo que mi comercio opera en Venezuela y acepto los términos de AlExpressVE.
+                            {/* Navegación por secciones */}
+                            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
+                              {regStep > 1 ? (
+                                <button
+                                  type="button"
+                                  disabled={regLoading}
+                                  onClick={() => {
+                                    setRegError(null);
+                                    setRegStep((prev) => (prev > 1 ? ((prev - 1) as 1 | 2 | 3 | 4) : 1));
+                                  }}
+                                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition-colors cursor-pointer"
+                                >
+                                  <ArrowLeft className="w-3.5 h-3.5" />
+                                  Sección anterior
+                                </button>
+                              ) : (
+                                <span className="text-xs text-slate-500 font-medium">
+                                  Paso {regStep} de 4
                                 </span>
-                              </label>
+                              )}
 
-                              <div className="space-y-2">
+                              {regStep < 4 ? (
+                                <button
+                                  type="button"
+                                  disabled={checkingSeniat}
+                                  onClick={() => void handleNextSection()}
+                                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-slate-950 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-bold transition-colors cursor-pointer ml-auto"
+                                >
+                                  {checkingSeniat ? 'Validando...' : 'Siguiente sección'}
+                                  <ArrowRight className="w-3.5 h-3.5" />
+                                </button>
+                              ) : (
                                 <button
                                   type="submit"
                                   disabled={regLoading}
-                                  className="w-full py-3.5 px-4 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-sm font-bold rounded-xl transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-sm"
+                                  className="inline-flex items-center justify-center gap-2 px-5 py-3 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-sm font-bold rounded-xl transition-colors cursor-pointer shadow-sm ml-auto"
                                 >
                                   {regLoading && <Loader2 className="w-4 h-4 animate-spin" />}
                                   {regLoading
@@ -1541,27 +1881,40 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                       ? 'Guardar tienda y entrar al panel'
                                       : 'Continuar y verificar correo'}
                                 </button>
-                                {regMode === 'google_complete' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleCancelGoogleRegistration()}
-                                    className="w-full py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 underline cursor-pointer"
-                                  >
-                                    Cancelar registro con Google
-                                  </button>
-                                )}
-                              </div>
+                              )}
                             </div>
+
+                            {regMode === 'google_complete' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleCancelGoogleRegistration()}
+                                className="w-full py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 underline cursor-pointer"
+                              >
+                                Cancelar registro con Google
+                              </button>
+                            )}
                           </form>
                         </>
                       )}
                     </motion.div>
                   )}
                 </AnimatePresence>
+
+                <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                  <span>AlExpressVE · Comercio exclusivo para Venezuela</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowTermsModal(true)}
+                    className="font-semibold text-slate-700 hover:text-rose-700 underline cursor-pointer"
+                  >
+                    Términos y Condiciones
+                  </button>
+                </div>
               </div>
             </div>
           </div>
         </main>
+        <TermsModal open={showTermsModal} onClose={() => setShowTermsModal(false)} />
       </div>
     </MotionConfig>
   );

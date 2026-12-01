@@ -7,11 +7,27 @@ import {
   ImagePlus,
   Loader2,
   Package,
+  Pencil,
   Search,
+  ShieldCheck,
   Trash2,
+  X,
 } from 'lucide-react';
-import { createProduct, deleteProduct, searchGoogleProductImages } from '../lib/api';
-import type { ExchangeRateInfo, GoogleImageOption, MerchantAccount, Product } from '../types';
+import {
+  ProductModerationBlockedError,
+  createProduct,
+  deleteProduct,
+  normalizeImageFileToDataUrl,
+  searchGoogleProductImages,
+  updateProduct,
+} from '../lib/api';
+import type {
+  ExchangeRateInfo,
+  GoogleImageOption,
+  MerchantAccount,
+  Product,
+  ProductModerationResult,
+} from '../types';
 
 interface ProductStudioProps {
   merchant: MerchantAccount;
@@ -30,40 +46,7 @@ const CATEGORIES = [
   'Otros',
 ];
 
-function fileToCompressedDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (!file.type.startsWith('image/')) {
-      reject(new Error('Selecciona un archivo de imagen válido.'));
-      return;
-    }
-    if (file.size > 5 * 1024 * 1024) {
-      reject(new Error('La imagen no puede superar los 5 MB.'));
-      return;
-    }
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('No se pudo leer la imagen seleccionada.'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('Formato de imagen no soportado.'));
-      img.onload = () => {
-        const maxDim = 820;
-        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, Math.round(img.width * scale));
-        canvas.height = Math.max(1, Math.round(img.height * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(String(reader.result));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL('image/jpeg', 0.8));
-      };
-      img.src = String(reader.result);
-    };
-    reader.readAsDataURL(file);
-  });
-}
+
 
 export const ProductStudio: React.FC<ProductStudioProps> = ({
   merchant,
@@ -74,10 +57,12 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const isRif = merchant.docType === 'RIF';
 
   const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
   const [category, setCategory] = useState('');
   const [subcategory, setSubcategory] = useState('');
   const [price, setPrice] = useState('');
   const [currency, setCurrency] = useState<'USD' | 'VES'>('USD');
+  const [stock, setStock] = useState('');
 
   const [uploadedDataUrl, setUploadedDataUrl] = useState<string>('');
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
@@ -91,8 +76,22 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
 
   const [saving, setSaving] = useState(false);
   const [formFeedback, setFormFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+  const [moderationFeedback, setModerationFeedback] = useState<ProductModerationResult | null>(null);
   const [catalogSearch, setCatalogSearch] = useState('');
   const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  // Edición de producto (botón lápiz)
+  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editCategory, setEditCategory] = useState('');
+  const [editSubcategory, setEditSubcategory] = useState('');
+  const [editPrice, setEditPrice] = useState('');
+  const [editCurrency, setEditCurrency] = useState<'USD' | 'VES'>('USD');
+  const [editStock, setEditStock] = useState('');
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [editModeration, setEditModeration] = useState<ProductModerationResult | null>(null);
 
   const equivalentText = useMemo(() => {
     const val = Number(price);
@@ -119,7 +118,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       return;
     }
     try {
-      const dataUrl = await fileToCompressedDataUrl(file);
+      const dataUrl = await normalizeImageFileToDataUrl(file, 860, 148000);
       setUploadedDataUrl(dataUrl);
       setUploadedFile(file);
       setSelectedGoogleOption(null);
@@ -160,6 +159,15 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormFeedback(null);
+    setModerationFeedback(null);
+
+    if (description.trim().length < 5) {
+      setFormFeedback({
+        type: 'error',
+        text: 'Agrega una descripción clara del producto (mínimo 5 caracteres) para la revisión de la IA.',
+      });
+      return;
+    }
 
     if (!isRif && !selectedGoogleOption) {
       setFormFeedback({
@@ -177,6 +185,15 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       return;
     }
 
+    const parsedStock = Math.floor(Number(stock));
+    if (stock.trim() === '' || !Number.isFinite(parsedStock) || parsedStock < 0) {
+      setFormFeedback({
+        type: 'error',
+        text: 'Indica cuántas unidades disponibles (stock) tienes de este producto.',
+      });
+      return;
+    }
+
     setSaving(true);
     try {
       const usingGoogle = Boolean(selectedGoogleOption);
@@ -188,10 +205,12 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         merchant,
         exchangeRate: exchangeRate?.rate ?? null,
         name: name.trim(),
+        description: description.trim(),
         category,
         subcategory: subcategory.trim(),
         price: Number(price),
         currency,
+        stock: parsedStock,
         imageUrl: imageToSave,
         imageFile: usingGoogle ? null : uploadedFile,
         imageSource: usingGoogle ? 'google_preset' : 'upload',
@@ -199,9 +218,11 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       });
 
       setName('');
+      setDescription('');
       setCategory('');
       setSubcategory('');
       setPrice('');
+      setStock('');
       setUploadedDataUrl('');
       setUploadedFile(null);
       setGoogleOptions([]);
@@ -211,16 +232,73 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         type: 'success',
         text: createdRes.photoWarning
           ? `Producto publicado. ${createdRes.photoWarning}`
-          : 'Producto publicado en Firebase Firestore y Cloudinary.',
+          : createdRes.moderation?.skippedAi
+            ? 'Producto publicado (revisión rápida: las IAs no respondieron y se omitió ese paso para no retrasarte).'
+            : 'Producto validado por la IA de ayuda (imagen, título y descripción aptos) y publicado.',
       });
       await onProductsChanged();
     } catch (err) {
+      if (err instanceof ProductModerationBlockedError) {
+        setModerationFeedback(err.moderation);
+      }
       setFormFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'No se pudo guardar el producto.',
       });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const openEditModal = (p: Product) => {
+    setEditingProduct(p);
+    setEditName(p.name);
+    setEditDescription(p.description || '');
+    setEditCategory(p.category);
+    setEditSubcategory(p.subcategory);
+    setEditPrice(String(p.price));
+    setEditCurrency(p.currency);
+    setEditStock(String(p.stock));
+    setEditError(null);
+    setEditModeration(null);
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingProduct) return;
+    setEditError(null);
+    setEditModeration(null);
+    if (editDescription.trim().length < 5) {
+      setEditError('Indica una descripción válida (mínimo 5 caracteres).');
+      return;
+    }
+    const parsedStock = Math.floor(Number(editStock));
+    if (editStock.trim() === '' || !Number.isFinite(parsedStock) || parsedStock < 0) {
+      setEditError('Indica una cantidad disponible válida (0 o más).');
+      return;
+    }
+    setEditSaving(true);
+    try {
+      await updateProduct({
+        product: editingProduct,
+        name: editName.trim(),
+        description: editDescription.trim(),
+        category: editCategory,
+        subcategory: editSubcategory.trim(),
+        price: Number(editPrice),
+        currency: editCurrency,
+        stock: parsedStock,
+        exchangeRate: exchangeRate?.rate ?? null,
+      });
+      setEditingProduct(null);
+      await onProductsChanged();
+    } catch (err) {
+      if (err instanceof ProductModerationBlockedError) {
+        setEditModeration(err.moderation);
+      }
+      setEditError(err instanceof Error ? err.message : 'No se pudo actualizar el producto.');
+    } finally {
+      setEditSaving(false);
     }
   };
 
@@ -301,9 +379,26 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="mt-6 space-y-5">
+          {merchant.suspended && (
+            <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-900">
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <span>
+                <strong>Cuenta suspendida temporalmente:</strong> no puedes publicar ni editar productos hasta que finalice la suspensión.
+                {merchant.suspensionReason ? ` Motivo: ${merchant.suspensionReason}.` : ''}
+              </span>
+            </div>
+          )}
+
+          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-2.5 text-xs text-slate-700">
+            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+            <span>
+              <strong>Revisión automática con IA de ayuda:</strong> al publicar o editar, la IA visualiza la imagen, el título y la descripción para validar que sean aptos para todo público. Si alguno no es apto, bloquea la publicación.
+            </span>
+          </div>
+
           <div>
             <label htmlFor="prod-name" className="block text-sm font-semibold text-slate-800">
-              {isRif ? 'Nombre del producto' : 'Nombre exacto del producto (obligatorio para buscar en Google)'}
+              {isRif ? 'Título del producto' : 'Título exacto del producto (obligatorio para buscar en Google)'}
             </label>
             <div className="mt-1.5 flex flex-col sm:flex-row gap-2.5">
               <input
@@ -330,6 +425,23 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 {searchingGoogle ? 'Buscando en Google...' : 'Buscar en Google (7 opciones)'}
               </button>
             </div>
+          </div>
+
+          <div>
+            <label htmlFor="prod-desc" className="block text-sm font-semibold text-slate-800">
+              Descripción del producto (obligatoria · revisada por IA)
+            </label>
+            <textarea
+              id="prod-desc"
+              rows={2}
+              required
+              minLength={5}
+              maxLength={500}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="Ej. Paquete sellado de 1 kg, ideal para arepas y empanadas. Entrega inmediata."
+              className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600"
+            />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -370,7 +482,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <label htmlFor="prod-price" className="block text-sm font-semibold text-slate-800">
                 Precio
@@ -401,6 +513,24 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 <option value="USD">Dólares (USD)</option>
                 <option value="VES">Bolívares (VES)</option>
               </select>
+            </div>
+
+            <div>
+              <label htmlFor="prod-stock" className="block text-sm font-semibold text-slate-800">
+                Cantidad disponible (Stock)
+              </label>
+              <input
+                id="prod-stock"
+                type="number"
+                min="0"
+                max="1000000"
+                step="1"
+                required
+                value={stock}
+                onChange={(e) => setStock(e.target.value)}
+                placeholder="Ej. 25"
+                className="mt-1.5 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-lg"
+              />
             </div>
 
             <div>
@@ -561,28 +691,59 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
           {formFeedback && (
             <div
               role="status"
-              className={`flex items-start gap-2.5 p-3.5 rounded-xl border text-sm ${
+              className={`space-y-2 p-3.5 rounded-xl border text-sm ${
                 formFeedback.type === 'success'
                   ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                   : 'bg-red-50 border-red-200 text-red-900'
               }`}
             >
-              {formFeedback.type === 'success' ? (
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-              ) : (
-                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+              <div className="flex items-start gap-2.5">
+                {formFeedback.type === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                )}
+                <span>{formFeedback.text}</span>
+              </div>
+
+              {moderationFeedback && !moderationFeedback.approved && (
+                <div className="pl-6 space-y-1.5 text-xs">
+                  <div className="flex flex-wrap gap-2 font-semibold">
+                    <span className={moderationFeedback.titleApt ? 'text-emerald-800' : 'text-red-800'}>
+                      Título: {moderationFeedback.titleApt ? 'Apto' : 'No apto'}
+                    </span>
+                    <span>·</span>
+                    <span className={moderationFeedback.descriptionApt ? 'text-emerald-800' : 'text-red-800'}>
+                      Descripción: {moderationFeedback.descriptionApt ? 'Apta' : 'No apta'}
+                    </span>
+                    <span>·</span>
+                    <span className={moderationFeedback.imageApt ? 'text-emerald-800' : 'text-red-800'}>
+                      Imagen: {moderationFeedback.imageApt ? 'Apta' : 'No apta'}
+                    </span>
+                  </div>
+                  {moderationFeedback.suggestions.length > 0 && (
+                    <ul className="list-disc pl-4 space-y-0.5 text-red-800">
+                      {moderationFeedback.suggestions.map((s, idx) => (
+                        <li key={idx}>{s}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
               )}
-              <span>{formFeedback.text}</span>
             </div>
           )}
 
           <button
             type="submit"
-            disabled={saving}
-            className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-bold rounded-lg transition-colors flex items-center justify-center gap-2"
+            disabled={saving || merchant.suspended}
+            className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-bold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
           >
             {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-            {saving ? 'Publicando producto...' : 'Guardar producto en catálogo'}
+            {merchant.suspended
+              ? 'Publicación bloqueada por suspensión'
+              : saving
+                ? 'Revisando imagen y texto con IA...'
+                : 'Validar con IA y publicar producto'}
           </button>
         </form>
       </section>
@@ -648,7 +809,23 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                       {p.imageSource === 'google_preset' ? 'Google catálogo' : 'Foto propia'}
                     </p>
                     <h3 className="mt-1 text-base font-bold text-slate-900 line-clamp-2">{p.name}</h3>
-                    <div className="mt-3 flex items-baseline justify-between gap-2">
+                    {p.description && (
+                      <p className="mt-1 text-xs text-slate-600 line-clamp-2">{p.description}</p>
+                    )}
+                    <div className="mt-2 flex items-center justify-between text-xs">
+                      <span
+                        className={`font-semibold tabular-nums ${
+                          p.stock === 0
+                            ? 'text-red-700'
+                            : p.stock <= 5
+                              ? 'text-amber-700'
+                              : 'text-slate-700'
+                        }`}
+                      >
+                        {p.stock === 0 ? 'Agotado (0 uds.)' : `Disponible: ${p.stock} uds.`}
+                      </span>
+                    </div>
+                    <div className="mt-2.5 flex items-baseline justify-between gap-2">
                       <span className="text-lg font-extrabold text-emerald-700 tabular-nums">
                         {p.price.toLocaleString('es-VE', {
                           minimumFractionDigits: 2,
@@ -670,23 +847,219 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                   </div>
                 </div>
 
-                <div className="px-4 py-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-                  <span>{new Date(p.createdAt).toLocaleDateString('es-VE')}</span>
-                  <button
-                    type="button"
-                    disabled={deletingId === p.id}
-                    onClick={() => handleDelete(p.id)}
-                    className="inline-flex items-center gap-1 text-red-600 hover:text-red-800 font-semibold disabled:opacity-50"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    Eliminar
-                  </button>
+                <div className="px-4 py-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs text-slate-500">
+                  <span className="tabular-nums">{new Date(p.createdAt).toLocaleDateString('es-VE')}</span>
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => openEditModal(p)}
+                      aria-label={`Editar ${p.name}`}
+                      title="Editar nombre, categoría, precio o stock"
+                      className="inline-flex items-center gap-1 text-slate-700 hover:text-rose-700 font-semibold cursor-pointer"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      Editar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingId === p.id}
+                      onClick={() => handleDelete(p.id)}
+                      className="inline-flex items-center gap-1 text-red-600 hover:text-red-800 font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Eliminar
+                    </button>
+                  </div>
                 </div>
               </article>
             ))}
           </div>
         )}
       </section>
+
+      {/* Modal de edición rápida (Botón Lápiz) */}
+      {editingProduct && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-prod-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden">
+            <header className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Pencil className="w-4 h-4 text-rose-600" />
+                <h3 id="edit-prod-title" className="font-display text-base font-bold text-slate-950">
+                  Editar producto
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingProduct(null)}
+                aria-label="Cerrar editor"
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </header>
+
+            <form onSubmit={handleSaveEdit} className="p-5 space-y-4">
+              {editError && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 space-y-1.5">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                    <span>{editError}</span>
+                  </div>
+                  {editModeration && !editModeration.approved && (
+                    <div className="pl-6 flex flex-wrap gap-2 font-semibold text-[11px]">
+                      <span>Título: {editModeration.titleApt ? 'Apto' : 'No apto'}</span>
+                      <span>·</span>
+                      <span>Descripción: {editModeration.descriptionApt ? 'Apta' : 'No apta'}</span>
+                      <span>·</span>
+                      <span>Imagen: {editModeration.imageApt ? 'Apta' : 'No apta'}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="edit-prod-name" className="block text-xs font-semibold text-slate-800">
+                  Título del producto
+                </label>
+                <input
+                  id="edit-prod-name"
+                  type="text"
+                  required
+                  maxLength={120}
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="edit-prod-desc" className="block text-xs font-semibold text-slate-800">
+                  Descripción del producto
+                </label>
+                <textarea
+                  id="edit-prod-desc"
+                  rows={2}
+                  required
+                  minLength={5}
+                  maxLength={500}
+                  value={editDescription}
+                  onChange={(e) => setEditDescription(e.target.value)}
+                  className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="edit-prod-cat" className="block text-xs font-semibold text-slate-800">
+                    Categoría
+                  </label>
+                  <select
+                    id="edit-prod-cat"
+                    required
+                    value={editCategory}
+                    onChange={(e) => setEditCategory(e.target.value)}
+                    className="mt-1 w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-xl"
+                  >
+                    {CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="edit-prod-subcat" className="block text-xs font-semibold text-slate-800">
+                    Subcategoría
+                  </label>
+                  <input
+                    id="edit-prod-subcat"
+                    type="text"
+                    required
+                    maxLength={80}
+                    value={editSubcategory}
+                    onChange={(e) => setEditSubcategory(e.target.value)}
+                    className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label htmlFor="edit-prod-price" className="block text-xs font-semibold text-slate-800">
+                    Precio
+                  </label>
+                  <input
+                    id="edit-prod-price"
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required
+                    value={editPrice}
+                    onChange={(e) => setEditPrice(e.target.value)}
+                    className="mt-1 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-xl"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="edit-prod-curr" className="block text-xs font-semibold text-slate-800">
+                    Moneda
+                  </label>
+                  <select
+                    id="edit-prod-curr"
+                    value={editCurrency}
+                    onChange={(e) => setEditCurrency(e.target.value as 'USD' | 'VES')}
+                    className="mt-1 w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-xl"
+                  >
+                    <option value="USD">USD</option>
+                    <option value="VES">VES</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="edit-prod-stock" className="block text-xs font-semibold text-slate-800">
+                    Stock restante
+                  </label>
+                  <input
+                    id="edit-prod-stock"
+                    type="number"
+                    min="0"
+                    max="1000000"
+                    step="1"
+                    required
+                    value={editStock}
+                    onChange={(e) => setEditStock(e.target.value)}
+                    className="mt-1 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-xl"
+                  />
+                </div>
+              </div>
+
+              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingProduct(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={editSaving}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {editSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {editSaving ? 'Guardando...' : 'Guardar cambios'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

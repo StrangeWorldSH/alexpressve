@@ -9,6 +9,7 @@ import {
   getExchangeRate,
   loadMerchantByUid,
   logoutFirebase,
+  subscribeMerchantProfile,
 } from './lib/api';
 import { detectDeviceContext } from './lib/device';
 import { auth } from './lib/firebase';
@@ -95,6 +96,12 @@ export default function App() {
     return () => unsub();
   }, []);
 
+  useEffect(() => {
+    if (!merchant?.id) return;
+    const unsubProfile = subscribeMerchantProfile(merchant.id, setMerchant);
+    return () => unsubProfile();
+  }, [merchant?.id]);
+
   const handleOpenPublicStore = (slug: string) => {
     const nextUrl = `${window.location.pathname}?tienda=${encodeURIComponent(slug)}`;
     window.history.pushState({}, '', nextUrl);
@@ -172,6 +179,8 @@ export default function App() {
         screen={merchant ? 'dashboard' : 'auth'}
         docType={merchant?.docType}
         isAndroid={device.isAndroid}
+        merchantId={merchant?.id}
+        merchant={merchant}
       />
     </>
   );

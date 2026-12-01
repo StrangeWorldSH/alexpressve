@@ -16,19 +16,21 @@ import {
   LocateFixed,
   MapPin,
   ShieldAlert,
+  Sparkles,
 } from 'lucide-react';
-import { getMapsConfig } from '../lib/api';
+import { analyzeLocationAddress, getMapsConfig } from '../lib/api';
 import {
   VENEZUELA_BOUNDS,
   VENEZUELA_MAP_CENTER,
   formatCoords,
   isInsideVenezuela,
 } from '../lib/venezuela';
-import type { StoreLocation } from '../types';
+import type { GeoAddressAnalysis, StoreLocation } from '../types';
 
 interface VenezuelaMapPickerProps {
   value: StoreLocation | null;
   onChange: (loc: StoreLocation | null) => void;
+  onAddressAnalyzed?: (analysis: GeoAddressAnalysis) => void;
   title?: string;
 }
 
@@ -77,6 +79,7 @@ const MapStatusObserver: React.FC = () => {
 export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
   value,
   onChange,
+  onAddressAnalyzed,
   title = 'Ubicación de la tienda en Venezuela',
 }) => {
   const [apiKey, setApiKey] = useState<string>(
@@ -84,6 +87,8 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
   );
   const [loadingKey, setLoadingKey] = useState<boolean>(!apiKey);
   const [locating, setLocating] = useState(false);
+  const [analyzingStreet, setAnalyzingStreet] = useState(false);
+  const [detectedStreet, setDetectedStreet] = useState<GeoAddressAnalysis | null>(null);
   const [permState, setPermState] = useState<'granted' | 'prompt' | 'denied' | 'unknown'>('unknown');
   const [showOpenNewTabHint, setShowOpenNewTabHint] = useState(false);
   const [geoMessage, setGeoMessage] = useState<{
@@ -139,6 +144,22 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
     };
   }, []);
 
+  const runStreetAnalysis = useCallback(
+    async (lat: number, lng: number) => {
+      setAnalyzingStreet(true);
+      try {
+        const analysis = await analyzeLocationAddress(lat, lng);
+        setDetectedStreet(analysis);
+        onAddressAnalyzed?.(analysis);
+      } catch {
+        // Ignore transient geocode failures
+      } finally {
+        setAnalyzingStreet(false);
+      }
+    },
+    [onAddressAnalyzed]
+  );
+
   const applySelectedPoint = useCallback(
     (lat: number, lng: number, source: 'gps' | 'map_click') => {
       if (!isInsideVenezuela(lat, lng)) {
@@ -160,11 +181,12 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
         type: 'success',
         text:
           source === 'gps'
-            ? 'Ubicación detectada con permiso del navegador dentro de Venezuela.'
-            : 'Ubicación de tienda marcada en el mapa de Venezuela.',
+            ? 'Ubicación detectada con permiso del navegador. Analizando calle/carrera/avenida...'
+            : 'Ubicación marcada en Venezuela. Analizando calle/carrera/avenida...',
       });
+      void runStreetAnalysis(next.lat, next.lng);
     },
-    [onChange]
+    [onChange, runStreetAnalysis]
   );
 
   const handleLocateMe = () => {
@@ -385,10 +407,30 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
         </div>
       )}
 
+      {(analyzingStreet || detectedStreet) && (
+        <div className="p-3 rounded-lg border border-slate-200 bg-white text-xs space-y-1">
+          <div className="flex items-center gap-2 font-bold text-slate-900">
+            {analyzingStreet ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-600 shrink-0" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+            )}
+            <span>
+              {analyzingStreet
+                ? 'Analizando ubicación con IA para identificar calle / carrera / avenida...'
+                : `Dirección detectada (${detectedStreet?.streetType || 'Vía'})`}
+            </span>
+          </div>
+          {!analyzingStreet && detectedStreet && (
+            <p className="text-slate-700 font-medium pl-5">{detectedStreet.streetAddress}</p>
+          )}
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 pt-0.5">
         <span className="font-medium">
           {value
-            ? 'Pin fijado en Venezuela (puedes arrastrarlo para ajustar)'
+            ? 'Pin fijado en Venezuela (se guardan las coordenadas y se muestra la calle al cliente)'
             : 'Haz clic en el mapa o presiona "Ubicarme"'}
         </span>
         {value && (

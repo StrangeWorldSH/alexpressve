@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   AlertCircle,
+  Building2,
   CheckCircle2,
   Copy,
   KeyRound,
@@ -16,6 +17,7 @@ import {
   requestAccountDeletion,
   revealSecretKey,
   updateProfile,
+  upgradeMerchantToRif,
 } from '../lib/api';
 import type { MerchantAccount } from '../types';
 
@@ -75,6 +77,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
   const [delPass, setDelPass] = useState('');
   const [deletingAcc, setDeletingAcc] = useState(false);
   const [delMsg, setDelMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const [newRifInput, setNewRifInput] = useState('');
+  const [upgradingRif, setUpgradingRif] = useState(false);
+  const [rifUpgradeMsg, setRifUpgradeMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
     if (revealedSecret && qrCanvasRef.current) {
@@ -237,6 +243,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
       setDelMsg({ type: 'error', text: err instanceof Error ? err.message : 'Error al solicitar eliminación.' });
     } finally {
       setDeletingAcc(false);
+    }
+  };
+
+  const handleUpgradeToRif = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setUpgradingRif(true);
+    setRifUpgradeMsg(null);
+    try {
+      const res = await upgradeMerchantToRif(merchant, newRifInput);
+      onMerchantUpdated(res.merchant);
+      setNewRifInput('');
+      setRifUpgradeMsg({
+        type: 'success',
+        text: `Cuenta actualizada a RIF (${res.seniat.normalized}). Ya puedes subir fotografías propias de tus productos.`,
+      });
+    } catch (err) {
+      setRifUpgradeMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo validar o actualizar el RIF.',
+      });
+    } finally {
+      setUpgradingRif(false);
     }
   };
 
@@ -498,6 +526,60 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                   </button>
                 </form>
               </div>
+
+              {merchant.docType === 'CEDULA' && (
+                <div className="bg-white border border-rose-200 rounded-2xl p-6 space-y-4">
+                  <div className="flex items-start gap-3">
+                    <Building2 className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                    <div>
+                      <h3 className="font-display text-lg font-bold text-slate-950">Actualizar a RIF</h3>
+                      <p className="text-sm text-slate-600 mt-0.5">
+                        Tu comercio fue registrado con Cédula ({merchant.docNumber}). Si ya tramitaste tu RIF ante el SENIAT, actualiza tu documento aquí para habilitar la subida directa de fotografías propias en tus productos.
+                      </p>
+                    </div>
+                  </div>
+                  <form onSubmit={handleUpgradeToRif} className="space-y-3 max-w-md">
+                    <div>
+                      <label htmlFor="set-upgrade-rif" className="block text-sm font-semibold text-slate-800">
+                        Número de RIF (ej. J-12345678-9 o V-12345678-9)
+                      </label>
+                      <input
+                        id="set-upgrade-rif"
+                        type="text"
+                        required
+                        value={newRifInput}
+                        onChange={(e) => setNewRifInput(e.target.value)}
+                        placeholder="J-12345678-9"
+                        className="mt-1.5 w-full px-3.5 py-2.5 text-sm font-mono uppercase border border-slate-300 rounded-lg"
+                      />
+                    </div>
+                    {rifUpgradeMsg && (
+                      <div
+                        className={`p-3 rounded-lg border text-sm flex items-center gap-2 ${
+                          rifUpgradeMsg.type === 'success'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                            : 'bg-red-50 border-red-200 text-red-900'
+                        }`}
+                      >
+                        {rifUpgradeMsg.type === 'success' ? (
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                        ) : (
+                          <AlertCircle className="w-4 h-4 shrink-0" />
+                        )}
+                        <span>{rifUpgradeMsg.text}</span>
+                      </div>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={upgradingRif}
+                      className="px-4 py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-sm font-bold rounded-lg inline-flex items-center gap-2 cursor-pointer"
+                    >
+                      {upgradingRif && <Loader2 className="w-4 h-4 animate-spin" />}
+                      {upgradingRif ? 'Validando RIF en SENIAT...' : 'Validar y actualizar a RIF'}
+                    </button>
+                  </form>
+                </div>
+              )}
             </>
           )}
 
@@ -598,18 +680,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                     <p className="text-sm text-slate-600 mt-0.5">
                       Estado actual: <strong>{merchant.suspended ? 'Suspendida' : 'Activa'}</strong>. Una tienda suspendida queda oculta en la app de clientes.
                     </p>
+                    {merchant.suspended && merchant.suspensionReason && (
+                      <p className="text-xs font-semibold text-red-700 mt-1">
+                        Suspensión administrativa: {merchant.suspensionReason}
+                        {merchant.suspendedUntil
+                          ? ` · Vigente hasta: ${new Date(merchant.suspendedUntil).toLocaleString('es-VE')}`
+                          : ''}
+                      </p>
+                    )}
                   </div>
                   <button
                     type="button"
-                    disabled={suspending}
+                    disabled={suspending || Boolean(merchant.suspended && merchant.suspensionReason)}
                     onClick={handleToggleSuspend}
-                    className={`px-4 py-2 text-sm font-bold rounded-lg border transition-colors ${
+                    className={`px-4 py-2 text-sm font-bold rounded-lg border transition-colors disabled:opacity-50 ${
                       merchant.suspended
                         ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
                         : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
                     }`}
                   >
-                    {merchant.suspended ? 'Reactivar tienda' : 'Suspender tienda'}
+                    {merchant.suspended
+                      ? merchant.suspensionReason
+                        ? 'Suspendida por moderación'
+                        : 'Reactivar tienda'
+                      : 'Suspender tienda'}
                   </button>
                 </div>
                 {suspendMsg && (

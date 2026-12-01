@@ -3,10 +3,15 @@ import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   AlertCircle,
   ArrowRight,
+  BadgeCheck,
+  BarChart3,
+  Bell,
+  CalendarClock,
   CheckCircle2,
   Copy,
   ExternalLink,
   Eye,
+  Headset,
   Home,
   LogOut,
   MapPin,
@@ -14,18 +19,27 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  ShieldAlert,
+  ShieldCheck,
   ShoppingBag,
   Store,
+  TrendingUp,
   Truck,
+  Users,
 } from 'lucide-react';
 import {
   createOrder,
+  createReservation,
   getOrders,
   getProducts,
   getPublicStorePreview,
+  getReservations,
+  subscribeAllSupportChatsForAdmin,
   updateOrderStatus,
   updateProfile,
+  updateReservationStatus,
 } from '../lib/api';
+import { detectDeviceContext } from '../lib/device';
 import { formatCoords } from '../lib/venezuela';
 import type {
   ExchangeRateInfo,
@@ -34,13 +48,25 @@ import type {
   OrderStatus,
   Product,
   PublicStorePreview,
+  Reservation,
+  ReservationStatus,
   StoreLocation,
+  SupportChatSession,
 } from '../types';
+import { AdminConsole } from './AdminConsole';
+import { IdentityVerificationPanel } from './IdentityVerificationPanel';
 import { ProductStudio } from './ProductStudio';
 import { SettingsView } from './SettingsView';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 
-type DashboardView = 'inicio' | 'productos' | 'pedidos' | 'tienda' | 'configuracion';
+type DashboardView =
+  | 'inicio'
+  | 'verificacion'
+  | 'productos'
+  | 'pedidos'
+  | 'tienda'
+  | 'configuracion'
+  | 'admin';
 
 interface MerchantDashboardProps {
   merchant: MerchantAccount;
@@ -53,13 +79,18 @@ interface MerchantDashboardProps {
 
 const VIEW_LABELS: Record<DashboardView, string> = {
   inicio: 'Inicio',
+  verificacion: 'Verificar cuenta',
   productos: 'Productos',
   pedidos: 'Pedidos y clientes',
   tienda: 'Mi tienda y delivery',
   configuracion: 'Configuración',
+  admin: 'Consola Admin',
 };
 
 const ORDER_STATUSES: OrderStatus[] = ['Pendiente', 'Confirmado', 'En camino', 'Entregado'];
+const RESERVATION_STATUSES: ReservationStatus[] = ['Pendiente', 'Confirmada', 'Completada', 'Cancelada'];
+
+type PedidosSubTab = 'orders' | 'customers' | 'reservations';
 
 export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   merchant,
@@ -74,6 +105,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [products, setProducts] = useState<Product[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [reservations, setReservations] = useState<Reservation[]>([]);
   const [loadingData, setLoadingData] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -84,6 +116,8 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [storeMsg, setStoreMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [publicPreview, setPublicPreview] = useState<PublicStorePreview | null>(null);
 
+  const [pedidosTab, setPedidosTab] = useState<PedidosSubTab>('orders');
+
   const [showOrderForm, setShowOrderForm] = useState(false);
   const [orderCustomer, setOrderCustomer] = useState('');
   const [orderAddress, setOrderAddress] = useState('');
@@ -92,11 +126,48 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [creatingOrder, setCreatingOrder] = useState(false);
   const [orderMsg, setOrderMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const [showReservationForm, setShowReservationForm] = useState(false);
+  const [resCustomer, setResCustomer] = useState('');
+  const [resPhone, setResPhone] = useState('');
+  const [resProductId, setResProductId] = useState('');
+  const [resQty, setResQty] = useState(1);
+  const [resPickupDate, setResPickupDate] = useState(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 1);
+    return d.toISOString().slice(0, 10);
+  });
+  const [resNotes, setResNotes] = useState('');
+  const [creatingReservation, setCreatingReservation] = useState(false);
+
+  const [adminSupportChats, setAdminSupportChats] = useState<SupportChatSession[]>([]);
+  const deviceContext = useMemo(() => detectDeviceContext(), []);
+
   useEffect(() => {
     setAddress(merchant.address || '');
     setStoreLocation(merchant.location);
     setDeliveryEnabled(merchant.deliveryEnabled);
   }, [merchant.id, merchant.address, merchant.location, merchant.deliveryEnabled]);
+
+  useEffect(() => {
+    if (merchant.verified && view === 'verificacion') {
+      setView(null);
+    }
+  }, [merchant.verified, view]);
+
+  useEffect(() => {
+    if (!merchant.isAdmin) {
+      setAdminSupportChats([]);
+      if (view === 'admin') setView(null);
+      return;
+    }
+    const unsub = subscribeAllSupportChatsForAdmin(setAdminSupportChats);
+    return () => unsub();
+  }, [merchant.isAdmin, view]);
+
+  const waitingSupportCount = useMemo(
+    () => adminSupportChats.filter((c) => c.status === 'waiting_admin').length,
+    [adminSupportChats]
+  );
 
   const toggleView = (target: DashboardView) => {
     setView((prev) => (prev === target ? null : target));
@@ -104,10 +175,19 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
   const loadAllData = useCallback(async () => {
     try {
-      const [prodRes, ordRes] = await Promise.all([getProducts(merchant.id), getOrders(merchant.id)]);
+      const [prodRes, ordRes, resRes] = await Promise.all([
+        getProducts(merchant.id),
+        getOrders(merchant.id),
+        getReservations(merchant.id),
+      ]);
       setProducts(prodRes.products);
       setOrders(ordRes.orders);
+      setReservations(resRes.reservations);
       setOrderProductId((prev) => {
+        if (prev && prodRes.products.some((p) => p.id === prev)) return prev;
+        return prodRes.products[0]?.id || '';
+      });
+      setResProductId((prev) => {
         if (prev && prodRes.products.some((p) => p.id === prev)) return prev;
         return prodRes.products[0]?.id || '';
       });
@@ -133,32 +213,181 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   };
 
   const uniqueCustomersCount = useMemo(() => {
-    return new Set(orders.map((o) => o.customerName.trim().toLowerCase())).size;
-  }, [orders]);
+    const names = new Set<string>();
+    orders.forEach((o) => names.add(o.customerName.trim().toLowerCase()));
+    reservations.forEach((r) => names.add(r.customerName.trim().toLowerCase()));
+    return names.size;
+  }, [orders, reservations]);
 
   const totalSalesUsd = useMemo(() => {
     return orders.reduce((acc, o) => acc + Number(o.totalUsd || 0), 0);
   }, [orders]);
 
+  const totalStockUnits = useMemo(() => {
+    return products.reduce((acc, p) => acc + Math.max(0, Number(p.stock || 0)), 0);
+  }, [products]);
+
+  const lowStockCount = useMemo(() => {
+    return products.filter((p) => p.stock <= 5).length;
+  }, [products]);
+
+  const activeReservationsCount = useMemo(() => {
+    return reservations.filter((r) => r.status === 'Pendiente' || r.status === 'Confirmada').length;
+  }, [reservations]);
+
   const sevenDayBars = useMemo(() => {
-    const days: { label: string; total: number }[] = [];
+    const days: {
+      label: string;
+      total: number;
+      ordersCount: number;
+      reservationsCount: number;
+    }[] = [];
     const now = new Date();
     for (let i = 6; i >= 0; i--) {
       const d = new Date(now);
       d.setDate(now.getDate() - i);
       const isoDay = d.toISOString().slice(0, 10);
       const dayLabel = d.toLocaleDateString('es-VE', { weekday: 'short' });
-      const sum = orders
-        .filter((o) => o.createdAt.slice(0, 10) === isoDay)
-        .reduce((acc, o) => acc + Number(o.totalUsd || 0), 0);
-      days.push({ label: dayLabel.replace('.', ''), total: sum });
+      const dayOrders = orders.filter((o) => o.createdAt.slice(0, 10) === isoDay);
+      const dayReservations = reservations.filter((r) => r.createdAt.slice(0, 10) === isoDay);
+      const sum = dayOrders.reduce((acc, o) => acc + Number(o.totalUsd || 0), 0);
+      days.push({
+        label: dayLabel.replace('.', ''),
+        total: sum,
+        ordersCount: dayOrders.length,
+        reservationsCount: dayReservations.length,
+      });
     }
     const maxVal = Math.max(...days.map((x) => x.total), 1);
+    const maxCount = Math.max(...days.map((x) => Math.max(x.ordersCount, x.reservationsCount)), 1);
     return days.map((d) => ({
       ...d,
       pct: d.total > 0 ? Math.max(12, Math.round((d.total / maxVal) * 100)) : 6,
+      ordPct: d.ordersCount > 0 ? Math.max(14, Math.round((d.ordersCount / maxCount) * 100)) : 6,
+      resPct:
+        d.reservationsCount > 0 ? Math.max(14, Math.round((d.reservationsCount / maxCount) * 100)) : 6,
     }));
+  }, [orders, reservations]);
+
+  const orderStatusBreakdown = useMemo(() => {
+    const total = Math.max(orders.length, 1);
+    return ORDER_STATUSES.map((status) => {
+      const count = orders.filter((o) => o.status === status).length;
+      return {
+        status,
+        count,
+        pct: Math.round((count / total) * 100),
+      };
+    });
   }, [orders]);
+
+  const reservationStatusBreakdown = useMemo(() => {
+    const total = Math.max(reservations.length, 1);
+    return RESERVATION_STATUSES.map((status) => {
+      const count = reservations.filter((r) => r.status === status).length;
+      return {
+        status,
+        count,
+        pct: Math.round((count / total) * 100),
+      };
+    });
+  }, [reservations]);
+
+  const productHealthBars = useMemo(() => {
+    const orderQtyByProduct = new Map<string, number>();
+    for (const o of orders) {
+      for (const it of o.items) {
+        orderQtyByProduct.set(it.productId, (orderQtyByProduct.get(it.productId) || 0) + it.quantity);
+      }
+    }
+    const resQtyByProduct = new Map<string, number>();
+    for (const r of reservations) {
+      if (r.status !== 'Cancelada') {
+        resQtyByProduct.set(r.productId, (resQtyByProduct.get(r.productId) || 0) + r.quantity);
+      }
+    }
+    const maxStock = Math.max(...products.map((p) => p.stock), 1);
+    return products.slice(0, 6).map((p) => ({
+      id: p.id,
+      name: p.name,
+      stock: p.stock,
+      ordered: orderQtyByProduct.get(p.id) || 0,
+      reserved: resQtyByProduct.get(p.id) || 0,
+      stockPct: p.stock > 0 ? Math.max(8, Math.round((p.stock / maxStock) * 100)) : 4,
+    }));
+  }, [products, orders, reservations]);
+
+  const customerSummaries = useMemo(() => {
+    type CustomerAcc = {
+      key: string;
+      customerName: string;
+      ordersCount: number;
+      reservationsCount: number;
+      totalSpentUsd: number;
+      addresses: Set<string>;
+      phones: Set<string>;
+      items: Map<string, number>;
+      lastActivityAt: string;
+    };
+    const map = new Map<string, CustomerAcc>();
+
+    const ensure = (rawName: string, createdAt: string) => {
+      const clean = rawName.trim() || 'Cliente';
+      const key = clean.toLowerCase();
+      let entry = map.get(key);
+      if (!entry) {
+        entry = {
+          key,
+          customerName: clean,
+          ordersCount: 0,
+          reservationsCount: 0,
+          totalSpentUsd: 0,
+          addresses: new Set<string>(),
+          phones: new Set<string>(),
+          items: new Map<string, number>(),
+          lastActivityAt: createdAt,
+        };
+        map.set(key, entry);
+      } else if (createdAt > entry.lastActivityAt) {
+        entry.lastActivityAt = createdAt;
+      }
+      return entry;
+    };
+
+    for (const o of orders) {
+      const entry = ensure(o.customerName, o.createdAt);
+      entry.ordersCount += 1;
+      entry.totalSpentUsd += Number(o.totalUsd || 0);
+      if (o.deliveryAddress) entry.addresses.add(o.deliveryAddress);
+      for (const it of o.items) {
+        entry.items.set(it.name, (entry.items.get(it.name) || 0) + it.quantity);
+      }
+    }
+
+    for (const r of reservations) {
+      const entry = ensure(r.customerName, r.createdAt);
+      entry.reservationsCount += 1;
+      if (r.customerPhone) entry.phones.add(r.customerPhone);
+      entry.items.set(
+        `${r.productName} (res.)`,
+        (entry.items.get(`${r.productName} (res.)`) || 0) + r.quantity
+      );
+    }
+
+    return Array.from(map.values())
+      .map((entry) => ({
+        key: entry.key,
+        customerName: entry.customerName,
+        ordersCount: entry.ordersCount,
+        reservationsCount: entry.reservationsCount,
+        totalSpentUsd: Number(entry.totalSpentUsd.toFixed(2)),
+        addresses: Array.from(entry.addresses),
+        phones: Array.from(entry.phones),
+        items: Array.from(entry.items.entries()),
+        lastActivityAt: entry.lastActivityAt,
+      }))
+      .sort((a, b) => b.totalSpentUsd - a.totalSpentUsd || b.ordersCount - a.ordersCount);
+  }, [orders, reservations]);
 
   const handleSaveStoreDelivery = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -228,6 +457,58 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     }
   };
 
+  const handleCreateReservation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const product = products.find((p) => p.id === resProductId);
+    if (!product) return;
+    setCreatingReservation(true);
+    setOrderMsg(null);
+    try {
+      await createReservation({
+        merchantId: merchant.id,
+        storeSlug: merchant.slug,
+        customerName: resCustomer,
+        customerPhone: resPhone,
+        notes: resNotes,
+        product,
+        quantity: resQty,
+        pickupDate: resPickupDate,
+      });
+      setResCustomer('');
+      setResPhone('');
+      setResNotes('');
+      setResQty(1);
+      setShowReservationForm(false);
+      setOrderMsg({ type: 'success', text: 'Reserva registrada correctamente.' });
+      await loadAllData();
+    } catch (err) {
+      setOrderMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo registrar la reserva.',
+      });
+    } finally {
+      setCreatingReservation(false);
+    }
+  };
+
+  const handleReservationStatusChange = async (
+    reservationId: string,
+    nextStatus: ReservationStatus
+  ) => {
+    setOrderMsg(null);
+    try {
+      await updateReservationStatus(reservationId, nextStatus);
+      setReservations((prev) =>
+        prev.map((r) => (r.id === reservationId ? { ...r, status: nextStatus } : r))
+      );
+    } catch (err) {
+      setOrderMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo actualizar el estado de la reserva.',
+      });
+    }
+  };
+
   const navItems: {
     id: DashboardView;
     label: string;
@@ -238,22 +519,33 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     {
       id: 'inicio',
       label: 'Inicio',
-      desc: 'Resumen, ventas y gráfica semanal',
+      desc: 'Gráficas de ventas, stock y reservas',
       stat: loadingData ? '—' : `$${totalSalesUsd.toFixed(2)} USD`,
       icon: <Home className="w-4 h-4 shrink-0" />,
     },
+    ...(!merchant.verified
+      ? [
+          {
+            id: 'verificacion' as const,
+            label: 'Verificar cuenta',
+            desc: 'Cédula, RIF y videollamada con IA',
+            stat: 'Pendiente por verificar',
+            icon: <ShieldAlert className="w-4 h-4 shrink-0" />,
+          },
+        ]
+      : []),
     {
       id: 'productos',
       label: 'Productos',
-      desc: merchant.docType === 'RIF' ? 'Subir foto o buscar en Google' : '7 opciones de Google obligatorias',
-      stat: loadingData ? '—' : `${products.length} publicados`,
+      desc: merchant.docType === 'RIF' ? 'Stock, fotos propias o Google' : 'Stock y 7 opciones de Google',
+      stat: loadingData ? '—' : `${products.length} productos · ${totalStockUnits} uds.`,
       icon: <ShoppingBag className="w-4 h-4 shrink-0" />,
     },
     {
       id: 'pedidos',
       label: 'Pedidos y clientes',
-      desc: 'Control de entregas y estados',
-      stat: loadingData ? '—' : `${orders.length} pedidos`,
+      desc: 'Pedidos, resumen por cliente y reservas',
+      stat: loadingData ? '—' : `${orders.length} ped. · ${reservations.length} res.`,
       icon: <Package className="w-4 h-4 shrink-0" />,
     },
     {
@@ -270,6 +562,23 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
       stat: merchant.suspended ? 'Suspendida' : 'Tienda activa',
       icon: <Settings className="w-4 h-4 shrink-0" />,
     },
+    ...(merchant.isAdmin
+      ? [
+          {
+            id: 'admin' as const,
+            label:
+              waitingSupportCount > 0
+                ? `Admin (${waitingSupportCount} esperando)`
+                : 'Consola Admin',
+            desc: 'Soporte humano, verificaciones, baneos e IA técnica',
+            stat:
+              waitingSupportCount > 0
+                ? `${waitingSupportCount} chat(s) en espera`
+                : 'Administrador activo',
+            icon: <ShieldCheck className="w-4 h-4 shrink-0" />,
+          },
+        ]
+      : []),
   ];
 
   return (
@@ -396,6 +705,56 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
           </header>
 
           <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 lg:py-8">
+            {merchant.suspended && (
+              <div className="mb-5 p-4 rounded-2xl bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-3 text-xs text-red-950">
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">
+                      {merchant.suspensionReason
+                        ? 'Cuenta suspendida temporalmente por moderación'
+                        : 'Tu tienda se encuentra suspendida'}
+                    </p>
+                    <p className="mt-0.5 text-red-800">
+                      {merchant.suspensionReason || 'La tienda permanece oculta para clientes.'}
+                      {merchant.suspendedUntil
+                        ? ` · Hasta: ${new Date(merchant.suspendedUntil).toLocaleString('es-VE')}`
+                        : ''}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {merchant.isAdmin && waitingSupportCount > 0 && view !== 'admin' && (
+              <div className="mb-5 p-4 rounded-2xl bg-slate-950 text-white border border-rose-500/40 flex flex-wrap items-center justify-between gap-3 shadow-md">
+                <div className="flex items-center gap-3">
+                  <span className="w-9 h-9 rounded-xl bg-rose-600 flex items-center justify-center shrink-0">
+                    <Bell className="w-4 h-4 text-white" />
+                  </span>
+                  <div>
+                    <p className="text-sm font-bold">
+                      {waitingSupportCount}{' '}
+                      {waitingSupportCount === 1
+                        ? 'comercio solicita ayuda humana en vivo'
+                        : 'comercios solicitan ayuda humana en vivo'}
+                    </p>
+                    <p className="text-xs text-slate-300">
+                      La IA está pausada esperando que un administrador atienda el chat.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setView('admin')}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Headset className="w-4 h-4" />
+                  Atender ahora
+                </button>
+              </div>
+            )}
+
             {/* Centro de Comandos cuando los apartados están ocultos */}
             {view === null && (
               <div className="space-y-6">
@@ -407,29 +766,56 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                       className="w-16 h-16 rounded-2xl object-cover border border-slate-700 shrink-0"
                     />
                     <div>
-                      <p className="text-xs font-semibold text-rose-400">
-                        Comercio verificado en Venezuela · {merchant.docNumber}
+                      <p
+                        className={`text-xs font-semibold inline-flex items-center gap-1.5 ${
+                          merchant.verified ? 'text-emerald-400' : 'text-amber-300'
+                        }`}
+                      >
+                        {merchant.verified ? (
+                          <>
+                            <BadgeCheck className="w-4 h-4" />
+                            Cuenta verificada en Venezuela · {merchant.docNumber}
+                          </>
+                        ) : (
+                          <>
+                            <ShieldAlert className="w-4 h-4" />
+                            Cuenta no verificada aún · {merchant.docNumber}
+                          </>
+                        )}
                       </p>
                       <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-white mt-0.5">
                         {merchant.storeName}
                       </h1>
                       <p className="text-xs sm:text-sm text-slate-300 mt-1">
-                        Apartados ocultos por defecto. Presiona cualquiera abajo para abrirlo y ocultar el anterior.
+                        {merchant.verified
+                          ? 'Apartados ocultos por defecto. Presiona cualquiera abajo para abrirlo y ocultar el anterior.'
+                          : 'Completa el apartado "Verificar cuenta" para mostrar tu insignia verificada ante los clientes.'}
                       </p>
                     </div>
                   </div>
 
-                  {merchant.location && (
-                    <div className="p-3.5 rounded-2xl bg-slate-900 border border-slate-800 text-xs shrink-0">
-                      <p className="text-slate-400 flex items-center gap-1.5">
-                        <MapPin className="w-3.5 h-3.5 text-rose-400" />
-                        Ubicación registrada (VE)
-                      </p>
-                      <p className="mt-1 font-mono font-bold text-white tabular-nums">
-                        {formatCoords(merchant.location.lat, merchant.location.lng)}
-                      </p>
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center gap-3 shrink-0">
+                    {!merchant.verified && (
+                      <button
+                        type="button"
+                        onClick={() => setView('verificacion')}
+                        className="px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold cursor-pointer whitespace-nowrap"
+                      >
+                        Verificar cuenta ahora
+                      </button>
+                    )}
+                    {merchant.location && (
+                      <div className="p-3.5 rounded-2xl bg-slate-900 border border-slate-800 text-xs shrink-0">
+                        <p className="text-slate-400 flex items-center gap-1.5">
+                          <MapPin className="w-3.5 h-3.5 text-rose-400" />
+                          Ubicación registrada (VE)
+                        </p>
+                        <p className="mt-1 font-mono font-bold text-white tabular-nums">
+                          {formatCoords(merchant.location.lat, merchant.location.lng)}
+                        </p>
+                      </div>
+                    )}
+                  </div>
                 </section>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -491,32 +877,6 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                     <article className="bg-white border border-slate-200 rounded-2xl p-5">
-                      <p className="text-xs font-semibold text-slate-500">Productos publicados</p>
-                      <p className="mt-2 text-3xl font-extrabold text-slate-950 tabular-nums">
-                        {loadingData ? '—' : products.length}
-                      </p>
-                      <p className="mt-1 text-xs text-slate-500">
-                        {merchant.docType === 'RIF' ? 'Fotos propias habilitadas' : 'Catálogo Google estándar'}
-                      </p>
-                    </article>
-
-                    <article className="bg-white border border-slate-200 rounded-2xl p-5">
-                      <p className="text-xs font-semibold text-slate-500">Pedidos recibidos</p>
-                      <p className="mt-2 text-3xl font-extrabold text-slate-950 tabular-nums">
-                        {loadingData ? '—' : orders.length}
-                      </p>
-                      <p className="mt-1 text-xs text-slate-500">Registrados en Firestore</p>
-                    </article>
-
-                    <article className="bg-white border border-slate-200 rounded-2xl p-5">
-                      <p className="text-xs font-semibold text-slate-500">Clientes</p>
-                      <p className="mt-2 text-3xl font-extrabold text-slate-950 tabular-nums">
-                        {loadingData ? '—' : uniqueCustomersCount}
-                      </p>
-                      <p className="mt-1 text-xs text-slate-500">Compradores únicos</p>
-                    </article>
-
-                    <article className="bg-white border border-slate-200 rounded-2xl p-5">
                       <p className="text-xs font-semibold text-slate-500">Ventas registradas</p>
                       <p className="mt-2 text-3xl font-extrabold text-emerald-700 tabular-nums">
                         {loadingData
@@ -528,44 +888,261 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                       </p>
                       <p className="mt-1 text-xs text-slate-500 tabular-nums">
                         {exchangeRate && exchangeRate.rate > 0
-                          ? `1 USD ≈ ${exchangeRate.rate.toLocaleString('es-VE', { maximumFractionDigits: 2 })} VES (${new Date(
-                              exchangeRate.updatedAt
-                            ).toLocaleTimeString('es-VE', {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                              second: '2-digit',
-                            })})`
+                          ? `1 USD ≈ ${exchangeRate.rate.toLocaleString('es-VE', { maximumFractionDigits: 2 })} VES`
                           : 'Tasa BCV pendiente'}
+                      </p>
+                    </article>
+
+                    <article className="bg-white border border-slate-200 rounded-2xl p-5">
+                      <p className="text-xs font-semibold text-slate-500">Pedidos y clientes</p>
+                      <p className="mt-2 text-3xl font-extrabold text-slate-950 tabular-nums">
+                        {loadingData ? '—' : orders.length}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-500 tabular-nums">
+                        {loadingData ? '—' : `${uniqueCustomersCount} clientes únicos`}
+                      </p>
+                    </article>
+
+                    <article className="bg-white border border-slate-200 rounded-2xl p-5">
+                      <p className="text-xs font-semibold text-slate-500">Reservas registradas</p>
+                      <p className="mt-2 text-3xl font-extrabold text-slate-950 tabular-nums">
+                        {loadingData ? '—' : reservations.length}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-500 tabular-nums">
+                        {loadingData ? '—' : `${activeReservationsCount} pendientes o confirmadas`}
+                      </p>
+                    </article>
+
+                    <article className="bg-white border border-slate-200 rounded-2xl p-5">
+                      <p className="text-xs font-semibold text-slate-500">Inventario disponible</p>
+                      <p className="mt-2 text-3xl font-extrabold text-slate-950 tabular-nums">
+                        {loadingData ? '—' : totalStockUnits}
+                      </p>
+                      <p className="mt-1 text-xs text-slate-500 tabular-nums">
+                        {loadingData
+                          ? '—'
+                          : `${products.length} productos · ${lowStockCount} con stock bajo`}
                       </p>
                     </article>
                   </div>
 
-                  <section className="bg-white border border-slate-200 rounded-2xl p-6">
-                    <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-100">
+                  {/* Gráficas principales del vendedor */}
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <section className="bg-white border border-slate-200 rounded-2xl p-6">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-100">
+                        <div className="flex items-center gap-2">
+                          <TrendingUp className="w-4 h-4 text-rose-600 shrink-0" />
+                          <div>
+                            <h2 className="font-display text-lg font-bold text-slate-950">
+                              Ingresos por ventas (últimos 7 días)
+                            </h2>
+                            <p className="text-xs text-slate-500">
+                              Facturación diaria estimada en USD.
+                            </p>
+                          </div>
+                        </div>
+                        <span className="text-xs font-mono text-slate-500 tabular-nums">USD</span>
+                      </div>
+
+                      <div className="mt-6 grid grid-cols-7 gap-3 h-44 items-end pt-4">
+                        {sevenDayBars.map((bar) => (
+                          <div key={bar.label} className="h-full flex flex-col justify-end items-center gap-2">
+                            <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                              {bar.total > 0 ? `$${bar.total.toFixed(0)}` : '0'}
+                            </span>
+                            <div
+                              className="w-full max-w-[36px] rounded-t-lg bg-rose-600 transition-all"
+                              style={{ height: `${bar.pct}%` }}
+                            />
+                            <span className="text-xs font-semibold text-slate-600 capitalize">
+                              {bar.label}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+
+                    <section className="bg-white border border-slate-200 rounded-2xl p-6">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-slate-100">
+                        <div className="flex items-center gap-2">
+                          <BarChart3 className="w-4 h-4 text-emerald-600 shrink-0" />
+                          <div>
+                            <h2 className="font-display text-lg font-bold text-slate-950">
+                              Pedidos vs. Reservas (últimos 7 días)
+                            </h2>
+                            <p className="text-xs text-slate-500">
+                              Volumen diario de solicitudes recibidas.
+                            </p>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-3 text-[11px] font-semibold">
+                          <span className="inline-flex items-center gap-1 text-slate-700">
+                            <span className="w-2.5 h-2.5 rounded-xs bg-slate-900 inline-block" />
+                            Pedidos
+                          </span>
+                          <span className="inline-flex items-center gap-1 text-emerald-800">
+                            <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 inline-block" />
+                            Reservas
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="mt-6 grid grid-cols-7 gap-3 h-44 items-end pt-4">
+                        {sevenDayBars.map((bar) => (
+                          <div key={bar.label} className="h-full flex flex-col justify-end items-center gap-2">
+                            <span className="text-[11px] font-mono text-slate-500 tabular-nums">
+                              {bar.ordersCount}/{bar.reservationsCount}
+                            </span>
+                            <div className="w-full flex items-end justify-center gap-1 h-28">
+                              <div
+                                className="w-3.5 rounded-t-md bg-slate-900 transition-all"
+                                style={{ height: `${bar.ordPct}%` }}
+                                title={`${bar.ordersCount} pedidos`}
+                              />
+                              <div
+                                className="w-3.5 rounded-t-md bg-emerald-600 transition-all"
+                                style={{ height: `${bar.resPct}%` }}
+                                title={`${bar.reservationsCount} reservas`}
+                              />
+                            </div>
+                            <span className="text-xs font-semibold text-slate-600 capitalize">
+                              {bar.label}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  </div>
+
+                  {/* Desglose por estado e inventario */}
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                    <section className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
                       <div>
-                        <h2 className="font-display text-lg font-bold text-slate-950">Actividad de ventas (últimos 7 días)</h2>
+                        <h2 className="font-display text-lg font-bold text-slate-950">
+                          Estado de pedidos y reservas
+                        </h2>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          Calculado en tiempo real según los pedidos de {merchant.storeName}.
+                          Proporción actual de atención a clientes.
                         </p>
                       </div>
-                      <span className="text-xs font-mono text-slate-500 tabular-nums">USD</span>
-                    </div>
 
-                    <div className="mt-6 grid grid-cols-7 gap-3 h-44 items-end pt-4">
-                      {sevenDayBars.map((bar) => (
-                        <div key={bar.label} className="h-full flex flex-col justify-end items-center gap-2">
-                          <span className="text-[11px] font-mono text-slate-500 tabular-nums">
-                            {bar.total > 0 ? `$${bar.total.toFixed(0)}` : '0'}
-                          </span>
-                          <div
-                            className="w-full max-w-[36px] rounded-t-lg bg-rose-600 transition-all"
-                            style={{ height: `${bar.pct}%` }}
-                          />
-                          <span className="text-xs font-semibold text-slate-600 capitalize">{bar.label}</span>
+                      <div className="space-y-3">
+                        <p className="text-xs font-bold text-slate-700">Pedidos ({orders.length})</p>
+                        {orderStatusBreakdown.map((item) => (
+                          <div key={item.status} className="space-y-1">
+                            <div className="flex justify-between text-xs">
+                              <span className="font-medium text-slate-700">{item.status}</span>
+                              <span className="font-mono text-slate-600 tabular-nums">
+                                {item.count} ({item.pct}%)
+                              </span>
+                            </div>
+                            <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                              <div
+                                className="h-full bg-rose-600 rounded-full"
+                                style={{ width: `${item.pct}%` }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="pt-4 border-t border-slate-100 space-y-3">
+                        <p className="text-xs font-bold text-slate-700">
+                          Reservas ({reservations.length})
+                        </p>
+                        {reservationStatusBreakdown.map((item) => (
+                          <div key={item.status} className="space-y-1">
+                            <div className="flex justify-between text-xs">
+                              <span className="font-medium text-slate-700">{item.status}</span>
+                              <span className="font-mono text-slate-600 tabular-nums">
+                                {item.count} ({item.pct}%)
+                              </span>
+                            </div>
+                            <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                              <div
+                                className="h-full bg-emerald-600 rounded-full"
+                                style={{ width: `${item.pct}%` }}
+                              />
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+
+                    <section className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                        <div>
+                          <h2 className="font-display text-lg font-bold text-slate-950">
+                            Salud de inventario por producto
+                          </h2>
+                          <p className="text-xs text-slate-500 mt-0.5">
+                            Unidades disponibles frente a pedidos y reservas acumuladas.
+                          </p>
                         </div>
-                      ))}
-                    </div>
-                  </section>
+                        <button
+                          type="button"
+                          onClick={() => setView('productos')}
+                          className="text-xs font-bold text-rose-700 hover:underline cursor-pointer whitespace-nowrap"
+                        >
+                          Editar stock (lápiz)
+                        </button>
+                      </div>
+
+                      {productHealthBars.length === 0 ? (
+                        <p className="text-sm text-slate-500 py-8 text-center">
+                          Publica productos para ver el análisis de stock y demanda.
+                        </p>
+                      ) : (
+                        <div className="space-y-3.5">
+                          {productHealthBars.map((item) => (
+                            <div key={item.id} className="space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                <span className="font-bold text-slate-900 truncate max-w-xs">
+                                  {item.name}
+                                </span>
+                                <span className="font-mono text-slate-600 tabular-nums">
+                                  {item.stock === 0 ? (
+                                    <span className="text-rose-700 font-bold">Agotado (0 uds.)</span>
+                                  ) : (
+                                    `${item.stock} uds.`
+                                  )}{' '}
+                                  · {item.ordered} ped. · {item.reserved} res.
+                                </span>
+                              </div>
+                              <div className="h-2.5 rounded-full bg-slate-100 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full ${
+                                    item.stock === 0
+                                      ? 'bg-rose-600'
+                                      : item.stock <= 5
+                                        ? 'bg-amber-500'
+                                        : 'bg-slate-900'
+                                  }`}
+                                  style={{ width: `${item.stockPct}%` }}
+                                />
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  </div>
+                </motion.div>
+              )}
+
+              {/* APARTADO OPCIONAL: VERIFICAR CUENTA (solo mientras no esté verificada) */}
+              {view === 'verificacion' && !merchant.verified && (
+                <motion.div
+                  key="verificacion"
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -6 }}
+                  transition={{ duration: 0.18 }}
+                >
+                  <IdentityVerificationPanel
+                    merchant={merchant}
+                    onMerchantUpdated={onMerchantUpdated}
+                  />
                 </motion.div>
               )}
 
@@ -587,7 +1164,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                 </motion.div>
               )}
 
-              {/* APARTADO 3: PEDIDOS Y CLIENTES */}
+              {/* APARTADO 3: PEDIDOS, POR CLIENTE Y RESERVAS */}
               {view === 'pedidos' && (
                 <motion.div
                   key="pedidos"
@@ -600,106 +1177,77 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                   <div className="bg-white border border-slate-200 rounded-2xl p-6">
                     <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-100">
                       <div>
-                        <h2 className="font-display text-xl font-bold text-slate-950">Pedidos y entregas</h2>
+                        <h2 className="font-display text-xl font-bold text-slate-950">
+                          Pedidos, clientes y reservas
+                        </h2>
                         <p className="text-sm text-slate-600 mt-0.5">
-                          Gestiona los pedidos de clientes. Las direcciones de entrega se mantienen privadas.
+                          Administra entregas, revisa el historial agrupado por cliente y controla reservas de productos.
                         </p>
                       </div>
-                      {products.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setShowOrderForm((s) => !s)}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
-                        >
-                          <Plus className="w-4 h-4" />
-                          Registrar pedido
-                        </button>
-                      )}
-                    </div>
 
-                    {showOrderForm && products.length > 0 && (
-                      <form onSubmit={handleCreateOrder} className="mt-5 p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          <div>
-                            <label htmlFor="ord-cust" className="block text-xs font-semibold text-slate-700">
-                              Nombre del cliente
-                            </label>
-                            <input
-                              id="ord-cust"
-                              type="text"
-                              required
-                              value={orderCustomer}
-                              onChange={(e) => setOrderCustomer(e.target.value)}
-                              placeholder="Ej. María Gómez"
-                              className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                            />
-                          </div>
-                          <div>
-                            <label htmlFor="ord-addr" className="block text-xs font-semibold text-slate-700">
-                              Dirección de entrega
-                            </label>
-                            <input
-                              id="ord-addr"
-                              type="text"
-                              required
-                              value={orderAddress}
-                              onChange={(e) => setOrderAddress(e.target.value)}
-                              placeholder="Ej. Urb. El Rosal, Caracas"
-                              className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                            />
-                          </div>
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
-                          <div className="sm:col-span-2">
-                            <label htmlFor="ord-prod" className="block text-xs font-semibold text-slate-700">
-                              Producto
-                            </label>
-                            <select
-                              id="ord-prod"
-                              value={orderProductId}
-                              onChange={(e) => setOrderProductId(e.target.value)}
-                              className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
-                            >
-                              {products.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                  {p.name} (${(p.priceUsd ?? p.price).toFixed(2)})
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                          <div>
-                            <label htmlFor="ord-qty" className="block text-xs font-semibold text-slate-700">
-                              Cantidad
-                            </label>
-                            <input
-                              id="ord-qty"
-                              type="number"
-                              min={1}
-                              max={99}
-                              value={orderQty}
-                              onChange={(e) => setOrderQty(Number(e.target.value))}
-                              className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg tabular-nums"
-                            />
-                          </div>
-                        </div>
-                        <div className="flex justify-end gap-2 pt-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {pedidosTab === 'orders' && products.length > 0 && (
                           <button
                             type="button"
-                            onClick={() => setShowOrderForm(false)}
-                            className="px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900"
+                            onClick={() => setShowOrderForm((s) => !s)}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                           >
-                            Cancelar
+                            <Plus className="w-4 h-4" />
+                            Registrar pedido
                           </button>
+                        )}
+                        {pedidosTab === 'reservations' && products.length > 0 && (
                           <button
-                            type="submit"
-                            disabled={creatingOrder}
-                            className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg"
+                            type="button"
+                            onClick={() => setShowReservationForm((s) => !s)}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg transition-colors whitespace-nowrap cursor-pointer"
                           >
-                            {creatingOrder ? 'Guardando...' : 'Guardar pedido'}
+                            <CalendarClock className="w-4 h-4" />
+                            Registrar reserva
                           </button>
-                        </div>
-                      </form>
-                    )}
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Subpestañas */}
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPedidosTab('orders')}
+                        className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold border transition-colors whitespace-nowrap cursor-pointer ${
+                          pedidosTab === 'orders'
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Package className="w-3.5 h-3.5" />
+                        Pedidos ({orders.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPedidosTab('customers')}
+                        className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold border transition-colors whitespace-nowrap cursor-pointer ${
+                          pedidosTab === 'customers'
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                        Por cliente ({customerSummaries.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPedidosTab('reservations')}
+                        className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold border transition-colors whitespace-nowrap cursor-pointer ${
+                          pedidosTab === 'reservations'
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        <CalendarClock className="w-3.5 h-3.5" />
+                        Reservas ({reservations.length})
+                      </button>
+                    </div>
 
                     {orderMsg && (
                       <div
@@ -719,56 +1267,385 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                       </div>
                     )}
 
-                    <div className="mt-6 space-y-3">
-                      {orders.length === 0 ? (
-                        <div className="py-10 text-center text-sm text-slate-500">
-                          Aún no hay pedidos registrados.{' '}
-                          {products.length === 0
-                            ? 'Publica primero un producto en el apartado Productos.'
-                            : 'Puedes registrar un pedido recibido usando el botón superior.'}
-                        </div>
-                      ) : (
-                        orders.map((order) => (
-                          <article
-                            key={order.id}
-                            className="border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                    {/* SUBPESTAÑA 1: PEDIDOS */}
+                    {pedidosTab === 'orders' && (
+                      <>
+                        {showOrderForm && products.length > 0 && (
+                          <form
+                            onSubmit={handleCreateOrder}
+                            className="mt-5 p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
                           >
-                            <div className="space-y-1">
-                              <div className="flex items-center gap-2 text-xs text-slate-500 font-mono">
-                                <span>Pedido #{order.id.slice(0, 8)}</span>
-                                <span aria-hidden="true">·</span>
-                                <span>{new Date(order.createdAt).toLocaleString('es-VE')}</span>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              <div>
+                                <label htmlFor="ord-cust" className="block text-xs font-semibold text-slate-700">
+                                  Nombre del cliente
+                                </label>
+                                <input
+                                  id="ord-cust"
+                                  type="text"
+                                  required
+                                  value={orderCustomer}
+                                  onChange={(e) => setOrderCustomer(e.target.value)}
+                                  placeholder="Ej. María Gómez"
+                                  className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                                />
                               </div>
-                              <p className="font-bold text-slate-900">{order.customerName}</p>
-                              <p className="text-xs text-slate-600">
-                                Entrega (privada): {order.deliveryAddress}
-                              </p>
-                              <p className="text-xs text-slate-700 pt-1">
-                                {order.items.map((it) => `${it.name} × ${it.quantity}`).join(', ')}
-                              </p>
+                              <div>
+                                <label htmlFor="ord-addr" className="block text-xs font-semibold text-slate-700">
+                                  Dirección de entrega
+                                </label>
+                                <input
+                                  id="ord-addr"
+                                  type="text"
+                                  required
+                                  value={orderAddress}
+                                  onChange={(e) => setOrderAddress(e.target.value)}
+                                  placeholder="Ej. Urb. El Rosal, Caracas"
+                                  className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                                />
+                              </div>
                             </div>
-
-                            <div className="flex items-center gap-4 shrink-0">
-                              <span className="text-lg font-extrabold text-emerald-700 tabular-nums">
-                                ${order.totalUsd.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                              </span>
-                              <select
-                                aria-label="Cambiar estado del pedido"
-                                value={order.status}
-                                onChange={(e) => handleStatusChange(order.id, e.target.value as OrderStatus)}
-                                className="px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-lg"
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                              <div className="sm:col-span-2">
+                                <label htmlFor="ord-prod" className="block text-xs font-semibold text-slate-700">
+                                  Producto
+                                </label>
+                                <select
+                                  id="ord-prod"
+                                  value={orderProductId}
+                                  onChange={(e) => setOrderProductId(e.target.value)}
+                                  className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                                >
+                                  {products.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name} (${(p.priceUsd ?? p.price).toFixed(2)} · Stock: {p.stock})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label htmlFor="ord-qty" className="block text-xs font-semibold text-slate-700">
+                                  Cantidad
+                                </label>
+                                <input
+                                  id="ord-qty"
+                                  type="number"
+                                  min={1}
+                                  max={99}
+                                  value={orderQty}
+                                  onChange={(e) => setOrderQty(Math.max(1, Number(e.target.value) || 1))}
+                                  className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg tabular-nums"
+                                />
+                              </div>
+                            </div>
+                            <div className="flex justify-end gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => setShowOrderForm(false)}
+                                className="px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
                               >
-                                {ORDER_STATUSES.map((st) => (
-                                  <option key={st} value={st}>
-                                    {st}
-                                  </option>
-                                ))}
-                              </select>
+                                Cancelar
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={creatingOrder}
+                                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg cursor-pointer"
+                              >
+                                {creatingOrder ? 'Guardando...' : 'Guardar pedido'}
+                              </button>
                             </div>
-                          </article>
-                        ))
-                      )}
-                    </div>
+                          </form>
+                        )}
+
+                        <div className="mt-6 space-y-3">
+                          {orders.length === 0 ? (
+                            <div className="py-10 text-center text-sm text-slate-500">
+                              Aún no hay pedidos registrados.{' '}
+                              {products.length === 0
+                                ? 'Publica primero un producto en el apartado Productos.'
+                                : 'Puedes registrar un pedido recibido usando el botón superior.'}
+                            </div>
+                          ) : (
+                            orders.map((order) => (
+                              <article
+                                key={order.id}
+                                className="border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                              >
+                                <div className="space-y-1">
+                                  <div className="flex items-center gap-2 text-xs text-slate-500 font-mono">
+                                    <span>Pedido #{order.id.slice(0, 8)}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{new Date(order.createdAt).toLocaleString('es-VE')}</span>
+                                  </div>
+                                  <p className="font-bold text-slate-900">{order.customerName}</p>
+                                  <p className="text-xs text-slate-600">
+                                    Entrega (privada): {order.deliveryAddress}
+                                  </p>
+                                  <p className="text-xs text-slate-700 pt-1">
+                                    {order.items.map((it) => `${it.name} × ${it.quantity}`).join(', ')}
+                                  </p>
+                                </div>
+
+                                <div className="flex items-center gap-4 shrink-0">
+                                  <span className="text-lg font-extrabold text-emerald-700 tabular-nums">
+                                    $
+                                    {order.totalUsd.toLocaleString('es-VE', {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    })}
+                                  </span>
+                                  <select
+                                    aria-label="Cambiar estado del pedido"
+                                    value={order.status}
+                                    onChange={(e) => handleStatusChange(order.id, e.target.value as OrderStatus)}
+                                    className="px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-lg"
+                                  >
+                                    {ORDER_STATUSES.map((st) => (
+                                      <option key={st} value={st}>
+                                        {st}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </article>
+                            ))
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    {/* SUBPESTAÑA 2: PEDIDOS POR CLIENTE */}
+                    {pedidosTab === 'customers' && (
+                      <div className="mt-6 space-y-3">
+                        {customerSummaries.length === 0 ? (
+                          <div className="py-10 text-center text-sm text-slate-500">
+                            Aún no hay compradores registrados en pedidos o reservas.
+                          </div>
+                        ) : (
+                          customerSummaries.map((cust) => (
+                            <article
+                              key={cust.key}
+                              className="border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-50/40"
+                            >
+                              <div className="space-y-1.5">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="font-bold text-base text-slate-950">{cust.customerName}</h3>
+                                  <span className="text-xs font-mono text-slate-500 tabular-nums">
+                                    · {cust.ordersCount} pedidos · {cust.reservationsCount} reservas
+                                  </span>
+                                </div>
+                                {cust.addresses.length > 0 && (
+                                  <p className="text-xs text-slate-600">
+                                    Direcciones de despacho: {cust.addresses.join(' / ')}
+                                  </p>
+                                )}
+                                {cust.phones.length > 0 && (
+                                  <p className="text-xs font-mono text-slate-600">
+                                    Teléfonos: {cust.phones.join(' · ')}
+                                  </p>
+                                )}
+                                <p className="text-xs text-slate-700">
+                                  Artículos:{' '}
+                                  {cust.items.map(([name, qty]) => `${name} (${qty})`).join(', ')}
+                                </p>
+                              </div>
+
+                              <div className="text-left md:text-right shrink-0 space-y-1">
+                                <p className="text-xs font-semibold text-slate-500">Total comprado</p>
+                                <p className="text-xl font-extrabold text-emerald-700 tabular-nums">
+                                  $
+                                  {cust.totalSpentUsd.toLocaleString('es-VE', {
+                                    minimumFractionDigits: 2,
+                                    maximumFractionDigits: 2,
+                                  })}{' '}
+                                  USD
+                                </p>
+                                <p className="text-[11px] font-mono text-slate-500 tabular-nums">
+                                  Última actividad: {new Date(cust.lastActivityAt).toLocaleDateString('es-VE')}
+                                </p>
+                              </div>
+                            </article>
+                          ))
+                        )}
+                      </div>
+                    )}
+
+                    {/* SUBPESTAÑA 3: RESERVAS */}
+                    {pedidosTab === 'reservations' && (
+                      <>
+                        {showReservationForm && products.length > 0 && (
+                          <form
+                            onSubmit={handleCreateReservation}
+                            className="mt-5 p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3"
+                          >
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                              <div>
+                                <label htmlFor="res-cust" className="block text-xs font-semibold text-slate-700">
+                                  Nombre del cliente
+                                </label>
+                                <input
+                                  id="res-cust"
+                                  type="text"
+                                  required
+                                  value={resCustomer}
+                                  onChange={(e) => setResCustomer(e.target.value)}
+                                  placeholder="Ej. Luis Rodríguez"
+                                  className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor="res-phone" className="block text-xs font-semibold text-slate-700">
+                                  Teléfono VE (+58)
+                                </label>
+                                <input
+                                  id="res-phone"
+                                  type="tel"
+                                  required
+                                  value={resPhone}
+                                  onChange={(e) => setResPhone(e.target.value)}
+                                  placeholder="04141234567"
+                                  className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                                />
+                              </div>
+                              <div>
+                                <label htmlFor="res-date" className="block text-xs font-semibold text-slate-700">
+                                  Fecha de retiro
+                                </label>
+                                <input
+                                  id="res-date"
+                                  type="date"
+                                  required
+                                  value={resPickupDate}
+                                  onChange={(e) => setResPickupDate(e.target.value)}
+                                  className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg tabular-nums"
+                                />
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                              <div className="sm:col-span-2">
+                                <label htmlFor="res-prod" className="block text-xs font-semibold text-slate-700">
+                                  Producto
+                                </label>
+                                <select
+                                  id="res-prod"
+                                  value={resProductId}
+                                  onChange={(e) => setResProductId(e.target.value)}
+                                  className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                                >
+                                  {products.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.name} (${(p.priceUsd ?? p.price).toFixed(2)} · Stock: {p.stock})
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label htmlFor="res-qty" className="block text-xs font-semibold text-slate-700">
+                                  Cantidad
+                                </label>
+                                <input
+                                  id="res-qty"
+                                  type="number"
+                                  min={1}
+                                  max={99}
+                                  value={resQty}
+                                  onChange={(e) => setResQty(Math.max(1, Number(e.target.value) || 1))}
+                                  className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg tabular-nums"
+                                />
+                              </div>
+                            </div>
+                            <div>
+                              <label htmlFor="res-notes" className="block text-xs font-semibold text-slate-700">
+                                Notas (opcional)
+                              </label>
+                              <input
+                                id="res-notes"
+                                type="text"
+                                value={resNotes}
+                                onChange={(e) => setResNotes(e.target.value)}
+                                placeholder="Ej. Retira después de las 3:00 PM"
+                                className="mt-1 w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg"
+                              />
+                            </div>
+                            <div className="flex justify-end gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => setShowReservationForm(false)}
+                                className="px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                              >
+                                Cancelar
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={creatingReservation}
+                                className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-lg cursor-pointer"
+                              >
+                                {creatingReservation ? 'Guardando...' : 'Guardar reserva'}
+                              </button>
+                            </div>
+                          </form>
+                        )}
+
+                        <div className="mt-6 space-y-3">
+                          {reservations.length === 0 ? (
+                            <div className="py-10 text-center text-sm text-slate-500">
+                              Aún no tienes reservas registradas. Tus clientes pueden apartar productos desde tu tienda pública.
+                            </div>
+                          ) : (
+                            reservations.map((res) => (
+                              <article
+                                key={res.id}
+                                className="border border-slate-200 rounded-xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-4"
+                              >
+                                <div className="space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-mono">
+                                    <span>Reserva #{res.id.slice(0, 8)}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>Retiro: {res.pickupDate}</span>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{res.customerPhone}</span>
+                                  </div>
+                                  <p className="font-bold text-slate-900">{res.customerName}</p>
+                                  <p className="text-xs text-slate-700">
+                                    {res.productName} × {res.quantity}
+                                  </p>
+                                  {res.notes && (
+                                    <p className="text-xs text-slate-500">Nota: {res.notes}</p>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-4 shrink-0">
+                                  <span className="text-lg font-extrabold text-emerald-700 tabular-nums">
+                                    $
+                                    {res.totalUsd.toLocaleString('es-VE', {
+                                      minimumFractionDigits: 2,
+                                      maximumFractionDigits: 2,
+                                    })}
+                                  </span>
+                                  <select
+                                    aria-label="Cambiar estado de la reserva"
+                                    value={res.status}
+                                    onChange={(e) =>
+                                      handleReservationStatusChange(
+                                        res.id,
+                                        e.target.value as ReservationStatus
+                                      )
+                                    }
+                                    className="px-3 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-lg"
+                                  >
+                                    {RESERVATION_STATUSES.map((st) => (
+                                      <option key={st} value={st}>
+                                        {st}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              </article>
+                            ))
+                          )}
+                        </div>
+                      </>
+                    )}
                   </div>
                 </motion.div>
               )}
@@ -797,21 +1674,25 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                     <form onSubmit={handleSaveStoreDelivery} className="space-y-4">
                       <div>
                         <label htmlFor="store-addr" className="block text-sm font-semibold text-slate-800">
-                          Dirección comercial de la tienda
+                          Dirección en Calle / Carrera / Avenida (visible para clientes)
                         </label>
                         <input
                           id="store-addr"
                           type="text"
                           value={address}
                           onChange={(e) => setAddress(e.target.value)}
-                          placeholder="Ej. Av. Francisco de Miranda, Chacao, Caracas"
+                          placeholder="Ej. Carrera 19 con Calle 25, Centro, Barquisimeto"
                           className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                         />
+                        <p className="mt-1 text-[11px] text-slate-500">
+                          Tus coordenadas exactas se guardan en Firestore; al cliente se le muestra esta dirección comercial en calle/carrera/avenida.
+                        </p>
                       </div>
 
                       <VenezuelaMapPicker
                         value={storeLocation}
                         onChange={setStoreLocation}
+                        onAddressAnalyzed={(analysis) => setAddress(analysis.streetAddress)}
                         title="Pin de tu tienda en Google Maps (Venezuela)"
                       />
 
@@ -865,7 +1746,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
                     <p className="text-xs text-slate-300">
                       Así verán tu tienda los compradores. El nombre del vendedor (
-                      <span className="text-amber-300 font-semibold">{merchant.sellerName}</span>) se mantiene oculto al público.
+                      <span className="text-amber-300 font-semibold">{merchant.sellerName}</span>) y las coordenadas brutas no se muestran como texto en el perfil público.
                     </p>
 
                     {merchant.suspended ? (
@@ -884,15 +1765,25 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                             <h4 className="font-bold text-slate-950 truncate">{publicPreview.storeName}</h4>
                             <p className="text-xs text-slate-500 truncate">
                               {publicPreview.deliveryEnabled ? 'Delivery disponible' : 'Retiro en tienda'} ·{' '}
-                              {publicPreview.address || 'Dirección por confirmar'}
+                              <span
+                                className={
+                                  publicPreview.verified
+                                    ? 'text-emerald-700 font-semibold'
+                                    : 'text-amber-700 font-semibold'
+                                }
+                              >
+                                {publicPreview.verified ? 'Cuenta verificada' : 'No verificada aún'}
+                              </span>
                             </p>
                           </div>
                         </div>
                         <p className="text-xs text-slate-600">{publicPreview.description}</p>
-                        {publicPreview.location && (
-                          <p className="text-[11px] font-mono text-slate-500 tabular-nums">
-                            Mapa VE: {formatCoords(publicPreview.location.lat, publicPreview.location.lng)}
-                          </p>
+                        <p className="text-xs text-slate-700 flex items-center gap-1.5">
+                          <MapPin className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                          <span>{publicPreview.address || 'Dirección comercial en Venezuela'}</span>
+                        </p>
+                        {publicPreview.website && (
+                          <p className="text-xs text-sky-700 truncate">{publicPreview.website}</p>
                         )}
                         <div className="pt-2 border-t border-slate-100 text-xs text-slate-500 tabular-nums">
                           {publicPreview.products.length} productos visibles · Nombre del vendedor oculto
@@ -944,6 +1835,23 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                   <SettingsView merchant={merchant} onMerchantUpdated={onMerchantUpdated} />
                 </motion.div>
               )}
+
+              {/* APARTADO 6 (SECRETO): CONSOLA DE ADMINISTRADOR */}
+              {view === 'admin' && merchant.isAdmin && (
+                <motion.div
+                  key="admin"
+                  initial={{ opacity: 0, y: 8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -6 }}
+                  transition={{ duration: 0.18 }}
+                >
+                  <AdminConsole
+                    admin={merchant}
+                    isAndroid={deviceContext.isAndroid}
+                    supportChats={adminSupportChats}
+                  />
+                </motion.div>
+              )}
             </AnimatePresence>
           </main>
         </div>
@@ -951,7 +1859,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
         {/* Mobile Bottom Navigation */}
         <nav
           aria-label="Navegación móvil"
-          className="lg:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 px-2 py-1.5 z-30 grid grid-cols-5 gap-1"
+          className="lg:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 px-2 py-1.5 z-30 flex items-center gap-1 overflow-x-auto"
         >
           {navItems.map((item) => {
             const active = view === item.id;
@@ -960,7 +1868,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                 key={item.id}
                 type="button"
                 onClick={() => toggleView(item.id)}
-                className={`flex flex-col items-center justify-center py-1.5 rounded-lg text-[11px] font-semibold ${
+                className={`flex-1 min-w-[64px] flex flex-col items-center justify-center py-1.5 rounded-lg text-[11px] font-semibold ${
                   active ? 'text-rose-600 bg-rose-50' : 'text-slate-500'
                 }`}
               >
