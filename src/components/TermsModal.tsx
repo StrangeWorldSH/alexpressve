@@ -72,7 +72,18 @@ export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false
       </section>
 
       <section className="space-y-1.5">
-        <h5 className="font-bold text-slate-900">5. Seguridad, Suspensión y Eliminación</h5>
+        <h5 className="font-bold text-slate-900">5. Distribución de ingresos y comisión de plataforma</h5>
+        <p>Por cada venta completada, el comercio recibirá el 80% del importe de los productos y AlExpressVE retendrá el 20% como comisión de servicio. Ejemplo: en una venta de US$6,00, el comercio recibirá US$4,80 y la comisión será US$1,20. Cualquier coste adicional aplicable deberá mostrarse antes de confirmar el pago.</p>
+        <p>Los pagos al comercio se procesarán después de que el equipo administrativo verifique el comprobante del comprador. El estado «Transferencia en proceso» indica que la transferencia está pendiente de ejecución; «Pagado» solo se mostrará cuando el envío de fondos haya sido confirmado. El registro de datos bancarios no garantiza una transferencia automática.</p>
+      </section>
+
+      <section className="space-y-1.5">
+        <h5 className="font-bold text-slate-900">6. Datos de pago y privacidad</h5>
+        <p>Los datos de banco receptor, teléfono de pago móvil y documento del titular se utilizan para gestionar los pagos al comercio y deben mantenerse actualizados. AlExpressVE limitará su acceso a personal autorizado. Nunca se solicitarán claves bancarias, PIN ni códigos de autenticación.</p>
+      </section>
+
+      <section className="space-y-1.5">
+        <h5 className="font-bold text-slate-900">7. Seguridad, Suspensión y Eliminación</h5>
         <p>
           El comercio es responsable del resguardo de su contraseña y de su Secret Key cifrada.
           AlExpressVE podrá suspender tiendas que incurran en suplantación de identidad, precios
