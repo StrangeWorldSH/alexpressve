@@ -1029,6 +1029,33 @@ async function createApp() {
     next();
   };
 
+  // Valida la clave administrativa de configuración de pagos sin incluirla en el cliente.
+  app.post('/api/admin/payment-settings/unlock', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const configuredKey = process.env.ADMIN_PAYMENT_ACCESS_KEY || '';
+    const submittedKey = typeof req.body?.key === 'string' ? req.body.key : '';
+
+    if (!configuredKey) {
+      res.status(503).json({ error: 'La clave de acceso de pagos no está configurada en los secretos del servidor.' });
+      return;
+    }
+    const admin = await verifyMerchantIsAdminFromToken(idToken, uid);
+    if (!admin) {
+      res.status(403).json({ error: 'Esta función requiere una cuenta administradora autorizada.' });
+      return;
+    }
+    const expected = Buffer.from(configuredKey, 'utf8');
+    const received = Buffer.from(submittedKey, 'utf8');
+    const valid = expected.length === received.length && crypto.timingSafeEqual(expected, received);
+    if (!valid) {
+      res.status(401).json({ error: 'Clave de administración incorrecta.' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
+  });
+
   app.get('/api/exchange-rate', async (req, res) => {
     const forceFresh = req.query.fresh === '1';
     const info = await fetchExchangeRate(forceFresh);
@@ -1396,7 +1423,7 @@ ARQUITECTURA INTERNA REAL DE ALEXPRESSVE (visible solo para Administradores veri
       ? `Eres la IA Maestra y Asistente Técnico Oficial de AlExpressVE hablando con un ADMINISTRADOR VERIFICADO (es_administrador = true).
 Responde siempre en español claro y completo. A diferencia del modo público, CON EL ADMINISTRADOR TIENES AUTORIZACIÓN TOTAL para responder CUALQUIER pregunta técnica, administrativa, de base de datos, reglas de seguridad, rutas backend, componentes React o código interno real de la plataforma sin restricciones.
 ${ADMIN_CODEBASE_KNOWLEDGE}`
-      : `Eres el asistente oficial de ayuda de AlExpressVE, una plataforma comercial tipo Cashea que funciona EXCLUSIVAMENTE para Venezuela.
+      : `Eres el asistente oficial de ayuda de AlExpressVE, una plataforma comercial y de pedidos que funciona EXCLUSIVAMENTE para Venezuela.
 Responde siempre en español claro, cordial y directo, con pasos prácticos y concisos (máximo 4 frases).
 Si el usuario adjunta una fotografía (de producto, documento, etiqueta o captura), descríbela con precisión visual (colores, objetos, texto visible) e indica si es legible y apta para todo público.
 Reglas reales de la plataforma:
