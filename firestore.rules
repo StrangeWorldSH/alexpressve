@@ -1,69 +1,18 @@
-
-// Configuración pública de métodos de pago.
-// Los compradores pueden consultar los datos.
-// Solamente un administrador puede modificarlos.
-
-function isValidPaymentConfig(data) {
-  return data.keys().hasAll([
-      'pago_movil_activo',
-      'pago_movil_banco',
-      'pago_movil_telefono',
-      'pago_movil_documento',
-      'pago_movil_titular',
-      'transferencia_activa',
-      'transferencia_banco',
-      'transferencia_tipo_cuenta',
-      'transferencia_numero_cuenta',
-      'transferencia_documento',
-      'transferencia_titular',
-      'updated_by',
-      'updated_at'
-    ])
-    && data.keys().hasOnly([
-      'pago_movil_activo',
-      'pago_movil_banco',
-      'pago_movil_telefono',
-      'pago_movil_documento',
-      'pago_movil_titular',
-      'transferencia_activa',
-      'transferencia_banco',
-      'transferencia_tipo_cuenta',
-      'transferencia_numero_cuenta',
-      'transferencia_documento',
-      'transferencia_titular',
-      'updated_by',
-      'updated_at'
-    ])
-    && data.pago_movil_activo is bool
-    && data.pago_movil_banco is string
-    && data.pago_movil_banco.size() <= 100
-    && data.pago_movil_telefono is string
-    && data.pago_movil_telefono.size() <= 30
-    && data.pago_movil_documento is string
-    && data.pago_movil_documento.size() <= 40
-    && data.pago_movil_titular is string
-    && data.pago_movil_titular.size() <= 120
-    && data.transferencia_activa is bool
-    && data.transferencia_banco is string
-    && data.transferencia_banco.size() <= 100
-    && data.transferencia_tipo_cuenta in ['Corriente', 'Ahorro']
-    && data.transferencia_numero_cuenta is string
-    && data.transferencia_numero_cuenta.size() <= 60
-    && data.transferencia_documento is string
-    && data.transferencia_documento.size() <= 40
-    && data.transferencia_titular is string
-    && data.transferencia_titular.size() <= 120
-    && data.updated_by == request.auth.uid
-    && data.updated_at == request.time;
-}
-
 match /configuracion_alexpress/{configId} {
-  allow get: if configId == 'metodos_pago';
-  allow list: if false;
+  allow get: if configId in [
+    'metodos_pago',
+    'tasa_cambio',
+    'plataforma'
+  ];
+
+  allow list: if isAdmin();
 
   allow create, update: if isAdmin()
-    && configId == 'metodos_pago'
-    && isValidPaymentConfig(request.resource.data);
+    && configId in [
+      'metodos_pago',
+      'tasa_cambio',
+      'plataforma'
+    ];
 
   allow delete: if false;
 }
