@@ -1,3 +1,4 @@
+
 import React, { useEffect, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
@@ -16,17 +17,12 @@ import {
 
 import { auth, db } from '../lib/firebase';
 
-// ==========================================
-// TIPOS Y CONFIGURACIÓN
-// ==========================================
-
 export interface PaymentMethodsConfig {
   mobileEnabled: boolean;
   mobileBank: string;
   mobilePhone: string;
   mobileDocument: string;
   mobileHolder: string;
-
   transferEnabled: boolean;
   transferBank: string;
   transferAccountType: string;
@@ -41,7 +37,6 @@ export const EMPTY_PAYMENT_METHODS: PaymentMethodsConfig = {
   mobilePhone: '',
   mobileDocument: '',
   mobileHolder: '',
-
   transferEnabled: false,
   transferBank: '',
   transferAccountType: 'Corriente',
@@ -50,12 +45,16 @@ export const EMPTY_PAYMENT_METHODS: PaymentMethodsConfig = {
   transferHolder: '',
 };
 
-const SECURITY_COLLECTION = 'Seguridad';
-const PAYMENT_METHODS_DOC = 'metodos_pago';
+// Ruta pública de configuración de pagos.
+const PAYMENT_COLLECTION = 'configuracion_alexpress';
+const PAYMENT_DOCUMENT = 'metodos_pago';
+const MERCHANT_COLLECTION = 'comercios_alexpress';
 
-// ==========================================
-// CONVERSIÓN DE DATOS DE FIRESTORE
-// ==========================================
+const inputClass =
+  'w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100';
+
+const sectionClass =
+  'space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm';
 
 const toConfig = (
   data: Record<string, unknown> | undefined
@@ -82,15 +81,53 @@ const toConfig = (
   ),
 });
 
-// ==========================================
-// CARGAR MÉTODOS DE PAGO DESDE "Seguridad"
-// ==========================================
+function getFirebaseError(error: unknown): string {
+  const err = error as {
+    code?: string;
+    message?: string;
+  };
+
+  switch (err?.code) {
+    case 'permission-denied':
+    case 'firestore/permission-denied':
+      return (
+        'Firestore rechazó la operación. Verifica que tu cuenta tenga ' +
+        'es_administrador: true en comercios_alexpress/{uid} y que ' +
+        'las reglas estén publicadas.'
+      );
+
+    case 'unauthenticated':
+      return 'Tu sesión expiró. Inicia sesión nuevamente.';
+
+    case 'unavailable':
+      return 'Firestore no está disponible. Comprueba tu conexión.';
+
+    default:
+      return err?.message || 'Ocurrió un error inesperado.';
+  }
+}
+
+async function verifyAdministrator(user: User): Promise<boolean> {
+  const merchantRef = doc(
+    db,
+    MERCHANT_COLLECTION,
+    user.uid
+  );
+
+  const snapshot = await getDoc(merchantRef);
+
+  if (!snapshot.exists()) {
+    return false;
+  }
+
+  return snapshot.data().es_administrador === true;
+}
 
 export async function loadPublicPaymentMethods(): Promise<PaymentMethodsConfig> {
   const reference = doc(
     db,
-    SECURITY_COLLECTION,
-    PAYMENT_METHODS_DOC
+    PAYMENT_COLLECTION,
+    PAYMENT_DOCUMENT
   );
 
   const snapshot = await getDoc(reference);
@@ -100,28 +137,14 @@ export async function loadPublicPaymentMethods(): Promise<PaymentMethodsConfig> 
     : EMPTY_PAYMENT_METHODS;
 }
 
-// ==========================================
-// ESTILOS
-// ==========================================
-
-const inputClass =
-  'w-full rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-100';
-
-const sectionClass =
-  'space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm';
-
-// ==========================================
-// COMPONENTE PRINCIPAL
-// ==========================================
-
 export const PaymentSettingsPanel: React.FC = () => {
   const [currentUser, setCurrentUser] = useState<User | null>(
-    () => auth.currentUser
+    auth.currentUser
   );
-  const [authReady, setAuthReady] = useState<boolean>(
-    () => Boolean(auth.currentUser)
-  );
-  const [loadingConfig, setLoadingConfig] = useState(false);
+
+  const [authReady, setAuthReady] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [loadingConfig, setLoadingConfig] = useState(true);
   const [busy, setBusy] = useState(false);
 
   const [notice, setNotice] = useState<{
@@ -132,55 +155,82 @@ export const PaymentSettingsPanel: React.FC = () => {
   const [config, setConfig] =
     useState<PaymentMethodsConfig>(EMPTY_PAYMENT_METHODS);
 
-  // Escuchar sesión iniciada del administrador
+  // Detectar sesión.
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setCurrentUser(user);
       setAuthReady(true);
-
-      if (!user) {
-        setConfig(EMPTY_PAYMENT_METHODS);
-      }
     });
 
     return () => unsubscribe();
   }, []);
 
-  // Cargar configuración automáticamente al haber sesión activa
+  // Comprobar permisos y cargar configuración.
   useEffect(() => {
-    if (!currentUser) return;
-
     let active = true;
-    setLoadingConfig(true);
-    setNotice(null);
 
-    loadPublicPaymentMethods()
-      .then((loaded) => {
+    const initialize = async () => {
+      setLoadingConfig(true);
+      setNotice(null);
+      setIsAdmin(false);
+
+      if (!currentUser) {
+        setConfig(EMPTY_PAYMENT_METHODS);
+        setLoadingConfig(false);
+        return;
+      }
+
+      try {
+        const administrator = await verifyAdministrator(currentUser);
+
         if (!active) return;
+
+        setIsAdmin(administrator);
+
+        if (!administrator) {
+          setNotice({
+            type: 'error',
+            text:
+              'Tu cuenta no tiene permisos de administrador. ' +
+              'Se necesita es_administrador: true en tu documento de comercio.',
+          });
+
+          setLoadingConfig(false);
+          return;
+        }
+
+        const loaded = await loadPublicPaymentMethods();
+
+        if (!active) return;
+
         setConfig(loaded);
-      })
-      .catch((error) => {
+      } catch (error) {
         if (!active) return;
+
+        console.error(
+          `[PaymentSettingsPanel] Error leyendo ${PAYMENT_COLLECTION}/${PAYMENT_DOCUMENT}:`,
+          error
+        );
+
         setNotice({
           type: 'error',
-          text:
-            error instanceof Error
-              ? error.message
-              : 'No se pudo cargar la configuración desde Seguridad.',
+          text: getFirebaseError(error),
         });
-      })
-      .finally(() => {
+      } finally {
         if (active) {
           setLoadingConfig(false);
         }
-      });
+      }
+    };
+
+    void initialize();
 
     return () => {
       active = false;
     };
   }, [currentUser]);
 
-  // Actualizar campos
+  // Actualizar campos.
   const update = (
     field: keyof PaymentMethodsConfig,
     value: string | boolean
@@ -191,15 +241,22 @@ export const PaymentSettingsPanel: React.FC = () => {
     }));
   };
 
-  // ==========================================
-  // GUARDAR CONFIGURACIÓN EN "Seguridad"
-  // ==========================================
-
+  // Guardar configuración.
   const save = async () => {
-    if (!currentUser) {
+    const user = auth.currentUser;
+
+    if (!user) {
       setNotice({
         type: 'error',
-        text: 'Inicia sesión con tu cuenta administradora para guardar.',
+        text: 'Tu sesión no está activa. Inicia sesión nuevamente.',
+      });
+      return;
+    }
+
+    if (!isAdmin) {
+      setNotice({
+        type: 'error',
+        text: 'No tienes permisos para modificar los métodos de pago.',
       });
       return;
     }
@@ -207,64 +264,74 @@ export const PaymentSettingsPanel: React.FC = () => {
     setBusy(true);
     setNotice(null);
 
+    const path = `${PAYMENT_COLLECTION}/${PAYMENT_DOCUMENT}`;
+
     try {
+      // Confirmación adicional de los permisos antes de escribir.
+      const administrator = await verifyAdministrator(user);
+
+      if (!administrator) {
+        setIsAdmin(false);
+        throw new Error(
+          'Tu cuenta ya no tiene permisos de administrador.'
+        );
+      }
+
       const reference = doc(
         db,
-        SECURITY_COLLECTION,
-        PAYMENT_METHODS_DOC
+        PAYMENT_COLLECTION,
+        PAYMENT_DOCUMENT
       );
 
-      await setDoc(
-        reference,
-        {
-          pago_movil_activo: config.mobileEnabled,
-          pago_movil_banco: config.mobileBank.trim(),
-          pago_movil_telefono: config.mobilePhone.trim(),
-          pago_movil_documento: config.mobileDocument.trim(),
-          pago_movil_titular: config.mobileHolder.trim(),
+      const paymentData = {
+        pago_movil_activo: config.mobileEnabled,
+        pago_movil_banco: config.mobileBank.trim(),
+        pago_movil_telefono: config.mobilePhone.trim(),
+        pago_movil_documento: config.mobileDocument.trim(),
+        pago_movil_titular: config.mobileHolder.trim(),
 
-          transferencia_activa: config.transferEnabled,
-          transferencia_banco: config.transferBank.trim(),
-          transferencia_tipo_cuenta: config.transferAccountType,
-          transferencia_numero_cuenta:
-            config.transferAccountNumber.trim(),
-          transferencia_documento:
-            config.transferDocument.trim(),
-          transferencia_titular:
-            config.transferHolder.trim(),
+        transferencia_activa: config.transferEnabled,
+        transferencia_banco: config.transferBank.trim(),
+        transferencia_tipo_cuenta: config.transferAccountType,
+        transferencia_numero_cuenta:
+          config.transferAccountNumber.trim(),
+        transferencia_documento:
+          config.transferDocument.trim(),
+        transferencia_titular:
+          config.transferHolder.trim(),
 
-          updated_by: currentUser.uid,
-          updated_at: serverTimestamp(),
-        },
-        { merge: true }
-      );
+        updated_by: user.uid,
+        updated_at: serverTimestamp(),
+      };
+
+      await setDoc(reference, paymentData, { merge: true });
 
       setNotice({
         type: 'success',
-        text: 'Datos de pago guardados en la colección Seguridad.',
+        text: '¡Métodos de pago actualizados correctamente!',
       });
     } catch (error) {
+      console.error(
+        `[PaymentSettingsPanel] Error guardando ${path}:`,
+        error
+      );
+
       setNotice({
         type: 'error',
-        text:
-          error instanceof Error
-            ? error.message
-            : 'No se pudo guardar la configuración.',
+        text: `${getFirebaseError(error)} Ruta: ${path}`,
       });
     } finally {
       setBusy(false);
     }
   };
 
-  // ==========================================
-  // SIN SESIÓN ADMINISTRADORA
-  // ==========================================
-
-  if (!authReady) {
+  if (!authReady || loadingConfig) {
     return (
       <section className="max-w-xl rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <p className="text-sm font-medium text-slate-600">
-          Verificando sesión de administrador...
+          {authReady
+            ? 'Verificando permisos y cargando métodos de pago...'
+            : 'Verificando sesión...'}
         </p>
       </section>
     );
@@ -282,10 +349,8 @@ export const PaymentSettingsPanel: React.FC = () => {
             <h2 className="font-display text-lg font-bold text-slate-950">
               Configuración de cobros
             </h2>
-
             <p className="text-xs text-slate-500">
-              Inicia sesión con tu cuenta administradora para acceder a la
-              colección Seguridad y gestionar los datos bancarios.
+              Inicia sesión con tu cuenta administradora.
             </p>
           </div>
         </div>
@@ -293,9 +358,27 @@ export const PaymentSettingsPanel: React.FC = () => {
     );
   }
 
-  // ==========================================
-  // PANEL DE CONFIGURACIÓN DESBLOQUEADO
-  // ==========================================
+  if (!isAdmin) {
+    return (
+      <section className="max-w-xl space-y-3 rounded-2xl border border-red-200 bg-white p-6 shadow-sm">
+        <div className="flex items-center gap-3">
+          <LockKeyhole className="h-6 w-6 text-red-600" />
+          <h2 className="font-display text-lg font-bold text-slate-950">
+            Acceso restringido
+          </h2>
+        </div>
+
+        <p className="text-sm text-red-700">
+          Tu cuenta está autenticada, pero no está autorizada como
+          administradora en Firestore.
+        </p>
+
+        {notice && (
+          <p className="text-xs text-red-700">{notice.text}</p>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section className="space-y-5">
@@ -303,7 +386,7 @@ export const PaymentSettingsPanel: React.FC = () => {
         <div>
           <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700">
             <ShieldCheck className="h-4 w-4" />
-            Sesión activa: {currentUser.email || currentUser.uid}
+            Administrador: {currentUser.email || currentUser.uid}
           </div>
 
           <h2 className="font-display text-xl font-bold text-slate-950">
@@ -311,151 +394,139 @@ export const PaymentSettingsPanel: React.FC = () => {
           </h2>
 
           <p className="text-xs text-slate-500">
-            Almacenado en la colección principal{' '}
+            Configuración almacenada en{' '}
             <code className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-800">
-              {SECURITY_COLLECTION}/{PAYMENT_METHODS_DOC}
+              {PAYMENT_COLLECTION}/{PAYMENT_DOCUMENT}
             </code>
-            .
           </p>
         </div>
       </div>
 
-      {loadingConfig ? (
+      <div className="grid gap-4 lg:grid-cols-2">
+        {/* PAGO MÓVIL */}
         <div className={sectionClass}>
-          <p className="text-sm text-slate-600">
-            Cargando datos bancarios desde Seguridad...
-          </p>
+          <label className="flex items-center gap-2 text-sm font-bold text-slate-900">
+            <Banknote className="h-4 w-4" />
+            Pago móvil
+
+            <input
+              type="checkbox"
+              checked={config.mobileEnabled}
+              onChange={(event) =>
+                update('mobileEnabled', event.target.checked)
+              }
+              className="ml-auto h-4 w-4"
+            />
+          </label>
+
+          <input
+            className={inputClass}
+            value={config.mobileBank}
+            onChange={(event) =>
+              update('mobileBank', event.target.value)
+            }
+            placeholder="Banco receptor"
+          />
+
+          <input
+            className={inputClass}
+            value={config.mobilePhone}
+            onChange={(event) =>
+              update('mobilePhone', event.target.value)
+            }
+            placeholder="Teléfono de pago móvil"
+          />
+
+          <input
+            className={inputClass}
+            value={config.mobileDocument}
+            onChange={(event) =>
+              update('mobileDocument', event.target.value)
+            }
+            placeholder="Cédula / RIF del titular"
+          />
+
+          <input
+            className={inputClass}
+            value={config.mobileHolder}
+            onChange={(event) =>
+              update('mobileHolder', event.target.value)
+            }
+            placeholder="Nombre del titular"
+          />
         </div>
-      ) : (
-        <div className="grid gap-4 lg:grid-cols-2">
-          {/* PAGO MÓVIL */}
 
-          <div className={sectionClass}>
-            <label className="flex items-center gap-2 text-sm font-bold text-slate-900">
-              <Banknote className="h-4 w-4" />
-              Pago móvil
-
-              <input
-                type="checkbox"
-                checked={config.mobileEnabled}
-                onChange={(event) =>
-                  update('mobileEnabled', event.target.checked)
-                }
-                className="ml-auto h-4 w-4"
-              />
-            </label>
+        {/* TRANSFERENCIA */}
+        <div className={sectionClass}>
+          <label className="flex items-center gap-2 text-sm font-bold text-slate-900">
+            <Building2 className="h-4 w-4" />
+            Transferencia bancaria
 
             <input
-              className={inputClass}
-              value={config.mobileBank}
+              type="checkbox"
+              checked={config.transferEnabled}
               onChange={(event) =>
-                update('mobileBank', event.target.value)
+                update('transferEnabled', event.target.checked)
               }
-              placeholder="Banco receptor"
+              className="ml-auto h-4 w-4"
             />
+          </label>
 
-            <input
-              className={inputClass}
-              value={config.mobilePhone}
-              onChange={(event) =>
-                update('mobilePhone', event.target.value)
-              }
-              placeholder="Teléfono de pago móvil"
-            />
+          <input
+            className={inputClass}
+            value={config.transferBank}
+            onChange={(event) =>
+              update('transferBank', event.target.value)
+            }
+            placeholder="Banco receptor"
+          />
 
-            <input
-              className={inputClass}
-              value={config.mobileDocument}
-              onChange={(event) =>
-                update('mobileDocument', event.target.value)
-              }
-              placeholder="Cédula / RIF del titular"
-            />
+          <select
+            className={inputClass}
+            value={config.transferAccountType}
+            onChange={(event) =>
+              update('transferAccountType', event.target.value)
+            }
+          >
+            <option value="Corriente">Corriente</option>
+            <option value="Ahorro">Ahorro</option>
+          </select>
 
-            <input
-              className={inputClass}
-              value={config.mobileHolder}
-              onChange={(event) =>
-                update('mobileHolder', event.target.value)
-              }
-              placeholder="Nombre del titular"
-            />
-          </div>
+          <input
+            className={inputClass}
+            value={config.transferAccountNumber}
+            onChange={(event) =>
+              update('transferAccountNumber', event.target.value)
+            }
+            placeholder="Número de cuenta"
+          />
 
-          {/* TRANSFERENCIA */}
+          <input
+            className={inputClass}
+            value={config.transferDocument}
+            onChange={(event) =>
+              update('transferDocument', event.target.value)
+            }
+            placeholder="Cédula / RIF del titular"
+          />
 
-          <div className={sectionClass}>
-            <label className="flex items-center gap-2 text-sm font-bold text-slate-900">
-              <Building2 className="h-4 w-4" />
-              Transferencia bancaria
-
-              <input
-                type="checkbox"
-                checked={config.transferEnabled}
-                onChange={(event) =>
-                  update('transferEnabled', event.target.checked)
-                }
-                className="ml-auto h-4 w-4"
-              />
-            </label>
-
-            <input
-              className={inputClass}
-              value={config.transferBank}
-              onChange={(event) =>
-                update('transferBank', event.target.value)
-              }
-              placeholder="Banco receptor"
-            />
-
-            <select
-              className={inputClass}
-              value={config.transferAccountType}
-              onChange={(event) =>
-                update('transferAccountType', event.target.value)
-              }
-            >
-              <option value="Corriente">Corriente</option>
-              <option value="Ahorro">Ahorro</option>
-            </select>
-
-            <input
-              className={inputClass}
-              value={config.transferAccountNumber}
-              onChange={(event) =>
-                update('transferAccountNumber', event.target.value)
-              }
-              placeholder="Número de cuenta"
-            />
-
-            <input
-              className={inputClass}
-              value={config.transferDocument}
-              onChange={(event) =>
-                update('transferDocument', event.target.value)
-              }
-              placeholder="Cédula / RIF del titular"
-            />
-
-            <input
-              className={inputClass}
-              value={config.transferHolder}
-              onChange={(event) =>
-                update('transferHolder', event.target.value)
-              }
-              placeholder="Nombre del titular"
-            />
-          </div>
+          <input
+            className={inputClass}
+            value={config.transferHolder}
+            onChange={(event) =>
+              update('transferHolder', event.target.value)
+            }
+            placeholder="Nombre del titular"
+          />
         </div>
-      )}
+      </div>
 
       {/* GUARDAR */}
-
       <div className="flex flex-wrap items-center gap-3">
         <button
           type="button"
           onClick={() => void save()}
-          disabled={busy || loadingConfig}
+          disabled={busy}
           className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-bold text-white disabled:opacity-60"
         >
           <Save className="h-4 w-4" />
