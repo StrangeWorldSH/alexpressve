@@ -101,6 +101,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [regStreetBadge, setRegStreetBadge] = useState('');
   const [regDeliveryEnabled, setRegDeliveryEnabled] = useState(false);
   const [phone, setPhone] = useState('');
+  const [payoutBank, setPayoutBank] = useState('');
+  const [payoutPhone, setPayoutPhone] = useState('');
+  const [payoutDocument, setPayoutDocument] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
@@ -326,6 +329,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         setRegError('Teléfono venezolano inválido. Usa formato +58 / 0412 / 0414 / 0424 / 0416 / 0426.');
         return;
       }
+      if (!payoutBank.trim() || !normalizePhoneVE(payoutPhone) || payoutDocument.trim().length < 5) {
+        setRegError('Completa banco, teléfono de pago y cédula del titular.');
+        return;
+      }
       if (regMode === 'form' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(regEmail.trim().toLowerCase())) {
         setRegError('Introduce un correo electrónico válido.');
         return;
@@ -353,6 +360,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       docType,
       docNumber,
       phone,
+      payoutBank,
+      payoutPhone,
+      payoutDocument,
       email: regEmail,
       password: regPassword,
       description,
@@ -376,6 +386,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setRegStreetBadge('');
     setRegDeliveryEnabled(false);
     setPhone('');
+    setPayoutBank('');
+    setPayoutPhone('');
+    setPayoutDocument('');
     setRegEmail('');
     setRegPassword('');
     setRegConfirmPassword('');
@@ -417,6 +430,11 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     if (regAddress.trim().length < 4) {
       setRegError('Indica la calle, carrera o avenida para mostrar a tus clientes.');
       setRegStep(2);
+      return;
+    }
+    if (!payoutBank.trim() || !normalizePhoneVE(payoutPhone) || payoutDocument.trim().length < 5) {
+      setRegError('Completa banco, teléfono de pago y cédula del titular.');
+      setRegStep(3);
       return;
     }
     if (regPassword !== regConfirmPassword) {
@@ -582,6 +600,11 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const handleCompleteGoogleRegistration = async (e: React.FormEvent) => {
     e.preventDefault();
     setRegError(null);
+    if (!payoutBank.trim() || !normalizePhoneVE(payoutPhone) || payoutDocument.trim().length < 5) {
+      setRegError('Completa banco, teléfono de pago y cédula del titular.');
+      setRegStep(3);
+      return;
+    }
     if (!regLogoFile && !regLogoPreview.trim()) {
       setRegError('La foto de perfil o logo del comercio es obligatoria.');
       setRegStep(1);
@@ -624,6 +647,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         docType,
         docNumber,
         phone,
+        payoutBank,
+        payoutPhone,
+        payoutDocument,
         password: regPassword,
         description,
         website: regWebsite,
@@ -864,7 +890,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-white leading-tight"
                     style={{ textWrap: 'balance' }}
                   >
-                    Vende en cuotas tipo Cashea en toda Venezuela
+                    Vende en línea en toda Venezuela
                   </h1>
                   <p className="text-sm text-slate-300 leading-relaxed">
                     Verifica tu RIF o Cédula en el SENIAT, ubica tu local en Google Maps, cobra con tasa BCV en tiempo real y comparte tu tienda pública en línea.
@@ -1992,6 +2018,30 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                       />
                                     </div>
                                   )}
+                                </div>
+
+                                <div className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/60 space-y-3">
+                                  <div>
+                                    <h4 className="text-sm font-bold text-slate-900">Datos para recibir tus ganancias</h4>
+                                    <p className="text-xs text-slate-600 mt-1">Se usarán únicamente para gestionar las transferencias de tu tienda. Nunca compartas claves, PIN ni códigos bancarios.</p>
+                                  </div>
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div>
+                                      <label htmlFor="payout-bank" className="block text-xs font-semibold text-slate-800">Banco receptor</label>
+                                      <select id="payout-bank" required value={payoutBank} onChange={(e) => setPayoutBank(e.target.value)} className="mt-1 w-full px-3 py-2.5 text-sm border border-slate-300 rounded-xl bg-white">
+                                        <option value="">Selecciona tu banco</option>
+                                        {['Banco de Venezuela','Banesco','Banco Mercantil','BBVA Provincial','Bancaribe','Banco Nacional de Crédito (BNC)','Banco Exterior','Banco del Tesoro','Banco Activo','Bancamiga','Banco Plaza','Otro'].map((bank) => <option key={bank} value={bank}>{bank}</option>)}
+                                      </select>
+                                    </div>
+                                    <div>
+                                      <label htmlFor="payout-phone" className="block text-xs font-semibold text-slate-800">Teléfono asociado al pago móvil</label>
+                                      <input id="payout-phone" type="tel" required value={payoutPhone} onChange={(e) => setPayoutPhone(e.target.value)} placeholder="04121234567" className="mt-1 w-full px-3 py-2.5 text-sm border border-slate-300 rounded-xl" />
+                                    </div>
+                                  </div>
+                                  <div>
+                                    <label htmlFor="payout-document" className="block text-xs font-semibold text-slate-800">Cédula del titular de la cuenta</label>
+                                    <input id="payout-document" type="text" required maxLength={20} value={payoutDocument} onChange={(e) => setPayoutDocument(e.target.value.toUpperCase())} placeholder="V-12345678" className="mt-1 w-full px-3 py-2.5 text-sm border border-slate-300 rounded-xl" />
+                                  </div>
                                 </div>
 
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
