@@ -184,13 +184,16 @@ export const PaymentSettingsPanel: React.FC = () => {
       });
 
       const rawText = await response.text();
+      const allowHeader = response.headers.get('allow');
       let result: { error?: string } = {};
 
       try {
-        result = rawText ? JSON.parse(rawText) : {};
+        result = rawText ? (JSON.parse(rawText) as { error?: string }) : {};
       } catch {
+        const allowInfo = allowHeader ? ` (Métodos permitidos: ${allowHeader})` : '';
+        const preview = rawText.trim().slice(0, 100);
         throw new Error(
-          `El servidor devolvió HTML/texto en lugar de JSON (HTTP ${response.status}) en "${endpoint}". Verifica la ruta de la API o la variable de entorno.`
+          `El servidor devolvió HTML/texto en lugar de JSON (HTTP ${response.status})${allowInfo} en "${endpoint}". Respuesta: ${preview}`
         );
       }
 
@@ -525,3 +528,6 @@ export const PaymentSettingsPanel: React.FC = () => {
     </section>
   );
 };
+```[cite: 1]
+
+Si pegas aquí el contenido de `../lib/api` o el código del endpoint `/api/admin/payment-settings/unlock`, revisamos exactamente por qué responde `405` a ese `POST`.
