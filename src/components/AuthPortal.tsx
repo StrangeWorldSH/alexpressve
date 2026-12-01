@@ -1,10 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import { Html5Qrcode } from 'html5-qrcode';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   AlertCircle,
   ArrowLeft,
   ArrowRight,
+  BadgeCheck,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -17,7 +19,9 @@ import {
   MailCheck,
   MapPin,
   QrCode,
+  Search,
   ShieldCheck,
+  ShoppingBag,
   Smartphone,
   Sparkles,
   Store,
@@ -27,6 +31,7 @@ import {
 import {
   checkVenezuelaGeo,
   completeGoogleMerchantRegistration,
+  listActivePublicStores,
   loginMerchant,
   logoutFirebase,
   normalizePhoneVE,
@@ -45,6 +50,7 @@ import type {
   ExchangeRateInfo,
   GeoCheckResult,
   MerchantAccount,
+  PublicStoreDirectoryItem,
   SeniatVerificationResult,
   StoreLocation,
 } from '../types';
@@ -54,17 +60,27 @@ import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 interface AuthPortalProps {
   exchangeRate: ExchangeRateInfo | null;
   geoStatus: GeoCheckResult | null;
+  pendingGoogleUser?: User | null;
+  onOpenPublicStore?: (slug: string) => void;
   onAuthenticated: (merchant: MerchantAccount) => void;
 }
 
 export const AuthPortal: React.FC<AuthPortalProps> = ({
   exchangeRate,
   geoStatus,
+  pendingGoogleUser,
+  onOpenPublicStore,
   onAuthenticated,
 }) => {
   const device = detectDeviceContext();
   // Los apartados inician ocultos; al presionar uno aparece y desaparece el anterior
-  const [activeTab, setActiveTab] = useState<'login' | 'register' | null>(null);
+  const [activeTab, setActiveTab] = useState<'login' | 'register' | 'explore' | null>(null);
+
+  // Public directory state (guest / non-AI-Studio visitors on phone or PC)
+  const [publicStores, setPublicStores] = useState<PublicStoreDirectoryItem[]>([]);
+  const [loadingStores, setLoadingStores] = useState(false);
+  const [storeSearch, setStoreSearch] = useState('');
+  const [directSlugInput, setDirectSlugInput] = useState('');
 
   // Sub-modo dentro de Crear tienda: formulario por secciones, paso OTP 6 dígitos o "Completa tu comercio" con Google
   const [regMode, setRegMode] = useState<'form' | 'otp' | 'google_complete'>('form');
@@ -126,6 +142,40 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const regLogoUrlRef = useRef<string | null>(null);
 
   useEffect(() => {
+    if (pendingGoogleUser) {
+      setGoogleEmail(pendingGoogleUser.email || '');
+      if (!sellerName && pendingGoogleUser.displayName) {
+        setSellerName(pendingGoogleUser.displayName);
+      }
+      if (!regLogoFile && !regLogoPreview && pendingGoogleUser.photoURL) {
+        setRegLogoPreview(pendingGoogleUser.photoURL);
+      }
+      setGoogleMessage(
+        'Cuenta de Google validada sin OTP. Completa las 4 secciones (incluyendo foto de perfil, calle/avenida IA, delivery y términos).'
+      );
+      setActiveTab('register');
+      setRegMode('google_complete');
+      setRegStep(1);
+    }
+  }, [pendingGoogleUser]);
+
+  useEffect(() => {
+    if (activeTab !== 'explore') return;
+    let active = true;
+    setLoadingStores(true);
+    listActivePublicStores()
+      .then((items) => {
+        if (active) setPublicStores(items);
+      })
+      .finally(() => {
+        if (active) setLoadingStores(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeTab]);
+
+  useEffect(() => {
     return () => {
       if (qrScannerRef.current) {
         qrScannerRef.current.stop().catch(() => undefined);
@@ -149,7 +199,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setQrScanning(false);
   };
 
-  const openSection = (target: 'login' | 'register') => {
+  const openSection = (target: 'login' | 'register' | 'explore') => {
     setRegError(null);
     setLoginError(null);
     setShowAuthExistingShortcuts(false);
@@ -158,7 +208,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setActiveTab(target);
   };
 
-  const toggleSection = (target: 'login' | 'register') => {
+  const toggleSection = (target: 'login' | 'register' | 'explore') => {
     setRegError(null);
     setLoginError(null);
     setShowAuthExistingShortcuts(false);
@@ -492,6 +542,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
     try {
       const res = await startGoogleAuthFlow(device.deviceName);
+      if (res.status === 'redirecting') {
+        return;
+      }
       if (res.status === 'authenticated') {
         onAuthenticated(res.merchant);
         return;
@@ -751,18 +804,25 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
               )}
             </nav>
 
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => openSection('explore')}
+                className="hidden sm:inline-flex px-3 py-2 text-xs font-bold text-emerald-300 border border-emerald-700/60 hover:bg-slate-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Ver tiendas
+              </button>
               <button
                 type="button"
                 onClick={() => openSection('register')}
-                className="px-3.5 py-2 text-xs font-bold text-slate-200 border border-slate-700 hover:bg-slate-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="px-3 py-2 text-xs font-bold text-slate-200 border border-slate-700 hover:bg-slate-900 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Crear tienda
               </button>
               <button
                 type="button"
                 onClick={() => openSection('login')}
-                className="px-4 py-2 text-xs sm:text-sm font-bold text-white bg-rose-600 rounded-lg hover:bg-rose-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="px-3.5 py-2 text-xs sm:text-sm font-bold text-white bg-rose-600 rounded-lg hover:bg-rose-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 Iniciar sesión
               </button>
@@ -905,11 +965,44 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 </div>
 
                 {/* Section selector cards */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => toggleSection('explore')}
+                    className={`p-4 rounded-2xl border text-left transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
+                      activeTab === 'explore'
+                        ? 'bg-emerald-600 text-white border-emerald-600 shadow-md'
+                        : 'bg-slate-50 text-slate-900 border-slate-200 hover:bg-white hover:border-emerald-300'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                          activeTab === 'explore'
+                            ? 'bg-white/20 text-white'
+                            : 'bg-emerald-50 text-emerald-600 border border-emerald-100'
+                        }`}
+                      >
+                        <ShoppingBag className="w-5 h-5" />
+                      </span>
+                      <div className="min-w-0">
+                        <p className="font-bold text-sm">Explorar tiendas</p>
+                        <p
+                          className={`text-xs truncate ${
+                            activeTab === 'explore' ? 'text-emerald-100' : 'text-slate-500'
+                          }`}
+                        >
+                          Comprar sin cuenta
+                        </p>
+                      </div>
+                    </div>
+                    <ArrowRight className="w-4 h-4 shrink-0" />
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => toggleSection('register')}
-                    className={`p-4 rounded-2xl border text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
+                    className={`p-4 rounded-2xl border text-left transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
                       activeTab === 'register'
                         ? 'bg-rose-600 text-white border-rose-600 shadow-md'
                         : 'bg-slate-50 text-slate-900 border-slate-200 hover:bg-white hover:border-rose-300'
@@ -942,7 +1035,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   <button
                     type="button"
                     onClick={() => toggleSection('login')}
-                    className={`p-4 rounded-2xl border text-left transition-all flex items-center justify-between gap-3 cursor-pointer ${
+                    className={`p-4 rounded-2xl border text-left transition-all flex items-center justify-between gap-2.5 cursor-pointer ${
                       activeTab === 'login'
                         ? 'bg-slate-950 text-white border-slate-950 shadow-md'
                         : 'bg-slate-50 text-slate-900 border-slate-200 hover:bg-white hover:border-slate-400'
@@ -965,7 +1058,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                             activeTab === 'login' ? 'text-slate-300' : 'text-slate-500'
                           }`}
                         >
-                          Entrar a tu panel comercial
+                          Panel comercial
                         </p>
                       </div>
                     </div>
@@ -976,15 +1069,171 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 {activeTab === null && (
                   <div className="py-8 px-5 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-center space-y-2">
                     <p className="font-display text-sm font-bold text-slate-800">
-                      Los formularios permanecen ocultos hasta que selecciones uno
+                      Acceso abierto para cualquier usuario en teléfono o PC
                     </p>
                     <p className="text-xs text-slate-500 max-w-md mx-auto">
-                      Elige "Crear tienda" para registrar un comercio nuevo en Venezuela desde teléfono o PC, o "Iniciar sesión" si ya tienes cuenta.
+                      Elige &quot;Explorar tiendas&quot; para comprar sin crear cuenta, &quot;Crear tienda&quot; para registrar un comercio o &quot;Iniciar sesión&quot; si ya tienes cuenta.
                     </p>
                   </div>
                 )}
 
+                {device.isInAppBrowser && activeTab && activeTab !== 'explore' && (
+                  <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex items-start gap-2.5">
+                    <Smartphone className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      Abriste AlExpressVE desde un navegador interno (WhatsApp/Instagram). Puedes entrar al instante con <strong>Correo y contraseña</strong>, o tocar el menú <strong>⋮ → Abrir en Chrome / Safari</strong> para usar Google Sign-In, cámara y GPS sin restricciones.
+                    </span>
+                  </div>
+                )}
+
                 <AnimatePresence mode="wait">
+                  {/* APARTADO: EXPLORAR TIENDAS (Cualquier comprador/usuario sin cuenta ni AI Studio) */}
+                  {activeTab === 'explore' && (
+                    <motion.div
+                      key="explore-panel"
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -6 }}
+                      transition={{ duration: 0.18 }}
+                      className="pt-5 border-t border-slate-200 space-y-4"
+                    >
+                      <div>
+                        <h3 className="font-display text-xl font-bold text-slate-950">
+                          Tiendas activas en Venezuela
+                        </h3>
+                        <p className="text-sm text-slate-600 mt-1">
+                          Entra directamente a cualquier tienda desde tu teléfono o PC sin necesitar cuenta ni registro previo.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="relative">
+                          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                          <input
+                            type="text"
+                            value={storeSearch}
+                            onChange={(e) => setStoreSearch(e.target.value)}
+                            placeholder="Buscar tienda, ciudad o descripción..."
+                            className="w-full pl-9 pr-3.5 py-2.5 text-xs sm:text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-600"
+                          />
+                        </div>
+
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const raw = directSlugInput.trim();
+                            if (!raw || !onOpenPublicStore) return;
+                            let extractedSlug = raw;
+                            try {
+                              if (raw.includes('tienda=')) {
+                                const urlObj = new URL(raw.startsWith('http') ? raw : `https://example.com/${raw}`);
+                                extractedSlug = urlObj.searchParams.get('tienda') || raw;
+                              }
+                            } catch {
+                              // keep raw slug
+                            }
+                            onOpenPublicStore(extractedSlug.trim().toLowerCase());
+                          }}
+                          className="flex gap-2"
+                        >
+                          <input
+                            type="text"
+                            value={directSlugInput}
+                            onChange={(e) => setDirectSlugInput(e.target.value)}
+                            placeholder="O pega el enlace / código (?tienda=...)"
+                            className="flex-1 min-w-0 px-3 py-2.5 text-xs sm:text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500/30 focus:border-emerald-600"
+                          />
+                          <button
+                            type="submit"
+                            disabled={!directSlugInput.trim()}
+                            className="px-3.5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold rounded-xl whitespace-nowrap cursor-pointer"
+                          >
+                            Entrar
+                          </button>
+                        </form>
+                      </div>
+
+                      {loadingStores ? (
+                        <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-500">
+                          <Loader2 className="w-4 h-4 animate-spin text-emerald-600" />
+                          <span>Cargando comercios de Venezuela...</span>
+                        </div>
+                      ) : (
+                        (() => {
+                          const q = storeSearch.trim().toLowerCase();
+                          const filtered = q
+                            ? publicStores.filter(
+                                (s) =>
+                                  s.storeName.toLowerCase().includes(q) ||
+                                  s.description.toLowerCase().includes(q) ||
+                                  s.address.toLowerCase().includes(q) ||
+                                  s.slug.toLowerCase().includes(q)
+                              )
+                            : publicStores;
+
+                          if (filtered.length === 0) {
+                            return (
+                              <div className="p-6 rounded-2xl bg-slate-50 border border-slate-200 text-center text-xs text-slate-600 space-y-2">
+                                <Store className="w-7 h-7 text-slate-400 mx-auto" />
+                                <p>
+                                  {q
+                                    ? 'No encontramos tiendas que coincidan con tu búsqueda.'
+                                    : 'Aún no hay tiendas públicas activas registradas.'}
+                                </p>
+                              </div>
+                            );
+                          }
+
+                          return (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-96 overflow-y-auto pr-1">
+                              {filtered.map((st) => (
+                                <button
+                                  key={st.slug}
+                                  type="button"
+                                  onClick={() => onOpenPublicStore?.(st.slug)}
+                                  className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 hover:bg-white hover:border-emerald-400 text-left transition-all flex items-start gap-3 cursor-pointer"
+                                >
+                                  <img
+                                    src={st.logoUrl || './assets/aistudio/favicon_36039323.jpeg'}
+                                    alt={st.storeName}
+                                    className="w-12 h-12 rounded-xl object-cover border border-slate-200 bg-white shrink-0"
+                                  />
+                                  <div className="min-w-0 flex-1 space-y-1">
+                                    <div className="flex items-center gap-1.5">
+                                      <p className="font-bold text-sm text-slate-950 truncate">
+                                        {st.storeName}
+                                      </p>
+                                      {st.verified && (
+                                        <BadgeCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                                      )}
+                                    </div>
+                                    <p className="text-[11px] text-slate-600 line-clamp-2">
+                                      {st.description}
+                                    </p>
+                                    <div className="flex flex-wrap items-center gap-2 text-[10px] font-semibold text-slate-500">
+                                      {st.address && (
+                                        <span className="inline-flex items-center gap-1 truncate max-w-[180px]">
+                                          <MapPin className="w-3 h-3 text-rose-500 shrink-0" />
+                                          {st.address}
+                                        </span>
+                                      )}
+                                      {st.deliveryEnabled && (
+                                        <span className="inline-flex items-center gap-1 text-sky-700">
+                                          <Truck className="w-3 h-3 shrink-0" />
+                                          Delivery
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                </button>
+                              ))}
+                            </div>
+                          );
+                        })()
+                      )}
+                    </motion.div>
+                  )}
+
                   {/* APARTADO: INICIAR SESIÓN */}
                   {activeTab === 'login' && (
                     <motion.div
@@ -1004,19 +1253,17 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                             Accede con tu correo y contraseña o con tu cuenta de Google.
                           </p>
                         </div>
-                        {device.isAndroid && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setShowMobilePair((p) => !p);
-                              void stopQrScanner();
-                            }}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-800 cursor-pointer"
-                          >
-                            <QrCode className="w-3.5 h-3.5 text-rose-600" />
-                            {showMobilePair ? 'Usar correo' : 'Secret Key / QR'}
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowMobilePair((p) => !p);
+                            void stopQrScanner();
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-800 cursor-pointer"
+                        >
+                          <QrCode className="w-3.5 h-3.5 text-rose-600" />
+                          {showMobilePair ? 'Usar correo' : 'Secret Key / QR'}
+                        </button>
                       </div>
 
                       {loginSuccess && (
@@ -1053,13 +1300,13 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         </div>
                       )}
 
-                      {device.isAndroid && showMobilePair ? (
+                      {showMobilePair ? (
                         <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
                           <div className="flex items-start gap-3">
                             <KeyRound className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
                             <div>
                               <h4 className="text-sm font-bold text-slate-900">
-                                Vincular teléfono con Secret Key o QR
+                                Vincular dispositivo con Secret Key o QR
                               </h4>
                               <p className="text-xs text-slate-600 mt-0.5">
                                 Pega tu Secret Key o escanea el QR generado en Configuración → Compartir inicio.

@@ -178,6 +178,18 @@ export interface PublicStorePreview {
   products: Product[];
 }
 
+export interface PublicStoreDirectoryItem {
+  slug: string;
+  storeName: string;
+  docType: DocType;
+  description: string;
+  address: string;
+  deliveryEnabled: boolean;
+  logoUrl: string;
+  verified: boolean;
+  website: string;
+}
+
 export interface ProductModerationResult {
   approved: boolean;
   titleApt: boolean;

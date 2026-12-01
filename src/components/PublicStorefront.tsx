@@ -15,7 +15,13 @@ import {
   Store,
   Truck,
 } from 'lucide-react';
-import { createOrder, createReservation, loadPublicStoreBySlug } from '../lib/api';
+import {
+  createOrder,
+  createReservation,
+  isStaticNoBackendHost,
+  loadPublicStoreBySlug,
+  resolveApiUrl,
+} from '../lib/api';
 import type { ExchangeRateInfo, Product, PublicStorePreview } from '../types';
 
 interface PublicStorefrontProps {
@@ -96,11 +102,10 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const resolveImg = (url: string) => {
     if (!url) return '';
     if (url.startsWith('data:') || url.includes('res.cloudinary.com')) return url;
-    const isStaticPages =
-      typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+    const isStaticPages = isStaticNoBackendHost();
 
     if (url.startsWith('/api/image-proxy?url=')) {
-      if (!isStaticPages) return url;
+      if (!isStaticPages) return resolveApiUrl(url);
       try {
         const inner = new URLSearchParams(url.split('?')[1] || '').get('url');
         return inner || url;
@@ -108,7 +113,8 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         return url;
       }
     }
-    if (url.startsWith('/api/product-card-svg') && isStaticPages) {
+    if (url.startsWith('/api/product-card-svg')) {
+      if (!isStaticPages) return resolveApiUrl(url);
       const qs = new URLSearchParams(url.split('?')[1] || '');
       const title = (qs.get('title') || 'Producto').slice(0, 34);
       const sub = (qs.get('sub') || 'AlExpressVE').slice(0, 28);
@@ -118,7 +124,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
       return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
     }
     if ((url.startsWith('http://') || url.startsWith('https://')) && !isStaticPages) {
-      return `/api/image-proxy?url=${encodeURIComponent(url)}`;
+      return resolveApiUrl(`/api/image-proxy?url=${encodeURIComponent(url)}`);
     }
     return url;
   };

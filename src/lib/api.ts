@@ -3,6 +3,7 @@ import {
   EmailAuthProvider,
   GoogleAuthProvider,
   createUserWithEmailAndPassword,
+  getRedirectResult,
   linkWithCredential,
   reauthenticateWithCredential,
   sendEmailVerification,
@@ -10,6 +11,7 @@ import {
   signInWithCustomToken,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateEmail,
   updatePassword,
@@ -44,6 +46,7 @@ import {
   handleFirestoreError,
   persistenceReady,
 } from './firebase';
+import { detectDeviceContext } from './device';
 import { isInsideVenezuela } from './venezuela';
 import type {
   AiQuestionLog,
@@ -61,6 +64,7 @@ import type {
   OrderStatus,
   Product,
   ProductModerationResult,
+  PublicStoreDirectoryItem,
   PublicStorePreview,
   Reservation,
   ReservationStatus,
@@ -254,10 +258,12 @@ export function mapFirebaseError(error: unknown): string {
     'auth/network-request-failed': 'Sin conexión a internet. Verifica tu red.',
     'auth/popup-closed-by-user': 'Cerraste la ventana de Google antes de completar el acceso.',
     'auth/popup-blocked':
-      'El navegador o el recuadro bloqueó la ventana de Google. Abre la app en una pestaña independiente o permite ventanas emergentes.',
+      'El navegador bloqueó la ventana de Google. Puedes usar Correo y contraseña o permitir ventanas emergentes.',
     'auth/unauthorized-domain': `El dominio "${
       typeof window !== 'undefined' ? window.location.hostname : ''
-    }" aún no está autorizado en Firebase Authentication (MarketplaceOmnicanal). Agrégalo en Firebase Console → Authentication → Settings → Dominios autorizados, o regístrate con correo y contraseña.`,
+    }" no está en Dominios Autorizados de Firebase para Google Sign-In. Puedes entrar o registrarte al instante usando Correo y contraseña, o agregar este dominio en Firebase Console → Authentication → Settings.`,
+    'auth/operation-not-supported-in-this-environment':
+      'Este navegador móvil restringe las ventanas emergentes de Google. Puedes iniciar sesión o crear tu tienda con Correo y contraseña sin restricciones.',
     'auth/operation-not-allowed': 'Activa este método de acceso en Firebase Authentication.',
     'auth/credential-already-in-use': 'Esta credencial ya está vinculada a otra cuenta.',
     'auth/requires-recent-login': 'Por seguridad, confirma tu contraseña actual.',
@@ -267,6 +273,18 @@ export function mapFirebaseError(error: unknown): string {
       'Firestore rechazó la operación por reglas de seguridad (permission-denied).',
   };
   return (err.code && map[err.code]) || err.message || 'Ocurrió un error inesperado.';
+}
+
+const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '').replace(/\/+$/, '');
+
+export function resolveApiUrl(path: string): string {
+  if (!path.startsWith('/')) return path;
+  return API_BASE_URL ? `${API_BASE_URL}${path}` : path;
+}
+
+export function isStaticNoBackendHost(): boolean {
+  if (API_BASE_URL) return false;
+  return typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
 }
 
 async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -282,15 +300,20 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
       // Public endpoints don't require a Firebase ID token
     }
   }
-  const resp = await fetch(url, { ...options, headers });
-  const data = (await resp.json().catch(() => ({}))) as T & {
+  const resp = await fetch(resolveApiUrl(url), { ...options, headers });
+  const contentType = resp.headers.get('content-type') || '';
+  const data = (
+    contentType.includes('application/json') ? await resp.json().catch(() => ({})) : {}
+  ) as T & {
     error?: string;
     seniat?: SeniatVerificationResult;
   };
   if (!resp.ok) {
-    const err = new Error(data.error || `Error ${resp.status}`) as Error & {
+    const err = new Error(data.error || `API_HTTP_${resp.status}`) as Error & {
       seniat?: SeniatVerificationResult;
+      status?: number;
     };
+    err.status = resp.status;
     if (data.seniat) err.seniat = data.seniat;
     throw err;
   }
@@ -569,6 +592,12 @@ export async function askHelpAssistant(payload: {
     });
   } catch (err) {
     if (payload.imageDataUrl || payload.context.adminPanel) {
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (rawMsg.startsWith('API_HTTP_404') || rawMsg.startsWith('API_HTTP_405')) {
+        throw new Error(
+          'El análisis multimodal de fotos y la IA técnica de servidor requieren estar conectados al servidor de AlExpressVE. Las consultas de texto y el soporte humano siguen funcionando normalmente.'
+        );
+      }
       throw err instanceof Error
         ? err
         : new Error('No se pudo procesar tu solicitud con la IA en este momento.');
@@ -1536,11 +1565,14 @@ export async function registerMerchant(payload: {
 export async function startGoogleAuthFlow(deviceName: string): Promise<
   | { status: 'authenticated'; merchant: MerchantAccount }
   | { status: 'needs_store_completion'; user: User }
+  | { status: 'redirecting' }
 > {
   await persistenceReady;
+  const device = detectDeviceContext();
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+
   try {
-    const provider = new GoogleAuthProvider();
-    provider.setCustomParameters({ prompt: 'select_account' });
     const cred = await signInWithPopup(auth, provider);
     const merchant = await loadMerchantByUid(cred.user.uid);
     if (merchant) {
@@ -1549,10 +1581,63 @@ export async function startGoogleAuthFlow(deviceName: string): Promise<
     }
     return { status: 'needs_store_completion', user: cred.user };
   } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    const shouldTryRedirect =
+      !device.isEmbeddedIframe &&
+      (code === 'auth/popup-blocked' ||
+        code === 'auth/cancelled-popup-request' ||
+        code === 'auth/operation-not-supported-in-this-environment' ||
+        (device.isMobile && code === 'auth/popup-closed-by-user'));
+
+    if (shouldTryRedirect) {
+      try {
+        if (typeof sessionStorage !== 'undefined') {
+          sessionStorage.setItem('aev_google_redirect_pending', '1');
+        }
+        await signInWithRedirect(auth, provider);
+        return { status: 'redirecting' };
+      } catch (redirectErr) {
+        if (typeof sessionStorage !== 'undefined') {
+          sessionStorage.removeItem('aev_google_redirect_pending');
+        }
+        const mappedRedirect = new Error(mapFirebaseError(redirectErr)) as Error & { code?: string };
+        const rCode = (redirectErr as { code?: string })?.code;
+        if (rCode) mappedRedirect.code = rCode;
+        throw mappedRedirect;
+      }
+    }
+
     const mapped = new Error(mapFirebaseError(err)) as Error & { code?: string };
-    const code = (err as { code?: string })?.code;
     if (code) mapped.code = code;
     throw mapped;
+  }
+}
+
+export async function processGoogleRedirectResult(deviceName: string): Promise<
+  | { status: 'authenticated'; merchant: MerchantAccount }
+  | { status: 'needs_store_completion'; user: User }
+  | null
+> {
+  await persistenceReady;
+  try {
+    const result = await getRedirectResult(auth);
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem('aev_google_redirect_pending');
+    }
+    const user = result?.user;
+    if (!user) return null;
+    const merchant = await loadMerchantByUid(user.uid);
+    if (merchant) {
+      await registerDeviceInFirestore(user.uid, deviceName);
+      return { status: 'authenticated', merchant };
+    }
+    return { status: 'needs_store_completion', user };
+  } catch (err) {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem('aev_google_redirect_pending');
+    }
+    console.warn('No se pudo completar el retorno de Google Redirect:', err);
+    return null;
   }
 }
 
@@ -2910,6 +2995,41 @@ export async function loadPublicStoreBySlug(slug: string): Promise<{
       handleFirestoreError(err, OperationType.GET, path);
     }
     throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function listActivePublicStores(): Promise<PublicStoreDirectoryItem[]> {
+  try {
+    const q = query(
+      collection(db, COLLECTIONS.PUBLIC_STORES),
+      where('cuenta_suspendida', '==', false),
+      where('pais', '==', 'VE')
+    );
+    const snap = await withTimeout(getDocs(q), 'listar tiendas activas en Venezuela', 15000);
+    return snap.docs
+      .map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          slug: String(data.slug || d.id),
+          storeName: String(data.nombre_tienda || 'Tienda'),
+          docType: data.tipo_documento === 'CEDULA' ? ('CEDULA' as const) : ('RIF' as const),
+          description: String(data.descripcion || ''),
+          address: String(data.direccion || ''),
+          deliveryEnabled: Boolean(data.delivery_habilitado),
+          logoUrl: String(data.foto_perfil || ''),
+          verified: Boolean(data.verificado),
+          website: String(data.pagina_web || ''),
+        };
+      })
+      .sort((a, b) => {
+        if (a.verified !== b.verified) return a.verified ? -1 : 1;
+        return a.storeName.localeCompare(b.storeName, 'es');
+      });
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      console.warn('No se pudo listar el directorio público de tiendas:', err);
+    }
+    return [];
   }
 }
 

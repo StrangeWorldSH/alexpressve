@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import { AuthPortal } from './components/AuthPortal';
 import { HelpAssistant } from './components/HelpAssistant';
 import { MerchantDashboard } from './components/MerchantDashboard';
@@ -9,6 +9,7 @@ import {
   getExchangeRate,
   loadMerchantByUid,
   logoutFirebase,
+  processGoogleRedirectResult,
   subscribeMerchantProfile,
 } from './lib/api';
 import { detectDeviceContext } from './lib/device';
@@ -24,6 +25,7 @@ function readStoreSlugFromUrl(): string | null {
 
 export default function App() {
   const [merchant, setMerchant] = useState<MerchantAccount | null>(null);
+  const [pendingGoogleUser, setPendingGoogleUser] = useState<User | null>(null);
   const [exchangeRate, setExchangeRate] = useState<ExchangeRateInfo | null>(null);
   const [geoStatus, setGeoStatus] = useState<GeoCheckResult | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
@@ -74,27 +76,58 @@ export default function App() {
   }, [refreshRate]);
 
   useEffect(() => {
+    let active = true;
     checkVenezuelaGeo()
-      .then(setGeoStatus)
+      .then((res) => {
+        if (active) setGeoStatus(res);
+      })
+      .catch(() => undefined);
+
+    processGoogleRedirectResult(device.deviceName)
+      .then((redirectRes) => {
+        if (!active || !redirectRes) return;
+        if (redirectRes.status === 'authenticated') {
+          setMerchant(redirectRes.merchant);
+          setPendingGoogleUser(null);
+          setCheckingAuth(false);
+        } else {
+          setPendingGoogleUser(redirectRes.user);
+          setCheckingAuth(false);
+        }
+      })
       .catch(() => undefined);
 
     const unsub = onAuthStateChanged(auth, async (user) => {
+      if (!active) return;
       if (!user) {
         setMerchant(null);
+        setPendingGoogleUser(null);
         setCheckingAuth(false);
         return;
       }
       try {
         const loaded = await loadMerchantByUid(user.uid);
-        setMerchant(loaded);
+        if (!active) return;
+        if (loaded) {
+          setMerchant(loaded);
+          setPendingGoogleUser(null);
+        } else {
+          setMerchant(null);
+          setPendingGoogleUser(user);
+        }
       } catch {
-        setMerchant(null);
+        if (active) {
+          setMerchant(null);
+        }
       } finally {
-        setCheckingAuth(false);
+        if (active) setCheckingAuth(false);
       }
     });
-    return () => unsub();
-  }, []);
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [device.deviceName]);
 
   useEffect(() => {
     if (!merchant?.id) return;
@@ -116,6 +149,7 @@ export default function App() {
   const handleLogout = async () => {
     await logoutFirebase();
     setMerchant(null);
+    setPendingGoogleUser(null);
   };
 
   if (publicStoreSlug) {
@@ -162,7 +196,12 @@ export default function App() {
         <AuthPortal
           exchangeRate={exchangeRate}
           geoStatus={geoStatus}
-          onAuthenticated={(authenticatedMerchant) => setMerchant(authenticatedMerchant)}
+          pendingGoogleUser={pendingGoogleUser}
+          onOpenPublicStore={handleOpenPublicStore}
+          onAuthenticated={(authenticatedMerchant) => {
+            setPendingGoogleUser(null);
+            setMerchant(authenticatedMerchant);
+          }}
         />
       ) : (
         <MerchantDashboard

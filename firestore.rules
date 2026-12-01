@@ -434,10 +434,11 @@ service cloud.firestore {
       }
     }
 
-    // 2. Public Storefront Directory (NO PII, exact-slug lookup)
+    // 2. Public Storefront Directory (NO PII, exact-slug lookup + active VE directory)
     match /tiendas_publicas/{slug} {
       allow get: if isValidSlug(slug);
-      allow list: if isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow list: if (existing().cuenta_suspendida == false && existing().pais == 'VE')
+        || (isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin()));
       allow create: if isSignedIn()
         && isValidSlug(slug)
         && isValidPublicStore(incoming(), slug)
