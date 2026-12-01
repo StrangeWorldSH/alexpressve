@@ -331,34 +331,49 @@ function computeClientSeniatCheckDigit(letter: string, eightDigits: string): num
   return rem >= 10 ? 0 : rem;
 }
 
+async function fetchDirectExchangeRate(): Promise<ExchangeRateInfo> {
+  const endpoints = [
+    { url: 'https://ve.dolarapi.com/v1/dolares/oficial', source: 'BCV Oficial (dolarapi)' },
+    { url: 'https://ve.dolarapi.com/v1/dolares/paralelo', source: 'Referencia Paralelo (dolarapi)' },
+  ];
+  for (const ep of endpoints) {
+    try {
+      const r = await fetch(ep.url, { cache: 'no-store' });
+      if (!r.ok) continue;
+      const d = (await r.json()) as {
+        promedio?: number;
+        price?: number;
+        venta?: number;
+        fechaActualizacion?: string;
+      };
+      const rate = Number(d.promedio || d.price || d.venta);
+      if (rate > 0) {
+        return { rate, source: ep.source, updatedAt: d.fechaActualizacion || new Date().toISOString() };
+      }
+    } catch {
+      // try next
+    }
+  }
+  throw new Error('No se pudo obtener la tasa de cambio.');
+}
+
 export async function getExchangeRate(forceFresh = false): Promise<ExchangeRateInfo> {
+  if (isStaticNoBackendHost()) {
+    return fetchDirectExchangeRate();
+  }
   try {
     return await apiFetch<ExchangeRateInfo>(`/api/exchange-rate${forceFresh ? '?fresh=1' : ''}`, {
       cache: 'no-store',
     });
   } catch {
-    const endpoints = [
-      { url: 'https://ve.dolarapi.com/v1/dolares/oficial', source: 'BCV Oficial (dolarapi)' },
-      { url: 'https://ve.dolarapi.com/v1/dolares/paralelo', source: 'Referencia Paralelo (dolarapi)' },
-    ];
-    for (const ep of endpoints) {
-      try {
-        const r = await fetch(ep.url, { cache: 'no-store' });
-        if (!r.ok) continue;
-        const d = (await r.json()) as { promedio?: number; price?: number; venta?: number; fechaActualizacion?: string };
-        const rate = Number(d.promedio || d.price || d.venta);
-        if (rate > 0) {
-          return { rate, source: ep.source, updatedAt: d.fechaActualizacion || new Date().toISOString() };
-        }
-      } catch {
-        // try next
-      }
-    }
-    throw new Error('No se pudo obtener la tasa de cambio.');
+    return fetchDirectExchangeRate();
   }
 }
 
 export async function getMapsConfig(): Promise<{ apiKey: string }> {
+  if (isStaticNoBackendHost()) {
+    return { apiKey: (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string) || '' };
+  }
   try {
     return await apiFetch<{ apiKey: string }>('/api/maps-config');
   } catch {
@@ -367,21 +382,29 @@ export async function getMapsConfig(): Promise<{ apiKey: string }> {
 }
 
 export async function checkVenezuelaGeo(coords?: { lat: number; lng: number }): Promise<GeoCheckResult> {
+  const inside = coords ? isInsideVenezuela(coords.lat, coords.lng) : null;
+  if (coords && inside === false) {
+    return {
+      allowed: false,
+      countryCode: null,
+      inVenezuelaByCoords: false,
+      message: 'La ubicación seleccionada está fuera del territorio de Venezuela.',
+    };
+  }
+  if (isStaticNoBackendHost()) {
+    return {
+      allowed: true,
+      countryCode: 'VE',
+      inVenezuelaByCoords: inside,
+      message: 'Operación exclusiva para Venezuela habilitada.',
+    };
+  }
   const qs = coords
     ? `?lat=${encodeURIComponent(coords.lat)}&lng=${encodeURIComponent(coords.lng)}`
     : '';
   try {
     return await apiFetch<GeoCheckResult>(`/api/geo/check-venezuela${qs}`);
   } catch {
-    const inside = coords ? isInsideVenezuela(coords.lat, coords.lng) : null;
-    if (coords && inside === false) {
-      return {
-        allowed: false,
-        countryCode: null,
-        inVenezuelaByCoords: false,
-        message: 'La ubicación seleccionada está fuera del territorio de Venezuela.',
-      };
-    }
     return {
       allowed: true,
       countryCode: 'VE',
@@ -395,63 +418,65 @@ export async function analyzeLocationAddress(lat: number, lng: number): Promise<
   if (!isInsideVenezuela(lat, lng)) {
     throw new Error('Las coordenadas deben estar dentro del territorio de Venezuela.');
   }
-  try {
-    return await apiFetch<GeoAddressAnalysis>('/api/geo/analyze-address', {
-      method: 'POST',
-      body: JSON.stringify({ lat, lng }),
-    });
-  } catch {
-    // Static GitHub Pages fallback using Nominatim reverse geocoding directly
+  if (!isStaticNoBackendHost()) {
     try {
-      const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
-        lat
-      )}&lon=${encodeURIComponent(lng)}&zoom=18&addressdetails=1`;
-      const resp = await fetch(url, {
-        headers: { 'Accept-Language': 'es' },
+      return await apiFetch<GeoAddressAnalysis>('/api/geo/analyze-address', {
+        method: 'POST',
+        body: JSON.stringify({ lat, lng }),
       });
-      if (resp.ok) {
-        const json = (await resp.json()) as { address?: Record<string, string> };
-        const a = json.address || {};
-        const road = a.road || a.pedestrian || a.footway || a.street || '';
-        const sector = a.suburb || a.neighbourhood || a.quarter || a.residential || a.village || '';
-        const city = a.city || a.town || a.municipality || a.county || '';
-        const state = a.state || '';
-        const parts = [road, sector, city, state].filter(Boolean);
-        const lower = road.toLowerCase();
-        const streetType = lower.includes('carrera')
-          ? 'Carrera'
-          : lower.includes('av') || lower.includes('avenida')
-            ? 'Avenida'
-            : lower.includes('calle')
-              ? 'Calle'
-              : road
-                ? 'Vía'
-                : 'Sector';
-        if (parts.length > 0) {
-          return {
-            streetAddress: parts.join(', ').slice(0, 240),
-            streetType,
-            streetName: road || sector || 'Zona Comercial',
-            sector: sector || city || 'Centro',
-            city: city || 'Venezuela',
-            state: state || 'Venezuela',
-            source: 'osm_fallback',
-          };
-        }
-      }
     } catch {
-      // Ignore Nominatim failure and return regional fallback
+      // Fallback to Nominatim reverse geocoding directly
     }
-    return {
-      streetAddress: `Sector comercial Venezuela (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
-      streetType: 'Sector',
-      streetName: 'Zona Comercial',
-      sector: 'Centro',
-      city: 'Venezuela',
-      state: 'Venezuela',
-      source: 've_coords_fallback',
-    };
   }
+  try {
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+      lat
+    )}&lon=${encodeURIComponent(lng)}&zoom=18&addressdetails=1`;
+    const resp = await fetch(url, {
+      headers: { 'Accept-Language': 'es' },
+    });
+    if (resp.ok) {
+      const json = (await resp.json()) as { address?: Record<string, string> };
+      const a = json.address || {};
+      const road = a.road || a.pedestrian || a.footway || a.street || '';
+      const sector = a.suburb || a.neighbourhood || a.quarter || a.residential || a.village || '';
+      const city = a.city || a.town || a.municipality || a.county || '';
+      const state = a.state || '';
+      const parts = [road, sector, city, state].filter(Boolean);
+      const lower = road.toLowerCase();
+      const streetType = lower.includes('carrera')
+        ? 'Carrera'
+        : lower.includes('av') || lower.includes('avenida')
+          ? 'Avenida'
+          : lower.includes('calle')
+            ? 'Calle'
+            : road
+              ? 'Vía'
+              : 'Sector';
+      if (parts.length > 0) {
+        return {
+          streetAddress: parts.join(', ').slice(0, 240),
+          streetType,
+          streetName: road || sector || 'Zona Comercial',
+          sector: sector || city || 'Centro',
+          city: city || 'Venezuela',
+          state: state || 'Venezuela',
+          source: 'osm_fallback',
+        };
+      }
+    }
+  } catch {
+    // Ignore Nominatim failure and return regional fallback
+  }
+  return {
+    streetAddress: `Sector comercial Venezuela (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
+    streetType: 'Sector',
+    streetName: 'Zona Comercial',
+    sector: 'Centro',
+    city: 'Venezuela',
+    state: 'Venezuela',
+    source: 've_coords_fallback',
+  };
 }
 
 function buildStaticHelpReply(
@@ -585,6 +610,14 @@ export async function askHelpAssistant(payload: {
   context: { screen: 'auth' | 'dashboard'; docType?: DocType; isAndroid: boolean; adminPanel?: boolean };
   imageDataUrl?: string;
 }): Promise<HelpAssistantResponse> {
+  if (isStaticNoBackendHost()) {
+    if (payload.imageDataUrl || payload.context.adminPanel) {
+      throw new Error(
+        'El análisis multimodal de fotos y la IA técnica de servidor requieren estar conectados al servidor de AlExpressVE. Las consultas de texto y el soporte humano siguen funcionando normalmente.'
+      );
+    }
+    return { reply: buildStaticHelpReply(payload.message, payload.context), mode: 'text' };
+  }
   try {
     return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
       method: 'POST',
@@ -686,6 +719,14 @@ export async function moderateProductContent(payload: {
     return localCheck;
   }
 
+  if (isStaticNoBackendHost()) {
+    return {
+      ...localCheck,
+      skippedAi: true,
+      reason: 'Publicación rápida: las IAs no están disponibles en este momento y se omitió la revisión visual.',
+    };
+  }
+
   try {
     return await apiFetch<ProductModerationResult>('/api/products/moderate', {
       method: 'POST',
@@ -699,7 +740,6 @@ export async function moderateProductContent(payload: {
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err || '');
-    // Only surface Firebase Auth session issues; fast-skip on AI provider outages/timeouts/429s
     if (msg.includes('401') || msg.includes('Sesión') || msg.includes('Token')) {
       throw err;
     }
@@ -712,65 +752,22 @@ export async function moderateProductContent(payload: {
 }
 
 export async function verifySeniat(docType: DocType, docNumber: string): Promise<SeniatVerificationResult> {
-  try {
-    return await apiFetch<SeniatVerificationResult>('/api/seniat/verify', {
-      method: 'POST',
-      body: JSON.stringify({ docType, docNumber }),
-    });
-  } catch (err) {
-    // If server returned structured SENIAT rejection, surface it
-    const withSeniat = err as Error & { seniat?: SeniatVerificationResult };
-    if (withSeniat.seniat) throw err;
-
-    // Static hosting (GitHub Pages) fallback using Venezuelan SENIAT Modulo-11 algorithm
-    const cleaned = docNumber.trim().toUpperCase().replace(/[.\s-]/g, '');
-    if (docType === 'RIF') {
-      const m = cleaned.match(/^([JVEGPC])(\d{6,8})(\d)$/);
-      if (!m) {
-        return {
-          valid: false,
-          normalized: docNumber.trim().toUpperCase(),
-          docType,
-          status: 'invalid_format',
-          taxpayerName: null,
-          ivaAgent: null,
-          ivaContributor: null,
-          source: 'format_check',
-          message: 'Formato de RIF inválido. Usa por ejemplo J-12345678-9.',
-        };
-      }
-      const [, letter, rawBody, checkDigit] = m;
-      const body = rawBody.padStart(8, '0');
-      const expected = computeClientSeniatCheckDigit(letter, body);
-      const normalized = `${letter}-${body}-${checkDigit}`;
-      if (expected !== Number(checkDigit)) {
-        return {
-          valid: false,
-          normalized,
-          docType,
-          status: 'invalid_digit',
-          taxpayerName: null,
-          ivaAgent: null,
-          ivaContributor: null,
-          source: 'math_check',
-          message: `El dígito verificador de ${normalized} no coincide con SENIAT (debería terminar en ${expected}).`,
-        };
-      }
-      return {
-        valid: true,
-        normalized,
-        docType,
-        status: 'valid_format_seniat_unreachable',
-        taxpayerName: null,
-        ivaAgent: null,
-        ivaContributor: null,
-        source: 'math_check',
-        message: `RIF ${normalized} validado matemáticamente según algoritmo oficial SENIAT.`,
-      };
+  if (!isStaticNoBackendHost()) {
+    try {
+      return await apiFetch<SeniatVerificationResult>('/api/seniat/verify', {
+        method: 'POST',
+        body: JSON.stringify({ docType, docNumber }),
+      });
+    } catch (err) {
+      const withSeniat = err as Error & { seniat?: SeniatVerificationResult };
+      if (withSeniat.seniat) throw err;
     }
+  }
 
-    const cm = cleaned.match(/^([VE])?(\d{5,9})$/);
-    if (!cm) {
+  const cleaned = docNumber.trim().toUpperCase().replace(/[.\s-]/g, '');
+  if (docType === 'RIF') {
+    const m = cleaned.match(/^([JVEGPC])(\d{6,8})(\d)$/);
+    if (!m) {
       return {
         valid: false,
         normalized: docNumber.trim().toUpperCase(),
@@ -780,27 +777,70 @@ export async function verifySeniat(docType: DocType, docNumber: string): Promise
         ivaAgent: null,
         ivaContributor: null,
         source: 'format_check',
-        message: 'Cédula inválida. Usa por ejemplo V-12345678 o 12345678.',
+        message: 'Formato de RIF inválido. Usa por ejemplo J-12345678-9.',
       };
     }
-    const letter = cm[1] || 'V';
-    const num = cm[2];
-    const normalized = `${letter}-${num}`;
-    const body = num.padStart(8, '0').slice(-8);
-    const derivedDigit = computeClientSeniatCheckDigit(letter, body);
+    const [, letter, rawBody, checkDigit] = m;
+    const body = rawBody.padStart(8, '0');
+    const expected = computeClientSeniatCheckDigit(letter, body);
+    const normalized = `${letter}-${body}-${checkDigit}`;
+    if (expected !== Number(checkDigit)) {
+      return {
+        valid: false,
+        normalized,
+        docType,
+        status: 'invalid_digit',
+        taxpayerName: null,
+        ivaAgent: null,
+        ivaContributor: null,
+        source: 'math_check',
+        message: `El dígito verificador de ${normalized} no coincide con SENIAT (debería terminar en ${expected}).`,
+      };
+    }
     return {
       valid: true,
       normalized,
-      derivedRif: `${letter}-${body}-${derivedDigit}`,
       docType,
       status: 'valid_format_seniat_unreachable',
       taxpayerName: null,
       ivaAgent: null,
       ivaContributor: null,
       source: 'math_check',
-      message: `Cédula ${normalized} validada (RIF personal ${letter}-${body}-${derivedDigit}).`,
+      message: `RIF ${normalized} validado matemáticamente según algoritmo oficial SENIAT.`,
     };
   }
+
+  const cm = cleaned.match(/^([VE])?(\d{5,9})$/);
+  if (!cm) {
+    return {
+      valid: false,
+      normalized: docNumber.trim().toUpperCase(),
+      docType,
+      status: 'invalid_format',
+      taxpayerName: null,
+      ivaAgent: null,
+      ivaContributor: null,
+      source: 'format_check',
+      message: 'Cédula inválida. Usa por ejemplo V-12345678 o 12345678.',
+    };
+  }
+  const letter = cm[1] || 'V';
+  const num = cm[2];
+  const normalized = `${letter}-${num}`;
+  const body = num.padStart(8, '0').slice(-8);
+  const derivedDigit = computeClientSeniatCheckDigit(letter, body);
+  return {
+    valid: true,
+    normalized,
+    derivedRif: `${letter}-${body}-${derivedDigit}`,
+    docType,
+    status: 'valid_format_seniat_unreachable',
+    taxpayerName: null,
+    ivaAgent: null,
+    ivaContributor: null,
+    source: 'math_check',
+    message: `Cédula ${normalized} validada (RIF personal ${letter}-${body}-${derivedDigit}).`,
+  };
 }
 
 export async function searchGoogleProductImages(queryText: string): Promise<{
@@ -808,159 +848,162 @@ export async function searchGoogleProductImages(queryText: string): Promise<{
   options: GoogleImageOption[];
   groundedWithGemini: boolean;
 }> {
-  try {
-    return await apiFetch('/api/products/google-image-search', {
-      method: 'POST',
-      body: JSON.stringify({ query: queryText }),
-    });
-  } catch {
-    const clean = queryText.trim();
-    const collected: GoogleImageOption[] = [];
-
-    // Public CORS-enabled product & image search fallback for static hosting (GitHub Pages)
+  if (!isStaticNoBackendHost()) {
     try {
-      const mlResp = await fetch(
-        `https://api.mercadolibre.com/sites/MLV/search?q=${encodeURIComponent(clean)}&limit=7`
+      return await apiFetch('/api/products/google-image-search', {
+        method: 'POST',
+        body: JSON.stringify({ query: queryText }),
+      });
+    } catch {
+      // Fallback to public catalogs
+    }
+  }
+
+  const clean = queryText.trim();
+  const collected: GoogleImageOption[] = [];
+
+  try {
+    const mlResp = await fetch(
+      `https://api.mercadolibre.com/sites/MLV/search?q=${encodeURIComponent(clean)}&limit=7`
+    );
+    if (mlResp.ok) {
+      const mlJson = (await mlResp.json()) as {
+        results?: Array<{ id?: string; title?: string; thumbnail?: string; permalink?: string }>;
+      };
+      for (const item of mlJson.results || []) {
+        if (collected.length >= 7) break;
+        if (!item.thumbnail) continue;
+        const hdThumb = item.thumbnail.replace(/^http:/i, 'https:').replace(/-I\.jpg$/i, '-O.jpg');
+        collected.push({
+          id: `mlv-${item.id || collected.length}`,
+          title: item.title || clean,
+          subtitle: 'Catálogo Venezuela (MercadoLibre VE)',
+          imageUrl: hdThumb,
+          originalImageUrl: hdThumb,
+          sourceUrl: item.permalink || 'https://www.mercadolibre.com.ve',
+          sourceHost: 'mercadolibre.com.ve',
+          hasRealPhoto: true,
+        });
+      }
+    }
+  } catch {
+    // ignore and try OpenFoodFacts
+  }
+
+  if (collected.length < 7) {
+    try {
+      const offResp = await fetch(
+        `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(
+          clean
+        )}&search_simple=1&action=process&json=1&page_size=5`
       );
-      if (mlResp.ok) {
-        const mlJson = (await mlResp.json()) as {
-          results?: Array<{ id?: string; title?: string; thumbnail?: string; permalink?: string }>;
+      if (offResp.ok) {
+        const offJson = (await offResp.json()) as {
+          products?: Array<{
+            code?: string;
+            product_name?: string;
+            brands?: string;
+            image_front_url?: string;
+            image_url?: string;
+            url?: string;
+          }>;
         };
-        for (const item of mlJson.results || []) {
+        for (const p of offJson.products || []) {
           if (collected.length >= 7) break;
-          if (!item.thumbnail) continue;
-          const hdThumb = item.thumbnail.replace(/^http:/i, 'https:').replace(/-I\.jpg$/i, '-O.jpg');
+          const img = p.image_front_url || p.image_url;
+          if (!img || !/^https?:\/\//i.test(img)) continue;
           collected.push({
-            id: `mlv-${item.id || collected.length}`,
-            title: item.title || clean,
-            subtitle: 'Catálogo Venezuela (MercadoLibre VE)',
-            imageUrl: hdThumb,
-            originalImageUrl: hdThumb,
-            sourceUrl: item.permalink || 'https://www.mercadolibre.com.ve',
-            sourceHost: 'mercadolibre.com.ve',
+            id: `off-${p.code || collected.length}`,
+            title: (p.product_name || clean).slice(0, 80),
+            subtitle: (p.brands || 'OpenFoodFacts').slice(0, 50),
+            imageUrl: img,
+            originalImageUrl: img,
+            sourceUrl: p.url || 'https://world.openfoodfacts.org',
+            sourceHost: 'world.openfoodfacts.org',
             hasRealPhoto: true,
           });
         }
       }
     } catch {
-      // ignore and try Wikimedia Commons
+      // ignore
     }
-
-    if (collected.length < 7) {
-      try {
-        const offResp = await fetch(
-          `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(
-            clean
-          )}&search_simple=1&action=process&json=1&page_size=5`
-        );
-        if (offResp.ok) {
-          const offJson = (await offResp.json()) as {
-            products?: Array<{
-              code?: string;
-              product_name?: string;
-              brands?: string;
-              image_front_url?: string;
-              image_url?: string;
-              url?: string;
-            }>;
-          };
-          for (const p of offJson.products || []) {
-            if (collected.length >= 7) break;
-            const img = p.image_front_url || p.image_url;
-            if (!img || !/^https?:\/\//i.test(img)) continue;
-            collected.push({
-              id: `off-${p.code || collected.length}`,
-              title: (p.product_name || clean).slice(0, 80),
-              subtitle: (p.brands || 'OpenFoodFacts').slice(0, 50),
-              imageUrl: img,
-              originalImageUrl: img,
-              sourceUrl: p.url || 'https://world.openfoodfacts.org',
-              sourceHost: 'world.openfoodfacts.org',
-              hasRealPhoto: true,
-            });
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    if (collected.length < 7) {
-      try {
-        const wikiResp = await fetch(
-          `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
-            clean
-          )}&gsrlimit=7&prop=imageinfo&iiprop=url&iiurlwidth=640&format=json&origin=*`
-        );
-        if (wikiResp.ok) {
-          const wikiJson = (await wikiResp.json()) as {
-            query?: {
-              pages?: Record<
-                string,
-                {
-                  pageid?: number;
-                  title?: string;
-                  imageinfo?: Array<{ thumburl?: string; url?: string; descriptionurl?: string }>;
-                }
-              >;
-            };
-          };
-          const pages = Object.values(wikiJson.query?.pages || {});
-          for (const page of pages) {
-            if (collected.length >= 7) break;
-            const info = page.imageinfo?.[0];
-            const img = info?.thumburl || info?.url;
-            if (!img || /\.(svg|pdf|ogg|webm)$/i.test(img)) continue;
-            collected.push({
-              id: `wiki-${page.pageid || collected.length}`,
-              title: (page.title || clean).replace(/^File:/i, '').replace(/\.[^.]+$/, ''),
-              subtitle: 'Wikimedia Commons',
-              imageUrl: img,
-              originalImageUrl: img,
-              sourceUrl: info?.descriptionurl || img,
-              sourceHost: 'commons.wikimedia.org',
-              hasRealPhoto: true,
-            });
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    const palettes = [
-      ['#FFF1F2', '#BE123C'],
-      ['#ECFDF5', '#065F46'],
-      ['#F1F5F9', '#0F172A'],
-      ['#FEF3C7', '#92400E'],
-    ];
-    const escapeXml = (s: string) =>
-      s.replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
-
-    while (collected.length < 7) {
-      const idx = collected.length + 1;
-      const [bg, fg] = palettes[(idx - 1) % palettes.length];
-      const safeTitle = escapeXml(clean.slice(0, 34));
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="${bg}"/><rect x="24" y="24" width="352" height="252" rx="16" fill="#FFFFFF" stroke="#E2E8F0"/><rect x="156" y="54" width="88" height="88" rx="20" fill="${bg}"/><path d="M180 86h40l6 34h-52l6-34zm8 0a12 12 0 0 1 24 0" fill="none" stroke="${fg}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><text x="200" y="184" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#0F172A">${safeTitle}</text><text x="200" y="212" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#64748B">AlExpressVE Catálogo</text><text x="200" y="244" text-anchor="middle" font-family="monospace" font-size="11" fill="${fg}">Opción estándar #${idx}</text></svg>`;
-      const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-      collected.push({
-        id: `preset-${idx}`,
-        title: `${clean} — Opción ${idx}`,
-        subtitle: 'Catálogo estándar AlExpressVE',
-        imageUrl: dataUrl,
-        originalImageUrl: dataUrl,
-        sourceUrl: `https://www.google.com/search?q=${encodeURIComponent(clean)}`,
-        sourceHost: 'google.com',
-        hasRealPhoto: false,
-      });
-    }
-
-    return {
-      query: clean,
-      options: collected.slice(0, 7),
-      groundedWithGemini: false,
-    };
   }
+
+  if (collected.length < 7) {
+    try {
+      const wikiResp = await fetch(
+        `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
+          clean
+        )}&gsrlimit=7&prop=imageinfo&iiprop=url&iiurlwidth=640&format=json&origin=*`
+      );
+      if (wikiResp.ok) {
+        const wikiJson = (await wikiResp.json()) as {
+          query?: {
+            pages?: Record<
+              string,
+              {
+                pageid?: number;
+                title?: string;
+                imageinfo?: Array<{ thumburl?: string; url?: string; descriptionurl?: string }>;
+              }
+            >;
+          };
+        };
+        const pages = Object.values(wikiJson.query?.pages || {});
+        for (const page of pages) {
+          if (collected.length >= 7) break;
+          const info = page.imageinfo?.[0];
+          const img = info?.thumburl || info?.url;
+          if (!img || /\.(svg|pdf|ogg|webm)$/i.test(img)) continue;
+          collected.push({
+            id: `wiki-${page.pageid || collected.length}`,
+            title: (page.title || clean).replace(/^File:/i, '').replace(/\.[^.]+$/, ''),
+            subtitle: 'Wikimedia Commons',
+            imageUrl: img,
+            originalImageUrl: img,
+            sourceUrl: info?.descriptionurl || img,
+            sourceHost: 'commons.wikimedia.org',
+            hasRealPhoto: true,
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const palettes = [
+    ['#FFF1F2', '#BE123C'],
+    ['#ECFDF5', '#065F46'],
+    ['#F1F5F9', '#0F172A'],
+    ['#FEF3C7', '#92400E'],
+  ];
+  const escapeXml = (s: string) =>
+    s.replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
+
+  while (collected.length < 7) {
+    const idx = collected.length + 1;
+    const [bg, fg] = palettes[(idx - 1) % palettes.length];
+    const safeTitle = escapeXml(clean.slice(0, 34));
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="${bg}"/><rect x="24" y="24" width="352" height="252" rx="16" fill="#FFFFFF" stroke="#E2E8F0"/><rect x="156" y="54" width="88" height="88" rx="20" fill="${bg}"/><path d="M180 86h40l6 34h-52l6-34zm8 0a12 12 0 0 1 24 0" fill="none" stroke="${fg}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><text x="200" y="184" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#0F172A">${safeTitle}</text><text x="200" y="212" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#64748B">AlExpressVE Catálogo</text><text x="200" y="244" text-anchor="middle" font-family="monospace" font-size="11" fill="${fg}">Opción estándar #${idx}</text></svg>`;
+    const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    collected.push({
+      id: `preset-${idx}`,
+      title: `${clean} — Opción ${idx}`,
+      subtitle: 'Catálogo estándar AlExpressVE',
+      imageUrl: dataUrl,
+      originalImageUrl: dataUrl,
+      sourceUrl: `https://www.google.com/search?q=${encodeURIComponent(clean)}`,
+      sourceHost: 'google.com',
+      hasRealPhoto: false,
+    });
+  }
+
+  return {
+    query: clean,
+    options: collected.slice(0, 7),
+    groundedWithGemini: false,
+  };
 }
 
 export async function uploadImageCloudinary(
@@ -1405,7 +1448,6 @@ export async function registerMerchant(payload: {
       if (code !== 'auth/email-already-in-use') {
         throw authErr;
       }
-      // Recover incomplete Auth accounts that don't yet have a store in comercios_alexpress
       try {
         const signInCred = await withTimeout(
           signInWithEmailAndPassword(auth, cleanEmail, payload.password),
@@ -1454,7 +1496,7 @@ export async function registerMerchant(payload: {
 
     const merchantDoc = {
       uid,
-      nombre_vendedor: cleanSeller, // Interno: nunca se muestra en tiendas_publicas ni en PublicStorefront
+      nombre_vendedor: cleanSeller,
       nombre_tienda: cleanStore,
       tipo_documento: payload.docType,
       rif_cedula: seniat.normalized,
@@ -1557,7 +1599,6 @@ export async function registerMerchant(payload: {
       }
     }
 
-    // Requerimiento: una vez registrado, se lleva a iniciar sesión
     await signOut(auth);
 
     return {
@@ -3058,7 +3099,6 @@ export async function getPublicStorePreview(
   merchant: MerchantAccount,
   products: Product[]
 ): Promise<PublicStorePreview> {
-  // Explicitly omits merchant.sellerName so the private owner name never appears in the client-facing app
   return {
     storeName: merchant.storeName,
     slug: merchant.slug,
@@ -3718,3 +3758,4 @@ export async function adminUnsuspendMerchant(
     throw new Error(mapFirebaseError(err));
   }
 }
+```[cite: 6]
