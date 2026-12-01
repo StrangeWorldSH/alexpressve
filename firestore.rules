@@ -55,6 +55,49 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // Colección principal Seguridad: datos bancarios / métodos de pago
+    function isValidPaymentSecurityDoc(data) {
+      return data.keys().hasAll([
+          'pago_movil_activo', 'pago_movil_banco', 'pago_movil_telefono',
+          'pago_movil_documento', 'pago_movil_titular',
+          'transferencia_activa', 'transferencia_banco', 'transferencia_tipo_cuenta',
+          'transferencia_numero_cuenta', 'transferencia_documento', 'transferencia_titular',
+          'updated_by', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'pago_movil_activo', 'pago_movil_banco', 'pago_movil_telefono',
+          'pago_movil_documento', 'pago_movil_titular',
+          'transferencia_activa', 'transferencia_banco', 'transferencia_tipo_cuenta',
+          'transferencia_numero_cuenta', 'transferencia_documento', 'transferencia_titular',
+          'updated_by', 'updated_at'
+        ])
+        && data.pago_movil_activo is bool
+        && data.pago_movil_banco is string && data.pago_movil_banco.size() <= 100
+        && data.pago_movil_telefono is string && data.pago_movil_telefono.size() <= 30
+        && data.pago_movil_documento is string && data.pago_movil_documento.size() <= 40
+        && data.pago_movil_titular is string && data.pago_movil_titular.size() <= 120
+        && data.transferencia_activa is bool
+        && data.transferencia_banco is string && data.transferencia_banco.size() <= 100
+        && data.transferencia_tipo_cuenta in ['Corriente', 'Ahorro']
+        && data.transferencia_numero_cuenta is string && data.transferencia_numero_cuenta.size() <= 60
+        && data.transferencia_documento is string && data.transferencia_documento.size() <= 40
+        && data.transferencia_titular is string && data.transferencia_titular.size() <= 120
+        && isValidId(data.updated_by)
+        && data.updated_at is timestamp;
+    }
+
+    match /Seguridad/{docId} {
+      allow get: if isValidId(docId) && docId == 'metodos_pago';
+      allow list: if false;
+      allow create, update: if isAdmin()
+        && isValidId(docId)
+        && docId == 'metodos_pago'
+        && isValidPaymentSecurityDoc(incoming())
+        && incoming().updated_by == request.auth.uid
+        && incoming().updated_at == request.time;
+      allow delete: if false;
+    }
+
     // --- Validation Blueprints ---
     function isValidMerchant(data, merchantId) {
       return data.keys().hasAll([
