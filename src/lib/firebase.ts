@@ -11,7 +11,7 @@ import { getFunctions } from 'firebase/functions';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 // ==================================================
-// FIREBASE APP
+// FIREBASE
 // ==================================================
 
 export const FIRESTORE_DATABASE_ID =
@@ -19,15 +19,14 @@ export const FIRESTORE_DATABASE_ID =
 
 if (!FIRESTORE_DATABASE_ID) {
   throw new Error(
-    'Falta firestoreDatabaseId en firebase-applet-config.json'
+    'No se encontró firestoreDatabaseId en firebase-applet-config.json'
   );
 }
 
-export const firebaseApp = getApps().length
+export const firebaseApp = getApps().length > 0
   ? getApp()
   : initializeApp(firebaseConfig);
 
-// IMPORTANTE: utilizar la base de datos personalizada.
 export const db = getFirestore(
   firebaseApp,
   FIRESTORE_DATABASE_ID
@@ -40,16 +39,12 @@ export const functions = getFunctions(
   'us-central1'
 );
 
-// ==================================================
-// AUTENTICACIÓN
-// ==================================================
-
 export const persistenceReady = setPersistence(
   auth,
   browserLocalPersistence
 ).catch((error) => {
-  console.error(
-    '[Firebase Auth] No se pudo activar la persistencia:',
+  console.warn(
+    '[Firebase Auth] Error activando persistencia local:',
     error
   );
 });
@@ -60,7 +55,6 @@ export const persistenceReady = setPersistence(
 
 export const COLLECTIONS = {
   MERCHANTS: 'comercios_alexpress',
-  BUYERS: 'compradores_alexpress',
   PUBLIC_STORES: 'tiendas_publicas',
   PRODUCTS: 'productos_alexpress',
   ORDERS: 'pedidos_alexpress',
@@ -134,10 +128,9 @@ export function handleFirestoreError(
   const user = auth.currentUser;
 
   const errorInfo: FirestoreErrorInfo = {
-    error:
-      error instanceof Error
-        ? error.message
-        : String(error),
+    error: error instanceof Error
+      ? error.message
+      : String(error),
 
     operationType,
     path,
