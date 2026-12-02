@@ -70,11 +70,13 @@ import {
   askHelpAssistant,
   claimSupportChatAsAdmin,
   closeSupportChat,
+  loadExchangeRateConfig,
   normalizeImageFileToDataUrl,
   pingAdminOnline,
   replyToAiQuestionAsAdmin,
   sendNotification,
   sendSupportMessage,
+  slugify,
   subscribeAccountingRecords,
   subscribeAdminsForAdmin,
   subscribeAiQuestionsForAdmin,
@@ -164,7 +166,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [section, setSection] = useState<AdminSection>('dashboard');
   const [menuOpen, setMenuOpen] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [subError, setSubError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [previewMedia, setPreviewMedia] = useState<{ url: string; title: string } | null>(null);
 
   // Live Firestore subscriptions
   const [buyers, setBuyers] = useState<BuyerAccount[]>([]);
@@ -272,24 +276,37 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   }, [adminUid, adminEmail, adminName]);
 
   useEffect(() => {
+    void loadExchangeRateConfig()
+      .then((cfg) => {
+        setRateMode(cfg.mode);
+        if (cfg.manualRate > 0) setManualRateInput(String(cfg.manualRate));
+        if (cfg.sourceLabel) setRateSourceLabel(cfg.sourceLabel);
+      })
+      .catch(() => undefined);
+
+    const onSubError = (err: unknown) => {
+      const msg = err instanceof Error ? err.message : 'Error sincronizando datos administrativos.';
+      setSubError(msg);
+    };
+
     const unsubs = [
-      subscribeAllBuyersForAdmin(setBuyers),
-      subscribeAllMerchantsForAdmin(setMerchants),
-      subscribeAllKycSessionsForAdmin(setKycSessions),
-      subscribeAllProductsForAdmin(setProducts),
+      subscribeAllBuyersForAdmin(setBuyers, onSubError),
+      subscribeAllMerchantsForAdmin(setMerchants, onSubError),
+      subscribeAllKycSessionsForAdmin(setKycSessions, onSubError),
+      subscribeAllProductsForAdmin(setProducts, onSubError),
       subscribeCategories((items) => {
         if (items.length > 0) setCategories(items);
       }),
-      subscribeAllMasterPurchasesForAdmin(setMasterPurchases),
-      subscribeAllSubOrdersForAdmin(setSubOrders),
-      subscribeAllPayoutsForAdmin(setPayouts),
-      subscribeAllRefundsForAdmin(setRefunds),
-      subscribeAllSupportChatsForAdmin(setSupportChats),
-      subscribeAllTicketsForAdmin(setTickets),
-      subscribeAiQuestionsForAdmin(setAiQuestions),
-      subscribeAdminsForAdmin(setAdminsList),
-      subscribeAuditLogs(setAuditLogs),
-      subscribeAccountingRecords(setAccountingRecords),
+      subscribeAllMasterPurchasesForAdmin(setMasterPurchases, onSubError),
+      subscribeAllSubOrdersForAdmin(setSubOrders, onSubError),
+      subscribeAllPayoutsForAdmin(setPayouts, onSubError),
+      subscribeAllRefundsForAdmin(setRefunds, onSubError),
+      subscribeAllSupportChatsForAdmin(setSupportChats, onSubError),
+      subscribeAllTicketsForAdmin(setTickets, onSubError),
+      subscribeAiQuestionsForAdmin(setAiQuestions, onSubError),
+      subscribeAdminsForAdmin(setAdminsList, onSubError),
+      subscribeAuditLogs(setAuditLogs, onSubError),
+      subscribeAccountingRecords(setAccountingRecords, onSubError),
     ];
     return () => unsubs.forEach((u) => u());
   }, []);
@@ -299,7 +316,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       setChatMessages([]);
       return;
     }
-    return subscribeSupportMessages(selectedChatId, setChatMessages);
+    return subscribeSupportMessages(selectedChatId, setChatMessages, (err) =>
+      setSubError(err instanceof Error ? err.message : 'Error cargando mensajes de soporte.')
+    );
   }, [selectedChatId]);
 
   useEffect(() => {
@@ -307,7 +326,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       setTicketReplies([]);
       return;
     }
-    return subscribeTicketReplies(selectedTicketId, setTicketReplies);
+    return subscribeTicketReplies(selectedTicketId, setTicketReplies, (err) =>
+      setSubError(err instanceof Error ? err.message : 'Error cargando respuestas del ticket.')
+    );
   }, [selectedTicketId]);
 
   useEffect(() => {
@@ -629,7 +650,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
 
       {/* Main Content */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        <header className="bg-amber-400 text-slate-950 border-b border-amber-500/40 px-4 sm:px-6 py-3 sticky top-0 z-20">
+        <header className="safe-top bg-amber-400 text-slate-950 border-b border-amber-500/40 px-4 sm:px-6 py-3 sticky top-0 z-20">
           <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
               <img
@@ -724,6 +745,17 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         </header>
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+          {subError && (
+            <div className="p-3.5 rounded-2xl border bg-amber-50 border-amber-300 text-amber-950 text-xs flex items-center justify-between gap-3">
+              <span className="font-semibold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
+                {subError}
+              </span>
+              <button type="button" onClick={() => setSubError(null)} className="cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
           {feedback && (
             <div
               className={`p-3.5 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
@@ -1084,24 +1116,47 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
 
                         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                           {ses.cedulaImageUrl && (
-                            <a href={ses.cedulaImageUrl} target="_blank" rel="noopener noreferrer" className="block">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreviewMedia({
+                                  url: ses.cedulaImageUrl,
+                                  title: `Cédula · ${ses.buyerName} (${ses.cedula})`,
+                                })
+                              }
+                              className="block text-left cursor-pointer group"
+                            >
                               <img
                                 src={ses.cedulaImageUrl}
                                 alt="Cédula"
-                                className="w-full h-28 object-cover rounded-xl border border-slate-300 bg-white"
+                                className="w-full h-28 object-cover rounded-xl border border-slate-300 bg-white group-hover:border-amber-500"
                               />
-                              <span className="text-[11px] font-bold text-amber-800">Documento cédula</span>
-                            </a>
+                              <span className="text-[11px] font-bold text-amber-800 group-hover:underline">
+                                Ver cédula ampliada
+                              </span>
+                            </button>
                           )}
                           {ses.faceFrames.map((url, idx) => (
-                            <a key={idx} href={url} target="_blank" rel="noopener noreferrer" className="block">
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() =>
+                                setPreviewMedia({
+                                  url,
+                                  title: `Captura facial #${idx + 1} · ${ses.buyerName}`,
+                                })
+                              }
+                              className="block text-left cursor-pointer group"
+                            >
                               <img
                                 src={url}
                                 alt={`Rostro ${idx + 1}`}
-                                className="w-full h-28 object-cover rounded-xl border border-slate-300 bg-white"
+                                className="w-full h-28 object-cover rounded-xl border border-slate-300 bg-white group-hover:border-amber-500"
                               />
-                              <span className="text-[11px] text-slate-600">Captura rostro #{idx + 1}</span>
-                            </a>
+                              <span className="text-[11px] text-slate-600 group-hover:underline">
+                                Captura rostro #{idx + 1}
+                              </span>
+                            </button>
                           ))}
                         </div>
 
@@ -1119,11 +1174,16 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                               disabled={busyId === ses.id}
                               onClick={async () => {
                                 setBusyId(ses.id);
-                                await adminReviewBuyerKyc(ses, 'approved', 'Aprobado en revisión humana', adminActor);
-                                setBusyId(null);
-                                showToast('success', `KYC aprobado para ${ses.buyerName}.`);
+                                try {
+                                  await adminReviewBuyerKyc(ses, 'approved', 'Aprobado en revisión humana', adminActor);
+                                  showToast('success', `KYC aprobado para ${ses.buyerName}.`);
+                                } catch (err) {
+                                  showToast('error', err instanceof Error ? err.message : 'No se pudo aprobar el KYC.');
+                                } finally {
+                                  setBusyId(null);
+                                }
                               }}
-                              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
                             >
                               Aprobar identidad
                             </button>
@@ -1137,11 +1197,16 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                                   return;
                                 }
                                 setBusyId(ses.id);
-                                await adminReviewBuyerKyc(ses, 'rejected', note, adminActor);
-                                setBusyId(null);
-                                showToast('success', `KYC rechazado para ${ses.buyerName}.`);
+                                try {
+                                  await adminReviewBuyerKyc(ses, 'rejected', note, adminActor);
+                                  showToast('success', `KYC rechazado para ${ses.buyerName}.`);
+                                } catch (err) {
+                                  showToast('error', err instanceof Error ? err.message : 'No se pudo rechazar el KYC.');
+                                } finally {
+                                  setBusyId(null);
+                                }
                               }}
-                              className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
+                              className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer disabled:opacity-50"
                             >
                               Rechazar
                             </button>
@@ -1205,10 +1270,24 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           disabled={busyId === p.id}
                           onClick={async () => {
                             setBusyId(p.id);
-                            await adminSetProductBlocked(p.id, !p.moderatedBlocked);
-                            setBusyId(null);
+                            try {
+                              await adminSetProductBlocked(p.id, !p.moderatedBlocked);
+                              showToast(
+                                'success',
+                                p.moderatedBlocked
+                                  ? `Producto "${p.name}" desbloqueado.`
+                                  : `Producto "${p.name}" bloqueado.`
+                              );
+                            } catch (err) {
+                              showToast(
+                                'error',
+                                err instanceof Error ? err.message : 'No se pudo actualizar la visibilidad del producto.'
+                              );
+                            } finally {
+                              setBusyId(null);
+                            }
                           }}
-                          className={`px-3 py-1.5 rounded-xl font-bold cursor-pointer ${
+                          className={`px-3 py-1.5 rounded-xl font-bold cursor-pointer disabled:opacity-50 ${
                             p.moderatedBlocked
                               ? 'bg-emerald-600 text-white'
                               : 'bg-red-600 text-white'
@@ -1233,11 +1312,19 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 </div>
                 <button
                   type="button"
+                  disabled={busyId === 'cat'}
                   onClick={async () => {
-                    await adminSeedDefaultCategories();
-                    showToast('success', 'Categorías base sincronizadas.');
+                    setBusyId('cat');
+                    try {
+                      await adminSeedDefaultCategories();
+                      showToast('success', 'Categorías base sincronizadas.');
+                    } catch (err) {
+                      showToast('error', err instanceof Error ? err.message : 'No se pudieron sincronizar las categorías.');
+                    } finally {
+                      setBusyId(null);
+                    }
                   }}
-                  className="px-3.5 py-2 rounded-xl bg-slate-950 text-amber-300 text-xs font-bold cursor-pointer"
+                  className="px-3.5 py-2 rounded-xl bg-slate-950 text-amber-300 text-xs font-bold cursor-pointer disabled:opacity-50"
                 >
                   Sembrar categorías predeterminadas
                 </button>
@@ -1246,22 +1333,34 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (!catName.trim()) return;
-                  const slug = catName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                  const cleanName = catName.trim();
+                  if (!cleanName) return;
+                  const slug = slugify(cleanName);
+                  if (!slug) {
+                    showToast('error', 'El nombre de la categoría debe incluir letras o números.');
+                    return;
+                  }
                   const subcategories = catSubcats
                     .split(',')
                     .map((s) => s.trim())
                     .filter(Boolean);
-                  await adminUpsertCategory({
-                    id: slug,
-                    name: catName.trim(),
-                    subcategories,
-                    order: catOrder,
-                    active: true,
-                  });
-                  setCatName('');
-                  setCatSubcats('');
-                  showToast('success', 'Categoría guardada.');
+                  setBusyId('cat');
+                  try {
+                    await adminUpsertCategory({
+                      id: slug,
+                      name: cleanName,
+                      subcategories,
+                      order: catOrder,
+                      active: true,
+                    });
+                    setCatName('');
+                    setCatSubcats('');
+                    showToast('success', 'Categoría guardada.');
+                  } catch (err) {
+                    showToast('error', err instanceof Error ? err.message : 'No se pudo guardar la categoría.');
+                  } finally {
+                    setBusyId(null);
+                  }
                 }}
                 className="grid grid-cols-1 sm:grid-cols-4 gap-3 p-4 rounded-2xl bg-slate-50 border border-slate-200 items-end text-xs"
               >
@@ -1286,7 +1385,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     className="mt-1 w-full px-3 py-2 bg-white border border-slate-300 rounded-xl"
                   />
                 </div>
-                <button type="submit" className="px-4 py-2 aev-btn-primary">
+                <button type="submit" disabled={busyId === 'cat'} className="px-4 py-2 aev-btn-primary">
                   Agregar categoría
                 </button>
               </form>
@@ -1302,8 +1401,19 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => void adminDeleteCategory(c.id)}
-                      className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
+                      disabled={busyId === c.id}
+                      onClick={async () => {
+                        setBusyId(c.id);
+                        try {
+                          await adminDeleteCategory(c.id);
+                          showToast('success', `Categoría "${c.name}" eliminada.`);
+                        } catch (err) {
+                          showToast('error', err instanceof Error ? err.message : 'No se pudo eliminar la categoría.');
+                        } finally {
+                          setBusyId(null);
+                        }
+                      }}
+                      className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer disabled:opacity-50"
                     >
                       <Trash2 className="w-4 h-4" />
                     </button>
@@ -1384,14 +1494,18 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           </p>
                         </div>
                         {mp.paymentProofUrl && (
-                          <a
-                            href={mp.paymentProofUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-300 font-bold text-amber-800 hover:bg-amber-50"
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewMedia({
+                                url: mp.paymentProofUrl,
+                                title: `Comprobante · ${mp.buyerName} (Ref. ${mp.paymentReference})`,
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-300 font-bold text-amber-800 hover:bg-amber-50 cursor-pointer"
                           >
                             Ver comprobante <ExternalLink className="w-3.5 h-3.5" />
-                          </a>
+                          </button>
                         )}
                       </div>
 
@@ -1446,33 +1560,43 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   <p className="text-xs text-slate-500 py-6 text-center">No hay tiendas con saldo disponible por transferir.</p>
                 ) : (
                   <div className="space-y-3">
-                    {availablePayoutGroups.map((g) => (
-                      <div
-                        key={g.merchantId}
-                        className="p-4 rounded-2xl border border-amber-300 bg-amber-50/70 flex flex-wrap items-center justify-between gap-3 text-xs"
-                      >
-                        <div>
-                          <p className="font-extrabold text-sm text-slate-950">{g.storeName}</p>
-                          <p className="text-slate-700">
-                            {g.subOrders.length} subpedido(s) confirmados · Banco: {g.merchant?.payoutBank || '—'} · Pago Móvil:{' '}
-                            {g.merchant?.payoutPhone || '—'} ({g.merchant?.payoutDocument || '—'})
-                          </p>
+                    {availablePayoutGroups.map((g) => {
+                      const hasPayoutData = Boolean(
+                        g.merchant?.payoutBank && g.merchant?.payoutPhone && g.merchant?.payoutDocument
+                      );
+                      return (
+                        <div
+                          key={g.merchantId}
+                          className="p-4 rounded-2xl border border-amber-300 bg-amber-50/70 flex flex-wrap items-center justify-between gap-3 text-xs"
+                        >
+                          <div>
+                            <p className="font-extrabold text-sm text-slate-950">{g.storeName}</p>
+                            <p className="text-slate-700">
+                              {g.subOrders.length} subpedido(s) confirmados · Banco: {g.merchant?.payoutBank || '—'} · Pago Móvil:{' '}
+                              {g.merchant?.payoutPhone || '—'} ({g.merchant?.payoutDocument || '—'})
+                            </p>
+                            {!hasPayoutData && (
+                              <p className="text-[11px] font-bold text-red-700 mt-0.5">
+                                La tienda aún no tiene datos completos de banco/Pago Móvil para recibir transferencia.
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span className="text-lg font-extrabold text-emerald-800 tabular-nums">
+                              ${g.totalUsd.toFixed(2)} USD
+                            </span>
+                            <button
+                              type="button"
+                              disabled={busyId === g.merchantId || !hasPayoutData}
+                              onClick={() => void handleStartPayout(g)}
+                              className="px-4 py-2 aev-btn-dark"
+                            >
+                              Iniciar transferencia
+                            </button>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-3">
-                          <span className="text-lg font-extrabold text-emerald-800 tabular-nums">
-                            ${g.totalUsd.toFixed(2)} USD
-                          </span>
-                          <button
-                            type="button"
-                            disabled={busyId === g.merchantId}
-                            onClick={() => void handleStartPayout(g)}
-                            className="px-4 py-2 aev-btn-dark"
-                          >
-                            Iniciar transferencia
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -1531,14 +1655,18 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           </button>
                         ) : (
                           pay.receiptUrl && (
-                            <a
-                              href={pay.receiptUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-amber-800 font-bold hover:underline"
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreviewMedia({
+                                  url: pay.receiptUrl,
+                                  title: `Liquidación Pagada · ${pay.storeName} (Ref. ${pay.referenceNumber || 'N/A'})`,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 text-amber-800 font-bold hover:underline cursor-pointer"
                             >
                               Ver comprobante <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
+                            </button>
                           )
                         )}
                       </div>
@@ -1562,65 +1690,76 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 <p className="text-xs text-slate-500 py-8 text-center">No hay reembolsos registrados.</p>
               ) : (
                 <div className="space-y-3">
-                  {refunds.map((ref) => (
-                    <div
-                      key={ref.id}
-                      className="p-4 rounded-2xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span className="font-extrabold text-sm text-slate-950">
-                            {ref.buyerName} · ${ref.amountUsd.toFixed(2)} USD
-                          </span>
-                          <span
-                            className={`px-2 py-0.5 rounded-lg font-bold ${
-                              ref.status === 'Reembolsado'
-                                ? 'bg-emerald-100 text-emerald-900'
-                                : 'bg-amber-100 text-amber-950'
-                            }`}
-                          >
-                            {ref.status}
-                          </span>
-                        </div>
-                        <p className="text-slate-600">
-                          Tienda: {ref.storeName} · Motivo: {ref.reason}
-                        </p>
-                        <p className="font-semibold text-slate-800">
-                          Pago Móvil comprador: {ref.buyerRefundPagoMovil.bankName} · {ref.buyerRefundPagoMovil.phone} ·{' '}
-                          {ref.buyerRefundPagoMovil.documentId} ({ref.buyerRefundPagoMovil.holderName})
-                        </p>
-                      </div>
-                      <div>
-                        {ref.status !== 'Reembolsado' ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setRefundModal(ref);
-                              setRefCurrency('VES');
-                              setRefAmount(String(round2(ref.amountUsd * (exchangeRate?.rate || ref.exchangeRate || 1))));
-                              setRefRate(String(exchangeRate?.rate || ref.exchangeRate || 0));
-                              setRefCode('');
-                              setRefFile(null);
-                            }}
-                            className="px-4 py-2 aev-btn-primary"
-                          >
-                            Registrar reembolso
-                          </button>
-                        ) : (
-                          ref.receiptUrl && (
-                            <a
-                              href={ref.receiptUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 font-bold text-amber-800 hover:underline"
+                  {refunds.map((ref) => {
+                    const fallbackPm = buyers.find((b) => b.id === ref.buyerUid)?.refundPagoMovil;
+                    const pmBank = ref.buyerRefundPagoMovil.bankName || fallbackPm?.bankName || 'Sin banco registrado';
+                    const pmPhone = ref.buyerRefundPagoMovil.phone || fallbackPm?.phone || 'Sin teléfono';
+                    const pmDoc = ref.buyerRefundPagoMovil.documentId || fallbackPm?.documentId || 'Sin cédula';
+                    const pmHolder = ref.buyerRefundPagoMovil.holderName || fallbackPm?.holderName || ref.buyerName;
+
+                    return (
+                      <div
+                        key={ref.id}
+                        className="p-4 rounded-2xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-extrabold text-sm text-slate-950">
+                              {ref.buyerName} · ${ref.amountUsd.toFixed(2)} USD
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-lg font-bold ${
+                                ref.status === 'Reembolsado'
+                                  ? 'bg-emerald-100 text-emerald-900'
+                                  : 'bg-amber-100 text-amber-950'
+                              }`}
                             >
-                              Comprobante Ref. {ref.referenceNumber} <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
-                          )
-                        )}
+                              {ref.status}
+                            </span>
+                          </div>
+                          <p className="text-slate-600">
+                            Tienda: {ref.storeName} · Motivo: {ref.reason}
+                          </p>
+                          <p className="font-semibold text-slate-800">
+                            Pago Móvil comprador: {pmBank} · {pmPhone} · {pmDoc} ({pmHolder})
+                          </p>
+                        </div>
+                        <div>
+                          {ref.status !== 'Reembolsado' ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRefundModal(ref);
+                                setRefCurrency('VES');
+                                setRefAmount(String(round2(ref.amountUsd * (exchangeRate?.rate || ref.exchangeRate || 1))));
+                                setRefRate(String(exchangeRate?.rate || ref.exchangeRate || 0));
+                                setRefCode('');
+                                setRefFile(null);
+                              }}
+                              className="px-4 py-2 aev-btn-primary"
+                            >
+                              Registrar reembolso
+                            </button>
+                          ) : (
+                            ref.receiptUrl && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewMedia({
+                                    url: ref.receiptUrl || '',
+                                    title: `Comprobante reembolso · ${ref.buyerName} (Ref. ${ref.referenceNumber || 'N/A'})`,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 font-bold text-amber-800 hover:underline cursor-pointer"
+                              >
+                                Comprobante Ref. {ref.referenceNumber} <ExternalLink className="w-3.5 h-3.5" />
+                              </button>
+                            )
+                          )}
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </section>
@@ -1937,14 +2076,18 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                               <p className="text-[10px] font-bold opacity-75">{r.senderName}</p>
                               <p className="mt-0.5">{r.text}</p>
                               {r.attachmentUrl && (
-                                <a
-                                  href={r.attachmentUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="underline text-amber-400 text-[11px]"
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPreviewMedia({
+                                      url: r.attachmentUrl || '',
+                                      title: r.attachmentName || 'Adjunto de ticket',
+                                    })
+                                  }
+                                  className="underline text-amber-400 text-[11px] cursor-pointer"
                                 >
                                   Ver adjunto
-                                </a>
+                                </button>
                               )}
                             </div>
                           ))}
@@ -2031,11 +2174,20 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           />
                           <button
                             type="button"
+                            disabled={busyId === qItem.id}
                             onClick={async () => {
                               const txt = (aiQuestionReplies[qItem.id] || '').trim();
                               if (!txt) return;
-                              await replyToAiQuestionAsAdmin(qItem.id, adminName, txt);
-                              setAiQuestionReplies((p) => ({ ...p, [qItem.id]: '' }));
+                              setBusyId(qItem.id);
+                              try {
+                                await replyToAiQuestionAsAdmin(qItem.id, adminName, txt);
+                                setAiQuestionReplies((p) => ({ ...p, [qItem.id]: '' }));
+                                showToast('success', 'Respuesta administrativa guardada.');
+                              } catch (err) {
+                                showToast('error', err instanceof Error ? err.message : 'No se pudo enviar la respuesta.');
+                              } finally {
+                                setBusyId(null);
+                              }
                             }}
                             className="px-3 py-1.5 aev-btn-dark"
                           >
@@ -2541,80 +2693,130 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       )}
 
       {/* Modal Confirmar Reembolso */}
-      {refundModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-          <form onSubmit={handleConfirmRefund} className="w-full max-w-md aev-card p-6 space-y-3 text-xs">
-            <h3 className="font-display text-base font-extrabold text-slate-950">
-              Confirmar reembolso a {refundModal.buyerName}
-            </h3>
-            <p className="text-slate-600">
-              Pago Móvil: {refundModal.buyerRefundPagoMovil.bankName} · {refundModal.buyerRefundPagoMovil.phone} ·{' '}
-              {refundModal.buyerRefundPagoMovil.documentId}
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              <select
-                value={refCurrency}
-                onChange={(e) => setRefCurrency(e.target.value as 'USD' | 'VES')}
-                className="px-3 py-2 border border-slate-300 rounded-xl"
+      {refundModal && (() => {
+        const fallbackPm = buyers.find((b) => b.id === refundModal.buyerUid)?.refundPagoMovil;
+        const pmBank = refundModal.buyerRefundPagoMovil.bankName || fallbackPm?.bankName || 'Sin banco registrado';
+        const pmPhone = refundModal.buyerRefundPagoMovil.phone || fallbackPm?.phone || 'Sin teléfono';
+        const pmDoc = refundModal.buyerRefundPagoMovil.documentId || fallbackPm?.documentId || 'Sin cédula';
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+            <form onSubmit={handleConfirmRefund} className="w-full max-w-md aev-card p-6 space-y-3 text-xs">
+              <h3 className="font-display text-base font-extrabold text-slate-950">
+                Confirmar reembolso a {refundModal.buyerName}
+              </h3>
+              <p className="text-slate-600">
+                Pago Móvil: {pmBank} · {pmPhone} · {pmDoc}
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={refCurrency}
+                  onChange={(e) => setRefCurrency(e.target.value as 'USD' | 'VES')}
+                  className="px-3 py-2 border border-slate-300 rounded-xl"
+                >
+                  <option value="VES">VES</option>
+                  <option value="USD">USD</option>
+                </select>
+                <input
+                  type="number"
+                  step="0.01"
+                  required
+                  value={refAmount}
+                  onChange={(e) => setRefAmount(e.target.value)}
+                  placeholder="Monto reembolsado"
+                  className="px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="number"
+                  step="0.01"
+                  required
+                  value={refRate}
+                  onChange={(e) => setRefRate(e.target.value)}
+                  placeholder="Tasa BCV"
+                  className="px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+                />
+                <input
+                  type="date"
+                  required
+                  value={refDate}
+                  onChange={(e) => setRefDate(e.target.value)}
+                  className="px-3 py-2 border border-slate-300 rounded-xl"
+                />
+              </div>
+              <input
+                type="text"
+                required
+                value={refCode}
+                onChange={(e) => setRefCode(e.target.value)}
+                placeholder="Referencia del reembolso"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
+              />
+              <div>
+                <label className="block font-bold text-slate-800 mb-1">Comprobante de reembolso *</label>
+                <input
+                  type="file"
+                  accept="image/*,.pdf"
+                  required
+                  onChange={(e) => setRefFile(e.target.files?.[0] || null)}
+                  className="w-full"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setRefundModal(null)} className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer">
+                  Cancelar
+                </button>
+                <button type="submit" disabled={busyId === refundModal.id} className="px-4 py-2 aev-btn-primary">
+                  Confirmar Reembolso
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
+
+      {/* Visor integrado de comprobantes e imágenes (compatible con Android WebView y URLs data:) */}
+      {previewMedia && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-2xl bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <header className="px-4 py-3 bg-slate-950 text-white flex items-center justify-between gap-3">
+              <p className="text-xs font-bold truncate">{previewMedia.title}</p>
+              <button
+                type="button"
+                onClick={() => setPreviewMedia(null)}
+                aria-label="Cerrar vista previa"
+                className="p-1.5 rounded-lg hover:bg-slate-800 cursor-pointer"
               >
-                <option value="VES">VES</option>
-                <option value="USD">USD</option>
-              </select>
-              <input
-                type="number"
-                step="0.01"
-                required
-                value={refAmount}
-                onChange={(e) => setRefAmount(e.target.value)}
-                placeholder="Monto reembolsado"
-                className="px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="number"
-                step="0.01"
-                required
-                value={refRate}
-                onChange={(e) => setRefRate(e.target.value)}
-                placeholder="Tasa BCV"
-                className="px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
-              />
-              <input
-                type="date"
-                required
-                value={refDate}
-                onChange={(e) => setRefDate(e.target.value)}
-                className="px-3 py-2 border border-slate-300 rounded-xl"
-              />
-            </div>
-            <input
-              type="text"
-              required
-              value={refCode}
-              onChange={(e) => setRefCode(e.target.value)}
-              placeholder="Referencia del reembolso"
-              className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
-            />
-            <div>
-              <label className="block font-bold text-slate-800 mb-1">Comprobante de reembolso *</label>
-              <input
-                type="file"
-                accept="image/*,.pdf"
-                required
-                onChange={(e) => setRefFile(e.target.files?.[0] || null)}
-                className="w-full"
-              />
-            </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <button type="button" onClick={() => setRefundModal(null)} className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer">
-                Cancelar
+                <X className="w-4 h-4" />
               </button>
-              <button type="submit" disabled={busyId === refundModal.id} className="px-4 py-2 aev-btn-primary">
-                Confirmar Reembolso
-              </button>
+            </header>
+            <div className="p-4 bg-slate-100 overflow-auto flex-1 flex flex-col items-center justify-center gap-3">
+              {previewMedia.url.startsWith('data:application/pdf') ? (
+                <iframe
+                  src={previewMedia.url}
+                  title={previewMedia.title}
+                  className="w-full h-[65vh] rounded-xl border border-slate-300 bg-white"
+                />
+              ) : (
+                <img
+                  src={previewMedia.url}
+                  alt={previewMedia.title}
+                  className="max-h-[70vh] w-auto object-contain rounded-xl border border-slate-300 bg-white"
+                />
+              )}
+              <a
+                href={previewMedia.url}
+                download="comprobante-alexpressve"
+                className="text-xs font-bold text-amber-800 underline"
+              >
+                Descargar archivo
+              </a>
             </div>
-          </form>
+          </div>
         </div>
       )}
     </div>

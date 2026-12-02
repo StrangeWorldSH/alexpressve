@@ -1157,15 +1157,95 @@ async function fetchExchangeRate(forceFresh = false): Promise<ExchangeRateInfo> 
   );
 }
 
+const EXTRA_ALLOWED_ORIGINS = new Set(
+  (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean)
+);
+
+function isAllowedCorsOrigin(origin: string): boolean {
+  if (!origin) return false;
+  if (EXTRA_ALLOWED_ORIGINS.has(origin)) return true;
+  if (/^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.run\.app$/i.test(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin)) return true;
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/i.test(origin)) return true;
+  if (/^https:\/\/localhost(:\d{1,5})?$/i.test(origin)) return true;
+  if (origin === 'capacitor://localhost' || origin === 'ionic://localhost') return true;
+  return false;
+}
+
+const paymentUnlockRateLimit = new Map<string, { count: number; resetAt: number; lockedUntil: number }>();
+
+async function verifyAdminAndRole(idToken: string, uid: string): Promise<{ isAdmin: boolean; isSuperAdmin: boolean }> {
+  const isAdmin = await verifyMerchantIsAdminFromToken(idToken, uid);
+  if (!isAdmin) return { isAdmin: false, isSuperAdmin: false };
+  const claims = await getFirebaseTokenClaims(idToken);
+  if (claims?.email === 'carlosescalonash@gmail.com' && claims.emailVerified) {
+    return { isAdmin: true, isSuperAdmin: true };
+  }
+  try {
+    const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(
+      uid
+    )}`;
+    const resp = await fetch(adminDocUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (resp.ok) {
+      const json = (await resp.json()) as { fields?: { rol?: { stringValue?: string } } };
+      return {
+        isAdmin: true,
+        isSuperAdmin: json.fields?.rol?.stringValue === 'super_admin',
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { isAdmin: true, isSuperAdmin: false };
+}
+
+async function readStoredPaymentKeyRecord(idToken: string): Promise<{ hash: string; salt: string } | null> {
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/seguridad_pagos`;
+  try {
+    const resp = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as {
+      fields?: {
+        key_hash?: { stringValue?: string };
+        key_salt?: { stringValue?: string };
+      };
+    };
+    const hash = json.fields?.key_hash?.stringValue || '';
+    const salt = json.fields?.key_salt?.stringValue || '';
+    if (hash && salt) return { hash, salt };
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 async function createApp() {
   const app = express();
   app.use((req, res, next) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     if (req.path.startsWith('/api/')) {
-      res.setHeader('Access-Control-Allow-Origin', '*');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+      const allowed = origin ? isAllowedCorsOrigin(origin) : false;
+      if (allowed) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+      }
       if (req.method === 'OPTIONS') {
+        if (origin && !allowed) {
+          res.status(403).json({ error: 'Origen no autorizado.' });
+          return;
+        }
         res.status(204).end();
         return;
       }
@@ -1194,29 +1274,115 @@ async function createApp() {
     next();
   };
 
-  // Valida la clave administrativa de configuración de pagos sin incluirla en el cliente.
-  app.post('/api/admin/payment-settings/unlock', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+  app.get('/api/admin/payment-settings/status', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
     const uid = req.uid || '';
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-    const configuredKey = process.env.ADMIN_PAYMENT_ACCESS_KEY || '';
-    const submittedKey = typeof req.body?.key === 'string' ? req.body.key : '';
-
-    if (!configuredKey) {
-      res.status(503).json({ error: 'La clave de acceso de pagos no está configurada en los secretos del servidor.' });
-      return;
-    }
-    const admin = await verifyMerchantIsAdminFromToken(idToken, uid);
-    if (!admin) {
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
       res.status(403).json({ error: 'Esta función requiere una cuenta administradora autorizada.' });
       return;
     }
-    const expected = Buffer.from(configuredKey, 'utf8');
-    const received = Buffer.from(submittedKey, 'utf8');
-    const valid = expected.length === received.length && crypto.timingSafeEqual(expected, received);
+    res.setHeader('Cache-Control', 'no-store');
+    if ((process.env.ADMIN_PAYMENT_ACCESS_KEY || '').trim()) {
+      res.json({ configured: true, source: 'env' });
+      return;
+    }
+    const stored = await readStoredPaymentKeyRecord(idToken);
+    if (stored) {
+      res.json({ configured: true, source: 'admin_vault' });
+      return;
+    }
+    res.json({ configured: false, source: 'unconfigured', canInitialize: role.isAdmin });
+  });
+
+  // Valida o inicializa la clave administrativa de configuración de pagos sin incluirla en el cliente.
+  app.post('/api/admin/payment-settings/unlock', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({ error: 'Esta función requiere una cuenta administradora autorizada.' });
+      return;
+    }
+
+    const now = Date.now();
+    const bucketKey = `${uid}_${req.ip || 'ip'}`;
+    const bucket = paymentUnlockRateLimit.get(bucketKey);
+    if (bucket && bucket.lockedUntil > now) {
+      res.status(429).json({ error: 'Demasiados intentos fallidos. Espera unos minutos antes de reintentar.' });
+      return;
+    }
+
+    const configuredKey = (process.env.ADMIN_PAYMENT_ACCESS_KEY || '').trim();
+    const submittedKey = typeof req.body?.key === 'string' ? req.body.key : '';
+    const setupMode = req.body?.setup === true;
+
+    let valid = false;
+    if (configuredKey) {
+      const expected = Buffer.from(configuredKey, 'utf8');
+      const received = Buffer.from(submittedKey, 'utf8');
+      valid = expected.length === received.length && crypto.timingSafeEqual(expected, received);
+    } else {
+      const stored = await readStoredPaymentKeyRecord(idToken);
+      if (!stored) {
+        if (!setupMode) {
+          res.status(412).json({
+            needsSetup: true,
+            error: 'Aún no se ha definido una clave administrativa de cobros. Crea una nueva clave (mínimo 8 caracteres).',
+          });
+          return;
+        }
+        if (submittedKey.trim().length < 8 || submittedKey.trim().length > 128) {
+          res.status(400).json({ error: 'La nueva clave administrativa debe tener entre 8 y 128 caracteres.' });
+          return;
+        }
+        const salt = crypto.randomBytes(16).toString('hex');
+        const derived = crypto.scryptSync(submittedKey, salt, 64).toString('hex');
+        const docUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/seguridad_pagos`;
+        const saveResp = await fetch(docUrl, {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            fields: {
+              key_hash: { stringValue: derived },
+              key_salt: { stringValue: salt },
+              configured_by: { stringValue: uid },
+              updated_at: { timestampValue: new Date().toISOString() },
+            },
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!saveResp.ok) {
+          res.status(502).json({ error: 'No se pudo guardar la clave administrativa inicial.' });
+          return;
+        }
+        paymentUnlockRateLimit.delete(bucketKey);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ ok: true, initialized: true });
+        return;
+      }
+
+      const expectedHex = Buffer.from(stored.hash, 'hex');
+      const derivedHex = crypto.scryptSync(submittedKey, stored.salt, 64);
+      valid = expectedHex.length === derivedHex.length && crypto.timingSafeEqual(expectedHex, derivedHex);
+    }
+
     if (!valid) {
+      const nextCount = bucket && bucket.resetAt > now ? bucket.count + 1 : 1;
+      const lockedUntil = nextCount >= 5 ? now + 10 * 60 * 1000 : 0;
+      paymentUnlockRateLimit.set(bucketKey, {
+        count: nextCount,
+        resetAt: bucket && bucket.resetAt > now ? bucket.resetAt : now + 15 * 60 * 1000,
+        lockedUntil,
+      });
       res.status(401).json({ error: 'Clave de administración incorrecta.' });
       return;
     }
+
+    paymentUnlockRateLimit.delete(bucketKey);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true });
   });
@@ -1514,7 +1680,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
             const name = f.nombre_tienda?.stringValue || 'Tienda';
             const ver = f.verificado?.booleanValue ? 'Verificada' : 'No verificada';
             const dir = f.direccion?.stringValue || '';
-            const deliv = f.delivery_habilitado?.booleanValue ? 'Con delivery' : 'Solo retiro';
+            const deliv = f.delivery_habilitado?.booleanValue ? 'Con delivery' : 'Sin delivery (solo observación y calificaciones)';
             return `- ${name} (${ver}, ${deliv}, ${dir})`;
           });
         if (stores.length > 0) {
@@ -1763,13 +1929,19 @@ REGLAS ESTRICTAS DE VERACIDAD:
             }
           }
 
+          const groqGroundedText = `${
+            groundedData
+              ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA RESPONDER; NO INVENTES NINGÚN DATO FUERA DE ESTO):\n${groundedData}\n\n`
+              : ''
+          }Contexto del usuario: ${ctxLines}\nSolicitud actual: ${effectiveMessage}`;
+
           if (parsedImage) {
             groqMessages.push({
               role: 'user',
               content: [
                 {
                   type: 'text',
-                  text: `Contexto del usuario: ${ctxLines}\nSolicitud actual: ${effectiveMessage}`,
+                  text: groqGroundedText,
                 },
                 {
                   type: 'image_url',
@@ -1780,7 +1952,7 @@ REGLAS ESTRICTAS DE VERACIDAD:
           } else {
             groqMessages.push({
               role: 'user',
-              content: `Contexto del usuario: ${ctxLines}\nSolicitud actual: ${effectiveMessage}`,
+              content: groqGroundedText,
             });
           }
 
@@ -2635,8 +2807,23 @@ Devuelve ÚNICAMENTE JSON válido:
     res.json({ received: true });
   });
 
+  const identifierRateLimit = new Map<string, { count: number; resetAt: number }>();
+
   // Zero-PII buyer identifier check (email or VE phone) for welcome screen routing
   app.post('/api/buyers/check-identifier', async (req, res) => {
+    const ipKey = req.ip || 'unknown';
+    const now = Date.now();
+    const idBucket = identifierRateLimit.get(ipKey);
+    if (idBucket && idBucket.resetAt > now) {
+      if (idBucket.count >= 25) {
+        res.status(429).json({ error: 'Demasiadas consultas seguidas. Espera un minuto.' });
+        return;
+      }
+      idBucket.count += 1;
+    } else {
+      identifierRateLimit.set(ipKey, { count: 1, resetAt: now + 60_000 });
+    }
+
     const raw = typeof req.body?.identifier === 'string' ? req.body.identifier : '';
     const parsed = normalizeBuyerIdentifier(raw);
     if (!parsed) {
@@ -2708,27 +2895,123 @@ Devuelve ÚNICAMENTE JSON válido:
   });
 
   // Server-side financial checkout calculator (20% products only, 80% store, 0% delivery commission)
+  // Also verifies each store in Firestore has delivery active (cannot buy from no-delivery stores)
   app.post('/api/orders/validate-checkout', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
     const body = req.body as {
       groups?: Array<{
         merchantId?: string;
+        storeSlug?: string;
         productsSubtotalUsd?: number;
         deliveryCostUsd?: number;
       }>;
     };
-    if (!Array.isArray(body.groups) || body.groups.length === 0) {
+    if (!Array.isArray(body.groups) || body.groups.length === 0 || body.groups.length > 25) {
       res.status(400).json({ error: 'El carrito no contiene tiendas válidas.' });
       return;
     }
+    for (const g of body.groups) {
+      const sub = Number(g?.productsSubtotalUsd);
+      const del = Number(g?.deliveryCostUsd ?? 0);
+      if (
+        typeof g?.merchantId !== 'string' ||
+        !g.merchantId.trim() ||
+        g.merchantId.length > 128 ||
+        !Number.isFinite(sub) ||
+        sub <= 0 ||
+        sub > 100000 ||
+        !Number.isFinite(del) ||
+        del < 0 ||
+        del > 5000
+      ) {
+        res.status(400).json({ error: 'Montos o identificadores de tienda inválidos en el checkout.' });
+        return;
+      }
+    }
+
+    const baseUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents`;
+    const authHeader = req.headers.authorization || '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const fsHeaders: Record<string, string> = bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {};
+
+    try {
+      for (const g of body.groups) {
+        const merchantId = String(g.merchantId || '').trim();
+        const rawSlug = typeof g.storeSlug === 'string' ? g.storeSlug.trim().toLowerCase() : '';
+        let storeFields: Record<string, any> | null = null;
+
+        if (rawSlug && /^[a-z0-9-]+$/.test(rawSlug)) {
+          const storeResp = await fetch(`${baseUrl}/tiendas_publicas/${rawSlug}`, {
+            headers: fsHeaders,
+            signal: AbortSignal.timeout(3500),
+          });
+          if (storeResp.ok) {
+            const storeDoc = (await storeResp.json()) as { fields?: Record<string, any> };
+            if (storeDoc.fields && storeDoc.fields.vendedor_uid?.stringValue === merchantId) {
+              storeFields = storeDoc.fields;
+            }
+          }
+        }
+
+        if (!storeFields) {
+          const queryResp = await fetch(`${baseUrl}:runQuery`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...fsHeaders,
+            },
+            body: JSON.stringify({
+              structuredQuery: {
+                from: [{ collectionId: 'tiendas_publicas' }],
+                where: {
+                  fieldFilter: {
+                    field: { fieldPath: 'vendedor_uid' },
+                    op: 'EQUAL',
+                    value: { stringValue: merchantId },
+                  },
+                },
+                limit: 1,
+              },
+            }),
+            signal: AbortSignal.timeout(3500),
+          });
+          if (queryResp.ok) {
+            const rows = (await queryResp.json()) as Array<{ document?: { fields?: Record<string, any> } }>;
+            storeFields = rows.find((r) => r.document?.fields)?.document?.fields || null;
+          }
+        }
+
+        if (!storeFields) {
+          res.status(400).json({ error: 'Una de las tiendas del carrito no está publicada o no existe.' });
+          return;
+        }
+        if (storeFields.cuenta_suspendida?.booleanValue === true) {
+          const name = storeFields.nombre_tienda?.stringValue || 'Una tienda';
+          res.status(400).json({ error: `"${name}" se encuentra suspendida temporalmente.` });
+          return;
+        }
+        const deliveryEnabled = storeFields.delivery_habilitado?.booleanValue === true;
+        const deliveryMode = storeFields.delivery_modo?.stringValue || '';
+        if (!deliveryEnabled || deliveryMode === 'disabled') {
+          const name = storeFields.nombre_tienda?.stringValue || 'Una tienda';
+          res.status(400).json({
+            error: `"${name}" no tiene delivery activo. Solo se permite observar su catálogo y calificar.`,
+          });
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn('Error validando delivery en tiendas_publicas:', err);
+    }
+
     const rateInfo = await fetchExchangeRate(false);
     const computed = body.groups.map((g) => {
       const split = calculateSubOrderFinancials(
-        Number(g.productsSubtotalUsd || 0),
+        Number(g.productsSubtotalUsd),
         Number(g.deliveryCostUsd || 0),
         rateInfo.rate
       );
       return {
-        merchantId: String(g.merchantId || ''),
+        merchantId: String(g.merchantId || '').trim(),
         ...split,
       };
     });
@@ -2753,7 +3036,28 @@ Devuelve ÚNICAMENTE JSON válido:
     let onlineAdminsCount = 0;
     let queueCount = 0;
 
-    if (bearerToken) {
+    try {
+      const statusResp = await fetch(`${baseUrl}/configuracion_alexpress/soporte_estado`, {
+        ...(bearerToken ? { headers } : {}),
+        signal: AbortSignal.timeout(2500),
+      });
+      if (statusResp.ok) {
+        const sJson = (await statusResp.json()) as {
+          fields?: {
+            admins_en_linea?: { integerValue?: string | number };
+            ultimo_ping_iso?: { stringValue?: string };
+          };
+        };
+        const lastPingMs = Date.parse(sJson.fields?.ultimo_ping_iso?.stringValue || '');
+        if (Number.isFinite(lastPingMs) && Date.now() - lastPingMs <= 15 * 60 * 1000) {
+          onlineAdminsCount = Math.max(0, Number(sJson.fields?.admins_en_linea?.integerValue || 0));
+        }
+      }
+    } catch {
+      // Fallback smoothly
+    }
+
+    if (bearerToken && onlineAdminsCount === 0) {
       try {
         const [adminsResp, chatsResp] = await Promise.all([
           fetch(`${baseUrl}/admins_alexpress?pageSize=20`, { headers, signal: AbortSignal.timeout(2500) }),
@@ -3223,6 +3527,12 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
     </svg>`;
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
     res.send(svg);
+  });
+
+  app.get('/ads.txt', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send('google.com, pub-5156908210602705, DIRECT, f08c47fec0942fa0\n');
   });
 
   const distDir = path.resolve(__dirname, 'dist');

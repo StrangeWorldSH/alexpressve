@@ -189,7 +189,7 @@
     },
     "Review": {
       "title": "Review",
-      "description": "Verified buyer review unlocked only after Recepción confirmada.",
+      "description": "Buyer store rating/review unlocked after Recepción confirmada or for registered buyers evaluating a no-delivery store.",
       "type": "object",
       "properties": {
         "subpedido_id": { "type": "string" },
@@ -231,10 +231,23 @@
         "accion": { "type": "string" }
       },
       "required": ["actor_uid", "accion"]
+    },
+    "PlatformConfig": {
+      "title": "PlatformConfig",
+      "description": "Platform configuration documents (payment methods, exchange rate, support availability, and restricted admin security vault).",
+      "type": "object",
+      "properties": {
+        "modo": { "type": "string" },
+        "tasa_manual": { "type": "number" },
+        "admins_en_linea": { "type": "integer" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["updated_at"]
     }
   },
   "firestore": {
     "/admins_alexpress/{uid}": { "schema": { "$ref": "#/entities/AdminUser" }, "description": "Admin and super_admin roles." },
+    "/configuracion_alexpress/{configId}": { "schema": { "$ref": "#/entities/PlatformConfig" }, "description": "Platform configuration and restricted admin payment vault." },
     "/compradores_alexpress/{buyerId}": { "schema": { "$ref": "#/entities/Buyer" }, "description": "Private buyer profiles." },
     "/identificadores_compradores/{hashId}": { "schema": { "$ref": "#/entities/BuyerIdentifierIndex" }, "description": "Zero-PII SHA-256 buyer existence lookup." },
     "/biometria_verificaciones/{sessionId}": { "schema": { "$ref": "#/entities/BiometricSession" }, "description": "Biometric KYC sessions." },

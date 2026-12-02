@@ -1406,8 +1406,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                       : 'bg-white border-slate-200 text-slate-700'
                                   }`}
                                 >
-                                  <p className="text-xs font-bold">Solo retiro en tienda</p>
-                                  <p className="text-[11px] opacity-75">Los compradores retiran en tu local.</p>
+                                  <p className="text-xs font-bold">Sin delivery (solo catálogo)</p>
+                                  <p className="text-[11px] opacity-75">Los clientes solo observan y califican (sin compra en línea).</p>
                                 </button>
                               </div>
                             </div>

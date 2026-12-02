@@ -49,7 +49,9 @@ import {
   logoutFirebase,
   requestPostPrepCancellation,
   resolveProductImageSrc,
+  resubmitRejectedMasterPayment,
   submitMultiStoreCheckout,
+  submitNoDeliveryStoreRating,
   submitVerifiedReview,
   subscribeBuyerPurchasesAndSubOrders,
   subscribeBuyerRefunds,
@@ -61,6 +63,7 @@ import {
   calculateStoreDeliveryFee,
   canBuyerCancelDirectly,
   haversineDistanceKm,
+  isStoreDeliveryAvailable,
   round2,
 } from '../lib/commission';
 import type {
@@ -79,6 +82,7 @@ import type {
   SubOrderStatus,
   VerifiedReview,
 } from '../types';
+import { AdSenseBanner } from './AdSenseBanner';
 import { loadPublicPaymentMethods, type PaymentMethodsConfig } from './PaymentSettingsPanel';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 import { VerificationBadge } from './VerificationBadge';
@@ -197,10 +201,21 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewComment, setReviewComment] = useState('');
   const [reviewFiles, setReviewFiles] = useState<File[]>([]);
+  const [obsRating, setObsRating] = useState(5);
+  const [obsComment, setObsComment] = useState('');
+  const [submittingObsRating, setSubmittingObsRating] = useState(false);
   const [cancelTarget, setCancelTarget] = useState<SubOrder | null>(null);
   const [cancelReason, setCancelReason] = useState('');
   const [actionBusy, setActionBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [subError, setSubError] = useState<string | null>(null);
+  const [previewReceipt, setPreviewReceipt] = useState<{ url: string; title: string } | null>(null);
+  const [resubmitTarget, setResubmitTarget] = useState<MasterPurchase | null>(null);
+  const [resubMethod, setResubMethod] = useState<'pago_movil' | 'transferencia'>('pago_movil');
+  const [resubBank, setResubBank] = useState('');
+  const [resubRef, setResubRef] = useState('');
+  const [resubDate, setResubDate] = useState(() => new Date().toISOString().slice(0, 16));
+  const [resubFile, setResubFile] = useState<File | null>(null);
 
   // Profile editor
   const [editPhone, setEditPhone] = useState(buyer.phone);
@@ -230,12 +245,19 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   };
 
   useEffect(() => {
+    const onSubError = (err: unknown) => {
+      setSubError(err instanceof Error ? err.message : 'Error sincronizando tus pedidos en tiempo real.');
+    };
     const unsubCat = subscribeCategories(setCategories);
-    const unsubOrders = subscribeBuyerPurchasesAndSubOrders(buyer.id, (data) => {
-      setPurchases(data.purchases);
-      setSubOrders(data.subOrders);
-    });
-    const unsubRefunds = subscribeBuyerRefunds(buyer.id, setRefunds);
+    const unsubOrders = subscribeBuyerPurchasesAndSubOrders(
+      buyer.id,
+      (data) => {
+        setPurchases(data.purchases);
+        setSubOrders(data.subOrders);
+      },
+      onSubError
+    );
+    const unsubRefunds = subscribeBuyerRefunds(buyer.id, setRefunds, onSubError);
 
     setLoadingCatalog(true);
     Promise.all([listActivePublicStores(), listAllActiveProducts(), loadPublicPaymentMethods()])
@@ -264,7 +286,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setActiveStoreReviews([]);
       return;
     }
-    return subscribeStoreReviews(activeStore.merchantId, setActiveStoreReviews);
+    return subscribeStoreReviews(activeStore.merchantId, setActiveStoreReviews, (err) =>
+      setSubError(err instanceof Error ? err.message : 'Error cargando reseñas.')
+    );
   }, [activeStore?.merchantId]);
 
   const openStoreDetail = async (slug: string) => {
@@ -279,12 +303,47 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     }
   };
 
+  const storeByMerchantMap = useMemo(() => {
+    const map = new Map<string, PublicStoreDirectoryItem>();
+    for (const s of stores) {
+      map.set(s.merchantId, s);
+    }
+    return map;
+  }, [stores]);
+
+  const isMerchantDeliveryEnabled = (merchantId: string): boolean => {
+    if (activeStore && activeStore.merchantId === merchantId) {
+      return isStoreDeliveryAvailable(activeStore.deliveryEnabled, activeStore.deliveryConfig);
+    }
+    const found = storeByMerchantMap.get(merchantId);
+    if (!found) return false;
+    return isStoreDeliveryAvailable(found.deliveryEnabled, found.deliveryConfig);
+  };
+
+  useEffect(() => {
+    if (!activeStore?.merchantId) return;
+    const mine = activeStoreReviews.find((r) => r.buyerUid === buyer.id);
+    if (mine) {
+      setObsRating(mine.rating);
+      setObsComment(mine.comment);
+    } else {
+      setObsRating(5);
+      setObsComment('');
+    }
+  }, [activeStore?.merchantId, activeStoreReviews, buyer.id]);
+
   const addToCart = (product: Product) => {
     if (product.stock <= 0 || !product.available) {
       showToast('Este producto no tiene unidades disponibles en este momento.');
       return;
     }
-    const storeMeta = stores.find((s) => s.merchantId === product.merchantId);
+    const storeMeta =
+      storeByMerchantMap.get(product.merchantId) ||
+      (activeStore && activeStore.merchantId === product.merchantId ? activeStore : undefined);
+    if (!storeMeta || !isStoreDeliveryAvailable(storeMeta.deliveryEnabled, storeMeta.deliveryConfig)) {
+      showToast('Esta tienda no tiene delivery activo. Solo puedes observar su catálogo y calificar.');
+      return;
+    }
     const unitPrice = effectiveUnitPriceUsd(product);
     if (unitPrice <= 0) {
       showToast('Este producto no tiene un precio USD calculable.');
@@ -399,7 +458,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         items.reduce((acc, it) => acc + it.unitPriceUsd * it.quantity, 0)
       );
       const delivery = calculateStoreDeliveryFee({
-        deliveryEnabled: store ? store.deliveryEnabled : true,
+        deliveryEnabled: store ? store.deliveryEnabled : false,
         deliveryConfig: store?.deliveryConfig,
         storeLocation: store?.location,
         buyerLocation: checkoutLoc,
@@ -420,6 +479,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     });
   }, [cart, stores, checkoutLoc, checkoutAddress]);
 
+  const hasUnavailableDeliveryGroup = groupedCart.some((g) => !g.deliveryAvailable);
   const cartProductsTotalUsd = round2(groupedCart.reduce((a, g) => a + g.productsSubtotalUsd, 0));
   const cartDeliveryTotalUsd = round2(groupedCart.reduce((a, g) => a + g.deliveryCostUsd, 0));
   const cartGrandTotalUsd = round2(cartProductsTotalUsd + cartDeliveryTotalUsd);
@@ -440,6 +500,12 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
     if (groupedCart.length === 0) {
       setCheckoutError('Tu carrito está vacío.');
+      return;
+    }
+    if (hasUnavailableDeliveryGroup) {
+      setCheckoutError(
+        'Tienes productos de una tienda sin delivery activo o fuera de cobertura. Quita esa tienda del carrito para continuar.'
+      );
       return;
     }
     if (!exchangeRate || exchangeRate.rate <= 0) {
@@ -535,6 +601,30 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     }
   };
 
+  const handleNoDeliveryRatingSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeStore) return;
+    setSubmittingObsRating(true);
+    try {
+      await submitNoDeliveryStoreRating({
+        storeSlug: activeStore.slug,
+        merchantId: activeStore.merchantId,
+        buyerName: buyer.fullName,
+        rating: obsRating,
+        comment: obsComment,
+      });
+      const refreshed = await loadPublicStoreBySlug(activeStore.slug);
+      if (refreshed) {
+        setActiveStore(refreshed.preview);
+      }
+      showToast('¡Calificación guardada en la tienda!');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo enviar tu calificación.');
+    } finally {
+      setSubmittingObsRating(false);
+    }
+  };
+
   const handleSaveBuyerProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingProfile(true);
@@ -559,10 +649,41 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     }
   };
 
+  const handleResubmitPaymentSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resubmitTarget) return;
+    if (!resubFile) {
+      showToast('Adjunta la nueva captura del comprobante de pago.');
+      return;
+    }
+    setActionBusy(true);
+    try {
+      const linked = subOrders.filter((s) => s.masterPurchaseId === resubmitTarget.id);
+      await resubmitRejectedMasterPayment({
+        purchase: resubmitTarget,
+        linkedSubOrders: linked,
+        buyerName: buyer.fullName,
+        paymentMethod: resubMethod,
+        paymentBankOrigin: resubBank,
+        paymentReference: resubRef,
+        paymentDateTime: resubDate,
+        proofFile: resubFile,
+      });
+      setResubmitTarget(null);
+      setResubFile(null);
+      setResubRef('');
+      showToast('Comprobante reenviado correctamente. Administración lo revisará pronto.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo reenviar el comprobante.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 pb-24 lg:pb-12">
       {/* Top Sticky Commercial Header (Yellow + White + Kebab Menu) */}
-      <header className="sticky top-0 z-30 bg-amber-400 border-b border-amber-500/40 shadow-xs">
+      <header className="safe-top sticky top-0 z-30 bg-amber-400 border-b border-amber-500/40 shadow-xs">
         <div className="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <img
@@ -1172,6 +1293,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-100">
                           <span className="font-mono font-bold tabular-nums">
                             {distanceKm < 900 ? `~${distanceKm} km` : 'Venezuela'}
+                            {' · '}
+                            {isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)
+                              ? 'Con delivery'
+                              : 'Sin delivery'}
                           </span>
                           <span className="inline-flex items-center gap-1 font-bold text-amber-700">
                             <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-500" />
@@ -1196,6 +1321,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           key={p.id}
                           product={p}
                           rateNum={rateNum}
+                          storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
                           onAdd={() => addToCart(p)}
                           onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
                         />
@@ -1216,6 +1342,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         key={p.id}
                         product={p}
                         rateNum={rateNum}
+                        storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
                         onAdd={() => addToCart(p)}
                         onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
                       />
@@ -1240,6 +1367,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           key={p.id}
                           product={p}
                           rateNum={rateNum}
+                          storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
                           onAdd={() => addToCart(p)}
                           onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
                         />
@@ -1324,6 +1452,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
                   {/* Delivery Info for Buyer's location */}
                   {(() => {
+                    const delivOk = isStoreDeliveryAvailable(
+                      activeStore.deliveryEnabled,
+                      activeStore.deliveryConfig
+                    );
                     const deliv = calculateStoreDeliveryFee({
                       deliveryEnabled: activeStore.deliveryEnabled,
                       deliveryConfig: activeStore.deliveryConfig,
@@ -1333,9 +1465,15 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                       productsSubtotalUsd: 1,
                     });
                     return (
-                      <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs flex flex-wrap items-center justify-between gap-2">
+                      <div
+                        className={`p-3.5 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                          delivOk
+                            ? 'bg-amber-50 border-amber-200'
+                            : 'bg-slate-100 border-slate-300'
+                        }`}
+                      >
                         <span className="inline-flex items-center gap-2 font-bold text-slate-900">
-                          <Truck className="w-4 h-4 text-amber-700" />
+                          <Truck className={`w-4 h-4 ${delivOk ? 'text-amber-700' : 'text-slate-600'}`} />
                           {deliv.zoneLabel}
                         </span>
                         <span className="font-mono font-bold text-slate-950 tabular-nums">
@@ -1357,20 +1495,92 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         key={p.id}
                         product={p}
                         rateNum={rateNum}
+                        storeDeliveryEnabled={isStoreDeliveryAvailable(
+                          activeStore.deliveryEnabled,
+                          activeStore.deliveryConfig
+                        )}
                         onAdd={() => addToCart(p)}
                       />
                     ))}
                   </div>
                 </section>
 
-                {/* Verified Reviews */}
+                {/* Reviews & No-Delivery Store Rating Form */}
                 <section className="aev-card p-6 space-y-4">
-                  <h2 className="font-display text-base font-extrabold text-slate-950">
-                    Valoraciones verificadas de compradores ({activeStoreReviews.length})
-                  </h2>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-base font-extrabold text-slate-950">
+                      Valoraciones de la tienda ({activeStoreReviews.length})
+                    </h2>
+                    {!isStoreDeliveryAvailable(activeStore.deliveryEnabled, activeStore.deliveryConfig) && (
+                      <span className="px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px] font-bold text-slate-700">
+                        Modo observación · Calificación abierta a compradores registrados
+                      </span>
+                    )}
+                  </div>
+
+                  {!isStoreDeliveryAvailable(activeStore.deliveryEnabled, activeStore.deliveryConfig) && (
+                    <form
+                      onSubmit={handleNoDeliveryRatingSubmit}
+                      className="p-4 rounded-xl bg-amber-50/70 border border-amber-200 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-xs font-extrabold text-slate-950">
+                          {activeStoreReviews.some((r) => r.buyerUid === buyer.id)
+                            ? 'Actualizar tu calificación de esta tienda'
+                            : 'Calificar esta tienda (sin delivery)'}
+                        </p>
+                        <div className="flex items-center gap-1">
+                          {[1, 2, 3, 4, 5].map((n) => (
+                            <button
+                              key={n}
+                              type="button"
+                              onClick={() => setObsRating(n)}
+                              aria-label={`${n} estrellas`}
+                              className={`p-1 rounded cursor-pointer ${
+                                obsRating >= n ? 'text-amber-500' : 'text-slate-300'
+                              }`}
+                            >
+                              <Star
+                                className={`w-4 h-4 ${obsRating >= n ? 'fill-amber-400 text-amber-500' : ''}`}
+                              />
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <textarea
+                        rows={2}
+                        required
+                        minLength={4}
+                        maxLength={600}
+                        value={obsComment}
+                        onChange={(e) => setObsComment(e.target.value)}
+                        placeholder="Comparte tu experiencia observando el catálogo, precios o atención de esta tienda..."
+                        className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+                      />
+                      <div className="flex justify-end">
+                        <button
+                          type="submit"
+                          disabled={submittingObsRating}
+                          className="px-4 py-2 rounded-xl aev-btn-dark text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          {submittingObsRating ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Star className="w-3.5 h-3.5 text-amber-400" />
+                          )}
+                          {activeStoreReviews.some((r) => r.buyerUid === buyer.id)
+                            ? 'Actualizar calificación'
+                            : 'Publicar calificación'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
                   {activeStoreReviews.length === 0 ? (
                     <p className="text-xs text-slate-500">
-                      Solo los compradores con entrega confirmada pueden dejar reseñas verificadas.
+                      {isStoreDeliveryAvailable(activeStore.deliveryEnabled, activeStore.deliveryConfig)
+                        ? 'Solo los compradores con entrega confirmada pueden dejar reseñas verificadas.'
+                        : 'Aún no hay calificaciones para esta tienda. Sé el primero en calificar arriba.'}
                     </p>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1426,6 +1636,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                       <div className="flex items-center justify-between text-xs pt-2 border-t border-slate-100">
                         <span className="font-mono text-slate-600 tabular-nums">
                           {distanceKm < 900 ? `~${distanceKm} km` : 'Venezuela'}
+                          {' · '}
+                          {isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)
+                            ? 'Con delivery'
+                            : 'Solo ver y calificar'}
                         </span>
                         <span className="font-bold text-slate-950">Explorar tienda →</span>
                       </div>
@@ -1539,14 +1753,38 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         </div>
                       ))}
                     </div>
-                    <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-xs">
-                      <span className="text-slate-600 flex items-center gap-1.5">
-                        <Truck className="w-3.5 h-3.5 text-amber-600" />
-                        {group.deliveryZoneLabel}
+                    <div
+                      className={`px-4 py-2.5 border-t flex items-center justify-between gap-2 text-xs ${
+                        group.deliveryAvailable
+                          ? 'bg-slate-50 border-slate-100'
+                          : 'bg-red-50 border-red-200'
+                      }`}
+                    >
+                      <span
+                        className={`flex items-center gap-1.5 ${
+                          group.deliveryAvailable ? 'text-slate-600' : 'text-red-800 font-bold'
+                        }`}
+                      >
+                        <Truck
+                          className={`w-3.5 h-3.5 ${group.deliveryAvailable ? 'text-amber-600' : 'text-red-600'}`}
+                        />
+                        {group.deliveryAvailable ? group.deliveryZoneLabel : group.deliveryReason || group.deliveryZoneLabel}
                       </span>
-                      <span className="font-mono font-bold text-slate-900 tabular-nums">
-                        Delivery: ${group.deliveryCostUsd.toFixed(2)}
-                      </span>
+                      {group.deliveryAvailable ? (
+                        <span className="font-mono font-bold text-slate-900 tabular-nums">
+                          Delivery: ${group.deliveryCostUsd.toFixed(2)}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCart((prev) => prev.filter((it) => it.merchantId !== group.merchantId))
+                          }
+                          className="text-[11px] font-bold text-red-700 underline whitespace-nowrap cursor-pointer"
+                        >
+                          Quitar tienda
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))
@@ -1694,6 +1932,13 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     </label>
                   </div>
 
+                  {hasUnavailableDeliveryGroup && (
+                    <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      Hay una tienda en tu carrito sin delivery disponible o fuera de cobertura. Quítala antes de confirmar tu pago.
+                    </div>
+                  )}
+
                   {checkoutError && (
                     <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-center gap-2">
                       <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1703,8 +1948,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
                   <button
                     type="submit"
-                    disabled={submittingCheckout}
-                    className="w-full py-3 rounded-xl aev-btn-dark text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                    disabled={submittingCheckout || hasUnavailableDeliveryGroup}
+                    className="w-full py-3 rounded-xl aev-btn-dark text-sm inline-flex items-center justify-center gap-2 disabled:opacity-45 cursor-pointer"
                   >
                     {submittingCheckout ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4 text-amber-400" />}
                     {submittingCheckout ? 'Registrando compra...' : 'Confirmar y enviar comprobante'}
@@ -1759,6 +2004,84 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 </button>
               </div>
             </div>
+
+            {subError && (
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-xs font-semibold text-amber-950 flex items-center justify-between gap-2">
+                <span>{subError}</span>
+                <button type="button" onClick={() => setSubError(null)} className="cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {pendingPayments.length > 0 && (
+              <section className="aev-card p-4 space-y-3 bg-amber-50/60 border-amber-300">
+                <h2 className="font-display text-sm font-extrabold text-slate-950">
+                  Pagos enviados y verificaciones ({pendingPayments.length})
+                </h2>
+                <div className="space-y-2.5">
+                  {pendingPayments.map((mp) => (
+                    <div
+                      key={mp.id}
+                      className="p-3.5 rounded-xl bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-bold text-slate-950">Compra #{mp.id.slice(0, 8)}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md font-bold ${
+                              mp.paymentStatus === 'rejected'
+                                ? 'bg-red-100 text-red-900'
+                                : 'bg-amber-100 text-amber-950'
+                            }`}
+                          >
+                            {mp.paymentStatus === 'rejected' ? 'Pago rechazado — requiere corrección' : 'En verificación'}
+                          </span>
+                        </div>
+                        <p className="text-slate-600 font-mono">
+                          Ref: {mp.paymentReference} · ${mp.grandTotalUsd.toFixed(2)} USD (Bs. {mp.grandTotalVes.toLocaleString('es-VE')})
+                        </p>
+                        {mp.paymentStatus === 'rejected' && mp.paymentRejectionReason && (
+                          <p className="text-red-800 font-semibold">Motivo: {mp.paymentRejectionReason}</p>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {mp.paymentProofUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewReceipt({
+                                url: mp.paymentProofUrl,
+                                title: `Comprobante enviado · Compra #${mp.id.slice(0, 8)}`,
+                              })
+                            }
+                            className="px-3 py-1.5 rounded-xl border border-slate-300 font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                          >
+                            Ver envío
+                          </button>
+                        )}
+                        {mp.paymentStatus === 'rejected' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setResubmitTarget(mp);
+                              setResubMethod(mp.paymentMethod);
+                              setResubBank(mp.paymentBankOrigin);
+                              setResubRef('');
+                              setResubDate(new Date().toISOString().slice(0, 16));
+                              setResubFile(null);
+                            }}
+                            className="px-3.5 py-1.5 rounded-xl aev-btn-primary cursor-pointer"
+                          >
+                            Corregir y reenviar
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
 
             {ordersSubTab !== 'reembolsos' ? (
               <div className="space-y-4">
@@ -1945,14 +2268,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           {rf.status}
                         </span>
                         {rf.receiptUrl && (
-                          <a
-                            href={rf.receiptUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="text-xs font-bold text-amber-700 underline"
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewReceipt({
+                                url: rf.receiptUrl || '',
+                                title: `Comprobante de reembolso · ${rf.storeName}`,
+                              })
+                            }
+                            className="text-xs font-bold text-amber-700 underline cursor-pointer"
                           >
                             Ver comprobante
-                          </a>
+                          </button>
                         )}
                       </div>
                     </article>
@@ -2047,10 +2374,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
             </form>
           </div>
         )}
+        <AdSenseBanner />
       </main>
 
       {/* Mobile Bottom Nav (<= 15% height) */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 grid grid-cols-4 h-16">
+      <nav className="safe-bottom lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 grid grid-cols-4 min-h-16">
         {(
           [
             ['home', 'Inicio', Home],
@@ -2162,6 +2490,125 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
           </form>
         </div>
       )}
+
+      {/* Resubmit Rejected Payment Modal */}
+      {resubmitTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form onSubmit={handleResubmitPaymentSubmit} className="w-full max-w-md aev-card p-6 space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display text-base font-extrabold text-slate-950">
+                Reenviar comprobante · #{resubmitTarget.id.slice(0, 8)}
+              </h3>
+              <button type="button" onClick={() => setResubmitTarget(null)} className="p-1 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {resubmitTarget.paymentRejectionReason && (
+              <p className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-900 font-semibold">
+                Motivo anterior: {resubmitTarget.paymentRejectionReason}
+              </p>
+            )}
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={resubMethod}
+                onChange={(e) => setResubMethod(e.target.value as 'pago_movil' | 'transferencia')}
+                className="px-3 py-2 border border-slate-300 rounded-xl bg-white"
+              >
+                <option value="pago_movil">Pago Móvil</option>
+                <option value="transferencia">Transferencia</option>
+              </select>
+              <input
+                type="text"
+                required
+                value={resubBank}
+                onChange={(e) => setResubBank(e.target.value)}
+                placeholder="Banco emisor"
+                className="px-3 py-2 border border-slate-300 rounded-xl"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="text"
+                required
+                value={resubRef}
+                onChange={(e) => setResubRef(e.target.value)}
+                placeholder="Nueva referencia"
+                className="px-3 py-2 border border-slate-300 rounded-xl font-mono"
+              />
+              <input
+                type="datetime-local"
+                required
+                value={resubDate}
+                onChange={(e) => setResubDate(e.target.value)}
+                className="px-3 py-2 border border-slate-300 rounded-xl"
+              />
+            </div>
+            <label className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-dashed border-slate-400 bg-slate-50 hover:bg-amber-50 font-bold cursor-pointer">
+              <Upload className="w-4 h-4 text-amber-600" />
+              {resubFile ? resubFile.name : 'Adjuntar nuevo comprobante *'}
+              <input
+                type="file"
+                accept="image/*"
+                onChange={(e) => setResubFile(e.target.files?.[0] || null)}
+                className="sr-only"
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setResubmitTarget(null)} className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer">
+                Cancelar
+              </button>
+              <button type="submit" disabled={actionBusy} className="px-4 py-2 aev-btn-primary">
+                {actionBusy ? 'Enviando...' : 'Reenviar comprobante'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* In-app Receipt Lightbox Modal (safe for Android WebView and data: URLs) */}
+      {previewReceipt && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-2xl bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <header className="px-4 py-3 bg-slate-950 text-white flex items-center justify-between gap-3">
+              <p className="text-xs font-bold truncate">{previewReceipt.title}</p>
+              <button
+                type="button"
+                onClick={() => setPreviewReceipt(null)}
+                aria-label="Cerrar comprobante"
+                className="p-1.5 rounded-lg hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </header>
+            <div className="p-4 bg-slate-100 overflow-auto flex-1 flex flex-col items-center justify-center gap-3">
+              {previewReceipt.url.startsWith('data:application/pdf') ? (
+                <iframe
+                  src={previewReceipt.url}
+                  title={previewReceipt.title}
+                  className="w-full h-[65vh] rounded-xl border border-slate-300 bg-white"
+                />
+              ) : (
+                <img
+                  src={previewReceipt.url}
+                  alt={previewReceipt.title}
+                  className="max-h-[70vh] w-auto object-contain rounded-xl border border-slate-300 bg-white"
+                />
+              )}
+              <a
+                href={previewReceipt.url}
+                download="comprobante-alexpressve"
+                className="text-xs font-bold text-amber-800 underline"
+              >
+                Descargar comprobante
+              </a>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -2169,9 +2616,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 const ProductCard: React.FC<{
   product: Product;
   rateNum: number;
+  storeDeliveryEnabled?: boolean;
   onAdd: () => void;
   onOpenStore?: () => void;
-}> = ({ product, rateNum, onAdd, onOpenStore }) => {
+}> = ({ product, rateNum, storeDeliveryEnabled = true, onAdd, onOpenStore }) => {
   const unitUsd = effectiveUnitPriceUsd(product);
   const regularUsd = product.priceUsd || product.price;
   const unitVes = rateNum > 0 ? round2(unitUsd * rateNum) : product.priceVes || 0;
@@ -2193,6 +2641,11 @@ const ProductCard: React.FC<{
           {product.isOffer && product.offerPriceUsd && (
             <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-extrabold uppercase">
               Oferta
+            </span>
+          )}
+          {!storeDeliveryEnabled && (
+            <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-slate-900/85 text-amber-200 text-[10px] font-bold">
+              Sin delivery · Solo ver
             </span>
           )}
           {product.stock <= 0 && (
@@ -2233,15 +2686,25 @@ const ProductCard: React.FC<{
       </div>
 
       <div className="px-3.5 pb-3.5">
-        <button
-          type="button"
-          disabled={product.stock <= 0 || !product.available}
-          onClick={onAdd}
-          className="w-full py-2 rounded-xl aev-btn-primary text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          Agregar al carrito
-        </button>
+        {storeDeliveryEnabled ? (
+          <button
+            type="button"
+            disabled={product.stock <= 0 || !product.available}
+            onClick={onAdd}
+            className="w-full py-2 rounded-xl aev-btn-primary text-xs inline-flex items-center justify-center gap-1.5 disabled:opacity-40 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Agregar al carrito
+          </button>
+        ) : (
+          <button
+            type="button"
+            disabled
+            className="w-full py-2 rounded-xl bg-slate-100 border border-slate-200 text-slate-500 text-xs font-bold inline-flex items-center justify-center cursor-not-allowed"
+          >
+            Solo ver (sin delivery)
+          </button>
+        )}
       </div>
     </article>
   );

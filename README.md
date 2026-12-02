@@ -68,23 +68,30 @@ firebase deploy --only firestore:rules,storage
 
 ---
 
-## Generar APK Android (Capacitor)
+## Generar APK Android (Capacitor + PowerShell)
+
+Script automatizado listo para Windows PowerShell (instala Capacitor, compila Vite, configura permisos en `AndroidManifest.xml` y ejecuta Gradle):
 
 ```powershell
-# 1. Instalar dependencias nativas de Capacitor (una sola vez)
-npm install @capacitor/core @capacitor/cli @capacitor/android
+# Compilar APK para Compradores (por defecto)
+.\scripts\build-android-apk.ps1 -Modulo compradores
 
-# 2. Compilar web y crear proyecto Android nativo
+# Compilar APK para Comercios o Administración
+.\scripts\build-android-apk.ps1 -Modulo comercios
+.\scripts\build-android-apk.ps1 -Modulo admin
+```
+
+O de forma manual paso a paso:
+```powershell
+npm install @capacitor/core @capacitor/cli @capacitor/android
+$env:VITE_DEFAULT_MODULE="compradores"
+$env:VITE_API_BASE_URL="https://ais-pre-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app"
 npm run build
 npx cap add android
 npx cap sync android
-
-# 3. Abrir en Android Studio o compilar APK directamente
-npx cap open android
-# O desde la carpeta android/:
-# .\gradlew assembleDebug
+# Desde android/: .\gradlew.bat assembleDebug
 ```
-> Para compilar una APK enfocada en Compradores o Comercios, define `VITE_DEFAULT_MODULE=compradores` o `VITE_DEFAULT_MODULE=comercios` antes de `npm run build`.
+> El script configura automáticamente permisos de Cámara, Ubicación GPS, Almacenamiento de imágenes e Internet (`usesCleartextTraffic="false"`).
 
 ---
 

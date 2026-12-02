@@ -48,6 +48,7 @@ import {
   canBuyerCancelDirectly,
   defaultNotificationPreferences,
   isAdult18Plus,
+  isStoreDeliveryAvailable,
   isValidSubOrderTransition,
   normalizeBuyerIdentifier,
   normalizePhoneVEInput,
@@ -331,8 +332,31 @@ function toIsoDate(val: unknown): string {
   return new Date().toISOString();
 }
 
+const DEFAULT_PACKAGED_BACKEND_URL =
+  'https://ais-pre-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app';
+
+function isPackagedAppOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const { protocol, hostname, port } = window.location;
+  if (protocol === 'capacitor:' || protocol === 'file:' || protocol === 'ionic:') {
+    return true;
+  }
+  if (hostname === 'localhost' && !port && protocol === 'https:') {
+    return true;
+  }
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  if (hostname === 'localhost' && !port && /Electron|Android|;\s*wv\)/i.test(ua)) {
+    return true;
+  }
+  return false;
+}
+
 function locationOriginSafe(): string {
   if (typeof window === 'undefined') return '';
+  if (isPackagedAppOrigin()) {
+    const publicWeb = ((import.meta.env.VITE_PUBLIC_WEB_URL as string | undefined) || '').trim().replace(/\/+$/, '');
+    return `${publicWeb || DEFAULT_PACKAGED_BACKEND_URL}/`;
+  }
   return `${window.location.origin}${window.location.pathname}`;
 }
 
@@ -365,25 +389,6 @@ export function mapFirebaseError(error: unknown): string {
     'firestore/permission-denied': 'Firestore rechazó la operación por reglas de seguridad (permission-denied).',
   };
   return (err.code && map[err.code]) || err.message || 'Ocurrió un error inesperado.';
-}
-
-const DEFAULT_PACKAGED_BACKEND_URL =
-  'https://ais-pre-5yray35eclfce4dazs2j7c-210877371724.us-east1.run.app';
-
-function isPackagedAppOrigin(): boolean {
-  if (typeof window === 'undefined') return false;
-  const { protocol, hostname, port } = window.location;
-  if (protocol === 'capacitor:' || protocol === 'file:' || protocol === 'ionic:') {
-    return true;
-  }
-  if (hostname === 'localhost' && !port && protocol === 'https:') {
-    return true;
-  }
-  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  if (hostname === 'localhost' && !port && /Electron|Android|;\s*wv\)/i.test(ua)) {
-    return true;
-  }
-  return false;
 }
 
 const ENV_API_BASE_URL = (
@@ -1678,15 +1683,23 @@ export async function deleteBuyerBiometrics(sessionId: string): Promise<void> {
 
 export function subscribeBuyerKycSessions(
   buyerUid: string,
-  cb: (sessions: BuyerKycSession[]) => void
+  cb: (sessions: BuyerKycSession[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   const q = query(collection(db, COLLECTIONS.BIOMETRICS), where('comprador_uid', '==', buyerUid));
-  return onSnapshot(q, (snap) => {
-    const list = snap.docs
-      .map((d) => mapKycSession(d.id, d.data() as Record<string, unknown>))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    cb(list);
-  });
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapKycSession(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      cb(list);
+    },
+    (err) => {
+      console.warn('Error en suscripción KYC:', err);
+      onError?.(err);
+    }
+  );
 }
 
 function mapKycSession(id: string, d: Record<string, unknown>): BuyerKycSession {
@@ -2593,14 +2606,24 @@ export async function listAllActiveProducts(): Promise<Product[]> {
   }
 }
 
-export function subscribeAllProductsForAdmin(cb: (products: Product[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.PRODUCTS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    );
-  });
+export function subscribeAllProductsForAdmin(
+  cb: (products: Product[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.PRODUCTS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando catálogo global:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export async function adminSetProductBlocked(productId: string, blocked: boolean): Promise<void> {
@@ -3010,30 +3033,38 @@ export async function getPublicStorePreview(
 
 export function subscribeStoreReviews(
   merchantId: string,
-  cb: (reviews: VerifiedReview[]) => void
+  cb: (reviews: VerifiedReview[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   const q = query(collection(db, COLLECTIONS.REVIEWS), where('vendedor_uid', '==', merchantId));
-  return onSnapshot(q, (snap) => {
-    const list = snap.docs
-      .map((d) => {
-        const x = d.data() as Record<string, unknown>;
-        return {
-          id: d.id,
-          subOrderId: String(x.subpedido_id || ''),
-          buyerUid: String(x.comprador_uid || ''),
-          buyerAlias: String(x.comprador_alias || 'Comprador verificado'),
-          merchantId: String(x.vendedor_uid || merchantId),
-          storeSlug: String(x.slug_tienda || ''),
-          productId: typeof x.producto_id === 'string' ? x.producto_id : undefined,
-          rating: Number(x.calificacion || 5),
-          comment: String(x.comentario || ''),
-          imageUrls: Array.isArray(x.imagenes_urls) ? (x.imagenes_urls as string[]) : [],
-          createdAt: toIsoDate(x.created_at),
-        };
-      })
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    cb(list);
-  });
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => {
+          const x = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            subOrderId: String(x.subpedido_id || ''),
+            buyerUid: String(x.comprador_uid || ''),
+            buyerAlias: String(x.comprador_alias || 'Comprador verificado'),
+            merchantId: String(x.vendedor_uid || merchantId),
+            storeSlug: String(x.slug_tienda || ''),
+            productId: typeof x.producto_id === 'string' ? x.producto_id : undefined,
+            rating: Number(x.calificacion || 5),
+            comment: String(x.comentario || ''),
+            imageUrls: Array.isArray(x.imagenes_urls) ? (x.imagenes_urls as string[]) : [],
+            createdAt: toIsoDate(x.created_at),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      cb(list);
+    },
+    (err) => {
+      console.warn('Error cargando reseñas:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export async function submitVerifiedReview(payload: {
@@ -3086,6 +3117,76 @@ export async function submitVerifiedReview(payload: {
   const ratings = revSnap.docs.map((d) => Number(d.data().calificacion || 5));
   const avg = ratings.length > 0 ? round2(ratings.reduce((a, b) => a + b, 0) / ratings.length) : cleanRating;
   await updateDoc(doc(db, COLLECTIONS.PUBLIC_STORES, payload.subOrder.storeSlug), {
+    calificacion_promedio: avg,
+    calificacion_total: ratings.length || 1,
+    updated_at: serverTimestamp(),
+  }).catch(() => undefined);
+}
+
+export async function submitNoDeliveryStoreRating(payload: {
+  storeSlug: string;
+  merchantId: string;
+  buyerName: string;
+  rating: number;
+  comment: string;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Inicia sesión para calificar esta tienda.');
+  const storeSnap = await getDoc(doc(db, COLLECTIONS.PUBLIC_STORES, payload.storeSlug));
+  if (!storeSnap.exists()) {
+    throw new Error('No se encontró la tienda seleccionada.');
+  }
+  const storeData = storeSnap.data() as Record<string, unknown>;
+  if (Boolean(storeData.cuenta_suspendida)) {
+    throw new Error('Esta tienda está suspendida temporalmente.');
+  }
+  if (String(storeData.vendedor_uid || '') !== payload.merchantId) {
+    throw new Error('Los datos de la tienda no coinciden.');
+  }
+  if (isStoreDeliveryAvailable(Boolean(storeData.delivery_habilitado), parseDeliveryConfig(storeData))) {
+    throw new Error('Las tiendas con delivery activo reciben reseñas tras confirmar un pedido.');
+  }
+
+  const cleanRating = Math.min(5, Math.max(1, Math.round(payload.rating)));
+  const cleanComment = payload.comment.trim().slice(0, 600);
+  if (cleanComment.length < 4) {
+    throw new Error('Escribe un comentario breve de al menos 4 caracteres.');
+  }
+
+  const aliasParts = payload.buyerName.trim().split(/\s+/);
+  const alias = aliasParts.length > 1 ? `${aliasParts[0]} ${aliasParts[1][0]}.` : aliasParts[0] || 'Cliente';
+
+  const reviewId = `obs_${payload.merchantId}_${user.uid}`;
+  const reviewRef = doc(db, COLLECTIONS.REVIEWS, reviewId);
+  const existingRev = await getDoc(reviewRef);
+
+  if (existingRev.exists()) {
+    await updateDoc(reviewRef, {
+      comprador_alias: alias,
+      calificacion: cleanRating,
+      comentario: cleanComment,
+    });
+  } else {
+    await setDoc(reviewRef, {
+      subpedido_id: `obs_${payload.merchantId}`,
+      comprador_uid: user.uid,
+      comprador_alias: alias,
+      vendedor_uid: payload.merchantId,
+      slug_tienda: payload.storeSlug,
+      producto_id: '',
+      calificacion: cleanRating,
+      comentario: cleanComment,
+      imagenes_urls: [],
+      created_at: serverTimestamp(),
+    });
+  }
+
+  const revSnap = await getDocs(
+    query(collection(db, COLLECTIONS.REVIEWS), where('vendedor_uid', '==', payload.merchantId))
+  );
+  const ratings = revSnap.docs.map((d) => Number(d.data().calificacion || 5));
+  const avg = ratings.length > 0 ? round2(ratings.reduce((a, b) => a + b, 0) / ratings.length) : cleanRating;
+  await updateDoc(doc(db, COLLECTIONS.PUBLIC_STORES, payload.storeSlug), {
     calificacion_promedio: avg,
     calificacion_total: ratings.length || 1,
     updated_at: serverTimestamp(),
@@ -3199,6 +3300,7 @@ export async function submitMultiStoreCheckout(payload: {
     items: CartItem[];
     deliveryCostUsd: number;
     deliveryZoneLabel: string;
+    deliveryAvailable?: boolean;
   }>;
 }): Promise<{ purchase: MasterPurchase; subOrders: SubOrder[] }> {
   const user = auth.currentUser;
@@ -3207,8 +3309,34 @@ export async function submitMultiStoreCheckout(payload: {
     throw new Error('Tu identidad debe estar verificada y aprobada antes de comprar.');
   }
   if (payload.storeGroups.length === 0) throw new Error('El carrito está vacío.');
+  const blockedGroup = payload.storeGroups.find((g) => g.deliveryAvailable === false);
+  if (blockedGroup) {
+    throw new Error(
+      `"${blockedGroup.storeName}" no tiene delivery disponible para tu pedido. Solo permite observar su catálogo y calificar.`
+    );
+  }
   if (!payload.paymentBankOrigin.trim() || payload.paymentReference.trim().length < 4) {
     throw new Error('Ingresa el banco emisor y el número de referencia del pago.');
+  }
+
+  for (const g of payload.storeGroups) {
+    const cleanSlug = (g.storeSlug || '').trim().toLowerCase();
+    if (!cleanSlug) {
+      throw new Error(`No se pudo verificar el delivery de "${g.storeName}".`);
+    }
+    const storeSnap = await getDoc(doc(db, COLLECTIONS.PUBLIC_STORES, cleanSlug));
+    if (!storeSnap.exists()) {
+      throw new Error(`La tienda "${g.storeName}" ya no se encuentra publicada.`);
+    }
+    const sData = storeSnap.data() as Record<string, unknown>;
+    if (Boolean(sData.cuenta_suspendida)) {
+      throw new Error(`La tienda "${g.storeName}" está suspendida temporalmente.`);
+    }
+    if (!isStoreDeliveryAvailable(Boolean(sData.delivery_habilitado), parseDeliveryConfig(sData))) {
+      throw new Error(
+        `La tienda "${g.storeName}" no tiene delivery activo. No se pueden procesar compras; solo observar y calificar.`
+      );
+    }
   }
 
   const proofUrl = await uploadAsset(payload.proofFile, user.uid, 'comprobante');
@@ -3242,6 +3370,7 @@ export async function submitMultiStoreCheckout(payload: {
       body: JSON.stringify({
         groups: payload.storeGroups.map((g) => ({
           merchantId: g.merchantId,
+          storeSlug: g.storeSlug,
           productsSubtotalUsd: round2(
             g.items.reduce((acc, item) => acc + item.unitPriceUsd * item.quantity, 0)
           ),
@@ -3382,9 +3511,73 @@ export async function submitMultiStoreCheckout(payload: {
   };
 }
 
+export async function resubmitRejectedMasterPayment(payload: {
+  purchase: MasterPurchase;
+  linkedSubOrders: SubOrder[];
+  buyerName: string;
+  paymentMethod: 'pago_movil' | 'transferencia';
+  paymentBankOrigin: string;
+  paymentReference: string;
+  paymentDateTime: string;
+  proofFile: File;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== payload.purchase.buyerUid) {
+    throw new Error('Inicia sesión como el comprador titular de la compra.');
+  }
+  if (payload.purchase.paymentStatus !== 'rejected' && payload.purchase.paymentStatus !== 'pending_proof') {
+    throw new Error('Este pago no admite reenvío en su estado actual.');
+  }
+  const cleanRef = payload.paymentReference.trim().slice(0, 60);
+  if (cleanRef.length < 4) throw new Error('Ingresa el número de referencia bancaria.');
+  const proofUrl = await uploadAsset(payload.proofFile, user.uid, 'comprobante');
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.MASTER_PURCHASES, payload.purchase.id), {
+    metodo_pago: payload.paymentMethod,
+    banco_origen: payload.paymentBankOrigin.trim().slice(0, 80),
+    referencia_pago: cleanRef,
+    fecha_hora_pago: payload.paymentDateTime.trim().slice(0, 60) || new Date().toISOString().slice(0, 16),
+    comprobante_url: proofUrl,
+    estado_pago: 'submitted',
+    motivo_rechazo_pago: '',
+    updated_at: serverTimestamp(),
+  });
+  for (const so of payload.linkedSubOrders) {
+    if (so.paymentStatus === 'rejected' || so.paymentStatus === 'pending_proof') {
+      batch.update(doc(db, COLLECTIONS.SUBORDERS, so.id), {
+        estado: 'Comprobante enviado',
+        estado_pago: 'submitted',
+        updated_at: serverTimestamp(),
+      });
+    }
+  }
+  await withTimeout(batch.commit(), 'reenviar comprobante de pago', 20000);
+
+  await sendNotification({
+    targetUid: user.uid,
+    targetRole: 'comprador',
+    eventKey: 'pago_recibido',
+    title: 'Nuevo comprobante enviado',
+    body: `Reenviamos el comprobante Ref. ${cleanRef} para validación de administración.`,
+    linkModule: 'compradores',
+    referenceId: payload.purchase.id,
+  });
+
+  await writeAuditLog({
+    actorName: payload.buyerName,
+    actorRole: 'comprador',
+    action: 'COMPRA_COMPROBANTE_REENVIADO',
+    targetType: 'compra_general',
+    targetId: payload.purchase.id,
+    details: `Ref ${cleanRef}`,
+  });
+}
+
 export function subscribeBuyerPurchasesAndSubOrders(
   buyerUid: string,
-  cb: (data: { purchases: MasterPurchase[]; subOrders: SubOrder[] }) => void
+  cb: (data: { purchases: MasterPurchase[]; subOrders: SubOrder[] }) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   let purchases: MasterPurchase[] = [];
   let subOrders: SubOrder[] = [];
@@ -3396,6 +3589,10 @@ export function subscribeBuyerPurchasesAndSubOrders(
         .map((d) => mapMasterPurchase(d.id, d.data() as Record<string, unknown>))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       cb({ purchases, subOrders });
+    },
+    (err) => {
+      console.warn('Error cargando compras del comprador:', err);
+      onError?.(err);
     }
   );
   const u2 = onSnapshot(
@@ -3405,6 +3602,10 @@ export function subscribeBuyerPurchasesAndSubOrders(
         .map((d) => mapSubOrder(d.id, d.data() as Record<string, unknown>))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       cb({ purchases, subOrders });
+    },
+    (err) => {
+      console.warn('Error cargando subpedidos del comprador:', err);
+      onError?.(err);
     }
   );
   return () => {
@@ -3413,7 +3614,11 @@ export function subscribeBuyerPurchasesAndSubOrders(
   };
 }
 
-export function subscribeMerchantSubOrders(merchantId: string, cb: (subOrders: SubOrder[]) => void): () => void {
+export function subscribeMerchantSubOrders(
+  merchantId: string,
+  cb: (subOrders: SubOrder[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
   return onSnapshot(
     query(collection(db, COLLECTIONS.SUBORDERS), where('vendedor_uid', '==', merchantId)),
     (snap) => {
@@ -3422,11 +3627,19 @@ export function subscribeMerchantSubOrders(merchantId: string, cb: (subOrders: S
           .map((d) => mapSubOrder(d.id, d.data() as Record<string, unknown>))
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
+    },
+    (err) => {
+      console.warn('Error cargando subpedidos del comercio:', err);
+      onError?.(err);
     }
   );
 }
 
-export function subscribeMerchantPayouts(merchantId: string, cb: (payouts: StorePayoutRecord[]) => void): () => void {
+export function subscribeMerchantPayouts(
+  merchantId: string,
+  cb: (payouts: StorePayoutRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
   return onSnapshot(
     query(collection(db, COLLECTIONS.PAYOUTS), where('vendedor_uid', '==', merchantId)),
     (snap) => {
@@ -3435,6 +3648,10 @@ export function subscribeMerchantPayouts(merchantId: string, cb: (payouts: Store
           .map((d) => mapPayoutDoc(d.id, d.data() as Record<string, unknown>))
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
+    },
+    (err) => {
+      console.warn('Error cargando liquidaciones del comercio:', err);
+      onError?.(err);
     }
   );
 }
@@ -3499,6 +3716,25 @@ function mapRefundDoc(id: string, d: Record<string, unknown>): RefundRecord {
   };
 }
 
+async function restoreSubOrderStock(subOrder: SubOrder): Promise<void> {
+  for (const it of subOrder.items) {
+    if (!it.productId || !Number.isFinite(it.quantity) || it.quantity <= 0) continue;
+    try {
+      const pRef = doc(db, COLLECTIONS.PRODUCTS, it.productId);
+      const pSnap = await getDoc(pRef);
+      if (!pSnap.exists()) continue;
+      const current = Number(pSnap.data()?.stock || 0);
+      const nextStock = Math.min(1_000_000, Math.max(0, Math.round(current + it.quantity)));
+      await updateDoc(pRef, {
+        stock: nextStock,
+        updated_at: serverTimestamp(),
+      });
+    } catch {
+      // Non-fatal stock restoration attempt
+    }
+  }
+}
+
 export async function updateSubOrderFulfillment(
   subOrder: SubOrder,
   nextStatus: SubOrderStatus,
@@ -3520,6 +3756,7 @@ export async function updateSubOrderFulfillment(
   await updateDoc(doc(db, COLLECTIONS.SUBORDERS, subOrder.id), updates);
 
   if (nextStatus === 'Rechazado por tienda') {
+    await restoreSubOrderStock(subOrder);
     const buyerSnap = await getDoc(doc(db, COLLECTIONS.BUYERS, subOrder.buyerUid)).catch(() => null);
     const pm = (buyerSnap?.data()?.pago_movil_reembolso as Record<string, string>) || {};
     await addDoc(collection(db, COLLECTIONS.REFUNDS), {
@@ -3581,6 +3818,8 @@ export async function cancelSubOrderDirectly(
     archivado: true,
     updated_at: serverTimestamp(),
   });
+
+  await restoreSubOrderStock(subOrder);
 
   if (subOrder.paymentStatus === 'approved' || subOrder.paymentStatus === 'submitted') {
     await addDoc(collection(db, COLLECTIONS.REFUNDS), {
@@ -3682,24 +3921,44 @@ export async function confirmBuyerDelivery(subOrder: SubOrder): Promise<void> {
 // ADMIN CONSOLE QUERIES & ACTIONS
 // ======================================================
 
-export function subscribeAllBuyersForAdmin(cb: (buyers: BuyerAccount[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.BUYERS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => mapFirestoreBuyer(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    );
-  });
+export function subscribeAllBuyersForAdmin(
+  cb: (buyers: BuyerAccount[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.BUYERS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapFirestoreBuyer(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando compradores:', err);
+      onError?.(err);
+    }
+  );
 }
 
-export function subscribeAllKycSessionsForAdmin(cb: (sessions: BuyerKycSession[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.BIOMETRICS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => mapKycSession(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    );
-  });
+export function subscribeAllKycSessionsForAdmin(
+  cb: (sessions: BuyerKycSession[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.BIOMETRICS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapKycSession(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando sesiones KYC:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export async function adminReviewBuyerKyc(
@@ -3752,47 +4011,91 @@ export async function adminReviewBuyerKyc(
   });
 }
 
-export function subscribeAllMasterPurchasesForAdmin(cb: (items: MasterPurchase[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.MASTER_PURCHASES), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => mapMasterPurchase(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    );
-  });
+export function subscribeAllMasterPurchasesForAdmin(
+  cb: (items: MasterPurchase[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.MASTER_PURCHASES),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapMasterPurchase(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando compras:', err);
+      onError?.(err);
+    }
+  );
 }
 
-export function subscribeAllSubOrdersForAdmin(cb: (items: SubOrder[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.SUBORDERS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => mapSubOrder(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    );
-  });
+export function subscribeAllSubOrdersForAdmin(
+  cb: (items: SubOrder[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.SUBORDERS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapSubOrder(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando subpedidos:', err);
+      onError?.(err);
+    }
+  );
 }
 
-export function subscribeAllPayoutsForAdmin(cb: (items: StorePayoutRecord[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.PAYOUTS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => mapPayoutDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    );
-  });
+export function subscribeAllPayoutsForAdmin(
+  cb: (items: StorePayoutRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.PAYOUTS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapPayoutDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando liquidaciones:', err);
+      onError?.(err);
+    }
+  );
 }
 
-export function subscribeAllRefundsForAdmin(cb: (items: RefundRecord[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.REFUNDS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => mapRefundDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    );
-  });
+export function subscribeAllRefundsForAdmin(
+  cb: (items: RefundRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.REFUNDS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapRefundDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando reembolsos:', err);
+      onError?.(err);
+    }
+  );
 }
 
-export function subscribeBuyerRefunds(buyerUid: string, cb: (items: RefundRecord[]) => void): () => void {
+export function subscribeBuyerRefunds(
+  buyerUid: string,
+  cb: (items: RefundRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
   return onSnapshot(
     query(collection(db, COLLECTIONS.REFUNDS), where('comprador_uid', '==', buyerUid)),
     (snap) => {
@@ -3801,34 +4104,48 @@ export function subscribeBuyerRefunds(buyerUid: string, cb: (items: RefundRecord
           .map((d) => mapRefundDoc(d.id, d.data() as Record<string, unknown>))
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
+    },
+    (err) => {
+      console.warn('Error cargando reembolsos del comprador:', err);
+      onError?.(err);
     }
   );
 }
 
-export function subscribeAccountingRecords(cb: (items: LegalAccountingRecord[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.ACCOUNTING_RECORDS), (snap) => {
-    cb(
-      snap.docs.map((d) => {
-        const x = d.data() as Record<string, unknown>;
-        return {
-          id: d.id,
-          subOrderId: String(x.subpedido_id || ''),
-          masterPurchaseId: String(x.compra_general_id || ''),
-          buyerUid: String(x.comprador_uid || ''),
-          merchantId: String(x.vendedor_uid || ''),
-          storeName: String(x.nombre_tienda || ''),
-          productsSubtotalUsd: Number(x.subtotal_productos_usd || 0),
-          deliveryCostUsd: Number(x.costo_delivery_usd || 0),
-          alExpressCommissionUsd: Number(x.comision_alexpress_usd || 0),
-          storeNetProductsUsd: Number(x.ganancia_tienda_usd || 0),
-          exchangeRate: Number(x.tasa_bcv || 0),
-          paymentReference: String(x.referencia_pago || ''),
-          confirmedAt: String(x.confirmado_at || ''),
-          retainedUntil: String(x.retencion_hasta || ''),
-        };
-      })
-    );
-  });
+export function subscribeAccountingRecords(
+  cb: (items: LegalAccountingRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.ACCOUNTING_RECORDS),
+    (snap) => {
+      cb(
+        snap.docs.map((d) => {
+          const x = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            subOrderId: String(x.subpedido_id || ''),
+            masterPurchaseId: String(x.compra_general_id || ''),
+            buyerUid: String(x.comprador_uid || ''),
+            merchantId: String(x.vendedor_uid || ''),
+            storeName: String(x.nombre_tienda || ''),
+            productsSubtotalUsd: Number(x.subtotal_productos_usd || 0),
+            deliveryCostUsd: Number(x.costo_delivery_usd || 0),
+            alExpressCommissionUsd: Number(x.comision_alexpress_usd || 0),
+            storeNetProductsUsd: Number(x.ganancia_tienda_usd || 0),
+            exchangeRate: Number(x.tasa_bcv || 0),
+            paymentReference: String(x.referencia_pago || ''),
+            confirmedAt: String(x.confirmado_at || ''),
+            retainedUntil: String(x.retencion_hasta || ''),
+          };
+        })
+      );
+    },
+    (err) => {
+      console.warn('Error cargando registros contables:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export async function adminVerifyMasterPayment(
@@ -3900,11 +4217,15 @@ export async function adminStartStorePayout(
   admin: { uid: string; name: string },
   exchangeRate: number
 ): Promise<string> {
-  if (eligibleSubOrders.length === 0) throw new Error('No hay subpedidos disponibles para transferir.');
-  const productsGross = round2(eligibleSubOrders.reduce((a, b) => a + b.productsSubtotalUsd, 0));
-  const commissionUsd = round2(eligibleSubOrders.reduce((a, b) => a + b.alExpressCommissionUsd, 0));
-  const netProducts = round2(eligibleSubOrders.reduce((a, b) => a + b.storeNetProductsUsd, 0));
-  const deliveryUsd = round2(eligibleSubOrders.reduce((a, b) => a + b.deliveryCostUsd, 0));
+  const trulyEligible = eligibleSubOrders.filter((s) => s.payoutStatus === 'Disponible para transferencia');
+  if (trulyEligible.length === 0) throw new Error('No hay subpedidos disponibles para transferir.');
+  if (!merchant.payoutBank || !merchant.payoutPhone || !merchant.payoutDocument) {
+    throw new Error('Este comercio no tiene completos sus datos bancarios de recepción (banco, teléfono y cédula/RIF).');
+  }
+  const productsGross = round2(trulyEligible.reduce((a, b) => a + b.productsSubtotalUsd, 0));
+  const commissionUsd = round2(trulyEligible.reduce((a, b) => a + b.alExpressCommissionUsd, 0));
+  const netProducts = round2(trulyEligible.reduce((a, b) => a + b.storeNetProductsUsd, 0));
+  const deliveryUsd = round2(trulyEligible.reduce((a, b) => a + b.deliveryCostUsd, 0));
   const totalTransferUsd = round2(netProducts + deliveryUsd);
 
   const payoutRef = doc(collection(db, COLLECTIONS.PAYOUTS));
@@ -3912,7 +4233,7 @@ export async function adminStartStorePayout(
   batch.set(payoutRef, {
     vendedor_uid: merchant.id,
     nombre_tienda: merchant.storeName,
-    subpedidos_ids: eligibleSubOrders.map((s) => s.id),
+    subpedidos_ids: trulyEligible.map((s) => s.id),
     bruto_productos_usd: productsGross,
     comision_alexpress_usd: commissionUsd,
     neto_tienda_usd: netProducts,
@@ -3933,7 +4254,7 @@ export async function adminStartStorePayout(
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
   });
-  for (const so of eligibleSubOrders) {
+  for (const so of trulyEligible) {
     batch.update(doc(db, COLLECTIONS.SUBORDERS, so.id), {
       estado_liquidacion: 'Transferencia en proceso',
       liquidacion_id: payoutRef.id,
@@ -4073,6 +4394,7 @@ export async function adminResolveCancellationRequest(
   });
 
   if (approve) {
+    await restoreSubOrderStock(subOrder);
     const buyerSnap = await getDoc(doc(db, COLLECTIONS.BUYERS, subOrder.buyerUid)).catch(() => null);
     const pm = (buyerSnap?.data()?.pago_movil_reembolso as Record<string, string>) || {};
     await addDoc(collection(db, COLLECTIONS.REFUNDS), {
@@ -4107,15 +4429,33 @@ export async function adminResolveCancellationRequest(
   });
 }
 
+export async function loadExchangeRateConfig(): Promise<{
+  mode: 'bcv_auto' | 'manual_admin';
+  manualRate: number;
+  sourceLabel: string;
+}> {
+  const snap = await getDoc(doc(db, COLLECTIONS.CONFIG, 'tasa_cambio')).catch(() => null);
+  const d = (snap?.data() as Record<string, unknown>) || {};
+  return {
+    mode: d.modo === 'manual_admin' ? 'manual_admin' : 'bcv_auto',
+    manualRate: Number(d.tasa_manual || 0),
+    sourceLabel: String(d.fuente || 'Ajuste Manual AlExpressVE'),
+  };
+}
+
 export async function adminSaveExchangeRateConfig(payload: {
   mode: 'bcv_auto' | 'manual_admin';
   manualRate: number;
   sourceLabel: string;
 }): Promise<void> {
+  const rateVal = Number(payload.manualRate || 0);
+  if (payload.mode === 'manual_admin' && (!Number.isFinite(rateVal) || rateVal <= 0)) {
+    throw new Error('Ingresa una tasa manual mayor a 0 VES/USD.');
+  }
   await setDoc(doc(db, COLLECTIONS.CONFIG, 'tasa_cambio'), {
     modo: payload.mode,
-    tasa_manual: Number(payload.manualRate || 0),
-    fuente: payload.sourceLabel.trim() || 'Ajuste Manual AlExpressVE',
+    tasa_manual: Number.isFinite(rateVal) && rateVal > 0 ? rateVal : 0,
+    fuente: payload.sourceLabel.trim().slice(0, 80) || 'Ajuste Manual AlExpressVE',
     updated_at: serverTimestamp(),
   });
 }
@@ -4152,32 +4492,43 @@ export async function adminUnsuspendBuyer(buyerId: string, adminName: string): P
   });
 }
 
-export function subscribeAdminsForAdmin(cb: (admins: AdminUserRecord[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.ADMINS), (snap) => {
-    cb(
-      snap.docs.map((d) => {
-        const x = d.data() as Record<string, unknown>;
-        return {
-          uid: d.id,
-          email: String(x.email || ''),
-          name: String(x.nombre || ''),
-          role: x.rol === 'super_admin' ? 'super_admin' : 'admin',
-          active: x.activo !== false,
-          lastOnlineAt: String(x.ultimo_ping_at || ''),
-          createdAt: toIsoDate(x.created_at),
-        };
-      })
-    );
-  });
+export function subscribeAdminsForAdmin(
+  cb: (admins: AdminUserRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.ADMINS),
+    (snap) => {
+      cb(
+        snap.docs.map((d) => {
+          const x = d.data() as Record<string, unknown>;
+          return {
+            uid: d.id,
+            email: String(x.email || ''),
+            name: String(x.nombre || ''),
+            role: x.rol === 'super_admin' ? 'super_admin' : 'admin',
+            active: x.activo !== false,
+            lastOnlineAt: String(x.ultimo_ping_at || ''),
+            createdAt: toIsoDate(x.created_at),
+          };
+        })
+      );
+    },
+    (err) => {
+      console.warn('Error cargando administradores:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export async function pingAdminOnline(uid: string, email: string, name: string): Promise<void> {
   try {
     const ref = doc(db, COLLECTIONS.ADMINS, uid);
     const snap = await getDoc(ref);
+    const nowIso = new Date().toISOString();
     if (snap.exists()) {
       await updateDoc(ref, {
-        ultimo_ping_at: new Date().toISOString(),
+        ultimo_ping_at: nowIso,
         updated_at: serverTimestamp(),
       });
     } else if (email.toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL) {
@@ -4187,11 +4538,25 @@ export async function pingAdminOnline(uid: string, email: string, name: string):
         nombre: name || 'Super Admin',
         rol: 'super_admin',
         activo: true,
-        ultimo_ping_at: new Date().toISOString(),
+        ultimo_ping_at: nowIso,
         created_at: serverTimestamp(),
         updated_at: serverTimestamp(),
       });
     }
+    const adminsSnap = await getDocs(collection(db, COLLECTIONS.ADMINS)).catch(() => null);
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    const onlineCount = adminsSnap
+      ? adminsSnap.docs.filter((d) => {
+          const x = d.data();
+          const t = Date.parse(String(x.ultimo_ping_at || ''));
+          return x.activo === true && Number.isFinite(t) && t >= cutoff;
+        }).length
+      : 1;
+    await setDoc(doc(db, COLLECTIONS.CONFIG, 'soporte_estado'), {
+      admins_en_linea: Math.max(1, onlineCount),
+      ultimo_ping_iso: nowIso,
+      updated_at: serverTimestamp(),
+    }).catch(() => undefined);
   } catch {
     // non-fatal
   }
@@ -4204,8 +4569,21 @@ export async function adminSaveAdminRole(payload: {
   role: 'admin' | 'super_admin';
   active: boolean;
 }): Promise<void> {
-  await setDoc(doc(db, COLLECTIONS.ADMINS, payload.uid.trim()), {
-    uid: payload.uid.trim(),
+  const targetUid = payload.uid.trim();
+  const ref = doc(db, COLLECTIONS.ADMINS, targetUid);
+  const existing = await getDoc(ref).catch(() => null);
+  if (existing?.exists()) {
+    await updateDoc(ref, {
+      email: payload.email.trim().toLowerCase(),
+      nombre: payload.name.trim(),
+      rol: payload.role,
+      activo: payload.active,
+      updated_at: serverTimestamp(),
+    });
+    return;
+  }
+  await setDoc(ref, {
+    uid: targetUid,
     email: payload.email.trim().toLowerCase(),
     nombre: payload.name.trim(),
     rol: payload.role,
@@ -4220,37 +4598,57 @@ export async function adminRemoveAdminRole(uid: string): Promise<void> {
   await deleteDoc(doc(db, COLLECTIONS.ADMINS, uid));
 }
 
-export function subscribeAuditLogs(cb: (logs: AuditLogEntry[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.AUDIT_LOGS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => {
-          const x = d.data() as Record<string, unknown>;
-          return {
-            id: d.id,
-            actorUid: String(x.actor_uid || ''),
-            actorName: String(x.actor_nombre || ''),
-            actorRole: (x.actor_rol as AuditLogEntry['actorRole']) || 'system',
-            action: String(x.accion || ''),
-            targetType: String(x.objetivo_tipo || ''),
-            targetId: String(x.objetivo_id || ''),
-            details: String(x.detalles || ''),
-            createdAt: toIsoDate(x.created_at),
-          };
-        })
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    );
-  });
+export function subscribeAuditLogs(
+  cb: (logs: AuditLogEntry[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.AUDIT_LOGS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => {
+            const x = d.data() as Record<string, unknown>;
+            return {
+              id: d.id,
+              actorUid: String(x.actor_uid || ''),
+              actorName: String(x.actor_nombre || ''),
+              actorRole: (x.actor_rol as AuditLogEntry['actorRole']) || 'system',
+              action: String(x.accion || ''),
+              targetType: String(x.objetivo_tipo || ''),
+              targetId: String(x.objetivo_id || ''),
+              details: String(x.detalles || ''),
+              createdAt: toIsoDate(x.created_at),
+            };
+          })
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando auditoría:', err);
+      onError?.(err);
+    }
+  );
 }
 
-export function subscribeAllMerchantsForAdmin(cb: (merchants: MerchantAccount[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.MERCHANTS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => mapFirestoreMerchant(d.id, d.data() as Record<string, unknown>, []))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    );
-  });
+export function subscribeAllMerchantsForAdmin(
+  cb: (merchants: MerchantAccount[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.MERCHANTS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapFirestoreMerchant(d.id, d.data() as Record<string, unknown>, []))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando comercios:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export async function adminGrantVerification(
@@ -4440,32 +4838,42 @@ export async function logAiQuestionToFirestore(payload: {
   }
 }
 
-export function subscribeAiQuestionsForAdmin(cb: (items: AiQuestionLog[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.AI_QUESTIONS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => {
-          const x = d.data() as Record<string, unknown>;
-          return {
-            id: d.id,
-            userUid: String(x.user_uid || x.vendedor_uid || ''),
-            userRole: (x.user_rol === 'comprador' ? 'comprador' : 'vendedor') as 'comprador' | 'vendedor',
-            displayName: String(x.nombre_tienda || 'Usuario'),
-            docNumber: String(x.rif_cedula || ''),
-            question: String(x.pregunta || ''),
-            aiReply: String(x.respuesta_ia || ''),
-            imageUrl: typeof x.imagen_url === 'string' && x.imagen_url ? x.imagen_url : undefined,
-            hasCanvasDraw: Boolean(x.tiene_dibujo_canvas),
-            adminReply: typeof x.respuesta_admin === 'string' && x.respuesta_admin ? x.respuesta_admin : undefined,
-            adminName: typeof x.admin_nombre === 'string' && x.admin_nombre ? x.admin_nombre : undefined,
-            adminRepliedAt: typeof x.respondido_admin_at === 'string' ? x.respondido_admin_at : undefined,
-            createdAt: toIsoDate(x.created_at),
-            updatedAt: toIsoDate(x.updated_at),
-          };
-        })
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    );
-  });
+export function subscribeAiQuestionsForAdmin(
+  cb: (items: AiQuestionLog[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.AI_QUESTIONS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => {
+            const x = d.data() as Record<string, unknown>;
+            return {
+              id: d.id,
+              userUid: String(x.user_uid || x.vendedor_uid || ''),
+              userRole: (x.user_rol === 'comprador' ? 'comprador' : 'vendedor') as 'comprador' | 'vendedor',
+              displayName: String(x.nombre_tienda || 'Usuario'),
+              docNumber: String(x.rif_cedula || ''),
+              question: String(x.pregunta || ''),
+              aiReply: String(x.respuesta_ia || ''),
+              imageUrl: typeof x.imagen_url === 'string' && x.imagen_url ? x.imagen_url : undefined,
+              hasCanvasDraw: Boolean(x.tiene_dibujo_canvas),
+              adminReply: typeof x.respuesta_admin === 'string' && x.respuesta_admin ? x.respuesta_admin : undefined,
+              adminName: typeof x.admin_nombre === 'string' && x.admin_nombre ? x.admin_nombre : undefined,
+              adminRepliedAt: typeof x.respondido_admin_at === 'string' ? x.respondido_admin_at : undefined,
+              createdAt: toIsoDate(x.created_at),
+              updatedAt: toIsoDate(x.updated_at),
+            };
+          })
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando consultas IA:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export async function replyToAiQuestionAsAdmin(
@@ -4578,31 +4986,50 @@ export async function requestHumanSupportChat(payload: {
 
 export function subscribeUserActiveSupportChat(
   uid: string,
-  cb: (session: SupportChatSession | null) => void
+  cb: (session: SupportChatSession | null) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   const q = query(collection(db, COLLECTIONS.SUPPORT_CHATS), where('user_uid', '==', uid));
-  return onSnapshot(q, (snap) => {
-    const active = snap.docs
-      .map((d) => mapSupportChatDoc(d.id, d.data() as Record<string, unknown>))
-      .filter((s) => s.status !== 'closed')
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    cb(active[0] || null);
-  });
+  return onSnapshot(
+    q,
+    (snap) => {
+      const active = snap.docs
+        .map((d) => mapSupportChatDoc(d.id, d.data() as Record<string, unknown>))
+        .filter((s) => s.status !== 'closed')
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      cb(active[0] || null);
+    },
+    (err) => {
+      console.warn('Error cargando chat de soporte:', err);
+      onError?.(err);
+    }
+  );
 }
 
-export function subscribeAllSupportChatsForAdmin(cb: (chats: SupportChatSession[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.SUPPORT_CHATS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => mapSupportChatDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    );
-  });
+export function subscribeAllSupportChatsForAdmin(
+  cb: (chats: SupportChatSession[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.SUPPORT_CHATS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapSupportChatDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando chats en vivo:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export function subscribeSupportMessages(
   chatId: string,
-  cb: (messages: SupportChatMessage[]) => void
+  cb: (messages: SupportChatMessage[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   return onSnapshot(
     collection(db, COLLECTIONS.SUPPORT_CHATS, chatId, COLLECTIONS.SUPPORT_MESSAGES),
@@ -4626,6 +5053,10 @@ export function subscribeSupportMessages(
           })
           .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       );
+    },
+    (err) => {
+      console.warn('Error cargando mensajes de soporte:', err);
+      onError?.(err);
     }
   );
 }
@@ -4805,7 +5236,11 @@ export async function createSupportTicket(payload: {
   return mapTicketDoc(ticketRef.id, docData);
 }
 
-export function subscribeUserTickets(ownerUid: string, cb: (tickets: SupportTicket[]) => void): () => void {
+export function subscribeUserTickets(
+  ownerUid: string,
+  cb: (tickets: SupportTicket[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
   return onSnapshot(
     query(collection(db, COLLECTIONS.TICKETS), where('owner_uid', '==', ownerUid)),
     (snap) => {
@@ -4814,23 +5249,38 @@ export function subscribeUserTickets(ownerUid: string, cb: (tickets: SupportTick
           .map((d) => mapTicketDoc(d.id, d.data() as Record<string, unknown>))
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       );
+    },
+    (err) => {
+      console.warn('Error cargando tickets del usuario:', err);
+      onError?.(err);
     }
   );
 }
 
-export function subscribeAllTicketsForAdmin(cb: (tickets: SupportTicket[]) => void): () => void {
-  return onSnapshot(collection(db, COLLECTIONS.TICKETS), (snap) => {
-    cb(
-      snap.docs
-        .map((d) => mapTicketDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    );
-  });
+export function subscribeAllTicketsForAdmin(
+  cb: (tickets: SupportTicket[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.TICKETS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapTicketDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando tickets:', err);
+      onError?.(err);
+    }
+  );
 }
 
 export function subscribeTicketReplies(
   ticketId: string,
-  cb: (replies: SupportTicketMessage[]) => void
+  cb: (replies: SupportTicketMessage[]) => void,
+  onError?: (err: unknown) => void
 ): () => void {
   return onSnapshot(
     collection(db, COLLECTIONS.TICKETS, ticketId, COLLECTIONS.TICKET_REPLIES),
@@ -4854,6 +5304,10 @@ export function subscribeTicketReplies(
           })
           .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       );
+    },
+    (err) => {
+      console.warn('Error cargando respuestas del ticket:', err);
+      onError?.(err);
     }
   );
 }

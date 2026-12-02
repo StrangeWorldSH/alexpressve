@@ -388,7 +388,7 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     } catch {
       stopTracks();
       setCallState('idle');
-      setKycError('Permiso de cámara denegado o cámara ocupada. Autoriza la cámara para continuar.');
+      setKycError('Permiso de cámara denegado o cámara ocupada. Autoriza la cámara en el navegador o en los permisos de la app Android.');
     }
   };
 
@@ -520,7 +520,7 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
             <label className="flex items-center justify-center gap-2 px-4 py-3 rounded-xl border border-slate-300 bg-slate-50 hover:bg-amber-50 text-xs font-bold text-slate-900 cursor-pointer">
               <Upload className="w-4 h-4 text-amber-600" />
               {cedulaPhoto ? 'Cambiar foto de Cédula' : 'Capturar / Subir foto de Cédula'}
-              <input type="file" accept="image/*" capture="environment" onChange={handleCedulaUpload} className="sr-only" />
+              <input type="file" accept="image/*" onChange={handleCedulaUpload} className="sr-only" />
             </label>
             {cedulaPhoto && (
               <img

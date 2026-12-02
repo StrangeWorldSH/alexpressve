@@ -21,6 +21,7 @@ import {
   Store,
   TrendingUp,
   Truck,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -117,6 +118,8 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [savingStore, setSavingStore] = useState(false);
   const [storeMsg, setStoreMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [publicPreview, setPublicPreview] = useState<PublicStorePreview | null>(null);
+  const [subError, setSubError] = useState<string | null>(null);
+  const [previewReceipt, setPreviewReceipt] = useState<{ url: string; title: string } | null>(null);
 
   useEffect(() => {
     setAddress(merchant.address || '');
@@ -140,8 +143,11 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
   useEffect(() => {
     void loadProducts();
-    const unsubOrders = subscribeMerchantSubOrders(merchant.id, setSubOrders);
-    const unsubPayouts = subscribeMerchantPayouts(merchant.id, setPayouts);
+    const onSubError = (err: unknown) => {
+      setSubError(err instanceof Error ? err.message : 'Error sincronizando pedidos o liquidaciones.');
+    };
+    const unsubOrders = subscribeMerchantSubOrders(merchant.id, setSubOrders, onSubError);
+    const unsubPayouts = subscribeMerchantPayouts(merchant.id, setPayouts, onSubError);
     return () => {
       unsubOrders();
       unsubPayouts();
@@ -422,7 +428,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
         {/* Main Content */}
         <div className="flex-1 lg:pl-64 flex flex-col min-w-0 pb-20 lg:pb-6">
-          <header className="bg-amber-400 text-slate-950 border-b border-amber-500/40 px-4 sm:px-6 lg:px-8 py-3 sticky top-0 z-20">
+          <header className="safe-top bg-amber-400 text-slate-950 border-b border-amber-500/40 px-4 sm:px-6 lg:px-8 py-3 sticky top-0 z-20">
             <div className="max-w-6xl mx-auto flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <img
@@ -537,6 +543,14 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
           </header>
 
           <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+            {subError && (
+              <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 flex items-center justify-between gap-2.5 text-xs text-amber-950">
+                <span className="font-semibold">{subError}</span>
+                <button type="button" onClick={() => setSubError(null)} className="cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
             {merchant.suspended && (
               <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-950">
                 <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
@@ -1021,14 +1035,18 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                               {pay.paidCurrency} {pay.paidAmount.toFixed(2)}
                             </p>
                             {pay.receiptUrl && (
-                              <a
-                                href={pay.receiptUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1 text-amber-800 font-bold hover:underline"
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewReceipt({
+                                    url: pay.receiptUrl,
+                                    title: `Liquidación #${pay.id.slice(0, 8)} · Ref. ${pay.referenceNumber || 'N/A'}`,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 text-amber-800 font-bold hover:underline cursor-pointer"
                               >
                                 Ver comprobante <ExternalLink className="w-3 h-3" />
-                              </a>
+                              </button>
                             )}
                           </div>
                         </div>
@@ -1174,7 +1192,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
         {/* Mobile Bottom Navigation */}
         <nav
           aria-label="Navegación móvil comercios"
-          className="lg:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 px-1 py-1.5 z-30 flex items-center gap-1 overflow-x-auto"
+          className="safe-bottom lg:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 px-1 py-1.5 z-30 flex items-center gap-1 overflow-x-auto"
         >
           {navItems.map((item) => {
             const active = view === item.id;
@@ -1193,6 +1211,50 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
             );
           })}
         </nav>
+
+        {previewReceipt && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <div className="w-full max-w-2xl bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+              <header className="px-4 py-3 bg-slate-950 text-white flex items-center justify-between gap-3">
+                <p className="text-xs font-bold truncate">{previewReceipt.title}</p>
+                <button
+                  type="button"
+                  onClick={() => setPreviewReceipt(null)}
+                  aria-label="Cerrar comprobante"
+                  className="p-1.5 rounded-lg hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </header>
+              <div className="p-4 bg-slate-100 overflow-auto flex-1 flex flex-col items-center justify-center gap-3">
+                {previewReceipt.url.startsWith('data:application/pdf') ? (
+                  <iframe
+                    src={previewReceipt.url}
+                    title={previewReceipt.title}
+                    className="w-full h-[65vh] rounded-xl border border-slate-300 bg-white"
+                  />
+                ) : (
+                  <img
+                    src={previewReceipt.url}
+                    alt={previewReceipt.title}
+                    className="max-h-[70vh] w-auto object-contain rounded-xl border border-slate-300 bg-white"
+                  />
+                )}
+                <a
+                  href={previewReceipt.url}
+                  download="comprobante-liquidacion"
+                  className="text-xs font-bold text-amber-800 underline"
+                >
+                  Descargar archivo
+                </a>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </MotionConfig>
   );

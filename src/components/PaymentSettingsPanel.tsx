@@ -115,6 +115,9 @@ const sectionClass =
 
 export const PaymentSettingsPanel: React.FC = () => {
   const [key, setKey] = useState('');
+  const [confirmKey, setConfirmKey] = useState('');
+  const [setupMode, setSetupMode] = useState(false);
+  const [checkingStatus, setCheckingStatus] = useState(true);
   const [unlocked, setUnlocked] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -125,6 +128,41 @@ export const PaymentSettingsPanel: React.FC = () => {
 
   const [config, setConfig] =
     useState<PaymentMethodsConfig>(EMPTY_PAYMENT_METHODS);
+
+  useEffect(() => {
+    let active = true;
+    const checkStatus = async () => {
+      const user = auth.currentUser;
+      if (!user) {
+        if (active) setCheckingStatus(false);
+        return;
+      }
+      try {
+        const token = await user.getIdToken();
+        const response = await fetch(
+          resolveApiUrl('/api/admin/payment-settings/status'),
+          {
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          }
+        );
+        if (!response.ok) return;
+        const data = (await response.json()) as { configured?: boolean };
+        if (active && data.configured === false) {
+          setSetupMode(true);
+        }
+      } catch {
+        // Fallback to unlock attempt if status endpoint is unreachable
+      } finally {
+        if (active) setCheckingStatus(false);
+      }
+    };
+    void checkStatus();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Cargar configuración al desbloquear
   useEffect(() => {
@@ -152,7 +190,7 @@ export const PaymentSettingsPanel: React.FC = () => {
   };
 
   // ==========================================
-  // VERIFICAR CLAVE ADMINISTRATIVA
+  // VERIFICAR O INICIALIZAR CLAVE ADMINISTRATIVA
   // ==========================================
 
   const unlock = async (event: React.FormEvent) => {
@@ -166,6 +204,23 @@ export const PaymentSettingsPanel: React.FC = () => {
         text: 'Inicia sesión con tu cuenta administradora.',
       });
       return;
+    }
+
+    if (setupMode) {
+      if (key.trim().length < 8) {
+        setNotice({
+          type: 'error',
+          text: 'La clave debe tener al menos 8 caracteres.',
+        });
+        return;
+      }
+      if (key !== confirmKey) {
+        setNotice({
+          type: 'error',
+          text: 'Las claves ingresadas no coinciden.',
+        });
+        return;
+      }
     }
 
     setBusy(true);
@@ -182,11 +237,30 @@ export const PaymentSettingsPanel: React.FC = () => {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
           },
-          body: JSON.stringify({ key }),
+          body: JSON.stringify({
+            key: setupMode ? key.trim() : key,
+            setup: setupMode,
+          }),
         }
       );
 
-      const result = await response.json();
+      const result = (await response.json().catch(() => ({}))) as {
+        error?: string;
+        needsSetup?: boolean;
+        initialized?: boolean;
+      };
+
+      if (response.status === 412 || result.needsSetup) {
+        setSetupMode(true);
+        setConfirmKey('');
+        setNotice({
+          type: 'error',
+          text:
+            result.error ||
+            'Aún no se ha creado una clave administrativa. Define una ahora para proteger las cuentas de cobro.',
+        });
+        return;
+      }
 
       if (!response.ok) {
         throw new Error(
@@ -195,11 +269,15 @@ export const PaymentSettingsPanel: React.FC = () => {
       }
 
       setKey('');
+      setConfirmKey('');
+      setSetupMode(false);
       setUnlocked(true);
 
       setNotice({
         type: 'success',
-        text: 'Acceso autorizado. Puedes editar los métodos de pago.',
+        text: result.initialized
+          ? 'Clave administrativa creada y bóveda desbloqueada.'
+          : 'Acceso autorizado. Puedes editar los métodos de pago.',
       });
     } catch (error) {
       setNotice({
@@ -220,6 +298,34 @@ export const PaymentSettingsPanel: React.FC = () => {
 
   const save = async () => {
     if (!unlocked) return;
+
+    if (
+      config.mobileEnabled &&
+      (!config.mobileBank.trim() ||
+        !config.mobilePhone.trim() ||
+        !config.mobileDocument.trim() ||
+        !config.mobileHolder.trim())
+    ) {
+      setNotice({
+        type: 'error',
+        text: 'Completa banco, teléfono, cédula/RIF y titular antes de activar Pago Móvil.',
+      });
+      return;
+    }
+
+    if (
+      config.transferEnabled &&
+      (!config.transferBank.trim() ||
+        !config.transferAccountNumber.trim() ||
+        !config.transferDocument.trim() ||
+        !config.transferHolder.trim())
+    ) {
+      setNotice({
+        type: 'error',
+        text: 'Completa banco, número de cuenta, cédula/RIF y titular antes de activar Transferencia.',
+      });
+      return;
+    }
 
     setBusy(true);
     setNotice(null);
@@ -286,8 +392,9 @@ export const PaymentSettingsPanel: React.FC = () => {
             </h2>
 
             <p className="text-xs text-slate-500">
-              Acceso protegido para modificar los datos bancarios
-              que verá el comprador.
+              {setupMode
+                ? 'Primera configuración: crea la clave privada que protegerá los datos bancarios.'
+                : 'Acceso protegido para modificar los datos bancarios que verá el comprador.'}
             </p>
           </div>
         </div>
@@ -297,27 +404,60 @@ export const PaymentSettingsPanel: React.FC = () => {
             htmlFor="payment-admin-key"
             className="block text-xs font-semibold text-slate-700"
           >
-            Clave de administración
+            {setupMode
+              ? 'Nueva clave privada de cobros (mín. 8 caracteres)'
+              : 'Clave de administración'}
           </label>
 
           <input
             id="payment-admin-key"
             type="password"
-            autoComplete="off"
+            autoComplete={setupMode ? 'new-password' : 'off'}
             value={key}
             onChange={(event) => setKey(event.target.value)}
             className={inputClass}
-            placeholder="Introduce la clave privada"
+            placeholder={
+              setupMode
+                ? 'Crea una clave privada segura (mín. 8 caracteres)'
+                : 'Introduce la clave privada'
+            }
             required
           />
 
+          {setupMode && (
+            <div>
+              <label
+                htmlFor="payment-admin-key-confirm"
+                className="mb-1 block text-xs font-semibold text-slate-700"
+              >
+                Confirmar nueva clave
+              </label>
+              <input
+                id="payment-admin-key-confirm"
+                type="password"
+                autoComplete="new-password"
+                value={confirmKey}
+                onChange={(event) => setConfirmKey(event.target.value)}
+                className={inputClass}
+                placeholder="Repite la clave privada"
+                required
+              />
+            </div>
+          )}
+
           <button
             type="submit"
-            disabled={busy}
-            className="inline-flex items-center gap-2 rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-60"
+            disabled={busy || checkingStatus}
+            className="inline-flex items-center gap-2 rounded-xl bg-slate-950 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-60 cursor-pointer"
           >
             <ShieldCheck className="h-4 w-4" />
-            {busy ? 'Verificando...' : 'Desbloquear configuración'}
+            {checkingStatus
+              ? 'Verificando estado...'
+              : busy
+                ? 'Procesando...'
+                : setupMode
+                  ? 'Crear clave y desbloquear'
+                  : 'Desbloquear configuración'}
           </button>
         </form>
 

@@ -54,24 +54,30 @@ export const NOTIFICATION_EVENT_LABELS: Record<
   },
 };
 
-export async function getBrowserNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
+function readNotificationPermission(): NotificationPermission | 'unsupported' {
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
   }
-  return Notification.permission;
+  try {
+    return Notification.permission;
+  } catch {
+    return 'unsupported';
+  }
+}
+
+export async function getBrowserNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
+  return readNotificationPermission();
 }
 
 export async function requestBrowserNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
-  if (typeof window === 'undefined' || !('Notification' in window)) {
-    return 'unsupported';
-  }
-  if (Notification.permission === 'granted') {
-    return 'granted';
+  const current = readNotificationPermission();
+  if (current === 'unsupported' || current === 'granted') {
+    return current;
   }
   try {
     return await Notification.requestPermission();
   } catch {
-    return Notification.permission;
+    return readNotificationPermission();
   }
 }
 
@@ -81,8 +87,7 @@ export function triggerBrowserPushNotification(
   prefs?: NotificationPreferences,
   eventKey?: NotificationEventKey
 ): void {
-  if (typeof window === 'undefined' || !('Notification' in window)) return;
-  if (Notification.permission !== 'granted') return;
+  if (readNotificationPermission() !== 'granted') return;
   if (prefs && eventKey && prefs[eventKey] === false) return;
   try {
     new Notification(title, {
@@ -90,6 +95,6 @@ export function triggerBrowserPushNotification(
       icon: './assets/aistudio/favicon_36039323.jpeg',
     });
   } catch {
-    // Ignore environments that restrict Notification constructor (e.g. certain iframes)
+    // Ignore environments that restrict Notification constructor (e.g. certain iframes/WebViews)
   }
 }

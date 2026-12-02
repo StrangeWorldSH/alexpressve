@@ -8,6 +8,7 @@ import {
   calculateSubOrderFinancials,
   canBuyerCancelDirectly,
   isAdult18Plus,
+  isStoreDeliveryAvailable,
   isValidSubOrderTransition,
   normalizeBuyerIdentifier,
   normalizePhoneVEInput,
@@ -178,5 +179,66 @@ test('normalizeBuyerIdentifier & normalizePhoneVEInput classify emails and Venez
   assert.equal(normalizePhoneVEInput('12345'), null);
   assert.equal(normalizeBuyerIdentifier('texto-invalido'), null);
   assert.equal(normalizeBuyerIdentifier('sin-dominio@'), null);
+});
+
+test('PowerShell & Android APK build scripts use cross-platform commands and configure required permissions', () => {
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')) as {
+    scripts: Record<string, string>;
+  };
+  assert.equal(
+    /NODE_ENV=|rm\s+-rf/.test(pkg.scripts.start + ' ' + pkg.scripts.clean),
+    false,
+    'package.json start/clean scripts must stay compatible with Windows PowerShell'
+  );
+  assert.ok(fs.existsSync('scripts/run-prod.mjs'));
+  assert.ok(fs.existsSync('scripts/build-android-apk.ps1'));
+
+  const psScript = fs.readFileSync('scripts/build-android-apk.ps1', 'utf8');
+  for (const requiredToken of [
+    'npx cap sync android',
+    'android.permission.CAMERA',
+    'android.permission.ACCESS_FINE_LOCATION',
+    'android.permission.INTERNET',
+    'gradlew.bat',
+  ]) {
+    assert.equal(
+      psScript.includes(requiredToken),
+      true,
+      `build-android-apk.ps1 missing ${requiredToken}`
+    );
+  }
+});
+
+test('Server payment vault unlock never ships hardcoded default keys in code', () => {
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('24060208'), false);
+  const paymentPanelCode = fs.readFileSync('src/components/PaymentSettingsPanel.tsx', 'utf8');
+  assert.equal(paymentPanelCode.includes('24060208'), false);
+});
+
+test('isStoreDeliveryAvailable strictly disables purchasing when delivery is off or mode is disabled', () => {
+  assert.equal(isStoreDeliveryAvailable(false, { mode: 'flat', flatFeeUsd: 3, zones: [] }), false);
+  assert.equal(isStoreDeliveryAvailable(true, { mode: 'disabled', flatFeeUsd: 0, zones: [] }), false);
+  assert.equal(isStoreDeliveryAvailable(undefined, null), false);
+  assert.equal(isStoreDeliveryAvailable(true, { mode: 'free', flatFeeUsd: 0, zones: [] }), true);
+  assert.equal(isStoreDeliveryAvailable(true, { mode: 'flat', flatFeeUsd: 2.5, zones: [] }), true);
+});
+
+test('Google AdSense integration uses legitimate ads.txt, meta tag, async script, and visible silent banner', () => {
+  const adsTxt = fs.readFileSync('public/ads.txt', 'utf8').trim();
+  assert.equal(adsTxt, 'google.com, pub-5156908210602705, DIRECT, f08c47fec0942fa0');
+
+  const html = fs.readFileSync('index.html', 'utf8');
+  assert.equal(
+    html.includes('<meta name="google-adsense-account" content="ca-pub-5156908210602705" />'),
+    true
+  );
+  assert.equal(
+    html.includes('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-5156908210602705'),
+    true
+  );
+
+  const bannerCode = fs.readFileSync('src/components/AdSenseBanner.tsx', 'utf8');
+  assert.equal(/<canvas|opacity-0|visibility:\s*hidden/i.test(bannerCode), false);
 });
 

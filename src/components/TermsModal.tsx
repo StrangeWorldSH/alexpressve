@@ -73,14 +73,17 @@ export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false
         <h5 className="font-bold text-slate-950">5. Distribución de Ingresos, Delivery y Liquidación</h5>
         <p>
           Por cada venta confirmada, AlExpressVE retiene una comisión del <strong>20%</strong>{' '}
-          únicamente sobre el valor de los productos y el comercio recibe el <strong>80%</strong>{' '}
-          neto de los productos. El costo del delivery configurado por el comercio tiene{' '}
+          únicamente sobre el valor de los productos y el comercio/vendedor recibe el <strong>80%</strong>{' '}
+          neto de los productos. Ejemplo: si vendes un producto en <strong>$6.00 USD</strong>, recibirás{' '}
+          <strong>$4.80 USD</strong> (80% neto). El costo del delivery configurado por el comercio tiene{' '}
           <strong>0% de comisión</strong> y corresponde íntegramente a la tienda.
         </p>
         <p>
           Los fondos pasan a estado <strong>Disponible para transferencia</strong> únicamente después
           de que el comprador confirme la recepción del pedido. Administración ejecuta y registra
-          manualmente las transferencias con su comprobante bancario.
+          manualmente las transferencias hacia el banco, teléfono y cédula registrados por la tienda,
+          cambiando el estado a <strong>Transferencia en proceso</strong> y finalmente a{' '}
+          <strong>Pagado</strong> al adjuntar el comprobante bancario.
         </p>
       </section>
 

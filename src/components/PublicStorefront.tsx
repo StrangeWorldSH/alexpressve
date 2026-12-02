@@ -20,7 +20,9 @@ import {
   resolveProductImageSrc,
   subscribeStoreReviews,
 } from '../lib/api';
+import { isStoreDeliveryAvailable } from '../lib/commission';
 import type { ExchangeRateInfo, Product, PublicStorePreview, VerifiedReview } from '../types';
+import { AdSenseBanner } from './AdSenseBanner';
 import { VerificationBadge } from './VerificationBadge';
 
 interface PublicStorefrontProps {
@@ -103,10 +105,15 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     return `https://wa.me/${cleanDigits}?text=${encodeURIComponent(text)}`;
   };
 
+  const storeDeliveryOk = useMemo(
+    () => Boolean(store && isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)),
+    [store]
+  );
+
   const deliveryLabel = useMemo(() => {
     if (!store) return '';
-    if (!store.deliveryEnabled || store.deliveryConfig?.mode === 'disabled') {
-      return 'Solo retiro en tienda';
+    if (!isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)) {
+      return 'Sin delivery · Solo observar y calificar';
     }
     if (store.deliveryConfig?.mode === 'free') return 'Delivery gratis';
     if (store.deliveryConfig?.mode === 'flat') {
@@ -157,7 +164,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-xs font-bold text-white cursor-pointer"
               >
                 <UserCheck className="w-3.5 h-3.5 text-amber-400" />
-                Ingresar para comprar
+                {storeDeliveryOk ? 'Ingresar para comprar' : 'Ingresar para calificar'}
               </button>
             )}
           </div>
@@ -199,16 +206,28 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
           </div>
         ) : (
           <div className="space-y-6">
-            {/* Mandatory Buyer Auth Notice */}
-            <div className="rounded-2xl bg-amber-50 border border-amber-300 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            {/* Mandatory Buyer Auth / Delivery Policy Notice */}
+            <div
+              className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                storeDeliveryOk
+                  ? 'bg-amber-50 border-amber-300'
+                  : 'bg-slate-100 border-slate-300'
+              }`}
+            >
               <div className="flex items-start gap-3">
-                <ShieldCheck className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                <ShieldCheck
+                  className={`w-5 h-5 shrink-0 mt-0.5 ${storeDeliveryOk ? 'text-amber-700' : 'text-slate-700'}`}
+                />
                 <div>
                   <p className="text-xs font-extrabold text-slate-950">
-                    Compra segura con verificación de identidad (+18)
+                    {storeDeliveryOk
+                      ? 'Compra segura con verificación de identidad (+18)'
+                      : 'Modo solo observación y calificaciones (tienda sin delivery)'}
                   </p>
                   <p className="text-xs text-slate-700 mt-0.5">
-                    En AlExpressVE no se permiten compras como invitado. Inicia sesión en AlExpressVE Compradores para agregar productos de esta tienda a tu carrito multitienda.
+                    {storeDeliveryOk
+                      ? 'En AlExpressVE no se permiten compras como invitado. Inicia sesión en AlExpressVE Compradores para agregar productos de esta tienda a tu carrito multitienda.'
+                      : 'Esta tienda no tiene servicio de delivery activo, por lo que no se pueden realizar compras en línea. Puedes observar su catálogo completo e iniciar sesión para ver o dejar tu calificación.'}
                   </p>
                 </div>
               </div>
@@ -217,7 +236,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 onClick={() => onRequireBuyerLogin(store.slug)}
                 className="px-4 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs font-bold whitespace-nowrap cursor-pointer"
               >
-                Iniciar sesión / Registrarme
+                {storeDeliveryOk ? 'Iniciar sesión / Registrarme' : 'Ingresar para calificar'}
               </button>
             </div>
 
@@ -399,15 +418,25 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                       </div>
 
                       <div className="p-4 pt-0 flex gap-2">
-                        <button
-                          type="button"
-                          disabled={p.stock === 0}
-                          onClick={() => onRequireBuyerLogin(store.slug)}
-                          className="flex-1 py-2.5 px-3 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-extrabold rounded-xl inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
-                        >
-                          <ShoppingBag className="w-3.5 h-3.5" />
-                          Comprar en AlExpressVE
-                        </button>
+                        {storeDeliveryOk ? (
+                          <button
+                            type="button"
+                            disabled={p.stock === 0}
+                            onClick={() => onRequireBuyerLogin(store.slug)}
+                            className="flex-1 py-2.5 px-3 bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-slate-950 text-xs font-extrabold rounded-xl inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                          >
+                            <ShoppingBag className="w-3.5 h-3.5" />
+                            Comprar en AlExpressVE
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled
+                            className="flex-1 py-2.5 px-3 bg-slate-100 text-slate-500 border border-slate-200 text-xs font-bold rounded-xl inline-flex items-center justify-center gap-1.5 cursor-not-allowed whitespace-nowrap"
+                          >
+                            Solo ver (sin delivery)
+                          </button>
+                        )}
                         {merchantPhone && (
                           <a
                             href={whatsappHref(p)}
@@ -438,7 +467,9 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               </div>
               {reviews.length === 0 ? (
                 <p className="text-xs text-slate-500">
-                  Esta tienda aún no tiene reseñas verificadas. Solo compradores que confirman la recepción de su pedido pueden calificar.
+                  {storeDeliveryOk
+                    ? 'Esta tienda aún no tiene reseñas verificadas. Solo compradores que confirman la recepción de su pedido pueden calificar.'
+                    : 'Esta tienda aún no tiene calificaciones. Inicia sesión para dejar tu valoración de observación.'}
                 </p>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -462,6 +493,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             </section>
           </div>
         )}
+        <AdSenseBanner className="mt-6" />
       </main>
     </div>
   );

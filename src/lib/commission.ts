@@ -91,6 +91,13 @@ export function haversineDistanceKm(
   return round2(2 * R * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h)));
 }
 
+export function isStoreDeliveryAvailable(
+  deliveryEnabled: boolean | undefined,
+  deliveryConfig?: DeliveryConfig | null
+): boolean {
+  return Boolean(deliveryEnabled) && deliveryConfig?.mode !== 'disabled';
+}
+
 export function calculateStoreDeliveryFee(params: {
   deliveryEnabled: boolean;
   deliveryConfig?: DeliveryConfig;
@@ -100,12 +107,12 @@ export function calculateStoreDeliveryFee(params: {
   productsSubtotalUsd: number;
 }): { available: boolean; feeUsd: number; zoneLabel: string; reason?: string } {
   const cfg = params.deliveryConfig;
-  if (!params.deliveryEnabled || cfg?.mode === 'disabled') {
+  if (!isStoreDeliveryAvailable(params.deliveryEnabled, cfg)) {
     return {
       available: false,
       feeUsd: 0,
-      zoneLabel: 'Retiro en tienda (delivery no disponible)',
-      reason: 'Esta tienda no ofrece servicio de delivery.',
+      zoneLabel: 'Sin delivery (solo observación y calificaciones)',
+      reason: 'Esta tienda no tiene delivery activo. Solo permite observar su catálogo y calificar.',
     };
   }
 

@@ -130,6 +130,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   const [inspecting, setInspecting] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [inspectResult, setInspectResult] = useState<ProductModerationResult | null>(null);
+  const [previewAttachment, setPreviewAttachment] = useState<{ url: string; name: string } | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const aiDisconnected = Boolean(activeSupportChat && activeSupportChat.aiDisconnected);
@@ -801,14 +802,18 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                         </p>
                         <p className="text-slate-800">{r.text}</p>
                         {r.attachmentUrl && (
-                          <a
-                            href={r.attachmentUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-block text-[11px] font-bold text-amber-700 underline"
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewAttachment({
+                                url: r.attachmentUrl || '',
+                                name: r.attachmentName || 'archivo',
+                              })
+                            }
+                            className="inline-block text-[11px] font-bold text-amber-700 underline cursor-pointer"
                           >
                             Ver adjunto ({r.attachmentName || 'archivo'})
-                          </a>
+                          </button>
                         )}
                       </div>
                     ))}
@@ -909,6 +914,50 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
             </form>
           )}
         </section>
+      )}
+
+      {previewAttachment && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-lg bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <header className="px-4 py-3 bg-slate-950 text-white flex items-center justify-between gap-2">
+              <p className="text-xs font-bold truncate">{previewAttachment.name}</p>
+              <button
+                type="button"
+                onClick={() => setPreviewAttachment(null)}
+                aria-label="Cerrar adjunto"
+                className="p-1 rounded-lg hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </header>
+            <div className="p-4 bg-slate-100 overflow-auto flex-1 flex flex-col items-center justify-center gap-3">
+              {previewAttachment.url.startsWith('data:application/pdf') ? (
+                <iframe
+                  src={previewAttachment.url}
+                  title={previewAttachment.name}
+                  className="w-full h-[55vh] rounded-xl border border-slate-300 bg-white"
+                />
+              ) : (
+                <img
+                  src={previewAttachment.url}
+                  alt={previewAttachment.name}
+                  className="max-h-[60vh] w-auto object-contain rounded-xl border border-slate-300 bg-white"
+                />
+              )}
+              <a
+                href={previewAttachment.url}
+                download={previewAttachment.name}
+                className="text-xs font-bold text-amber-800 underline"
+              >
+                Descargar archivo
+              </a>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

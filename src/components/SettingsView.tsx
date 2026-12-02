@@ -709,7 +709,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                   {(
                     [
-                      { id: 'disabled', title: 'Solo retiro', sub: 'Sin envío a domicilio' },
+                      { id: 'disabled', title: 'Sin delivery', sub: 'Solo observación y calificaciones (sin ventas)' },
                       { id: 'free', title: 'Delivery gratis', sub: '$0.00 en toda cobertura' },
                       { id: 'flat', title: 'Tarifa única', sub: 'Monto fijo en USD' },
                       { id: 'zones', title: 'Por zonas / distancia', sub: 'Tarifas personalizadas' },

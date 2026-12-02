@@ -18,8 +18,11 @@
    - Once a buyer confirms delivery (`Recepción confirmada`), the sub-order transitions payout status to `Disponible para transferencia`, writes an immutable accounting record in `/registros_contables/{recordId}`, and sets `archivado: true` so active order queues stay clean.
 5. **Verified Reviews**:
    - `/resenas_alexpress/{reviewId}` can only be created by an authenticated buyer owning a sub-order in state `Recepción confirmada`.
-6. **Audit Trail & Temporal Integrity**:
+6. **Audit Trail, Support Master Gates & Temporal Integrity**:
    - `/audit_logs/{logId}` records administrative and critical financial actions (read-only for admins; append-only).
+   - `/soporte_chats/{chatId}/mensajes/{msgId}` and `/tickets_soporte/{ticketId}/respuestas/{replyId}` enforce parent `get()` ownership verification and disallow non-admins from setting `remitente_rol: 'admin'`.
+   - `/configuracion_alexpress/seguridad_pagos` is strictly restricted to verified admins (`isAdmin()`).
+   - Non-admin users cannot emit admin-only notification events (`pago_verificado_rechazado`, `verificacion_identidad`, `reembolso_procesado`, `transferencia_comercio`).
    - All `created_at` and `updated_at` timestamps must equal `request.time`.
 
 ## Adversarial Checks (Must Return PERMISSION_DENIED)
@@ -29,3 +32,5 @@
 4. Seller modifying `estado_pago`, `estado_liquidacion`, `comision_alexpress_usd`, or creating `/liquidaciones_tiendas` -> DENIED.
 5. Buyer creating a review without a `Recepción confirmada` sub-order -> DENIED.
 6. Writing coordinates outside Venezuela bounds -> DENIED.
+7. Buyer or merchant creating a support message/reply with `remitente_rol: 'admin'` or into another user's chat/ticket -> DENIED.
+8. Non-admin reading or writing `/configuracion_alexpress/seguridad_pagos` -> DENIED.
