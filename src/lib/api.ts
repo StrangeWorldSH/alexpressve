@@ -394,7 +394,7 @@ export function mapFirebaseError(error: unknown): string {
 const ENV_API_BASE_URL = (
   (import.meta.env.VITE_API_BASE_URL as string | undefined) || ''
 ).replace(/\/+$/, '');
-const API_BASE_URL = ENV_API_BASE_URL || (isPackagedAppOrigin() ? DEFAULT_PACKAGED_BACKEND_URL : '');
+const API_BASE_URL = ENV_API_BASE_URL;
 
 export function resolveApiUrl(path: string): string {
   if (!path.startsWith('/')) return path;
@@ -403,7 +403,8 @@ export function resolveApiUrl(path: string): string {
 
 export function isStaticNoBackendHost(): boolean {
   if (API_BASE_URL) return false;
-  return typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+  if (typeof window === 'undefined') return false;
+  return window.location.hostname.endsWith('github.io') || isPackagedAppOrigin();
 }
 
 export function resolveProductImageSrc(url: string): string {
@@ -459,7 +460,11 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     seniat?: SeniatVerificationResult;
   };
   if (!resp.ok) {
-    const err = new Error(data.error || `API_HTTP_${resp.status}`) as Error & {
+    const fallbackMessage =
+      resp.status === 405 || resp.status === 404
+        ? 'El servidor actual no tiene habilitado este endpoint de backend.'
+        : `Error de comunicación con el servidor (${resp.status}).`;
+    const err = new Error(data.error || fallbackMessage) as Error & {
       seniat?: SeniatVerificationResult;
       status?: number;
     };
@@ -481,12 +486,33 @@ function computeClientSeniatCheckDigit(letter: string, eightDigits: string): num
   return rem >= 10 ? 0 : rem;
 }
 
+let cachedClientRate: { info: ExchangeRateInfo; fetchedAt: number } | null = null;
+let inFlightExchangeRate: Promise<ExchangeRateInfo> | null = null;
+
 export async function getExchangeRate(forceFresh = false): Promise<ExchangeRateInfo> {
-  try {
-    return await apiFetch<ExchangeRateInfo>(`/api/exchange-rate${forceFresh ? '?fresh=1' : ''}`, {
-      cache: 'no-store',
-    });
-  } catch {
+  if (!forceFresh && cachedClientRate && Date.now() - cachedClientRate.fetchedAt < 45_000) {
+    return cachedClientRate.info;
+  }
+  if (inFlightExchangeRate) {
+    return inFlightExchangeRate;
+  }
+
+  const run = async (): Promise<ExchangeRateInfo> => {
+    if (!isStaticNoBackendHost()) {
+      try {
+        const serverRate = await apiFetch<ExchangeRateInfo>(
+          `/api/exchange-rate${forceFresh ? '?fresh=1' : ''}`,
+          { cache: 'no-store' }
+        );
+        if (serverRate.rate > 0) {
+          cachedClientRate = { info: serverRate, fetchedAt: Date.now() };
+          return serverRate;
+        }
+      } catch {
+        // Fallback to public CORS-enabled BCV feeds below
+      }
+    }
+
     const endpoints = [
       { url: 'https://rates.dolarvzla.com/bcv/current.json', source: 'BCV Oficial (dolarvzla)' },
       { url: 'https://ve.dolarapi.com/v1/dolares/oficial', source: 'BCV Oficial (dolarapi)' },
@@ -500,30 +526,45 @@ export async function getExchangeRate(forceFresh = false): Promise<ExchangeRateI
           promedio?: number;
           price?: number;
           venta?: number;
+          current?: { usd?: number; date?: string };
           fechaActualizacion?: string;
         };
-        const rate = Number(d.usd || d.promedio || d.price || d.venta);
+        const rate = Number(d.current?.usd || d.usd || d.promedio || d.price || d.venta);
         if (rate > 0) {
-          return {
+          const info: ExchangeRateInfo = {
             rate,
             source: ep.source,
             mode: 'bcv_auto',
-            updatedAt: d.fechaActualizacion || new Date().toISOString(),
+            updatedAt: d.fechaActualizacion || d.current?.date || new Date().toISOString(),
           };
+          cachedClientRate = { info, fetchedAt: Date.now() };
+          return info;
         }
       } catch {
         // try next
       }
     }
+    if (cachedClientRate) {
+      return cachedClientRate.info;
+    }
     throw new Error('No se pudo obtener la tasa de cambio.');
-  }
+  };
+
+  inFlightExchangeRate = run().finally(() => {
+    inFlightExchangeRate = null;
+  });
+  return inFlightExchangeRate;
 }
 
 export async function getMapsConfig(): Promise<{ apiKey: string }> {
+  const envKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
+  if (isStaticNoBackendHost()) {
+    return { apiKey: envKey === 'MY_GOOGLE_MAPS_API_KEY' ? '' : envKey };
+  }
   try {
     return await apiFetch<{ apiKey: string }>('/api/maps-config');
   } catch {
-    return { apiKey: (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string) || '' };
+    return { apiKey: envKey === 'MY_GOOGLE_MAPS_API_KEY' ? '' : envKey };
   }
 }
 
@@ -531,37 +572,45 @@ export async function checkVenezuelaGeo(coords?: { lat: number; lng: number }): 
   const qs = coords
     ? `?lat=${encodeURIComponent(coords.lat)}&lng=${encodeURIComponent(coords.lng)}`
     : '';
-  try {
-    return await apiFetch<GeoCheckResult>(`/api/geo/check-venezuela${qs}`);
-  } catch {
-    const inside = coords ? isInsideVenezuela(coords.lat, coords.lng) : null;
-    if (coords && inside === false) {
-      return {
-        allowed: false,
-        countryCode: null,
-        inVenezuelaByCoords: false,
-        message: 'La ubicación seleccionada está fuera del territorio de Venezuela.',
-      };
+  if (!isStaticNoBackendHost()) {
+    try {
+      return await apiFetch<GeoCheckResult>(`/api/geo/check-venezuela${qs}`);
+    } catch {
+      // Fallback below
     }
+  }
+  const inside = coords ? isInsideVenezuela(coords.lat, coords.lng) : null;
+  if (coords && inside === false) {
     return {
-      allowed: true,
-      countryCode: 'VE',
-      inVenezuelaByCoords: inside,
-      message: 'Operación exclusiva para Venezuela habilitada.',
+      allowed: false,
+      countryCode: null,
+      inVenezuelaByCoords: false,
+      message: 'La ubicación seleccionada está fuera del territorio de Venezuela.',
     };
   }
+  return {
+    allowed: true,
+    countryCode: 'VE',
+    inVenezuelaByCoords: inside,
+    message: 'Operación exclusiva para Venezuela habilitada.',
+  };
 }
 
 export async function analyzeLocationAddress(lat: number, lng: number): Promise<GeoAddressAnalysis> {
   if (!isInsideVenezuela(lat, lng)) {
     throw new Error('Las coordenadas deben estar dentro del territorio de Venezuela.');
   }
-  try {
-    return await apiFetch<GeoAddressAnalysis>('/api/geo/analyze-address', {
-      method: 'POST',
-      body: JSON.stringify({ lat, lng }),
-    });
-  } catch {
+  if (!isStaticNoBackendHost()) {
+    try {
+      return await apiFetch<GeoAddressAnalysis>('/api/geo/analyze-address', {
+        method: 'POST',
+        body: JSON.stringify({ lat, lng }),
+      });
+    } catch {
+      // Fallback to Nominatim below
+    }
+  }
+  {
     try {
       const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
         lat
@@ -1376,21 +1425,23 @@ export async function checkBuyerIdentifierExists(rawInput: string): Promise<{
   }
 
   // 2. Server-side check (Firestore REST index + Firebase Auth createAuthUri for legacy emails)
-  try {
-    const serverRes = await fetch(resolveApiUrl('/api/buyers/check-identifier'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: rawInput.trim() }),
-    });
-    if (serverRes.ok) {
-      const data = (await serverRes.json()) as { exists?: boolean };
-      if (data.exists === true) {
-        saveLocalBuyerHash(hashId);
-        return { exists: true, kind: parsed.kind, normalized: parsed.normalized };
+  if (!isStaticNoBackendHost()) {
+    try {
+      const serverRes = await fetch(resolveApiUrl('/api/buyers/check-identifier'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identifier: rawInput.trim() }),
+      });
+      if (serverRes.ok) {
+        const data = (await serverRes.json()) as { exists?: boolean };
+        if (data.exists === true) {
+          saveLocalBuyerHash(hashId);
+          return { exists: true, kind: parsed.kind, normalized: parsed.normalized };
+        }
       }
+    } catch {
+      // Ignore transient network errors and check local hash cache
     }
-  } catch {
-    // Ignore transient network errors and check local hash cache
   }
 
   // 3. Local hashed fallback on the same browser
@@ -1597,16 +1648,19 @@ export async function getKycProviderStatus(): Promise<{
   mode: string;
   missingCredentials: string[];
 }> {
-  try {
-    return await apiFetch('/api/kyc/provider-status');
-  } catch {
-    return {
-      configured: false,
-      providerName: null,
-      mode: 'assisted_precheck_human_review',
-      missingCredentials: ['KYC_PROVIDER_NAME', 'KYC_PROVIDER_API_URL', 'KYC_PROVIDER_API_KEY'],
-    };
+  if (!isStaticNoBackendHost()) {
+    try {
+      return await apiFetch('/api/kyc/provider-status');
+    } catch {
+      // Fallback below
+    }
   }
+  return {
+    configured: false,
+    providerName: null,
+    mode: 'assisted_precheck_human_review',
+    missingCredentials: ['KYC_PROVIDER_NAME', 'KYC_PROVIDER_API_URL', 'KYC_PROVIDER_API_KEY'],
+  };
 }
 
 export async function submitBuyerKycVerification(payload: {
@@ -1618,18 +1672,61 @@ export async function submitBuyerKycVerification(payload: {
   const user = auth.currentUser;
   if (!user || user.uid !== payload.buyer.id) throw new Error('Sesión de comprador no activa.');
 
-  const result = await apiFetch<IdentityVerificationResult>('/api/kyc/verify-buyer', {
-    method: 'POST',
-    body: JSON.stringify({
-      fullName: payload.buyer.fullName,
-      cedula: payload.buyer.cedula,
-      birthDate: payload.buyer.birthDate,
-      biometricConsentAccepted: payload.buyer.biometricConsentAccepted,
-      cedulaImage: payload.cedulaImage,
-      faceFrames: payload.faceFrames,
-      instructions: payload.instructions,
-    }),
-  });
+  if (!payload.buyer.biometricConsentAccepted) {
+    throw new Error('Debes aceptar explícitamente el consentimiento de tratamiento de datos biométricos antes de iniciar.');
+  }
+  if (!payload.buyer.birthDate || !isAdult18Plus(payload.buyer.birthDate)) {
+    throw new Error('Debes ser mayor de 18 años para verificar tu identidad en AlExpressVE.');
+  }
+
+  let serverResult: IdentityVerificationResult | null = null;
+  if (!isStaticNoBackendHost()) {
+    try {
+      serverResult = await apiFetch<IdentityVerificationResult>('/api/kyc/verify-buyer', {
+        method: 'POST',
+        body: JSON.stringify({
+          fullName: payload.buyer.fullName,
+          cedula: payload.buyer.cedula,
+          birthDate: payload.buyer.birthDate,
+          biometricConsentAccepted: payload.buyer.biometricConsentAccepted,
+          cedulaImage: payload.cedulaImage,
+          faceFrames: payload.faceFrames,
+          instructions: payload.instructions,
+        }),
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status !== 404 && status !== 405) {
+        throw err;
+      }
+    }
+  }
+
+  const hasCedula = Boolean(payload.cedulaImage && payload.cedulaImage.startsWith('data:image/'));
+  const hasFrames = Array.isArray(payload.faceFrames) && payload.faceFrames.length >= 2;
+  const followedInstructions = Array.isArray(payload.instructions) && payload.instructions.length > 0;
+  const fallbackSummary =
+    hasCedula && hasFrames
+      ? 'Pre-chequeo completado. Enviado a revisión manual por el equipo de administración.'
+      : 'Faltan requisitos para completar la verificación biométrica.';
+
+  const result: IdentityVerificationResult = serverResult ?? {
+    verified: false,
+    requiresHumanReview: hasCedula && hasFrames,
+    provider: 'assisted_precheck_human_review',
+    aiUnavailable: true,
+    cedulaOk: hasCedula,
+    rifOk: true,
+    faceVideoOk: hasFrames,
+    instructionsFollowed: followedInstructions,
+    summary: fallbackSummary,
+    reason: fallbackSummary,
+    checklist: {
+      cedulaMatch: hasCedula,
+      rifMatch: true,
+      livenessMatch: hasFrames,
+    },
+  };
 
   const passedPrecheck =
     result.verified ||
@@ -1751,6 +1848,9 @@ export async function loadMerchantByUid(uid: string): Promise<MerchantAccount | 
 
 export async function verifySeniat(docType: DocType, docNumber: string): Promise<SeniatVerificationResult> {
   try {
+    if (isStaticNoBackendHost()) {
+      throw new Error('CLIENT_SENIAT_FALLBACK');
+    }
     return await apiFetch<SeniatVerificationResult>('/api/seniat/verify', {
       method: 'POST',
       body: JSON.stringify({ docType, docNumber }),
@@ -2287,20 +2387,59 @@ export async function verifyMerchantIdentityWithAi(payload: {
   const user = auth.currentUser;
   if (!user) throw new Error('Inicia sesión para verificar tu cuenta.');
 
-  const result = await apiFetch<IdentityVerificationResult>('/api/merchant/verify-identity', {
-    method: 'POST',
-    body: JSON.stringify({
-      docType: payload.merchant.docType,
-      docNumber: payload.merchant.docNumber,
-      sellerName: payload.merchant.sellerName,
-      storeName: payload.merchant.storeName,
-      cedulaImage: payload.cedulaImage,
-      rifImage: payload.rifImage || '',
-      faceFrames: payload.faceFrames,
-      instructions: payload.instructions,
-      videoDurationSec: payload.videoDurationSec,
-    }),
-  });
+  let serverResult: IdentityVerificationResult | null = null;
+  if (!isStaticNoBackendHost()) {
+    try {
+      serverResult = await apiFetch<IdentityVerificationResult>('/api/merchant/verify-identity', {
+        method: 'POST',
+        body: JSON.stringify({
+          docType: payload.merchant.docType,
+          docNumber: payload.merchant.docNumber,
+          sellerName: payload.merchant.sellerName,
+          storeName: payload.merchant.storeName,
+          cedulaImage: payload.cedulaImage,
+          rifImage: payload.rifImage || '',
+          faceFrames: payload.faceFrames,
+          instructions: payload.instructions,
+          videoDurationSec: payload.videoDurationSec,
+        }),
+      });
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status !== 404 && status !== 405) {
+        throw err;
+      }
+    }
+  }
+
+  const hasCedula = Boolean(payload.cedulaImage && payload.cedulaImage.startsWith('data:image/'));
+  const hasRif =
+    payload.merchant.docType !== 'RIF' ||
+    Boolean(payload.rifImage && payload.rifImage.startsWith('data:image/'));
+  const hasFrames = Array.isArray(payload.faceFrames) && payload.faceFrames.length >= 2;
+  const followedInstructions = Array.isArray(payload.instructions) && payload.instructions.length > 0;
+  const fallbackSummary =
+    hasCedula && hasRif && hasFrames
+      ? 'Recaudos recibidos en modo sin servidor. Solicita revisión humana desde Ayuda y Soporte.'
+      : 'Faltan recaudos para verificar la tienda.';
+
+  const result: IdentityVerificationResult = serverResult ?? {
+    verified: false,
+    requiresHumanReview: hasCedula && hasRif && hasFrames,
+    provider: 'assisted_precheck_human_review',
+    aiUnavailable: true,
+    cedulaOk: hasCedula,
+    rifOk: hasRif,
+    faceVideoOk: hasFrames,
+    instructionsFollowed: followedInstructions,
+    summary: fallbackSummary,
+    reason: fallbackSummary,
+    checklist: {
+      cedulaMatch: hasCedula,
+      rifMatch: hasRif,
+      livenessMatch: hasFrames,
+    },
+  };
 
   if (!result.verified) return { result };
 
@@ -2668,23 +2807,26 @@ export async function moderateProductContent(payload: {
       evaluatedWithAi: false,
     };
   }
-  try {
-    return await apiFetch<ProductModerationResult>('/api/products/moderate', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  } catch {
-    return {
-      approved: true,
-      titleApt: true,
-      descriptionApt: true,
-      imageApt: true,
-      reason: 'Verificación básica aprobada.',
-      suggestions: [],
-      evaluatedWithAi: false,
-      skippedAi: true,
-    };
+  if (!isStaticNoBackendHost()) {
+    try {
+      return await apiFetch<ProductModerationResult>('/api/products/moderate', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      // Fallback below
+    }
   }
+  return {
+    approved: true,
+    titleApt: true,
+    descriptionApt: true,
+    imageApt: true,
+    reason: 'Verificación básica aprobada.',
+    suggestions: [],
+    evaluatedWithAi: false,
+    skippedAi: true,
+  };
 }
 
 export async function searchGoogleProductImages(queryText: string): Promise<{
@@ -2692,12 +2834,17 @@ export async function searchGoogleProductImages(queryText: string): Promise<{
   options: GoogleImageOption[];
   groundedWithGemini: boolean;
 }> {
-  try {
-    return await apiFetch('/api/products/google-image-search', {
-      method: 'POST',
-      body: JSON.stringify({ query: queryText }),
-    });
-  } catch {
+  if (!isStaticNoBackendHost()) {
+    try {
+      return await apiFetch('/api/products/google-image-search', {
+        method: 'POST',
+        body: JSON.stringify({ query: queryText }),
+      });
+    } catch {
+      // Fallback below
+    }
+  }
+  {
     const clean = queryText.trim();
     const collected: GoogleImageOption[] = [];
     try {
@@ -4782,10 +4929,21 @@ export async function askHelpAssistant(payload: {
   };
   imageDataUrl?: string;
 }): Promise<HelpAssistantResponse> {
-  return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  if (isStaticNoBackendHost()) {
+    throw new Error('STATIC_NO_BACKEND_AI');
+  }
+  try {
+    return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  } catch (err) {
+    const status = (err as { status?: number })?.status;
+    if (status === 405 || status === 404) {
+      throw new Error('STATIC_NO_BACKEND_AI');
+    }
+    throw err;
+  }
 }
 
 export async function getSupportWaitEstimate(): Promise<{
@@ -4794,6 +4952,14 @@ export async function getSupportWaitEstimate(): Promise<{
   estimatedWaitMinutes: number;
   note: string;
 }> {
+  if (isStaticNoBackendHost()) {
+    return {
+      onlineAdminsCount: 0,
+      queueCount: 0,
+      estimatedWaitMinutes: 10,
+      note: 'Soporte humano disponible vía chat en vivo o tickets.',
+    };
+  }
   try {
     return await apiFetch('/api/support/wait-estimate');
   } catch {

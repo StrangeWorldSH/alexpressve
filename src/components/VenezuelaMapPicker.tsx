@@ -20,13 +20,14 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { analyzeLocationAddress, getMapsConfig } from '../lib/api';
+import { analyzeLocationAddress, getMapsConfig, isStaticNoBackendHost } from '../lib/api';
 import {
   VENEZUELA_BOUNDS,
   VENEZUELA_MAP_CENTER,
   formatCoords,
   isInsideVenezuela,
 } from '../lib/venezuela';
+import { VenezuelaFallbackMinimap } from './VenezuelaFallbackMinimap';
 import type { GeoAddressAnalysis, StoreLocation } from '../types';
 
 interface VenezuelaMapPickerProps {
@@ -83,8 +84,8 @@ const MapStatusObserver: React.FC<{
         <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
         <span>
           {canUseUbicarme
-            ? 'Google Maps no pudo cargar en este dispositivo. Usa "Ubicarme" o selecciona tu ciudad abajo para fijar tu pin en Venezuela.'
-            : 'Google Maps no pudo cargar en este dispositivo. Selecciona tu ciudad en Venezuela abajo para fijar tu ubicación.'}
+            ? 'Google Maps no pudo cargar en este dispositivo. Usa el minimapa, "Ubicarme" o selecciona tu ciudad abajo para fijar tu pin en Venezuela.'
+            : 'Usa el minimapa interactivo o selecciona tu ciudad en Venezuela abajo para fijar tu PIN.'}
         </span>
       </div>
     );
@@ -112,7 +113,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
     const envKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
     return envKey === 'MY_GOOGLE_MAPS_API_KEY' ? '' : envKey;
   });
-  const [loadingKey, setLoadingKey] = useState<boolean>(!apiKey);
+  const [loadingKey, setLoadingKey] = useState<boolean>(() => !apiKey && !isStaticNoBackendHost());
   const [mapFailed, setMapFailed] = useState(false);
   const [locating, setLocating] = useState(false);
   const [analyzingStreet, setAnalyzingStreet] = useState(false);
@@ -138,7 +139,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
   const canUseUbicarme = locationAvailability === 'available';
 
   useEffect(() => {
-    if (apiKey) {
+    if (apiKey || isStaticNoBackendHost()) {
       setLoadingKey(false);
       return;
     }
@@ -284,7 +285,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
         text:
           source === 'gps'
             ? 'Ubicación detectada con permiso del navegador. Analizando calle/carrera/avenida...'
-            : 'Ubicación marcada en Venezuela. Analizando calle/carrera/avenida...',
+            : 'PIN marcado en Venezuela. Analizando calle/carrera/avenida...',
       });
       void runStreetAnalysis(next.lat, next.lng);
     },
@@ -300,7 +301,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
   const handleRequestLocationFromModal = () => {
     if (!('geolocation' in navigator)) {
       setLocationAvailability('off');
-      setModalError('Tu dispositivo o navegador no soporta geolocalización. Cierra esta ventana para ubicarte manualmente en el mapa de Venezuela.');
+      setModalError('Tu dispositivo o navegador no soporta geolocalización. Cierra esta ventana y coloca tu PIN en el minimapa.');
       return;
     }
 
@@ -319,7 +320,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
         if (!isInsideVenezuela(latitude, longitude)) {
           setGeoMessage({
             type: 'error',
-            text: `Tu ubicación detectada (${formatCoords(latitude, longitude)}) está fuera de Venezuela. Selecciona tu punto manualmente dentro del mapa de Venezuela.`,
+            text: `Tu ubicación detectada (${formatCoords(latitude, longitude)}) está fuera de Venezuela. Coloca tu PIN manualmente en el minimapa de Venezuela.`,
           });
           return;
         }
@@ -335,16 +336,16 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
           setModalInIframeHint(inIframe);
           setModalError(
             inIframe
-              ? 'El permiso de ubicación está bloqueado o apagado en esta vista. Puedes abrir la web en una pestaña nueva o ubicarte manualmente en el mapa de Venezuela.'
-              : 'Permiso de ubicación denegado. Activa la ubicación en los ajustes de tu dispositivo/navegador o ubícate manualmente en el mapa de Venezuela.'
+              ? 'El permiso de ubicación está bloqueado en esta vista. Abre en pestaña nueva o coloca tu PIN directamente en el minimapa.'
+              : 'Permiso de ubicación denegado. Activa la ubicación en los ajustes o coloca tu PIN manualmente en el minimapa.'
           );
         } else if (err.code === err.POSITION_UNAVAILABLE) {
           setModalError(
-            'La ubicación (GPS) del dispositivo está apagada o sin señal. Actívala en tu teléfono o PC, o cierra esta ventana para ubicarte por ti mismo en el mapa.'
+            'La ubicación (GPS) del dispositivo está apagada o sin señal. Actívala o coloca tu PIN manualmente en el minimapa.'
           );
         } else {
           setModalError(
-            'No se pudo obtener tu ubicación en este momento. Verifica que el GPS esté encendido o ubícate directamente en el mapa de Venezuela.'
+            'No se pudo obtener tu ubicación en este momento. Verifica el GPS o coloca tu PIN directamente en el minimapa.'
           );
         }
       },
@@ -380,7 +381,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
         if (!isInsideVenezuela(latitude, longitude)) {
           setGeoMessage({
             type: 'error',
-            text: `Tu ubicación detectada (${formatCoords(latitude, longitude)}) está fuera de Venezuela. AlExpressVE solo funciona dentro de Venezuela; selecciona tu punto manualmente haciendo clic en el mapa.`,
+            text: `Tu ubicación detectada (${formatCoords(latitude, longitude)}) está fuera de Venezuela. AlExpressVE solo funciona dentro de Venezuela; coloca tu PIN manualmente en el minimapa.`,
           });
           return;
         }
@@ -398,7 +399,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
           setShowOpenNewTabHint(inIframe);
           setGeoMessage({
             type: 'error',
-            text: 'La ubicación está apagada o sin permisos. Ubícate manualmente haciendo clic en el mapa de Venezuela.',
+            text: 'La ubicación está apagada o sin permisos. Coloca tu PIN manualmente haciendo clic en el minimapa de Venezuela.',
           });
         } else if (err.code === err.POSITION_UNAVAILABLE) {
           setLocationAvailability('off');
@@ -406,12 +407,12 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
           setShowActivateLocationModal(true);
           setGeoMessage({
             type: 'error',
-            text: 'La ubicación de tu dispositivo se apagó o no tiene señal GPS. Actívala o marca tu punto directamente en el mapa de Venezuela.',
+            text: 'La ubicación de tu dispositivo se apagó o no tiene señal GPS. Actívala o coloca tu PIN en el minimapa de Venezuela.',
           });
         } else {
           setGeoMessage({
             type: 'error',
-            text: 'Tu dispositivo tardó en responder. Verifica que la ubicación esté activada o marca tu punto directamente en el mapa.',
+            text: 'Tu dispositivo tardó en responder. Verifica la ubicación o coloca tu PIN directamente en el minimapa.',
           });
         }
       },
@@ -433,8 +434,8 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
           </h4>
           <p className="text-xs text-slate-600 mt-0.5">
             {canUseUbicarme
-              ? 'Ubicación disponible con permiso: presiona "Ubicarme" o haz clic en el mapa de Venezuela.'
-              : 'Haz clic en el mapa de Google de Venezuela o arrastra el pin para ubicarte por ti mismo.'}
+              ? 'Ubicación disponible con permiso: presiona "Ubicarme" o toca el minimapa para fijar o mover el PIN.'
+              : 'Toca cualquier punto del minimapa de Venezuela o arrastra el PIN para fijar tu ubicación.'}
           </p>
         </div>
 
@@ -456,35 +457,28 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
       </div>
 
       {loadingKey ? (
-        <div className="h-72 w-full rounded-xl border border-slate-200 bg-white flex items-center justify-center text-xs text-slate-500 gap-2">
+        <div className="h-72 sm:h-80 w-full rounded-xl border border-slate-200 bg-white flex items-center justify-center text-xs text-slate-500 gap-2">
           <Loader2 className="w-4 h-4 animate-spin text-rose-600" />
-          <span>Preparando Google Maps...</span>
+          <span>Cargando minimapa de Venezuela...</span>
         </div>
       ) : !apiKey || mapFailed ? (
-        <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/80 text-xs text-amber-950 space-y-3">
-          <div>
-            <p className="font-bold">
-              {mapFailed
-                ? 'Mapa visual no disponible temporalmente en este dispositivo'
-                : 'Mapa visual de Google Maps sin clave configurada en este entorno'}
-            </p>
-            <p className="text-amber-900 mt-0.5">
-              {canUseUbicarme ? (
-                <>
-                  Puedes usar el botón <span className="font-bold">"Ubicarme"</span> (GPS) o seleccionar tu ciudad en Venezuela para fijar las coordenadas:
-                </>
-              ) : (
-                'Selecciona tu ciudad en Venezuela abajo para fijar manualmente tus coordenadas:'
-              )}
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
+        <div className="space-y-2.5">
+          <VenezuelaFallbackMinimap
+            value={value}
+            cameraTarget={cameraTarget}
+            onSelectPoint={(lat, lng) => applySelectedPoint(lat, lng, 'map_click')}
+          />
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="font-bold text-slate-600 mr-1">Acceso rápido por ciudad:</span>
             {VE_CITY_PRESETS.map((city) => (
               <button
                 key={city.name}
                 type="button"
-                onClick={() => applySelectedPoint(city.lat, city.lng, 'map_click')}
-                className="px-2.5 py-1.5 rounded-lg bg-white border border-amber-300 hover:border-rose-500 hover:text-rose-700 font-semibold text-slate-800 transition-colors cursor-pointer"
+                onClick={() => {
+                  setCameraTarget({ lat: city.lat, lng: city.lng, zoom: 13 });
+                  applySelectedPoint(city.lat, city.lng, 'map_click');
+                }}
+                className="px-2 py-1 rounded-lg bg-white border border-slate-300 hover:border-amber-500 font-semibold text-slate-700 cursor-pointer"
               >
                 {city.name}
               </button>
@@ -610,7 +604,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
             )}
             <span>
               {analyzingStreet
-                ? 'Analizando ubicación con IA para identificar calle / carrera / avenida...'
+                ? 'Analizando ubicación para identificar calle / carrera / avenida...'
                 : `Dirección detectada (${detectedStreet?.streetType || 'Vía'})`}
             </span>
           </div>
@@ -623,10 +617,10 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 pt-0.5">
         <span className="font-medium">
           {value
-            ? 'Pin fijado en Venezuela (se guardan las coordenadas y se muestra la calle al cliente)'
+            ? 'PIN fijado en Venezuela (se guardan las coordenadas y se muestra la calle al cliente)'
             : canUseUbicarme
-              ? 'Haz clic en el mapa o presiona "Ubicarme"'
-              : 'Haz clic en el mapa de Google de Venezuela para fijar tu ubicación'}
+              ? 'Toca el minimapa para poner un PIN o presiona "Ubicarme"'
+              : 'Toca el minimapa de Venezuela para fijar tu PIN manualmente'}
         </span>
         {value && (
           <span className="font-mono font-semibold text-slate-800 tabular-nums">
@@ -638,21 +632,21 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
       {showActivateLocationModal && (
         <div
           role="dialog"
-          aria-modal="true"
+          aria-modal="false"
           aria-labelledby="activate-location-modal-title"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+          className="fixed top-20 right-4 left-4 sm:left-auto sm:w-96 z-40"
         >
-          <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden">
-            <header className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-950 text-white">
+          <div className="w-full bg-white border border-slate-300 rounded-2xl shadow-2xl overflow-hidden">
+            <header className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-950 text-white">
               <div className="flex items-center gap-2.5">
-                <span className="w-9 h-9 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
-                  <MapPinOff className="w-4.5 h-4.5" />
+                <span className="w-8 h-8 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
+                  <MapPinOff className="w-4 h-4" />
                 </span>
                 <div>
-                  <h3 id="activate-location-modal-title" className="font-display text-base font-extrabold">
+                  <h3 id="activate-location-modal-title" className="font-display text-sm font-extrabold">
                     Activar Ubicación
                   </h3>
-                  <p className="text-xs text-slate-300">
+                  <p className="text-[11px] text-slate-300">
                     Ubicación apagada o sin permiso en la app
                   </p>
                 </div>
@@ -661,21 +655,21 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
                 type="button"
                 onClick={handleDismissActivateModal}
                 aria-label="Cerrar ventana de activar ubicación"
-                className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </header>
 
-            <div className="p-5 space-y-3 text-xs text-slate-700 leading-relaxed">
+            <div className="p-4 space-y-2.5 text-xs text-slate-700 leading-relaxed">
               <p>
                 {permState === 'denied'
-                  ? 'La ubicación está desactivada o sin permiso en tu dispositivo/navegador. Actívala en los ajustes de la app o ubica tu punto por ti mismo en el mapa de Google de Venezuela.'
-                  : 'Activa la ubicación de tu dispositivo y concede permiso para detectarte automáticamente en el mapa. Si prefieres no activarla, puedes ubicarte manualmente haciendo clic en el mapa de Venezuela.'}
+                  ? 'Tu ubicación está apagada o sin permiso. Puedes activarla o colocar directamente un PIN en el minimapa de Venezuela.'
+                  : 'Activa la ubicación para detectarte automáticamente, o cierra esta ventana y coloca tu PIN directo en el minimapa.'}
               </p>
 
               {modalError && (
-                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-900 space-y-1.5">
+                <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-900 space-y-1.5">
                   <p className="font-medium">{modalError}</p>
                   {modalInIframeHint && (
                     <a
@@ -692,26 +686,26 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
               )}
             </div>
 
-            <footer className="px-5 py-4 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row gap-2 sm:justify-end">
+            <footer className="px-4 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap gap-2 justify-end">
               <button
                 type="button"
                 onClick={handleDismissActivateModal}
-                className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors cursor-pointer"
+                className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors cursor-pointer"
               >
-                Ubicarse manualmente en el mapa
+                Colocar PIN en el minimapa
               </button>
               <button
                 type="button"
                 onClick={handleRequestLocationFromModal}
                 disabled={activatingLocation}
-                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-extrabold transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-extrabold transition-colors cursor-pointer"
               >
                 {activatingLocation ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <LocateFixed className="w-3.5 h-3.5" />
                 )}
-                {activatingLocation ? 'Verificando ubicación...' : 'Activar Ubicación'}
+                {activatingLocation ? 'Verificando...' : 'Activar Ubicación'}
               </button>
             </footer>
           </div>
@@ -720,4 +714,5 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
     </div>
   );
 };
+
 

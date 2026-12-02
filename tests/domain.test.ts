@@ -247,8 +247,18 @@ test('VenezuelaMapPicker gates Ubicarme on live permission + availability and re
   assert.equal(mapPickerCode.includes('{canUseUbicarme && ('), true);
   assert.equal(mapPickerCode.includes('Activar Ubicación'), true);
   assert.equal(mapPickerCode.includes('showActivateLocationModal'), true);
+  assert.equal(mapPickerCode.includes('VenezuelaFallbackMinimap'), true);
   assert.equal(mapPickerCode.includes("internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}"), true);
   assert.equal(mapPickerCode.includes('mapId="DEMO_MAP_ID"'), true);
 });
+
+test('Static host client guards prevent 404/405 API errors and parse dolarvzla current.usd', () => {
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('API_HTTP_${resp.status}'), false);
+  assert.equal(apiCode.includes('d.current?.usd'), true);
+  assert.equal(apiCode.includes('STATIC_NO_BACKEND_AI'), true);
+  assert.ok(fs.existsSync('src/components/VenezuelaFallbackMinimap.tsx'));
+});
+
 
 

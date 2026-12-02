@@ -24,6 +24,7 @@ import {
   createSupportTicket,
   getProducts,
   getSupportWaitEstimate,
+  isStaticNoBackendHost,
   logAiQuestionToFirestore,
   moderateProductContent,
   normalizeImageFileToDataUrl,
@@ -69,6 +70,29 @@ const SELLER_PROMPTS = [
   '¿Cómo configuro tarifas de delivery por zonas?',
   '¿Cómo busco imágenes reales en Google?',
 ];
+
+function getStaticOfficialGuideNote(question: string): string | null {
+  const q = question.toLowerCase();
+  if (/comisi[oó]n|80%|20%|ganancia|cu[aá]nto/.test(q)) {
+    return 'Comisión oficial: AlExpressVE retiene 20% sobre productos y la tienda recibe el 80% neto (ej. $6.00 -> $4.80 para la tienda). El delivery tiene 0% de comisión.';
+  }
+  if (/disponible|transferencia|liquidaci[oó]n|pagado/.test(q)) {
+    return 'Los fondos pasan a "Disponible para transferencia" cuando el comprador confirma la recepción; luego Administración procesa la transferencia y marca el estado como Pagado.';
+  }
+  if (/delivery|env[ií]o|zona|tarifa/.test(q)) {
+    return 'Puedes configurar delivery gratis, tarifa fija o zonas en tu panel de tienda. Las tiendas sin delivery activo solo permiten observar y calificar productos.';
+  }
+  if (/kyc|videollamada|identidad|verific/.test(q)) {
+    return 'La verificación KYC requiere mayoría de edad (+18), consentimiento biométrico, foto de cédula y capturas faciales guiadas.';
+  }
+  if (/cancelar|reembolso/.test(q)) {
+    return 'Puedes cancelar directamente desde tus pedidos mientras el estado sea "Pago pendiente", "Pago aprobado" o "Pedido recibido por la tienda".';
+  }
+  if (/pago|bcv|pago m[oó]vil|tasa/.test(q)) {
+    return 'Todos los pedidos se pagan por adelantado a las cuentas oficiales de AlExpressVE a tasa BCV y quedan verificados por Administración antes del despacho.';
+  }
+  return null;
+}
 
 export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   screen,
@@ -336,12 +360,17 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         });
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'La IA no está disponible en este momento.';
+      const rawMsg = err instanceof Error ? err.message : '';
+      const isStatic = rawMsg === 'STATIC_NO_BACKEND_AI' || isStaticNoBackendHost();
+      const guideNote = isStatic ? getStaticOfficialGuideNote(effectiveQuestion) : null;
+      const friendlyText = isStatic
+        ? `${guideNote ? `${guideNote}\n\n` : ''}El chat con IA en línea requiere un servidor backend activo (no disponible en este alojamiento estático). Si necesitas ayuda directa, pulsa "Soporte humano" o abre un ticket arriba.`
+        : `${rawMsg || 'La IA no está disponible en este momento.'} Si necesitas ayuda inmediata, puedes pulsar "Hablar con soporte humano" o abrir un ticket arriba.`;
       setMessages((prev) => [
         ...prev,
         {
           role: 'model',
-          text: `${msg} Si necesitas ayuda inmediata, puedes pulsar "Hablar con soporte humano" o abrir un ticket arriba.`,
+          text: friendlyText,
           isSystem: true,
           createdAt: new Date().toISOString(),
         },
