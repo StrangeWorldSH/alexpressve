@@ -195,6 +195,18 @@ test('Firestore security regression: buyers cannot edit product inventory and re
   assert.match(refundBlock, /subpedidos_alexpress/);
   assert.match(refundBlock, /estado == 'Cancelado'/);
   assert.match(refundBlock, /estado == 'Rechazado por tienda'/);
+
+  const chatStart = rules.indexOf('match /soporte_chats/{chatId}');
+  const ticketStart = rules.indexOf('match /tickets_soporte/{ticketId}');
+  assert.notEqual(chatStart, -1, 'Support chat rules must exist');
+  assert.notEqual(ticketStart, -1, 'Support ticket rules must exist');
+  const chatBlock = rules.slice(chatStart, ticketStart);
+  assert.match(chatBlock, /affectedKeys\(\)\.hasOnly/);
+  assert.match(chatBlock, /soporte_chats\/\$\(chatId\)/);
+  assert.match(chatBlock, /incoming\(\)\.owner_uid/);
+  const ticketBlock = rules.slice(ticketStart, rules.indexOf('    // 15. AI Questions Log', ticketStart));
+  assert.match(ticketBlock, /tickets_soporte\/\$\(ticketId\)/);
+  assert.match(ticketBlock, /incoming\(\)\.owner_uid/);
 });
 
 test('Firebase deployment config includes the Storage rules file', () => {
