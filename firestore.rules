@@ -442,11 +442,7 @@ service cloud.firestore {
             && incoming().vendedor_uid == existing().vendedor_uid
             && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.cuenta_suspendida == false
           ) ||
-          isAdmin() ||
-          (
-            exists(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid))
-            && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'ventas_totales', 'calificacion_promedio', 'calificacion_total', 'updated_at'])
-          )
+          isAdmin()
         );
       allow delete: if isSignedIn()
         && isValidId(productId)
@@ -596,10 +592,24 @@ service cloud.firestore {
         && incoming().estado == 'Pendiente'
         && incoming().created_at == request.time
         && incoming().updated_at == request.time
+        && incoming().subpedido_id is string
+        && isValidId(incoming().subpedido_id)
+        && exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id))
         && (
-          isAdmin()
-          || incoming().comprador_uid == request.auth.uid
-          || incoming().vendedor_uid == request.auth.uid
+          (
+            get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.estado == 'Cancelado'
+            && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.comprador_uid == request.auth.uid
+            && incoming().comprador_uid == request.auth.uid
+            && incoming().vendedor_uid == get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.vendedor_uid
+          )
+          ||
+          (
+            get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.estado == 'Rechazado por tienda'
+            && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.vendedor_uid == request.auth.uid
+            && incoming().vendedor_uid == request.auth.uid
+            && incoming().comprador_uid == get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.comprador_uid
+          )
+          || isAdmin()
         );
       allow update: if isAdmin() && isValidId(refundId) && incoming().updated_at == request.time;
       allow delete: if false;
