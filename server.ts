@@ -141,20 +141,13 @@ interface GroqMessage {
 }
 
 const GROQ_TEXT_PREFERRED = [
-  'llama-3.3-70b-versatile',
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
-  'meta-llama/llama-4-scout-17b-16e-instruct',
-  'meta-llama/llama-4-maverick-17b-128e-instruct',
-  'qwen/qwen3-32b',
-  'llama-3.1-8b-instant',
-  'gemma2-9b-it',
-  'mixtral-8x7b-32768',
+  'qwen/qwen3.8-27b',
 ];
 
 const GROQ_VISION_PREFERRED = [
-  'meta-llama/llama-4-scout-17b-16e-instruct',
-  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'qwen/qwen3.8-27b',
 ];
 
 const groqModelsCache = new Map<string, { models: string[]; expiresAt: number }>();
@@ -167,7 +160,7 @@ function isChatCapableGroqModel(id: string): boolean {
 
 function isVisionCapableGroqModel(id: string): boolean {
   const lower = id.toLowerCase();
-  return isChatCapableGroqModel(id) && /(llama-4|vision)/i.test(lower);
+  return isChatCapableGroqModel(id) && /(llama-4|vision|qwen\/qwen3\.8-27b|meta-models\/muse-spark-open)/i.test(lower);
 }
 
 async function getGroqModelsForKey(
@@ -309,7 +302,7 @@ async function callGroqChat(params: {
               model,
               messages: params.messages,
               temperature: params.temperature ?? 0.2,
-              max_tokens: params.maxTokens ?? 900,
+              max_completion_tokens: params.maxTokens ?? 900,
               ...(useJsonMode ? { response_format: { type: 'json_object' } } : {}),
             }),
             signal: AbortSignal.timeout(remainingMs),
@@ -1256,7 +1249,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
           parsed = parseJsonFromAiText<ParsedGeo>(response.text || '');
         } else if (provider === 'groq') {
           const text = await callGroqChat({
-            model: 'llama-3.3-70b-versatile',
+            model: 'openai/gpt-oss-120b',
             jsonMode: true,
             timeoutMs: 6500,
             messages: [
@@ -1509,8 +1502,8 @@ Reglas reales de la plataforma:
 
           const rawReply = await callGroqChat({
             model: parsedImage
-              ? 'meta-llama/llama-4-scout-17b-16e-instruct'
-              : 'llama-3.3-70b-versatile',
+              ? 'qwen/qwen3.8-27b'
+              : 'openai/gpt-oss-120b',
             jsonMode: false,
             messages: groqMessages,
             maxTokens: 800,
@@ -1797,8 +1790,8 @@ Devuelve ÚNICAMENTE un objeto JSON válido con las claves exactas: {"approved":
           }
           const rawReply = await callGroqChat({
             model: loadedImage.part
-              ? 'meta-llama/llama-4-scout-17b-16e-instruct'
-              : 'llama-3.3-70b-versatile',
+              ? 'qwen/qwen3.8-27b'
+              : 'openai/gpt-oss-120b',
             jsonMode: true,
             timeoutMs: 8500,
             messages: [
@@ -1998,7 +1991,7 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
           }
 
           const rawText = await callGroqChat({
-            model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+            model: 'qwen/qwen3.8-27b',
             jsonMode: true,
             maxTokens: 700,
             timeoutMs: 14000,
@@ -2120,7 +2113,7 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
           try {
             if (getConfiguredGroqKeys().length > 0) {
               const raw = await callGroqChat({
-                model: 'llama-3.3-70b-versatile',
+                model: 'openai/gpt-oss-120b',
                 jsonMode: true,
                 timeoutMs: 4500,
                 messages: [
