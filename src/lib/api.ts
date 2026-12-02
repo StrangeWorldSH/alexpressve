@@ -287,20 +287,51 @@ export function isStaticNoBackendHost(): boolean {
   return typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
 }
 
-async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+async function apiFetch<T>(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 25000
+): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
+
   if (auth.currentUser) {
     try {
-      const idToken = await auth.currentUser.getIdToken();
+      const idToken = await withTimeout(
+        auth.currentUser.getIdToken(),
+        'obtener el token de Firebase',
+        8000
+      );
       headers.set('Authorization', `Bearer ${idToken}`);
-    } catch {
-      // Public endpoints don't require a Firebase ID token
+    } catch (error) {
+      // Los endpoints públicos pueden continuar sin token.
+      console.warn('[API] No se pudo obtener el token Firebase:', error);
     }
   }
-  const resp = await fetch(resolveApiUrl(url), { ...options, headers });
+
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+  let resp: Response;
+
+  try {
+    resp = await fetch(resolveApiUrl(url), {
+      ...options,
+      headers,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(`TIEMPO_AGOTADO:conectar con el servidor (${url})`);
+    }
+    throw new Error(
+      `No se pudo conectar con el servidor (${url}): ${error instanceof Error ? error.message : String(error)}`
+    );
+  } finally {
+    window.clearTimeout(timeout);
+  }
+
   const contentType = resp.headers.get('content-type') || '';
   const data = (
     contentType.includes('application/json') ? await resp.json().catch(() => ({})) : {}
@@ -308,6 +339,7 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     error?: string;
     seniat?: SeniatVerificationResult;
   };
+
   if (!resp.ok) {
     const err = new Error(data.error || `API_HTTP_${resp.status}`) as Error & {
       seniat?: SeniatVerificationResult;
@@ -317,6 +349,7 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     if (data.seniat) err.seniat = data.seniat;
     throw err;
   }
+
   return data;
 }
 
@@ -613,30 +646,34 @@ export async function askHelpAssistant(payload: {
   if (isStaticNoBackendHost()) {
     if (payload.imageDataUrl || payload.context.adminPanel) {
       throw new Error(
-        'El análisis multimodal de fotos y la IA técnica de servidor requieren estar conectados al servidor de AlExpressVE. Las consultas de texto y el soporte humano siguen funcionando normalmente.'
+        'Esta publicación estática no tiene conectado el servidor de IA de AlExpressVE.'
       );
     }
     return { reply: buildStaticHelpReply(payload.message, payload.context), mode: 'text' };
   }
-  try {
-    return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
+
+  // En APK, las rutas relativas apuntan al WebView y no al servidor Express.
+  // Exigir una URL pública evita que el error quede oculto como una respuesta genérica.
+  const isCapacitorRuntime =
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'capacitor:' ||
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1');
+
+  if (isCapacitorRuntime && !API_BASE_URL) {
+    throw new Error(
+      'La aplicación Android no tiene configurada VITE_API_BASE_URL. Debe apuntar a la URL HTTPS pública del servidor backend de AlExpressVE.'
+    );
+  }
+
+  return await apiFetch<HelpAssistantResponse>(
+    '/api/help-ai',
+    {
       method: 'POST',
       body: JSON.stringify(payload),
-    });
-  } catch (err) {
-    if (payload.imageDataUrl || payload.context.adminPanel) {
-      const rawMsg = err instanceof Error ? err.message : '';
-      if (rawMsg.startsWith('API_HTTP_404') || rawMsg.startsWith('API_HTTP_405')) {
-        throw new Error(
-          'El análisis multimodal de fotos y la IA técnica de servidor requieren estar conectados al servidor de AlExpressVE. Las consultas de texto y el soporte humano siguen funcionando normalmente.'
-        );
-      }
-      throw err instanceof Error
-        ? err
-        : new Error('No se pudo procesar tu solicitud con la IA en este momento.');
-    }
-    return { reply: buildStaticHelpReply(payload.message, payload.context), mode: 'text' };
-  }
+    },
+    45000
+  );
 }
 
 const UNSAFE_PRODUCT_CLIENT_RE =
