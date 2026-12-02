@@ -180,3 +180,27 @@ test('normalizeBuyerIdentifier & normalizePhoneVEInput classify emails and Venez
   assert.equal(normalizeBuyerIdentifier('sin-dominio@'), null);
 });
 
+test('Firestore security regression: buyers cannot edit product inventory and refunds must match a cancelled sub-order', () => {
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const productStart = rules.indexOf('match /productos_alexpress/{productId}');
+  const refundStart = rules.indexOf('match /reembolsos_alexpress/{refundId}');
+  assert.notEqual(productStart, -1, 'Product security rules must exist');
+  assert.notEqual(refundStart, -1, 'Refund security rules must exist');
+
+  const productBlock = rules.slice(productStart, rules.indexOf('    // 5. Master Purchases', productStart));
+  assert.equal(productBlock.includes('compradores_alexpress'), false, 'Buyers must not write product stock or sales aggregates');
+
+  const refundBlock = rules.slice(refundStart, rules.indexOf('    // 9. Verified Reviews', refundStart));
+  assert.match(refundBlock, /incoming\(\)\.subpedido_id is string/);
+  assert.match(refundBlock, /subpedidos_alexpress/);
+  assert.match(refundBlock, /estado == 'Cancelado'/);
+  assert.match(refundBlock, /estado == 'Rechazado por tienda'/);
+});
+
+test('Firebase deployment config includes the Storage rules file', () => {
+  const config = JSON.parse(fs.readFileSync('firebase.json', 'utf8')) as {
+    storage?: { rules?: string };
+  };
+  assert.equal(config.storage?.rules, 'storage.rules');
+  assert.equal(fs.existsSync(config.storage?.rules || ''), true);
+});
