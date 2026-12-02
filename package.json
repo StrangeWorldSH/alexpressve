@@ -9,7 +9,10 @@
     "start": "NODE_ENV=production tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "tsx --test tests/domain.test.ts",
+    "cap:sync": "npm run build && npx cap sync android",
+    "electron:start": "electron electron/main.cjs"
   },
   "dependencies": {
     "@emailjs/browser": "^5.0.3",

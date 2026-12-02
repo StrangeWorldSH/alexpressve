@@ -1,23 +1,31 @@
-# AlExpressVE Security Specification (Phase 0)
+# AlExpressVE Security Specification
 
-## Data Invariants
-1. **Merchant Ownership & PII Isolation**: `/comercios_alexpress/{merchantId}` contains private PII (`nombre_vendedor`, `email`, `rif_cedula`, `secret_key_hash`) and is strictly readable and writable only by `request.auth.uid == merchantId`.
-2. **Public Storefront Segregation**: `/tiendas_publicas/{slug}` stores only non-PII public store metadata (`nombre_tienda`, `descripcion`, `ubicacion_lat/lng`, `delivery_habilitado`, etc.) and allows exact-slug `get` lookups without allowing collection scraping (`list`) by third parties.
-3. **Subcollection Master Gate**: `/comercios_alexpress/{merchantId}/seguridad/*` and `/dispositivos/*` require `exists(/comercios_alexpress/$(merchantId))` and strict owner identity.
-4. **RIF vs Cédula Catalog Rule**: Products in `/productos_alexpress/{productId}` require an existing merchant parent and enforce `image_source == 'google_preset'` when the merchant's `tipo_documento == 'CEDULA'`.
-5. **Order Integrity & Terminal State Locking**: `/pedidos_alexpress/{orderId}` can only be created for an existing merchant with `estado == 'Pendiente'`, is readable only by the owning merchant (`vendedor_uid == request.auth.uid`), and cannot be modified once `estado == 'Entregado'`.
-6. **Temporal Integrity**: All `created_at`, `updated_at`, `ultimo_acceso`, and `creado_en` timestamps must equal `request.time` (server timestamps).
+## Data Invariants & Access Control
+1. **Strict Role Separation**:
+   - Roles are `comprador`, `vendedor`, `admin`, and `super_admin`.
+   - `/admins_alexpress/{uid}` can only be created or modified by a `super_admin` (including the primary bootstrap administrator `carlosescalonash@gmail.com`). Users can never self-elevate to `admin` or `super_admin`.
+2. **Buyer Privacy & KYC Isolation**:
+   - `/compradores_alexpress/{buyerId}` contains private identity and refund Pago Móvil banking details (`cedula`, `fecha_nacimiento`, `telefono`, `direccion`, `pago_movil_reembolso`) and is readable/writable strictly by `request.auth.uid == buyerId` or verified admins. It is never exposed on public stores.
+   - Buyers must be 18+ years old and explicitly consent to biometric processing before KYC submission.
+   - `/biometria_verificaciones/{sessionId}` stores guided verification captures with an explicit `eliminar_despues_de` retention date, restricted strictly to the owning buyer and admins. Buyers can request/execute deletion of biometric media once reviewed or rejected.
+3. **Merchant Ownership & Public Storefront Segregation**:
+   - `/comercios_alexpress/{merchantId}` isolates private owner PII (`nombre_vendedor`, `rif_cedula`, `banco_receptor`, `telefono_pago`, `cedula_titular_pago`, `secret_key_hash`) to the owner and admins.
+   - `/tiendas_publicas/{slug}` exposes strictly non-PII storefront fields (`nombre_tienda`, `descripcion`, `ubicacion_lat/lng`, `delivery_*`, `horarios_*`, `verificado`, `calificacion_*`). Never contains seller personal identity or bank data.
+4. **Orders, Commission & Payout Integrity**:
+   - No guest checkout, no cash-on-delivery, no product reservations (`reservas_alexpress` removed).
+   - `/compras_generales/{purchaseId}` and `/subpedidos_alexpress/{subOrderId}` enforce server/client commission invariants: 20% commission on products only (`comision_alexpress_usd`), 80% store net (`ganancia_tienda_usd`), and 0% commission on `costo_delivery_usd`.
+   - Sellers can NEVER approve buyer payments (`estado_pago`), release funds (`Disponible para transferencia`), or mark payouts `Pagado`. Only admins can verify payments and process transfers in `/liquidaciones_tiendas/{payoutId}` and refunds in `/reembolsos_alexpress/{refundId}`.
+   - Once a buyer confirms delivery (`Recepción confirmada`), the sub-order transitions payout status to `Disponible para transferencia`, writes an immutable accounting record in `/registros_contables/{recordId}`, and sets `archivado: true` so active order queues stay clean.
+5. **Verified Reviews**:
+   - `/resenas_alexpress/{reviewId}` can only be created by an authenticated buyer owning a sub-order in state `Recepción confirmada`.
+6. **Audit Trail & Temporal Integrity**:
+   - `/audit_logs/{logId}` records administrative and critical financial actions (read-only for admins; append-only).
+   - All `created_at` and `updated_at` timestamps must equal `request.time`.
 
-## Dirty Dozen Adversarial Payloads (Must Return PERMISSION_DENIED)
-1. **Identity Spoofing (Merchant)**: Authenticated user `uid_A` attempts `setDoc(/comercios_alexpress/uid_B, { uid: 'uid_B', ... })` -> DENIED (`isOwner` fails).
-2. **Shadow / Ghost Field Injection**: User creates merchant with an extra `"isAdmin": true` field -> DENIED (`keys().hasOnly(...)` fails).
-3. **PII Read Leak**: Authenticated user `uid_A` attempts `getDoc(/comercios_alexpress/uid_B)` -> DENIED (`isOwner` fails).
-4. **Unauthenticated Merchant List Scraping**: Anonymous or `uid_A` calls `getDocs(/comercios_alexpress)` -> DENIED (`allow list: if false`).
-5. **Cédula Merchant Uploading Custom Photo**: Merchant with `tipo_documento == 'CEDULA'` tries to create product with `image_source: 'upload'` -> DENIED (`get(comercios_alexpress).data.tipo_documento == 'CEDULA'` rule rejects).
-6. **Orphaned Product Creation**: User without a `/comercios_alexpress/{uid}` parent tries to create `/productos_alexpress/{id}` -> DENIED (`exists(...)` fails).
-7. **Out-of-Venezuela Coordinates**: Merchant tries to set `ubicacion_lat: 40.71, ubicacion_lng: -74.00` (New York) -> DENIED (Venezuela bounds guard fails).
-8. **Order Status Bypass on Creation**: Buyer creates order with `estado: 'Entregado'` -> DENIED (`incoming().estado == 'Pendiente'` fails).
-9. **Terminal State Tampering**: Merchant tries to change an order from `estado: 'Entregado'` back to `'Pendiente'` -> DENIED (`existing().estado != 'Entregado'` fails).
-10. **Cross-Merchant Order Scraping**: Merchant `uid_A` queries `/pedidos_alexpress` where `vendedor_uid == 'uid_B'` -> DENIED (`resource.data.vendedor_uid == request.auth.uid` fails).
-11. **Forged Client Timestamp**: User creates product with hardcoded `created_at` instead of `request.time` -> DENIED (`incoming().created_at == request.time` fails).
-12. **ID Poisoning**: User tries to write `/productos_alexpress/bad$id*1500chars...` -> DENIED (`isValidId` regex/length guard fails).
+## Adversarial Checks (Must Return PERMISSION_DENIED)
+1. Buyer `uid_A` reading or modifying `/compradores_alexpress/uid_B` -> DENIED.
+2. Self-elevation of `es_administrador: true` or `rol: 'super_admin'` on create/update -> DENIED.
+3. Unauthenticated user listing `/compradores_alexpress`, `/comercios_alexpress`, `/compras_generales`, `/subpedidos_alexpress`, `/liquidaciones_tiendas`, or `/reembolsos_alexpress` -> DENIED.
+4. Seller modifying `estado_pago`, `estado_liquidacion`, `comision_alexpress_usd`, or creating `/liquidaciones_tiendas` -> DENIED.
+5. Buyer creating a review without a `Recepción confirmada` sub-order -> DENIED.
+6. Writing coordinates outside Venezuela bounds -> DENIED.

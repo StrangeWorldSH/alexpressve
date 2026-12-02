@@ -1,86 +1,43 @@
-
-import { getApp, getApps, initializeApp } from 'firebase/app';
-import {
-  browserLocalPersistence,
-  getAuth,
-  setPersistence,
-} from 'firebase/auth';
-import { getFirestore } from 'firebase/firestore';
+import { initializeApp } from 'firebase/app';
+import { browserLocalPersistence, getAuth, setPersistence } from 'firebase/auth';
+import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import { getFunctions } from 'firebase/functions';
-
+import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-// ==================================================
-// FIREBASE
-// ==================================================
-
-export const FIRESTORE_DATABASE_ID =
-  firebaseConfig.firestoreDatabaseId;
-
-if (!FIRESTORE_DATABASE_ID) {
-  throw new Error(
-    'No se encontró firestoreDatabaseId en firebase-applet-config.json'
-  );
-}
-
-export const firebaseApp = getApps().length > 0
-  ? getApp()
-  : initializeApp(firebaseConfig);
-
-export const db = getFirestore(
-  firebaseApp,
-  FIRESTORE_DATABASE_ID
-);
-
-export const auth = getAuth(firebaseApp);
-
-export const functions = getFunctions(
-  firebaseApp,
-  'us-central1'
-);
-
-export const persistenceReady = setPersistence(
-  auth,
-  browserLocalPersistence
-).catch((error) => {
-  console.warn(
-    '[Firebase Auth] Error activando persistencia local:',
-    error
-  );
-});
-
-// ==================================================
-// COLECCIONES
-// ==================================================
-
 export const COLLECTIONS = {
+  ADMINS: 'admins_alexpress',
+  BUYERS: 'compradores_alexpress',
+  BUYER_IDENTIFIERS: 'identificadores_compradores',
+  BIOMETRICS: 'biometria_verificaciones',
   MERCHANTS: 'comercios_alexpress',
   PUBLIC_STORES: 'tiendas_publicas',
+  CATEGORIES: 'categorias_alexpress',
   PRODUCTS: 'productos_alexpress',
-  ORDERS: 'pedidos_alexpress',
-  RESERVATIONS: 'reservas_alexpress',
+  MASTER_PURCHASES: 'compras_generales',
+  SUBORDERS: 'subpedidos_alexpress',
+  LEGACY_ORDERS: 'pedidos_alexpress',
+  PAYOUTS: 'liquidaciones_tiendas',
+  REFUNDS: 'reembolsos_alexpress',
+  REVIEWS: 'resenas_alexpress',
+  ACCOUNTING_RECORDS: 'registros_contables',
+  NOTIFICATIONS: 'notificaciones_alexpress',
+  AUDIT_LOGS: 'audit_logs',
+  CONFIG: 'configuracion_alexpress',
   SECURITY: 'seguridad',
   DEVICES: 'dispositivos',
   VERIFICATION: 'verificacion',
   SUPPORT_CHATS: 'soporte_chats',
   SUPPORT_MESSAGES: 'mensajes',
+  TICKETS: 'tickets_soporte',
+  TICKET_REPLIES: 'respuestas',
   AI_QUESTIONS: 'preguntas_ia_alexpress',
-  PAYMENT_CONFIG: 'configuracion_alexpress',
-  ADMINS: 'admins_alexpress',
 } as const;
-
-// ==================================================
-// CLOUDINARY
-// ==================================================
 
 export const CLOUDINARY_CONFIG = {
   CLOUD_NAME: 'llrgc17y',
   UPLOAD_PRESET: 'AlExpressVE',
 } as const;
-
-// ==================================================
-// EMAILJS
-// ==================================================
 
 export const EMAILJS_CONFIG = {
   PUBLIC_KEY: 'kUMoXPTvNIFpnuekx',
@@ -88,9 +45,15 @@ export const EMAILJS_CONFIG = {
   TEMPLATE_ID: 'template_m6xtrpp',
 } as const;
 
-// ==================================================
-// ERRORES FIRESTORE
-// ==================================================
+export const firebaseApp = initializeApp(firebaseConfig);
+export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+export const auth = getAuth(firebaseApp);
+export const storage = getStorage(firebaseApp);
+export const functions = getFunctions(firebaseApp, 'us-central1');
+
+export const persistenceReady = setPersistence(auth, browserLocalPersistence).catch((err) => {
+  console.warn('No se pudo activar la persistencia local de Firebase Auth:', err);
+});
 
 export enum OperationType {
   CREATE = 'create',
@@ -125,37 +88,37 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
-  const user = auth.currentUser;
-
-  const errorInfo: FirestoreErrorInfo = {
-    error: error instanceof Error
-      ? error.message
-      : String(error),
-
-    operationType,
-    path,
-
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: user?.uid,
-      email: user?.email,
-      emailVerified: user?.emailVerified,
-      isAnonymous: user?.isAnonymous,
-      tenantId: user?.tenantId,
-
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
       providerInfo:
-        user?.providerData.map((provider) => ({
+        auth.currentUser?.providerData.map((provider) => ({
           providerId: provider.providerId,
           displayName: provider.displayName,
           email: provider.email,
           photoUrl: provider.photoURL,
         })) || [],
     },
+    operationType,
+    path,
   };
-
-  console.error(
-    '[Firestore Error]',
-    JSON.stringify(errorInfo, null, 2)
-  );
-
-  throw new Error(JSON.stringify(errorInfo));
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
 }
+
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+
+void testConnection();

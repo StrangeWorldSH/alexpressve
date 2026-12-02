@@ -82,9 +82,10 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
   onAddressAnalyzed,
   title = 'Ubicación de la tienda en Venezuela',
 }) => {
-  const [apiKey, setApiKey] = useState<string>(
-    () => (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || ''
-  );
+  const [apiKey, setApiKey] = useState<string>(() => {
+    const envKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
+    return envKey === 'MY_GOOGLE_MAPS_API_KEY' ? '' : envKey;
+  });
   const [loadingKey, setLoadingKey] = useState<boolean>(!apiKey);
   const [locating, setLocating] = useState(false);
   const [analyzingStreet, setAnalyzingStreet] = useState(false);

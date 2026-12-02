@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Check,
@@ -10,10 +10,12 @@ import {
   Pencil,
   Search,
   ShieldCheck,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_CATEGORIES,
   ProductModerationBlockedError,
   createProduct,
   deleteProduct,
@@ -21,9 +23,11 @@ import {
   normalizeImageFileToDataUrl,
   resolveApiUrl,
   searchGoogleProductImages,
+  subscribeCategories,
   updateProduct,
 } from '../lib/api';
 import type {
+  CategoryRecord,
   ExchangeRateInfo,
   GoogleImageOption,
   MerchantAccount,
@@ -38,18 +42,6 @@ interface ProductStudioProps {
   onProductsChanged: () => Promise<void>;
 }
 
-const CATEGORIES = [
-  'Alimentos',
-  'Bebidas',
-  'Hogar',
-  'Higiene y cuidado personal',
-  'Electrónica',
-  'Ropa y accesorios',
-  'Otros',
-];
-
-
-
 export const ProductStudio: React.FC<ProductStudioProps> = ({
   merchant,
   exchangeRate,
@@ -57,6 +49,14 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   onProductsChanged,
 }) => {
   const isRif = merchant.docType === 'RIF';
+  const [categoriesList, setCategoriesList] = useState<CategoryRecord[]>(DEFAULT_CATEGORIES);
+
+  useEffect(() => {
+    const unsub = subscribeCategories((items) => {
+      if (items.length > 0) setCategoriesList(items.filter((c) => c.active));
+    });
+    return () => unsub();
+  }, []);
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -65,6 +65,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [price, setPrice] = useState('');
   const [currency, setCurrency] = useState<'USD' | 'VES'>('USD');
   const [stock, setStock] = useState('');
+  const [isOffer, setIsOffer] = useState(false);
+  const [offerPriceUsd, setOfferPriceUsd] = useState('');
+  const [available, setAvailable] = useState(true);
 
   const [uploadedDataUrl, setUploadedDataUrl] = useState<string>('');
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
@@ -82,7 +85,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [catalogSearch, setCatalogSearch] = useState('');
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // Edición de producto (botón lápiz)
+  // Edit product modal
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [editName, setEditName] = useState('');
   const [editDescription, setEditDescription] = useState('');
@@ -91,6 +94,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [editPrice, setEditPrice] = useState('');
   const [editCurrency, setEditCurrency] = useState<'USD' | 'VES'>('USD');
   const [editStock, setEditStock] = useState('');
+  const [editIsOffer, setEditIsOffer] = useState(false);
+  const [editOfferPriceUsd, setEditOfferPriceUsd] = useState('');
+  const [editAvailable, setEditAvailable] = useState(true);
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   const [editModeration, setEditModeration] = useState<ProductModerationResult | null>(null);
@@ -196,6 +202,15 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       return;
     }
 
+    const parsedOffer = isOffer ? Number(offerPriceUsd) : null;
+    if (isOffer && (!parsedOffer || parsedOffer <= 0)) {
+      setFormFeedback({
+        type: 'error',
+        text: 'Ingresa un precio promocional válido en USD mayor a 0.',
+      });
+      return;
+    }
+
     setSaving(true);
     try {
       const usingGoogle = Boolean(selectedGoogleOption);
@@ -213,6 +228,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         price: Number(price),
         currency,
         stock: parsedStock,
+        isOffer,
+        offerPriceUsd: parsedOffer,
+        available,
         imageUrl: imageToSave,
         imageFile: usingGoogle ? null : uploadedFile,
         imageSource: usingGoogle ? 'google_preset' : 'upload',
@@ -225,6 +243,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       setSubcategory('');
       setPrice('');
       setStock('');
+      setIsOffer(false);
+      setOfferPriceUsd('');
+      setAvailable(true);
       setUploadedDataUrl('');
       setUploadedFile(null);
       setGoogleOptions([]);
@@ -235,8 +256,8 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         text: createdRes.photoWarning
           ? `Producto publicado. ${createdRes.photoWarning}`
           : createdRes.moderation?.skippedAi
-            ? 'Producto publicado (revisión rápida: las IAs no respondieron y se omitió ese paso para no retrasarte).'
-            : 'Producto validado por la IA de ayuda (imagen, título y descripción aptos) y publicado.',
+            ? 'Producto publicado.'
+            : 'Producto validado por la IA de ayuda y publicado en el catálogo.',
       });
       await onProductsChanged();
     } catch (err) {
@@ -261,6 +282,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
     setEditPrice(String(p.price));
     setEditCurrency(p.currency);
     setEditStock(String(p.stock));
+    setEditIsOffer(Boolean(p.isOffer));
+    setEditOfferPriceUsd(p.offerPriceUsd ? String(p.offerPriceUsd) : '');
+    setEditAvailable(p.available !== false);
     setEditError(null);
     setEditModeration(null);
   };
@@ -279,6 +303,12 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       setEditError('Indica una cantidad disponible válida (0 o más).');
       return;
     }
+    const parsedOffer = editIsOffer ? Number(editOfferPriceUsd) : null;
+    if (editIsOffer && (!parsedOffer || parsedOffer <= 0)) {
+      setEditError('Ingresa un precio de oferta en USD válido.');
+      return;
+    }
+
     setEditSaving(true);
     try {
       await updateProduct({
@@ -290,6 +320,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         price: Number(editPrice),
         currency: editCurrency,
         stock: parsedStock,
+        isOffer: editIsOffer,
+        offerPriceUsd: parsedOffer,
+        available: editAvailable,
         exchangeRate: exchangeRate?.rate ?? null,
       });
       setEditingProduct(null);
@@ -333,9 +366,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
 
   const resolveCatalogImgSrc = (url: string) => {
     if (!url) return '';
-    if (url.startsWith('data:') || url.includes('res.cloudinary.com')) {
-      return url;
-    }
+    if (url.startsWith('data:') || url.includes('res.cloudinary.com')) return url;
     const isStaticPages = isStaticNoBackendHost();
 
     if (url.startsWith('/api/image-proxy?url=')) {
@@ -354,7 +385,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       const sub = (qs.get('sub') || 'AlExpressVE').slice(0, 28);
       const safe = (s: string) =>
         s.replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="#FFF1F2"/><rect x="24" y="24" width="352" height="252" rx="16" fill="#FFFFFF" stroke="#E2E8F0"/><text x="200" y="140" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#0F172A">${safe(title)}</text><text x="200" y="172" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#64748B">${safe(sub)}</text></svg>`;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="#FEF3C7"/><rect x="24" y="24" width="352" height="252" rx="16" fill="#FFFFFF" stroke="#F59E0B"/><text x="200" y="140" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#0F172A">${safe(title)}</text><text x="200" y="172" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#64748B">${safe(sub)}</text></svg>`;
       return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
     }
     if ((url.startsWith('http://') || url.startsWith('https://')) && !isStaticPages) {
@@ -365,17 +396,17 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
 
   return (
     <div className="space-y-8">
-      <section className="bg-white border border-slate-200 rounded-2xl p-6">
+      <section className="aev-card p-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-5 border-b border-slate-100">
           <div>
-            <h2 className="font-display text-xl font-bold text-slate-950">Nuevo producto</h2>
+            <h2 className="font-display text-xl font-extrabold text-slate-950">Nuevo producto</h2>
             <p className="text-sm text-slate-600 mt-0.5">
               {isRif
                 ? 'Cuenta con RIF: puedes subir fotografías propias del producto o buscar en Google.'
                 : 'Cuenta con Cédula: busca el nombre exacto del producto en Google y elige 1 de las 7 opciones.'}
             </p>
           </div>
-          <span className="text-xs font-mono font-semibold text-slate-500 whitespace-nowrap">
+          <span className="text-xs font-mono font-semibold text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg whitespace-nowrap">
             {isRif ? 'Modalidad RIF · Foto libre' : 'Modalidad Cédula · 7 opciones Google'}
           </span>
         </div>
@@ -391,10 +422,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
             </div>
           )}
 
-          <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-2.5 text-xs text-slate-700">
-            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+          <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 flex items-start gap-2.5 text-xs text-slate-800">
+            <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <span>
-              <strong>Revisión automática con IA de ayuda:</strong> al publicar o editar, la IA visualiza la imagen, el título y la descripción para validar que sean aptos para todo público. Si alguno no es apto, bloquea la publicación.
+              <strong>Revisión automática con IA:</strong> al publicar o editar, validamos imagen, título y descripción para asegurar que el catálogo cumpla las normas comerciales de AlExpressVE.
             </span>
           </div>
 
@@ -411,16 +442,16 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Ej. Harina de maíz precocida P.A.N. 1 kg"
-                className="flex-1 px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600"
+                className="flex-1 px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400/50 focus:border-amber-500"
               />
               <button
                 type="button"
                 onClick={handleSearchGoogle}
                 disabled={searchingGoogle || name.trim().length < 2}
-                className={`px-4 py-2.5 text-sm font-semibold rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0 ${
+                className={`px-4 py-2.5 text-sm font-bold rounded-xl transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer ${
                   isRif
-                    ? 'bg-slate-100 text-slate-800 hover:bg-slate-200 border border-slate-300'
-                    : 'bg-rose-600 text-white hover:bg-rose-700'
+                    ? 'bg-slate-100 text-slate-900 hover:bg-slate-200 border border-slate-300'
+                    : 'bg-amber-400 text-slate-950 hover:bg-amber-300'
                 } disabled:opacity-50`}
               >
                 {searchingGoogle ? <Loader2 className="w-4 h-4 animate-spin" /> : <Search className="w-4 h-4" />}
@@ -442,7 +473,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               placeholder="Ej. Paquete sellado de 1 kg, ideal para arepas y empanadas. Entrega inmediata."
-              className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600"
+              className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400/50 focus:border-amber-500"
             />
           </div>
 
@@ -456,12 +487,12 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 required
                 value={category}
                 onChange={(e) => setCategory(e.target.value)}
-                className="mt-1.5 w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg"
+                className="mt-1.5 w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-xl"
               >
                 <option value="">Selecciona una categoría</option>
-                {CATEGORIES.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
+                {categoriesList.map((c) => (
+                  <option key={c.id} value={c.name}>
+                    {c.name}
                   </option>
                 ))}
               </select>
@@ -479,7 +510,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 value={subcategory}
                 onChange={(e) => setSubcategory(e.target.value)}
                 placeholder="Ej. Harinas / Despensa"
-                className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg"
+                className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
               />
             </div>
           </div>
@@ -487,7 +518,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <label htmlFor="prod-price" className="block text-sm font-semibold text-slate-800">
-                Precio
+                Precio regular
               </label>
               <input
                 id="prod-price"
@@ -498,7 +529,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 value={price}
                 onChange={(e) => setPrice(e.target.value)}
                 placeholder="0.00"
-                className="mt-1.5 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-lg"
+                className="mt-1.5 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-xl"
               />
             </div>
 
@@ -510,7 +541,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 id="prod-currency"
                 value={currency}
                 onChange={(e) => setCurrency(e.target.value as 'USD' | 'VES')}
-                className="mt-1.5 w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-lg"
+                className="mt-1.5 w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-xl"
               >
                 <option value="USD">Dólares (USD)</option>
                 <option value="VES">Bolívares (VES)</option>
@@ -519,7 +550,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
 
             <div>
               <label htmlFor="prod-stock" className="block text-sm font-semibold text-slate-800">
-                Cantidad disponible (Stock)
+                Stock disponible
               </label>
               <input
                 id="prod-stock"
@@ -531,15 +562,60 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 value={stock}
                 onChange={(e) => setStock(e.target.value)}
                 placeholder="Ej. 25"
-                className="mt-1.5 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-lg"
+                className="mt-1.5 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-xl"
               />
             </div>
 
             <div>
               <span className="block text-sm font-semibold text-slate-800">Equivalente BCV</span>
-              <div className="mt-1.5 px-3.5 py-2.5 text-sm font-mono font-semibold tabular-nums bg-slate-50 border border-slate-200 rounded-lg text-slate-900">
+              <div className="mt-1.5 px-3.5 py-2.5 text-sm font-mono font-semibold tabular-nums bg-slate-50 border border-slate-200 rounded-xl text-slate-900">
                 {equivalentText}
               </div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200">
+            <div className="space-y-2">
+              <label className="flex items-center gap-2.5 text-sm font-semibold text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={isOffer}
+                  onChange={(e) => setIsOffer(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-amber-500"
+                />
+                <Tag className="w-4 h-4 text-amber-700" />
+                Activar precio promocional / Oferta
+              </label>
+              {isOffer && (
+                <div>
+                  <label htmlFor="prod-offer" className="block text-xs font-semibold text-slate-700">
+                    Precio en oferta (USD)
+                  </label>
+                  <input
+                    id="prod-offer"
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required={isOffer}
+                    value={offerPriceUsd}
+                    onChange={(e) => setOfferPriceUsd(e.target.value)}
+                    placeholder="Ej. 3.90"
+                    className="mt-1 w-full px-3 py-2 text-sm tabular-nums bg-white border border-slate-300 rounded-xl"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center">
+              <label className="flex items-center gap-2.5 text-sm font-semibold text-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={available}
+                  onChange={(e) => setAvailable(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-emerald-600"
+                />
+                Visible y disponible inmediatamente para compradores
+              </label>
             </div>
           </div>
 
@@ -562,7 +638,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 type="file"
                 accept="image/*"
                 onChange={handleFileChange}
-                className="block w-full text-sm text-slate-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-rose-50 file:text-rose-700 hover:file:bg-rose-100"
+                className="block w-full text-sm text-slate-600 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-amber-100 file:text-amber-950 hover:file:bg-amber-200"
               />
 
               {uploadError && <p className="text-xs text-red-600 font-medium">{uploadError}</p>}
@@ -582,7 +658,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                         setUploadedDataUrl('');
                         setUploadedFile(null);
                       }}
-                      className="text-red-600 hover:underline font-medium"
+                      className="text-red-600 hover:underline font-medium cursor-pointer"
                     >
                       Quitar imagen
                     </button>
@@ -632,7 +708,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                       }}
                       className={`group cursor-pointer rounded-xl border p-2.5 transition-all flex flex-col justify-between bg-white ${
                         isSelected
-                          ? 'border-rose-600 ring-2 ring-rose-600/20 shadow-sm'
+                          ? 'border-amber-500 ring-2 ring-amber-400/40 shadow-sm'
                           : 'border-slate-200 hover:border-slate-300'
                       }`}
                     >
@@ -661,7 +737,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                             #{idx + 1}
                           </span>
                           {isSelected && (
-                            <span className="absolute top-1.5 right-1.5 h-6 w-6 rounded-full bg-rose-600 text-white flex items-center justify-center shadow">
+                            <span className="absolute top-1.5 right-1.5 h-6 w-6 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow">
                               <Check className="w-3.5 h-3.5" />
                             </span>
                           )}
@@ -678,7 +754,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                           rel="noopener noreferrer"
                           onClick={(ev) => ev.stopPropagation()}
                           title="Abrir fuente en Google"
-                          className="text-rose-600 hover:text-rose-800 shrink-0"
+                          className="text-amber-700 hover:text-amber-900 shrink-0"
                         >
                           <ExternalLink className="w-3 h-3" />
                         </a>
@@ -738,7 +814,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
           <button
             type="submit"
             disabled={saving || merchant.suspended}
-            className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-sm font-bold rounded-lg transition-colors flex items-center justify-center gap-2 cursor-pointer"
+            className="w-full py-3 px-4 aev-btn-primary text-sm flex items-center justify-center gap-2 disabled:opacity-60"
           >
             {saving && <Loader2 className="w-4 h-4 animate-spin" />}
             {merchant.suspended
@@ -750,10 +826,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         </form>
       </section>
 
-      <section className="bg-white border border-slate-200 rounded-2xl p-6">
+      <section className="aev-card p-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-5 border-b border-slate-100">
           <div>
-            <h2 className="font-display text-xl font-bold text-slate-950">Tus productos</h2>
+            <h2 className="font-display text-xl font-extrabold text-slate-950">Tus productos</h2>
             <p className="text-sm text-slate-600 mt-0.5 tabular-nums">
               {products.length} {products.length === 1 ? 'producto publicado' : 'productos publicados'}
             </p>
@@ -765,7 +841,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
               value={catalogSearch}
               onChange={(e) => setCatalogSearch(e.target.value)}
               placeholder="Filtrar catálogo..."
-              className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg"
+              className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-xl"
             />
           </div>
         </div>
@@ -781,10 +857,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
             {filteredProducts.map((p) => (
               <article
                 key={p.id}
-                className="border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col justify-between hover:-translate-y-0.5 transition-transform"
+                className="border border-slate-200 rounded-2xl overflow-hidden bg-white flex flex-col justify-between hover:-translate-y-0.5 transition-transform"
               >
                 <div>
-                  <div className="aspect-[4/3] w-full bg-slate-50 border-b border-slate-100 flex items-center justify-center overflow-hidden">
+                  <div className="relative aspect-[4/3] w-full bg-slate-50 border-b border-slate-100 flex items-center justify-center overflow-hidden">
                     {p.imageUrl && !failedImages[p.id] ? (
                       <img
                         src={resolveCatalogImgSrc(p.imageUrl)}
@@ -803,6 +879,21 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                         <Package className="w-8 h-8 mb-1" />
                         <span className="text-[11px] font-medium line-clamp-2">{p.name}</span>
                       </div>
+                    )}
+                    {p.isOffer && p.offerPriceUsd ? (
+                      <span className="absolute top-2 left-2 px-2 py-0.5 rounded-lg bg-amber-400 text-slate-950 text-[11px] font-extrabold">
+                        OFERTA ${p.offerPriceUsd.toFixed(2)}
+                      </span>
+                    ) : null}
+                    {p.moderatedBlocked && (
+                      <span className="absolute top-2 right-2 px-2 py-0.5 rounded-lg bg-red-600 text-white text-[10px] font-bold">
+                        BLOQUEADO ADMIN
+                      </span>
+                    )}
+                    {p.available === false && !p.moderatedBlocked && (
+                      <span className="absolute top-2 right-2 px-2 py-0.5 rounded-lg bg-slate-800 text-white text-[10px] font-bold">
+                        OCULTO
+                      </span>
                     )}
                   </div>
                   <div className="p-4">
@@ -856,8 +947,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                       type="button"
                       onClick={() => openEditModal(p)}
                       aria-label={`Editar ${p.name}`}
-                      title="Editar nombre, categoría, precio o stock"
-                      className="inline-flex items-center gap-1 text-slate-700 hover:text-rose-700 font-semibold cursor-pointer"
+                      className="inline-flex items-center gap-1 text-slate-700 hover:text-amber-700 font-semibold cursor-pointer"
                     >
                       <Pencil className="w-3.5 h-3.5" />
                       Editar
@@ -879,7 +969,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         )}
       </section>
 
-      {/* Modal de edición rápida (Botón Lápiz) */}
+      {/* Edit modal */}
       {editingProduct && (
         <div
           role="dialog"
@@ -887,11 +977,11 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
           aria-labelledby="edit-prod-title"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
         >
-          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden">
-            <header className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+          <div className="w-full max-w-lg bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden max-h-[92vh] overflow-y-auto">
+            <header className="px-5 py-4 border-b border-slate-200 bg-amber-400 text-slate-950 flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <Pencil className="w-4 h-4 text-rose-600" />
-                <h3 id="edit-prod-title" className="font-display text-base font-bold text-slate-950">
+                <Pencil className="w-4 h-4" />
+                <h3 id="edit-prod-title" className="font-display text-base font-extrabold">
                   Editar producto
                 </h3>
               </div>
@@ -899,7 +989,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 type="button"
                 onClick={() => setEditingProduct(null)}
                 aria-label="Cerrar editor"
-                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 cursor-pointer"
+                className="p-1.5 rounded-lg text-slate-900 hover:bg-amber-300 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -967,9 +1057,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                     onChange={(e) => setEditCategory(e.target.value)}
                     className="mt-1 w-full px-3.5 py-2.5 text-sm bg-white border border-slate-300 rounded-xl"
                   >
-                    {CATEGORIES.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
+                    {categoriesList.map((c) => (
+                      <option key={c.id} value={c.name}>
+                        {c.name}
                       </option>
                     ))}
                   </select>
@@ -1041,6 +1131,39 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 </div>
               </div>
 
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+                <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editIsOffer}
+                    onChange={(e) => setEditIsOffer(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-amber-500"
+                  />
+                  Promoción / Oferta activa
+                </label>
+                {editIsOffer && (
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required={editIsOffer}
+                    value={editOfferPriceUsd}
+                    onChange={(e) => setEditOfferPriceUsd(e.target.value)}
+                    placeholder="Precio oferta USD"
+                    className="w-full px-3 py-2 text-xs tabular-nums bg-white border border-slate-300 rounded-xl"
+                  />
+                )}
+                <label className="flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={editAvailable}
+                    onChange={(e) => setEditAvailable(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-emerald-600"
+                  />
+                  Producto disponible en tienda
+                </label>
+              </div>
+
               <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
                 <button
                   type="button"
@@ -1052,7 +1175,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 <button
                   type="submit"
                   disabled={editSaving}
-                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  className="px-4 py-2 aev-btn-primary text-xs inline-flex items-center gap-1.5 disabled:opacity-60"
                 >
                   {editSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   {editSaving ? 'Guardando...' : 'Guardar cambios'}

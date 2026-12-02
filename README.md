@@ -1,24 +1,114 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://ai.google.dev/static/site-assets/images/share-ais-513315318.png" />
-</div>
+# AlExpressVE — Ecosistema Comercial Venezolano (Compradores, Comercios y Administración)
 
-# Run and deploy your AI Studio app
+**AlExpressVE** es una plataforma de comercio electrónico venezolana compuesta por **tres módulos independientes conectados a una misma infraestructura Firebase + Express**:
 
-This contains everything you need to run your app locally.
+1. **AlExpressVE Compradores** (`?modulo=compradores`):
+   - Registro obligatorio **+18** con Cédula, fecha de nacimiento, teléfono VE, dirección GPS (`VenezuelaMapPicker`) y cuenta privada de **Pago Móvil** para reembolsos. Sin compras como invitado y sin inicio de sesión con Google.
+   - Verificación guiada de identidad tipo **videollamada KYC** (documento + captura facial + prueba de vida) con adaptador externo (`KYC_PROVIDER_*`) o pre-chequeo asistido + revisión humana en consola admin.
+   - Carrito multitienda, cálculo de delivery por tienda (0% comisión), pago unificado con comprobante, seguimiento en tiempo real, cancelación directa / post-preparación, confirmación de entrega (`Recepción confirmada`) y reseñas verificadas.
+2. **AlExpressVE Comercios** (`?modulo=comercios`):
+   - Registro SENIAT (`RIF` / `CEDULA`) con verificación matemática/web + OTP + clave secreta QR + ubicación en mapa.
+   - Gestión de catálogo con categorías dinámicas sincronizadas, ofertas, stock, horarios por día, tarifas de delivery (`disabled` / `free` / `flat` / `zones`), datos privados de liquidación y gestión de subpedidos.
+   - **Regla financiera estricta**: 20% comisión AlExpressVE sobre el valor de los productos (80% neto para la tienda) y **0% comisión sobre delivery**.
+3. **AlExpressVE Administración** (`?modulo=admin`):
+   - Consola central de 15 secciones: Dashboard, Compradores, Comercios, Verificaciones KYC, Productos, Categorías, Pedidos, Pagos, Transferencias (liquidaciones 80% + delivery), Reembolsos, Cancelaciones, Soporte y Tickets, Logs e IA Admin sin restricciones, Notificaciones Push/In-App y Configuración/Auditoría (`registros_contables` inmutables).
+   - Super Administrador inicial configurado: `carlosescalonash@gmail.com`.
 
-View your app in AI Studio: https://ai.studio/apps/f7494794-9142-4f1d-b2fa-6e8143272702
+---
 
-## Run Locally
+## Variables de Entorno
 
-**Prerequisites:**  Node.js
+Crea un archivo `.env` en la raíz (basado en `.env.example`) sin subir secretos al repositorio:
 
+| Variable | Uso | Obligatoria |
+|---|---|---|
+| `GEMINI_API_KEY` | Moderación de catálogo, asistente IA y pre-chequeo KYC | Recomendada |
+| `GROQ_API_KEYS` | Respaldo IA multi-llave (opcional) | Opcional |
+| `VITE_GOOGLE_MAPS_API_KEY` | Selector de mapa Google Maps en Venezuela | Recomendada |
+| `GOOGLE_MAPS_API_KEY` | Validación geocercas/direcciones del servidor | Opcional |
+| `KYC_PROVIDER_NAME`, `KYC_PROVIDER_API_URL`, `KYC_PROVIDER_API_KEY`, `KYC_WEBHOOK_SECRET` | Proveedor externo especializado de KYC facial y documental | Opcional (sin esto opera en modo `assisted_precheck_human_review`) |
+| `AL_CAMBIO_API_URL`, `AL_CAMBIO_API_KEY` | API de tasa oficial externa (sin esto consulta automáticamente la referencia BCV oficial en vivo) | Opcional |
+| `ADMIN_PAYMENT_ACCESS_KEY` | Llave para actualizar cuentas receptoras administrativas | Recomendada |
+| `VITE_WEB_PUSH_VAPID_PUBLIC_KEY` | Notificaciones Web Push en segundo plano | Opcional (las alertas locales del navegador funcionan sin VAPID) |
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+---
 
-## Configuración de pagos
+## Ejecución en Desarrollo y Producción (Windows PowerShell)
 
-En el entorno de secretos del servidor configura `ADMIN_PAYMENT_ACCESS_KEY` con la clave privada de administración de pagos. No la declares con prefijo `VITE_` ni la incluyas en archivos del frontend. La cuenta debe tener además `es_administrador: true` en su documento de Firebase. Desde el panel Administrador > Métodos de pago se pueden activar y editar Pago móvil y Transferencia; los datos se muestran públicamente en los formularios de pedido.
+```powershell
+# 1. Instalar dependencias
+npm install
+
+# 2. Ejecutar pruebas unitarias de dominio (comisiones 20/80, edad +18, delivery, reglas de estado)
+npm test
+
+# 3. Validar tipado y compilar aplicación web
+npm run lint
+npm run build
+
+# 4. Iniciar servidor unificado Express + Vite en puerto 3000
+npm run dev
+# Para producción:
+npm start
+```
+
+### Despliegue de Reglas de Seguridad Firebase (Firestore + Storage)
+
+Validar localmente las reglas:
+```powershell
+npx eslint firestore.rules
+```
+
+Desplegar hacia el proyecto Firebase `marketplaceomnicanal`:
+```powershell
+firebase login
+firebase use marketplaceomnicanal
+firebase deploy --only firestore:rules,storage
+```
+
+---
+
+## Generar APK Android (Capacitor)
+
+```powershell
+# 1. Instalar dependencias nativas de Capacitor (una sola vez)
+npm install @capacitor/core @capacitor/cli @capacitor/android
+
+# 2. Compilar web y crear proyecto Android nativo
+npm run build
+npx cap add android
+npx cap sync android
+
+# 3. Abrir en Android Studio o compilar APK directamente
+npx cap open android
+# O desde la carpeta android/:
+# .\gradlew assembleDebug
+```
+> Para compilar una APK enfocada en Compradores o Comercios, define `VITE_DEFAULT_MODULE=compradores` o `VITE_DEFAULT_MODULE=comercios` antes de `npm run build`.
+
+---
+
+## Generar Ejecutable Windows (.exe con Electron)
+
+```powershell
+# 1. Instalar Electron y Electron Builder (una sola vez)
+npm install -D electron electron-builder
+
+# 2. Compilar aplicación web
+npm run build
+
+# 3. Probar ventana de escritorio localmente
+$env:ALEXPRESS_MODULE="compradores"
+npm run electron:start
+
+# 4. Empaquetar instalador .exe (NSIS)
+npx electron-builder --win nsis
+```
+
+---
+
+## Paquetes Entregables Generados (`/deliverables/`)
+
+1. `deliverables/alexpressve-completo-web-admin.zip`: Plataforma completa unificada (Web, Backend Express, Reglas Firebase, Consola Admin, Compradores, Comercios, Capacitor y Electron).
+2. `deliverables/alexpressve-compradores.zip`: Código listo configurado por defecto para el módulo **AlExpressVE Compradores** (`VITE_DEFAULT_MODULE=compradores`) + soporte Capacitor Android / Electron Windows.
+3. `deliverables/alexpressve-comercios.zip`: Código listo configurado por defecto para el módulo **AlExpressVE Comercios** (`VITE_DEFAULT_MODULE=comercios`) + soporte Capacitor Android / Electron Windows.

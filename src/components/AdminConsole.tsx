@@ -1,1271 +1,2536 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   BadgeCheck,
   Ban,
+  BarChart3,
+  Bell,
   Bot,
   CheckCircle2,
+  ClipboardList,
   Code2,
+  CreditCard,
+  ExternalLink,
+  FileArchive,
+  FolderTree,
   Headset,
+  IdCard,
   ImagePlus,
+  Landmark,
+  LayoutDashboard,
   Loader2,
   LockOpen,
-  MessageSquareText,
+  LogOut,
+  MoreVertical,
+  Package,
+  Paperclip,
   PhoneOff,
+  Plus,
+  RefreshCw,
+  RotateCcw,
   Search,
   Send,
+  Settings,
   ShieldAlert,
   ShieldCheck,
-  ShieldX,
+  ShoppingBag,
+  Store,
+  Ticket,
+  Trash2,
+  Upload,
+  UserCheck,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
+  DEFAULT_CATEGORIES,
+  addTicketReply,
+  adminConfirmStorePayout,
+  adminDeleteCategory,
   adminGrantVerification,
+  adminProcessRefund,
+  adminRemoveAdminRole,
+  adminResolveCancellationRequest,
+  adminReviewBuyerKyc,
   adminRevokeVerification,
+  adminSaveAdminRole,
+  adminSaveExchangeRateConfig,
+  adminSeedDefaultCategories,
+  adminSetProductBlocked,
+  adminStartStorePayout,
+  adminSuspendBuyer,
   adminSuspendMerchant,
+  adminUnsuspendBuyer,
   adminUnsuspendMerchant,
+  adminUpdateTicketStatus,
+  adminUpsertCategory,
+  adminVerifyMasterPayment,
   askHelpAssistant,
   claimSupportChatAsAdmin,
   closeSupportChat,
   normalizeImageFileToDataUrl,
+  pingAdminOnline,
   replyToAiQuestionAsAdmin,
+  sendNotification,
   sendSupportMessage,
+  subscribeAccountingRecords,
+  subscribeAdminsForAdmin,
   subscribeAiQuestionsForAdmin,
+  subscribeAllBuyersForAdmin,
+  subscribeAllKycSessionsForAdmin,
+  subscribeAllMasterPurchasesForAdmin,
   subscribeAllMerchantsForAdmin,
+  subscribeAllPayoutsForAdmin,
+  subscribeAllProductsForAdmin,
+  subscribeAllRefundsForAdmin,
+  subscribeAllSubOrdersForAdmin,
+  subscribeAllSupportChatsForAdmin,
+  subscribeAllTicketsForAdmin,
+  subscribeAuditLogs,
+  subscribeCategories,
   subscribeSupportMessages,
+  subscribeTicketReplies,
 } from '../lib/api';
-import { PaymentSettingsPanel } from './PaymentSettingsPanel';
+import { round2 } from '../lib/commission';
+import { detectDeviceContext } from '../lib/device';
 import type {
+  AdminUserRecord,
   AiQuestionLog,
+  AppModule,
+  AuditLogEntry,
+  BuyerAccount,
+  BuyerKycSession,
+  CategoryRecord,
+  ExchangeRateInfo,
   HelpChatMessage,
+  LegalAccountingRecord,
+  MasterPurchase,
   MerchantAccount,
+  NotificationEventKey,
+  Product,
+  RefundRecord,
+  StorePayoutRecord,
+  SubOrder,
   SupportChatMessage,
   SupportChatSession,
+  SupportTicket,
+  SupportTicketMessage,
+  TicketStatus,
 } from '../types';
+import { PaymentSettingsPanel } from './PaymentSettingsPanel';
+import { VerificationBadge } from './VerificationBadge';
 
 interface AdminConsoleProps {
-  admin: MerchantAccount;
-  isAndroid: boolean;
-  supportChats: SupportChatSession[];
+  adminUid: string;
+  adminEmail: string;
+  adminName: string;
+  adminRole: 'admin' | 'super_admin';
+  exchangeRate: ExchangeRateInfo | null;
+  onRefreshRate: () => Promise<void>;
+  onLogout: () => void;
+  onSwitchModule?: (mod: AppModule) => void;
 }
 
-type AdminTab = 'soporte' | 'cuentas' | 'preguntas' | 'pagos' | 'ia_admin';
-
-const ADMIN_AI_PROMPTS = [
-  'Explícame el código interno de /server.ts y la rotación Gemini/Groq',
-  'Muestra la estructura real de Firestore y firestore.rules',
-  '¿Cómo funciona la verificación de administrador en el servidor?',
-  '¿Cómo funciona el soporte humano y desconexión temporal de la IA?',
-];
+type AdminSection =
+  | 'dashboard'
+  | 'compradores'
+  | 'comercios'
+  | 'verificaciones'
+  | 'productos'
+  | 'categorias'
+  | 'pedidos'
+  | 'pagos'
+  | 'transferencias'
+  | 'reembolsos'
+  | 'cancelaciones'
+  | 'soporte'
+  | 'ia_logs'
+  | 'notificaciones'
+  | 'configuracion';
 
 export const AdminConsole: React.FC<AdminConsoleProps> = ({
-  admin,
-  isAndroid,
-  supportChats,
+  adminUid,
+  adminEmail,
+  adminName,
+  adminRole,
+  exchangeRate,
+  onRefreshRate,
+  onLogout,
+  onSwitchModule,
 }) => {
-  const [tab, setTab] = useState<AdminTab>('soporte');
-  const [selectedChatId, setSelectedChatId] = useState<string>('');
+  const device = detectDeviceContext();
+  const [section, setSection] = useState<AdminSection>('dashboard');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Live Firestore subscriptions
+  const [buyers, setBuyers] = useState<BuyerAccount[]>([]);
+  const [merchants, setMerchants] = useState<MerchantAccount[]>([]);
+  const [kycSessions, setKycSessions] = useState<BuyerKycSession[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [categories, setCategories] = useState<CategoryRecord[]>(DEFAULT_CATEGORIES);
+  const [masterPurchases, setMasterPurchases] = useState<MasterPurchase[]>([]);
+  const [subOrders, setSubOrders] = useState<SubOrder[]>([]);
+  const [payouts, setPayouts] = useState<StorePayoutRecord[]>([]);
+  const [refunds, setRefunds] = useState<RefundRecord[]>([]);
+  const [supportChats, setSupportChats] = useState<SupportChatSession[]>([]);
+  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [aiQuestions, setAiQuestions] = useState<AiQuestionLog[]>([]);
+  const [adminsList, setAdminsList] = useState<AdminUserRecord[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
+  const [accountingRecords, setAccountingRecords] = useState<LegalAccountingRecord[]>([]);
+
+  // Section filters & forms
+  const [searchTerm, setSearchTerm] = useState('');
+  const [kycRejectNotes, setKycRejectNotes] = useState<Record<string, string>>({});
+  const [paymentRejectNotes, setPaymentRejectNotes] = useState<Record<string, string>>({});
+  const [cancelNotes, setCancelNotes] = useState<Record<string, string>>({});
+
+  // Merchant suspension modal
+  const [banTarget, setBanTarget] = useState<MerchantAccount | null>(null);
+  const [banHours, setBanHours] = useState(24);
+  const [banReason, setBanReason] = useState('');
+
+  // Buyer suspension modal
+  const [buyerBanTarget, setBuyerBanTarget] = useState<BuyerAccount | null>(null);
+  const [buyerBanReason, setBuyerBanReason] = useState('');
+
+  // Category editor
+  const [catName, setCatName] = useState('');
+  const [catSubcats, setCatSubcats] = useState('');
+  const [catOrder] = useState(10);
+
+  // Payout confirmation modal
+  const [payoutModal, setPayoutModal] = useState<StorePayoutRecord | null>(null);
+  const [payCurrency, setPayCurrency] = useState<'USD' | 'VES'>('VES');
+  const [payAmount, setPayAmount] = useState('');
+  const [payRate, setPayRate] = useState('');
+  const [payRef, setPayRef] = useState('');
+  const [payDate, setPayDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [payFile, setPayFile] = useState<File | null>(null);
+
+  // Refund confirmation modal
+  const [refundModal, setRefundModal] = useState<RefundRecord | null>(null);
+  const [refCurrency, setRefCurrency] = useState<'USD' | 'VES'>('VES');
+  const [refAmount, setRefAmount] = useState('');
+  const [refRate, setRefRate] = useState('');
+  const [refCode, setRefCode] = useState('');
+  const [refDate, setRefDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [refFile, setRefFile] = useState<File | null>(null);
+
+  // Support & Tickets
+  const [supportSubTab, setSupportSubTab] = useState<'live' | 'tickets'>('live');
+  const [selectedChatId, setSelectedChatId] = useState('');
   const [chatMessages, setChatMessages] = useState<SupportChatMessage[]>([]);
   const [chatReply, setChatReply] = useState('');
-  const [chatImage, setChatImage] = useState('');
-  const [sendingChatMsg, setSendingChatMsg] = useState(false);
-  const [chatActionBusy, setChatActionBusy] = useState(false);
-  const [banHours, setBanHours] = useState<number>(24);
-  const [banReason, setBanReason] = useState('');
-  const [showBanForm, setShowBanForm] = useState(false);
-  const [chatNotice, setChatNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const [chatAttachFile, setChatAttachFile] = useState<File | null>(null);
+  const [selectedTicketId, setSelectedTicketId] = useState('');
+  const [ticketReplies, setTicketReplies] = useState<SupportTicketMessage[]>([]);
+  const [ticketReplyText, setTicketReplyText] = useState('');
+  const [ticketReplyFile, setTicketReplyFile] = useState<File | null>(null);
 
-  // Accounts & Verifications
-  const [merchants, setMerchants] = useState<MerchantAccount[]>([]);
-  const [merchantSearch, setMerchantSearch] = useState('');
-  const [busyMerchantId, setBusyMerchantId] = useState<string | null>(null);
-  const [banModalTarget, setBanModalTarget] = useState<MerchantAccount | null>(null);
-  const [modalBanHours, setModalBanHours] = useState<number>(24);
-  const [modalBanReason, setModalBanReason] = useState('');
-  const [accountNotice, setAccountNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(
-    null
-  );
-
-  // AI Questions log
-  const [aiQuestions, setAiQuestions] = useState<AiQuestionLog[]>([]);
-  const [questionReplies, setQuestionReplies] = useState<Record<string, string>>({});
-  const [sendingQuestionId, setSendingQuestionId] = useState<string | null>(null);
-
-  // Unrestricted Admin Technical AI
-  const [adminAiMessages, setAdminAiMessages] = useState<HelpChatMessage[]>([
+  // AI Questions + Master AI
+  const [aiQuestionReplies, setAiQuestionReplies] = useState<Record<string, string>>({});
+  const [masterAiMsgs, setMasterAiMsgs] = useState<HelpChatMessage[]>([
     {
-      role: 'assistant',
-      text: 'Modo Administrador activo (es_administrador = true). Puedes consultarme cualquier detalle —incluyendo código interno del servidor, reglas de seguridad, estructura de Firestore o analizar fotografías.',
+      role: 'model',
+      text: 'IA Técnica Administrativa activa. Puedes consultar arquitectura, Firebase Rules, métricas o analizar imágenes sin restricciones.',
+      createdAt: new Date().toISOString(),
     },
   ]);
-  const [adminAiInput, setAdminAiInput] = useState('');
-  const [adminAiImage, setAdminAiImage] = useState('');
-  const [adminAiLoading, setAdminAiLoading] = useState(false);
-  const adminAiScrollRef = useRef<HTMLDivElement | null>(null);
+  const [masterAiInput, setMasterAiInput] = useState('');
+  const [masterAiImage, setMasterAiImage] = useState('');
+  const [masterAiLoading, setMasterAiLoading] = useState(false);
+
+  // Notifications sender
+  const [notifAudience, setNotifAudience] = useState<'uid' | 'all_buyers' | 'all_merchants'>('all_buyers');
+  const [notifTargetUid, setNotifTargetUid] = useState('');
+  const [notifTitle, setNotifTitle] = useState('');
+  const [notifBody, setNotifBody] = useState('');
+
+  // Exchange Rate & Admin Role Management
+  const [rateMode, setRateMode] = useState<'bcv_auto' | 'manual_admin'>('bcv_auto');
+  const [manualRateInput, setManualRateInput] = useState('');
+  const [rateSourceLabel, setRateSourceLabel] = useState('Ajuste Manual AlExpressVE');
+
+  const [newAdminUid, setNewAdminUid] = useState('');
+  const [newAdminEmail, setNewAdminEmail] = useState('');
+  const [newAdminName, setNewAdminName] = useState('');
+  const [newAdminRole, setNewAdminRole] = useState<'admin' | 'super_admin'>('admin');
+
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!admin.isAdmin) return;
-    const unsubMerchants = subscribeAllMerchantsForAdmin(setMerchants);
-    const unsubQuestions = subscribeAiQuestionsForAdmin(setAiQuestions);
-    return () => {
-      unsubMerchants();
-      unsubQuestions();
-    };
-  }, [admin.isAdmin]);
+    void pingAdminOnline(adminUid, adminEmail, adminName);
+    const id = window.setInterval(() => {
+      void pingAdminOnline(adminUid, adminEmail, adminName);
+    }, 60000);
+    return () => window.clearInterval(id);
+  }, [adminUid, adminEmail, adminName]);
 
   useEffect(() => {
-    if (!selectedChatId && supportChats.length > 0) {
-      const waiting = supportChats.find((c) => c.status === 'waiting_admin');
-      const connected = supportChats.find((c) => c.status === 'admin_connected');
-      setSelectedChatId((waiting || connected || supportChats[0]).id);
-    }
-  }, [supportChats, selectedChatId]);
-
-  const selectedChat = useMemo(
-    () => supportChats.find((c) => c.id === selectedChatId) || null,
-    [supportChats, selectedChatId]
-  );
-
-  const selectedChatMerchant = useMemo(
-    () => (selectedChat ? merchants.find((m) => m.id === selectedChat.merchantId) || null : null),
-    [selectedChat, merchants]
-  );
+    const unsubs = [
+      subscribeAllBuyersForAdmin(setBuyers),
+      subscribeAllMerchantsForAdmin(setMerchants),
+      subscribeAllKycSessionsForAdmin(setKycSessions),
+      subscribeAllProductsForAdmin(setProducts),
+      subscribeCategories((items) => {
+        if (items.length > 0) setCategories(items);
+      }),
+      subscribeAllMasterPurchasesForAdmin(setMasterPurchases),
+      subscribeAllSubOrdersForAdmin(setSubOrders),
+      subscribeAllPayoutsForAdmin(setPayouts),
+      subscribeAllRefundsForAdmin(setRefunds),
+      subscribeAllSupportChatsForAdmin(setSupportChats),
+      subscribeAllTicketsForAdmin(setTickets),
+      subscribeAiQuestionsForAdmin(setAiQuestions),
+      subscribeAdminsForAdmin(setAdminsList),
+      subscribeAuditLogs(setAuditLogs),
+      subscribeAccountingRecords(setAccountingRecords),
+    ];
+    return () => unsubs.forEach((u) => u());
+  }, []);
 
   useEffect(() => {
     if (!selectedChatId) {
       setChatMessages([]);
       return;
     }
-    const unsub = subscribeSupportMessages(selectedChatId, setChatMessages);
-    return () => unsub();
+    return subscribeSupportMessages(selectedChatId, setChatMessages);
   }, [selectedChatId]);
 
   useEffect(() => {
-    if (chatScrollRef.current) {
-      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    if (!selectedTicketId) {
+      setTicketReplies([]);
+      return;
     }
-  }, [chatMessages]);
+    return subscribeTicketReplies(selectedTicketId, setTicketReplies);
+  }, [selectedTicketId]);
 
   useEffect(() => {
-    if (adminAiScrollRef.current) {
-      adminAiScrollRef.current.scrollTop = adminAiScrollRef.current.scrollHeight;
-    }
-  }, [adminAiMessages, adminAiLoading]);
+    if (chatScrollRef.current) chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+  }, [chatMessages]);
 
-  const waitingCount = useMemo(
+  // Derived KPI counts
+  const pendingKycCount = useMemo(
+    () => kycSessions.filter((s) => s.status === 'pending_review').length,
+    [kycSessions]
+  );
+  const pendingPaymentsCount = useMemo(
+    () => masterPurchases.filter((p) => p.paymentStatus === 'submitted').length,
+    [masterPurchases]
+  );
+  const availablePayoutGroups = useMemo(() => {
+    const map = new Map<string, { merchant: MerchantAccount | null; storeName: string; subOrders: SubOrder[]; totalUsd: number }>();
+    for (const so of subOrders) {
+      if (so.payoutStatus !== 'Disponible para transferencia') continue;
+      let g = map.get(so.merchantId);
+      if (!g) {
+        g = {
+          merchant: merchants.find((m) => m.id === so.merchantId) || null,
+          storeName: so.storeName,
+          subOrders: [],
+          totalUsd: 0,
+        };
+        map.set(so.merchantId, g);
+      }
+      g.subOrders.push(so);
+      g.totalUsd = round2(g.totalUsd + so.storeNetProductsUsd + so.deliveryCostUsd);
+    }
+    return Array.from(map.entries()).map(([merchantId, val]) => ({ merchantId, ...val }));
+  }, [subOrders, merchants]);
+
+  const pendingRefundsCount = useMemo(
+    () => refunds.filter((r) => r.status !== 'Reembolsado').length,
+    [refunds]
+  );
+  const cancelRequests = useMemo(
+    () => subOrders.filter((s) => s.cancellationStatus === 'requested'),
+    [subOrders]
+  );
+  const waitingChatsCount = useMemo(
     () => supportChats.filter((c) => c.status === 'waiting_admin').length,
     [supportChats]
   );
-  const activeCount = useMemo(
-    () => supportChats.filter((c) => c.status !== 'closed').length,
-    [supportChats]
+  const openTicketsCount = useMemo(
+    () => tickets.filter((t) => t.status !== 'cerrado').length,
+    [tickets]
   );
-  const unverifiedMerchantsCount = useMemo(
-    () => merchants.filter((m) => !m.verified).length,
-    [merchants]
-  );
-  const pendingQuestionsCount = useMemo(
-    () => aiQuestions.filter((q) => !q.adminReply).length,
-    [aiQuestions]
-  );
+  const onlineAdminsCount = useMemo(() => {
+    const threshold = Date.now() - 3 * 60 * 1000;
+    return adminsList.filter((a) => a.active && a.lastOnlineAt && new Date(a.lastOnlineAt).getTime() >= threshold).length;
+  }, [adminsList]);
 
-  const filteredMerchants = useMemo(() => {
-    const q = merchantSearch.trim().toLowerCase();
-    if (!q) return merchants;
-    return merchants.filter(
-      (m) =>
-        m.storeName.toLowerCase().includes(q) ||
-        m.sellerName.toLowerCase().includes(q) ||
-        m.docNumber.toLowerCase().includes(q) ||
-        m.email.toLowerCase().includes(q)
-    );
-  }, [merchants, merchantSearch]);
+  const adminActor = useMemo(() => ({ uid: adminUid, name: adminName }), [adminUid, adminName]);
+  const selectedChat = useMemo(() => supportChats.find((c) => c.id === selectedChatId) || null, [supportChats, selectedChatId]);
+  const selectedTicket = useMemo(() => tickets.find((t) => t.id === selectedTicketId) || null, [tickets, selectedTicketId]);
 
-  const adminDisplayName = admin.storeName || admin.sellerName || 'Administrador';
+  const showToast = (type: 'success' | 'error', text: string) => {
+    setFeedback({ type, text });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
 
-  const handleClaimChat = async () => {
-    if (!selectedChat) return;
-    setChatActionBusy(true);
-    setChatNotice(null);
+  // Actions
+  const handleVerifyPayment = async (p: MasterPurchase, approve: boolean) => {
+    const linked = subOrders.filter((s) => s.masterPurchaseId === p.id);
+    const reason = (paymentRejectNotes[p.id] || '').trim();
+    if (!approve && reason.length < 4) {
+      showToast('error', 'Indica el motivo del rechazo antes de rechazar el comprobante.');
+      return;
+    }
+    setBusyId(p.id);
     try {
-      await claimSupportChatAsAdmin(selectedChat.id, selectedChat.merchantId, admin);
-      setChatNotice({
-        type: 'success',
-        text: 'Conectado al chat en vivo. La IA del vendedor quedó pausada.',
-      });
+      await adminVerifyMasterPayment(p, linked, approve, reason, adminActor);
+      showToast('success', approve ? `Pago #${p.id.slice(0, 6)} aprobado.` : `Pago #${p.id.slice(0, 6)} rechazado.`);
     } catch (err) {
-      setChatNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo tomar el chat.',
-      });
+      showToast('error', err instanceof Error ? err.message : 'Error verificando pago.');
     } finally {
-      setChatActionBusy(false);
+      setBusyId(null);
     }
   };
 
-  const handleCloseSelectedChat = async () => {
-    if (!selectedChat) return;
-    setChatActionBusy(true);
-    setChatNotice(null);
+  const handleStartPayout = async (group: (typeof availablePayoutGroups)[number]) => {
+    const targetMerchant = group.merchant;
+    if (!targetMerchant) {
+      showToast('error', 'No se encontró el documento del comercio.');
+      return;
+    }
+    setBusyId(group.merchantId);
     try {
-      await closeSupportChat({
-        chatId: selectedChat.id,
-        merchantId: selectedChat.merchantId,
-        closedBy: 'admin',
-        actorName: adminDisplayName,
-      });
-      setChatNotice({
-        type: 'success',
-        text: 'Conversación cerrada. La IA del vendedor volvió a activarse.',
-      });
+      await adminStartStorePayout(targetMerchant, group.subOrders, adminActor, exchangeRate?.rate || 0);
+      showToast('success', `Transferencia en proceso creada para ${group.storeName}. Sube el comprobante en cuanto transfieras.`);
     } catch (err) {
-      setChatNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo cerrar la conversación.',
-      });
+      showToast('error', err instanceof Error ? err.message : 'Error iniciando transferencia.');
     } finally {
-      setChatActionBusy(false);
+      setBusyId(null);
     }
   };
 
-  const handleAttachChatImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const dataUrl = await normalizeImageFileToDataUrl(file, 800, 148000);
-      setChatImage(dataUrl);
-    } catch (err) {
-      setChatNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo leer la fotografía.',
-      });
-    } finally {
-      e.target.value = '';
-    }
-  };
-
-  const handleSendChatMessage = async (e: React.FormEvent) => {
+  const handleConfirmPayout = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedChat || (!chatReply.trim() && !chatImage) || sendingChatMsg) return;
-    setSendingChatMsg(true);
-    setChatNotice(null);
+    if (!payoutModal || !payFile) {
+      showToast('error', 'Adjunta la imagen del comprobante bancario.');
+      return;
+    }
+    setBusyId(payoutModal.id);
     try {
-      if (selectedChat.status === 'waiting_admin') {
-        await claimSupportChatAsAdmin(selectedChat.id, selectedChat.merchantId, admin);
-      }
-      await sendSupportMessage({
-        chatId: selectedChat.id,
-        merchantId: selectedChat.merchantId,
-        senderRole: 'admin',
-        senderName: `${adminDisplayName} (Admin)`,
-        text: chatReply,
-        imageUrl: chatImage || undefined,
-      });
-      setChatReply('');
-      setChatImage('');
+      await adminConfirmStorePayout(
+        payoutModal,
+        {
+          currency: payCurrency,
+          paidAmount: Number(payAmount),
+          exchangeRate: Number(payRate),
+          referenceNumber: payRef,
+          transferDate: payDate,
+          receiptFile: payFile,
+        },
+        adminActor
+      );
+      setPayoutModal(null);
+      setPayFile(null);
+      setPayRef('');
+      showToast('success', 'Liquidación marcada como Pagado con comprobante archivado.');
     } catch (err) {
-      setChatNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Error al enviar mensaje.',
-      });
+      showToast('error', err instanceof Error ? err.message : 'Error confirmando liquidación.');
     } finally {
-      setSendingChatMsg(false);
+      setBusyId(null);
     }
   };
 
-  const handleChatModeration = async (action: 'verify' | 'revoke' | 'ban' | 'unban') => {
-    if (!selectedChat) return;
-    const target = {
-      id: selectedChat.merchantId,
-      slug: selectedChat.storeSlug,
-      storeName: selectedChat.storeName,
-    };
-    setChatActionBusy(true);
-    setChatNotice(null);
+  const handleConfirmRefund = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refundModal || !refFile) {
+      showToast('error', 'Adjunta el comprobante del reembolso.');
+      return;
+    }
+    setBusyId(refundModal.id);
     try {
-      if (action === 'verify') {
-        await adminGrantVerification(target, adminDisplayName, selectedChat.id);
-        setChatNotice({ type: 'success', text: `Verificación otorgada a ${target.storeName}.` });
-      } else if (action === 'revoke') {
-        await adminRevokeVerification(target, adminDisplayName, selectedChat.id);
-        setChatNotice({ type: 'success', text: `Verificación retirada a ${target.storeName}.` });
-      } else if (action === 'ban') {
-        await adminSuspendMerchant(target, banReason, banHours, adminDisplayName, selectedChat.id);
-        setShowBanForm(false);
-        setBanReason('');
-        setChatNotice({
-          type: 'success',
-          text: `Cuenta suspendida temporalmente (${banHours}h) para ${target.storeName}.`,
+      await adminProcessRefund(
+        refundModal,
+        {
+          currency: refCurrency,
+          amountPaid: Number(refAmount),
+          exchangeRate: Number(refRate),
+          referenceNumber: refCode,
+          refundDate: refDate,
+          receiptFile: refFile,
+        },
+        adminActor
+      );
+      setRefundModal(null);
+      setRefFile(null);
+      setRefCode('');
+      showToast('success', 'Reembolso marcado como Reembolsado.');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Error procesando reembolso.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSendBroadcast = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!notifTitle.trim() || !notifBody.trim()) return;
+    setBusyId('notif');
+    try {
+      if (notifAudience === 'uid') {
+        await sendNotification({
+          targetUid: notifTargetUid.trim(),
+          targetRole: 'comprador',
+          eventKey: 'soporte_tickets' as NotificationEventKey,
+          title: notifTitle.trim(),
+          body: notifBody.trim(),
         });
-      } else if (action === 'unban') {
-        await adminUnsuspendMerchant(target, adminDisplayName, selectedChat.id);
-        setChatNotice({ type: 'success', text: `Cuenta reactivada para ${target.storeName}.` });
-      }
-    } catch (err) {
-      setChatNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo completar la acción administrativa.',
-      });
-    } finally {
-      setChatActionBusy(false);
-    }
-  };
-
-  const handleAccountAction = async (
-    target: MerchantAccount,
-    action: 'verify' | 'revoke' | 'unban'
-  ) => {
-    setBusyMerchantId(target.id);
-    setAccountNotice(null);
-    try {
-      if (action === 'verify') {
-        await adminGrantVerification(target, adminDisplayName);
-        setAccountNotice({ type: 'success', text: `${target.storeName} marcada como verificada.` });
-      } else if (action === 'revoke') {
-        await adminRevokeVerification(target, adminDisplayName);
-        setAccountNotice({ type: 'success', text: `Se quitó la verificación a ${target.storeName}.` });
+      } else if (notifAudience === 'all_buyers') {
+        await Promise.all(
+          buyers.map((b) =>
+            sendNotification({
+              targetUid: b.id,
+              targetRole: 'comprador',
+              eventKey: 'soporte_tickets',
+              title: notifTitle.trim(),
+              body: notifBody.trim(),
+              linkModule: 'compradores',
+            })
+          )
+        );
       } else {
-        await adminUnsuspendMerchant(target, adminDisplayName);
-        setAccountNotice({ type: 'success', text: `Se levantó la suspensión de ${target.storeName}.` });
+        await Promise.all(
+          merchants.map((m) =>
+            sendNotification({
+              targetUid: m.id,
+              targetRole: 'vendedor',
+              eventKey: 'soporte_tickets',
+              title: notifTitle.trim(),
+              body: notifBody.trim(),
+              linkModule: 'comercios',
+            })
+          )
+        );
       }
+      setNotifTitle('');
+      setNotifBody('');
+      setNotifTargetUid('');
+      showToast('success', 'Notificación enviada.');
     } catch (err) {
-      setAccountNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'Error aplicando cambio al comercio.',
-      });
+      showToast('error', err instanceof Error ? err.message : 'Error enviando notificación.');
     } finally {
-      setBusyMerchantId(null);
+      setBusyId(null);
     }
   };
 
-  const handleConfirmModalBan = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!banModalTarget) return;
-    setBusyMerchantId(banModalTarget.id);
-    setAccountNotice(null);
-    try {
-      await adminSuspendMerchant(banModalTarget, modalBanReason, modalBanHours, adminDisplayName);
-      setAccountNotice({
-        type: 'success',
-        text: `Baneo temporal de ${modalBanHours}h aplicado a ${banModalTarget.storeName}.`,
-      });
-      setBanModalTarget(null);
-      setModalBanReason('');
-    } catch (err) {
-      setAccountNotice({
-        type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo suspender la cuenta.',
-      });
-    } finally {
-      setBusyMerchantId(null);
-    }
-  };
+  const navItems: { id: AdminSection; label: string; icon: React.ReactNode; badge?: number }[] = [
+    { id: 'dashboard', label: '1. Dashboard', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
+    { id: 'compradores', label: '2. Compradores', icon: <Users className="w-4 h-4 shrink-0" />, badge: buyers.length },
+    { id: 'comercios', label: '3. Comercios', icon: <Store className="w-4 h-4 shrink-0" />, badge: merchants.length },
+    { id: 'verificaciones', label: '4. Verificaciones', icon: <IdCard className="w-4 h-4 shrink-0" />, badge: pendingKycCount },
+    { id: 'productos', label: '5. Productos', icon: <ShoppingBag className="w-4 h-4 shrink-0" /> },
+    { id: 'categorias', label: '6. Categorías', icon: <FolderTree className="w-4 h-4 shrink-0" /> },
+    { id: 'pedidos', label: '7. Pedidos', icon: <Package className="w-4 h-4 shrink-0" /> },
+    { id: 'pagos', label: '8. Pagos', icon: <CreditCard className="w-4 h-4 shrink-0" />, badge: pendingPaymentsCount },
+    { id: 'transferencias', label: '9. Transferencias', icon: <Landmark className="w-4 h-4 shrink-0" />, badge: availablePayoutGroups.length },
+    { id: 'reembolsos', label: '10. Reembolsos', icon: <RotateCcw className="w-4 h-4 shrink-0" />, badge: pendingRefundsCount },
+    { id: 'cancelaciones', label: '11. Cancelaciones', icon: <XCircle className="w-4 h-4 shrink-0" />, badge: cancelRequests.length },
+    { id: 'soporte', label: '12. Soporte y Tickets', icon: <Headset className="w-4 h-4 shrink-0" />, badge: waitingChatsCount + openTicketsCount },
+    { id: 'ia_logs', label: '13. Logs e IA Admin', icon: <Bot className="w-4 h-4 shrink-0" /> },
+    { id: 'notificaciones', label: '14. Notificaciones', icon: <Bell className="w-4 h-4 shrink-0" /> },
+    { id: 'configuracion', label: '15. Config y Auditoría', icon: <Settings className="w-4 h-4 shrink-0" /> },
+  ];
 
-  const handleReplyQuestion = async (qId: string) => {
-    const text = (questionReplies[qId] || '').trim();
-    if (!text) return;
-    setSendingQuestionId(qId);
-    try {
-      await replyToAiQuestionAsAdmin(qId, adminDisplayName, text);
-      setQuestionReplies((prev) => ({ ...prev, [qId]: '' }));
-    } finally {
-      setSendingQuestionId(null);
-    }
-  };
-
-  const handleAttachAdminAiImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const dataUrl = await normalizeImageFileToDataUrl(file, 920, 148000);
-      setAdminAiImage(dataUrl);
-    } catch (err) {
-      setAdminAiMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          text: err instanceof Error ? err.message : 'No se pudo procesar la foto.',
-        },
-      ]);
-    } finally {
-      e.target.value = '';
-    }
-  };
-
-  const sendAdminAiQuestion = async (textOverride?: string) => {
-    const raw = (textOverride ?? adminAiInput).trim();
-    if ((!raw && !adminAiImage) || adminAiLoading) return;
-    const imgToSend = adminAiImage;
-    const effectiveMsg = raw || 'Analiza esta imagen con detalle técnico.';
-
-    setAdminAiMessages((prev) => [
-      ...prev,
-      { role: 'user', text: effectiveMsg, imageUrl: imgToSend || undefined },
-    ]);
-    if (!textOverride) setAdminAiInput('');
-    setAdminAiImage('');
-    setAdminAiLoading(true);
-
-    try {
-      const res = await askHelpAssistant({
-        message: effectiveMsg,
-        history: adminAiMessages.slice(-6),
-        context: {
-          screen: 'dashboard',
-          docType: admin.docType,
-          isAndroid,
-          adminPanel: true,
-        },
-        imageDataUrl: imgToSend || undefined,
-      });
-
-      setAdminAiMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          text: res.reply,
-        },
-      ]);
-    } catch (err) {
-      setAdminAiMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          text: err instanceof Error ? err.message : 'Error consultando la IA de administrador.',
-        },
-      ]);
-    } finally {
-      setAdminAiLoading(false);
-    }
-  };
-
-  if (!admin.isAdmin) {
-    return (
-      <div className="bg-white border border-red-200 rounded-2xl p-8 text-center space-y-2">
-        <ShieldX className="w-8 h-8 text-red-600 mx-auto" />
-        <h2 className="font-display text-lg font-bold text-slate-950">Acceso restringido</h2>
-        <p className="text-sm text-slate-600">
-          Esta consola requiere el campo <code>es_administrador: true</code> en tu documento de Firebase.
-        </p>
-      </div>
-    );
-  }
-
-  const isTargetVerified = selectedChatMerchant ? selectedChatMerchant.verified : selectedChat?.verified;
-  const isTargetSuspended = selectedChatMerchant
-    ? selectedChatMerchant.suspended
-    : selectedChat?.suspended;
+  const q = searchTerm.trim().toLowerCase();
 
   return (
-    <div className="space-y-6">
-      <div className="bg-slate-950 text-white rounded-2xl p-6 border border-slate-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <p className="text-xs font-bold text-rose-400 uppercase tracking-wider">
-            Consola Secreta de Administración · AlExpressVE
-          </p>
-          <h1 className="font-display text-2xl font-extrabold mt-1">
-            Panel de Moderación, Soporte Humano e IA Maestra
-          </h1>
-          <p className="text-xs text-slate-300 mt-1">
-            Atiende chats humanos en vivo (desconectando la IA), otorga o retira verificaciones, aplica baneos temporales y consulta código o base de datos sin restricciones.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-3 gap-2.5 text-center shrink-0">
-          <div className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800">
-            <p className="text-lg font-extrabold text-amber-300 tabular-nums">{waitingCount}</p>
-            <p className="text-[11px] text-slate-400">En espera</p>
-          </div>
-          <div className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800">
-            <p className="text-lg font-extrabold text-white tabular-nums">{unverifiedMerchantsCount}</p>
-            <p className="text-[11px] text-slate-400">Sin verificar</p>
-          </div>
-          <div className="px-3.5 py-2 rounded-xl bg-slate-900 border border-slate-800">
-            <p className="text-lg font-extrabold text-emerald-300 tabular-nums">{pendingQuestionsCount}</p>
-            <p className="text-[11px] text-slate-400">Preguntas IA</p>
+    <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
+      {/* Sidebar */}
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-slate-950 text-slate-200 border-r border-slate-800">
+        <div className="px-4 py-4 border-b border-slate-800 flex items-center gap-3">
+          <img
+            src="./assets/aistudio/favicon_36039323.jpeg"
+            alt="AlExpressVE"
+            className="w-10 h-10 rounded-xl object-cover border border-amber-400/50 shrink-0"
+          />
+          <div className="min-w-0">
+            <p className="font-display text-base font-extrabold text-white truncate">
+              AlExpress<span className="text-amber-400">VE</span>
+            </p>
+            <p className="text-[11px] font-bold text-amber-300 truncate">
+              {adminRole === 'super_admin' ? 'Super Admin' : 'Administrador'}
+            </p>
           </div>
         </div>
-      </div>
 
-      <div className="flex flex-wrap gap-2 bg-white border border-slate-200 rounded-2xl p-2">
-        <button
-          type="button"
-          onClick={() => setTab('soporte')}
-          className={`flex-1 min-w-[160px] py-2.5 px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-            tab === 'soporte' ? 'bg-rose-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <Headset className="w-4 h-4 shrink-0" />
-          Soporte Humano ({activeCount})
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('cuentas')}
-          className={`flex-1 min-w-[160px] py-2.5 px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-            tab === 'cuentas' ? 'bg-rose-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <Users className="w-4 h-4 shrink-0" />
-          Cuentas y Verificación ({merchants.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('preguntas')}
-          className={`flex-1 min-w-[160px] py-2.5 px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-            tab === 'preguntas' ? 'bg-rose-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <MessageSquareText className="w-4 h-4 shrink-0" />
-          Preguntas IA ({aiQuestions.length})
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('pagos')}
-          className={`flex-1 min-w-[160px] py-2.5 px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-            tab === 'pagos' ? 'bg-rose-600 text-white' : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <LockOpen className="w-4 h-4 shrink-0" />
-          Métodos de pago
-        </button>
-        <button
-          type="button"
-          onClick={() => setTab('ia_admin')}
-          className={`flex-1 min-w-[160px] py-2.5 px-3.5 rounded-xl text-xs font-bold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-            tab === 'ia_admin' ? 'bg-slate-950 text-white' : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <Code2 className="w-4 h-4 shrink-0" />
-          IA Técnica Admin
-        </button>
-      </div>
+        <nav className="flex-1 px-2.5 py-3 space-y-0.5 overflow-y-auto">
+          {navItems.map((item) => {
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setSection(item.id);
+                  setSearchTerm('');
+                }}
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-2 truncate">
+                  {item.icon}
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.badge && item.badge > 0 ? (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-extrabold tabular-nums ${
+                      active ? 'bg-slate-950 text-amber-300' : 'bg-slate-800 text-amber-300'
+                    }`}
+                  >
+                    {item.badge}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </nav>
 
-      {/* TAB 1: SOPORTE HUMANO EN VIVO */}
-      {tab === 'soporte' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          <section className="lg:col-span-4 bg-white border border-slate-200 rounded-2xl overflow-hidden">
-            <div className="px-4 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
-              <h2 className="font-display text-sm font-bold text-slate-950">Solicitudes de ayuda humana</h2>
-              <span className="text-xs font-mono text-slate-500 tabular-nums">{supportChats.length}</span>
+        <div className="p-3 border-t border-slate-800 space-y-1.5 text-xs">
+          <p className="text-[11px] text-slate-400 truncate px-1">{adminEmail}</p>
+          {onSwitchModule && (
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => onSwitchModule('compradores')}
+                className="px-2 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-[11px] font-bold text-amber-300 cursor-pointer"
+              >
+                Compradores
+              </button>
+              <button
+                type="button"
+                onClick={() => onSwitchModule('comercios')}
+                className="px-2 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-[11px] font-bold text-white cursor-pointer"
+              >
+                Comercios
+              </button>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={onLogout}
+            className="w-full flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-red-950/60 hover:bg-red-900/60 text-xs font-bold text-red-200 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" /> Cerrar sesión
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+        <header className="bg-amber-400 text-slate-950 border-b border-amber-500/40 px-4 sm:px-6 py-3 sticky top-0 z-20">
+          <div className="max-w-7xl mx-auto flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <img
+                src="./assets/aistudio/favicon_36039323.jpeg"
+                alt="AlExpressVE"
+                className="lg:hidden w-8 h-8 rounded-lg object-cover border border-slate-950/15 shrink-0"
+              />
+              <div className="min-w-0">
+                <p className="font-display text-sm sm:text-base font-extrabold text-slate-950 truncate">
+                  AlExpressVE Administración · {navItems.find((i) => i.id === section)?.label}
+                </p>
+                <p className="text-[11px] font-mono font-bold text-slate-900 tabular-nums">
+                  BCV: {exchangeRate ? `Bs. ${exchangeRate.rate.toFixed(2)}` : '—'} · Admins en línea: {onlineAdminsCount || 1}
+                </p>
+              </div>
             </div>
 
-            {supportChats.length === 0 ? (
-              <div className="p-8 text-center text-xs text-slate-500">
-                No hay solicitudes de soporte humano todavía. Cuando un vendedor presione &ldquo;Solicitar ayuda Humana&rdquo;, aparecerá aquí en tiempo real.
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-100 max-h-[540px] overflow-y-auto">
-                {supportChats.map((c) => {
-                  const selected = c.id === selectedChatId;
-                  return (
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void onRefreshRate()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/85 hover:bg-white text-xs font-bold text-slate-950 border border-slate-950/15 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Tasa BCV
+              </button>
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setMenuOpen((v) => !v)}
+                  aria-label="Menú rápido"
+                  className="p-2 rounded-xl bg-white/85 hover:bg-white text-slate-950 border border-slate-950/15 cursor-pointer"
+                >
+                  <MoreVertical className="w-4 h-4" />
+                </button>
+                {menuOpen && (
+                  <div className="absolute right-0 mt-2 w-56 rounded-2xl bg-white border border-slate-200 shadow-xl py-1.5 z-40 text-xs">
+                    {onSwitchModule && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onSwitchModule('compradores');
+                          }}
+                          className="w-full px-3.5 py-2 text-left font-bold text-slate-800 hover:bg-amber-50 cursor-pointer"
+                        >
+                          Ir a Compradores
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onSwitchModule('comercios');
+                          }}
+                          className="w-full px-3.5 py-2 text-left font-bold text-slate-800 hover:bg-amber-50 cursor-pointer"
+                        >
+                          Ir a Comercios
+                        </button>
+                      </>
+                    )}
                     <button
-                      key={c.id}
                       type="button"
                       onClick={() => {
-                        setSelectedChatId(c.id);
-                        setChatNotice(null);
-                        setShowBanForm(false);
+                        setMenuOpen(false);
+                        onLogout();
                       }}
-                      className={`w-full text-left p-4 transition-colors cursor-pointer ${
-                        selected ? 'bg-rose-50' : 'hover:bg-slate-50'
-                      }`}
+                      className="w-full px-3.5 py-2 text-left font-bold text-red-700 hover:bg-red-50 border-t border-slate-100 mt-1 cursor-pointer"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-sm font-bold text-slate-950 truncate">{c.storeName}</span>
-                        <span
-                          className={`text-[11px] font-bold shrink-0 ${
-                            c.status === 'waiting_admin'
-                              ? 'text-amber-700'
-                              : c.status === 'admin_connected'
-                                ? 'text-emerald-700'
-                                : 'text-slate-400'
-                          }`}
-                        >
-                          {c.status === 'waiting_admin'
-                            ? 'Esperando'
-                            : c.status === 'admin_connected'
-                              ? 'En vivo'
-                              : 'Cerrado'}
-                        </span>
-                      </div>
-                      <p className="text-[11px] font-mono text-slate-500 mt-0.5">
-                        {c.docType}: {c.docNumber}
-                      </p>
-                      <p className="text-xs text-slate-600 mt-1.5 line-clamp-2">{c.lastMessagePreview}</p>
+                      Cerrar sesión
                     </button>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
-          <section className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col">
-            {!selectedChat ? (
-              <div className="p-12 text-center text-sm text-slate-500">
-                Selecciona una conversación de la izquierda para responder o moderar la cuenta.
-              </div>
-            ) : (
-              <>
-                <header className="p-4 border-b border-slate-200 bg-slate-50 space-y-3">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="font-display text-base font-bold text-slate-950">
-                          {selectedChat.storeName}
-                        </h3>
-                        <span className="text-xs font-mono text-slate-500">
-                          {selectedChat.docType} {selectedChat.docNumber}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-600 mt-0.5">
-                        {selectedChat.merchantEmail} ·{' '}
-                        <span className={isTargetVerified ? 'text-emerald-700 font-bold' : 'text-amber-700 font-bold'}>
-                          {isTargetVerified ? 'Verificada' : 'Sin verificar'}
-                        </span>{' '}
-                        ·{' '}
-                        <span className={isTargetSuspended ? 'text-red-700 font-bold' : 'text-slate-600'}>
-                          {isTargetSuspended ? 'Suspendida (Baneo)' : 'Cuenta activa'}
-                        </span>
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      {selectedChat.status === 'waiting_admin' && (
-                        <button
-                          type="button"
-                          disabled={chatActionBusy}
-                          onClick={handleClaimChat}
-                          className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Headset className="w-3.5 h-3.5" />
-                          Atender y desconectar IA
-                        </button>
-                      )}
-                      {selectedChat.status !== 'closed' && (
-                        <button
-                          type="button"
-                          disabled={chatActionBusy}
-                          onClick={handleCloseSelectedChat}
-                          className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <PhoneOff className="w-3.5 h-3.5" />
-                          Cerrar conversación
-                        </button>
-                      )}
-                    </div>
                   </div>
+                )}
+              </div>
+            </div>
+          </div>
 
-                  {/* Controles de Moderación en vivo dentro del chat */}
-                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
-                    {!isTargetVerified ? (
-                      <button
-                        type="button"
-                        disabled={chatActionBusy}
-                        onClick={() => handleChatModeration('verify')}
-                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <BadgeCheck className="w-3.5 h-3.5" />
-                        Dar verificación
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={chatActionBusy}
-                        onClick={() => handleChatModeration('revoke')}
-                        className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <ShieldAlert className="w-3.5 h-3.5" />
-                        Quitar verificación
-                      </button>
-                    )}
+          {/* Mobile horizontal section selector */}
+          <div className="lg:hidden mt-2.5 flex gap-1.5 overflow-x-auto pb-1">
+            {navItems.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setSection(item.id)}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-bold whitespace-nowrap cursor-pointer ${
+                  section === item.id ? 'bg-slate-950 text-amber-300' : 'bg-white/80 text-slate-900'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        </header>
 
-                    {!isTargetSuspended ? (
-                      <button
-                        type="button"
-                        disabled={chatActionBusy}
-                        onClick={() => setShowBanForm((v) => !v)}
-                        className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Ban className="w-3.5 h-3.5" />
-                        Suspender cuenta (Baneo temporal)
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={chatActionBusy}
-                        onClick={() => handleChatModeration('unban')}
-                        className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <LockOpen className="w-3.5 h-3.5" />
-                        Reactivar cuenta
-                      </button>
-                    )}
-                  </div>
+        <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
+          {feedback && (
+            <div
+              className={`p-3.5 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
+                feedback.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                  : 'bg-red-50 border-red-200 text-red-950'
+              }`}
+            >
+              <span className="font-semibold">{feedback.text}</span>
+              <button type="button" onClick={() => setFeedback(null)} className="cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
-                  {showBanForm && (
-                    <div className="p-3 rounded-xl bg-red-50 border border-red-200 space-y-2.5">
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                        <div>
-                          <label className="block text-[11px] font-bold text-red-900">Duración del baneo</label>
-                          <select
-                            value={banHours}
-                            onChange={(e) => setBanHours(Number(e.target.value))}
-                            className="mt-1 w-full px-2.5 py-1.5 text-xs bg-white border border-red-200 rounded-lg"
-                          >
-                            <option value={1}>1 hora</option>
-                            <option value={24}>24 horas (1 día)</option>
-                            <option value={72}>3 días (72 horas)</option>
-                            <option value={168}>7 días (1 semana)</option>
-                            <option value={720}>30 días (1 mes)</option>
-                          </select>
-                        </div>
-                        <div className="sm:col-span-2">
-                          <label className="block text-[11px] font-bold text-red-900">Motivo del baneo</label>
-                          <input
-                            type="text"
-                            value={banReason}
-                            onChange={(e) => setBanReason(e.target.value)}
-                            placeholder="Ej. Documentos ilegibles o contenido prohibido"
-                            className="mt-1 w-full px-2.5 py-1.5 text-xs bg-white border border-red-200 rounded-lg"
-                          />
-                        </div>
-                      </div>
-                      <div className="flex justify-end gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setShowBanForm(false)}
-                          className="px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-white rounded-lg cursor-pointer"
-                        >
-                          Cancelar
-                        </button>
-                        <button
-                          type="button"
-                          disabled={chatActionBusy}
-                          onClick={() => handleChatModeration('ban')}
-                          className="px-3.5 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 text-white text-xs font-bold cursor-pointer"
-                        >
-                          Aplicar baneo temporal
-                        </button>
-                      </div>
-                    </div>
-                  )}
+          {/* 1. DASHBOARD */}
+          {section === 'dashboard' && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
+                <button
+                  type="button"
+                  onClick={() => setSection('verificaciones')}
+                  className="aev-card p-5 text-left hover:border-amber-400 transition-colors cursor-pointer"
+                >
+                  <p className="text-xs font-bold text-slate-500">KYC Compradores pendientes</p>
+                  <p className="text-3xl font-extrabold text-amber-700 mt-1">{pendingKycCount}</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSection('pagos')}
+                  className="aev-card p-5 text-left hover:border-amber-400 transition-colors cursor-pointer"
+                >
+                  <p className="text-xs font-bold text-slate-500">Pagos por verificar</p>
+                  <p className="text-3xl font-extrabold text-slate-950 mt-1">{pendingPaymentsCount}</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSection('transferencias')}
+                  className="aev-card p-5 text-left hover:border-amber-400 transition-colors cursor-pointer"
+                >
+                  <p className="text-xs font-bold text-slate-500">Tiendas listas para transferir</p>
+                  <p className="text-3xl font-extrabold text-emerald-700 mt-1">{availablePayoutGroups.length}</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSection('reembolsos')}
+                  className="aev-card p-5 text-left hover:border-amber-400 transition-colors cursor-pointer"
+                >
+                  <p className="text-xs font-bold text-slate-500">Reembolsos / Cancelaciones</p>
+                  <p className="text-3xl font-extrabold text-red-700 mt-1">
+                    {pendingRefundsCount + cancelRequests.length}
+                  </p>
+                </button>
+              </div>
 
-                  {chatNotice && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 tabular-nums">
+                <div className="aev-card p-5">
+                  <p className="text-xs font-bold text-slate-500">Compradores registrados (+18)</p>
+                  <p className="text-2xl font-extrabold text-slate-950 mt-1">{buyers.length}</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {buyers.filter((b) => b.kycStatus === 'approved').length} aprobados
+                  </p>
+                </div>
+                <div className="aev-card p-5">
+                  <p className="text-xs font-bold text-slate-500">Comercios activos</p>
+                  <p className="text-2xl font-extrabold text-slate-950 mt-1">{merchants.length}</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {merchants.filter((m) => m.verified).length} verificados
+                  </p>
+                </div>
+                <div className="aev-card p-5">
+                  <p className="text-xs font-bold text-slate-500">Soporte & Tickets abiertos</p>
+                  <p className="text-2xl font-extrabold text-slate-950 mt-1">
+                    {waitingChatsCount + openTicketsCount}
+                  </p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {waitingChatsCount} chats en vivo · {openTicketsCount} tickets
+                  </p>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 2. COMPRADORES */}
+          {section === 'compradores' && (
+            <section className="aev-card p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-lg font-extrabold text-slate-950">Compradores registrados</h2>
+                  <p className="text-xs text-slate-500">
+                    Incluye datos privados de identidad y Pago Móvil de reembolso para uso administrativo.
+                  </p>
+                </div>
+                <input
+                  type="search"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Buscar por nombre, cédula o correo..."
+                  className="w-full sm:w-72 px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                />
+              </div>
+
+              <div className="space-y-3">
+                {buyers
+                  .filter(
+                    (b) =>
+                      !q ||
+                      b.fullName.toLowerCase().includes(q) ||
+                      b.cedula.toLowerCase().includes(q) ||
+                      b.email.toLowerCase().includes(q)
+                  )
+                  .map((b) => (
                     <div
-                      className={`p-2.5 rounded-xl border text-xs flex items-center gap-2 ${
-                        chatNotice.type === 'success'
-                          ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                          : 'bg-red-50 border-red-200 text-red-900'
-                      }`}
+                      key={b.id}
+                      className="p-4 rounded-2xl border border-slate-200 bg-slate-50 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs"
                     >
-                      {chatNotice.type === 'success' ? (
-                        <CheckCircle2 className="w-4 h-4 shrink-0" />
-                      ) : (
-                        <AlertCircle className="w-4 h-4 shrink-0" />
-                      )}
-                      <span>{chatNotice.text}</span>
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-extrabold text-sm text-slate-950">{b.fullName}</span>
+                          <span className="font-mono text-slate-600">{b.cedula}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-lg font-bold ${
+                              b.kycStatus === 'approved'
+                                ? 'bg-emerald-100 text-emerald-900'
+                                : b.kycStatus === 'pending_review'
+                                  ? 'bg-amber-100 text-amber-950'
+                                  : 'bg-red-100 text-red-900'
+                            }`}
+                          >
+                            KYC: {b.kycStatus}
+                          </span>
+                          {b.suspended && <span className="font-bold text-red-700">· SUSPENDIDO</span>}
+                        </div>
+                        <p className="text-slate-600">
+                          {b.email} · {b.phone} · Nac: {b.birthDate} · Dir: {b.address}
+                        </p>
+                        <p className="text-slate-700 font-medium">
+                          Pago Móvil Reembolso (privado): {b.refundPagoMovil.bankName} · {b.refundPagoMovil.phone} ·{' '}
+                          {b.refundPagoMovil.documentId} ({b.refundPagoMovil.holderName})
+                        </p>
+                      </div>
+                      <div className="shrink-0">
+                        {!b.suspended ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBuyerBanTarget(b);
+                              setBuyerBanReason('');
+                            }}
+                            className="px-3 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
+                          >
+                            Suspender comprador
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busyId === b.id}
+                            onClick={async () => {
+                              setBusyId(b.id);
+                              await adminUnsuspendBuyer(b.id, adminName);
+                              setBusyId(null);
+                              showToast('success', `${b.fullName} reactivado.`);
+                            }}
+                            className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                          >
+                            Reactivar
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  )}
-                </header>
+                  ))}
+              </div>
+            </section>
+          )}
 
-                <div ref={chatScrollRef} className="p-4 space-y-3 bg-slate-50 h-80 overflow-y-auto">
-                  {chatMessages.map((m) => (
+          {/* 3. COMERCIOS */}
+          {section === 'comercios' && (
+            <section className="aev-card p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-lg font-extrabold text-slate-950">Comercios registrados</h2>
+                  <p className="text-xs text-slate-500">
+                    Datos privados del propietario y cuenta receptora visibles solo aquí en Administración.
+                  </p>
+                </div>
+                <input
+                  type="search"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Buscar tienda, RIF, propietario..."
+                  className="w-full sm:w-72 px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                />
+              </div>
+
+              <div className="space-y-3">
+                {merchants
+                  .filter(
+                    (m) =>
+                      !q ||
+                      m.storeName.toLowerCase().includes(q) ||
+                      m.sellerName.toLowerCase().includes(q) ||
+                      m.docNumber.toLowerCase().includes(q) ||
+                      m.email.toLowerCase().includes(q)
+                  )
+                  .map((m) => (
                     <div
                       key={m.id}
-                      className={`flex ${
-                        m.senderRole === 'admin'
-                          ? 'justify-end'
-                          : m.senderRole === 'system'
-                            ? 'justify-center'
-                            : 'justify-start'
-                      }`}
+                      className="p-4 rounded-2xl border border-slate-200 bg-slate-50 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs"
                     >
-                      <div
-                        className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
-                          m.senderRole === 'admin'
-                            ? 'bg-slate-950 text-white rounded-br-sm'
-                            : m.senderRole === 'system'
-                              ? 'bg-amber-50 border border-amber-200 text-amber-950 text-[11px]'
-                              : 'bg-white border border-slate-200 text-slate-900 rounded-bl-sm'
-                        }`}
-                      >
-                        <p className="text-[10px] font-bold opacity-75 mb-1">
-                          {m.senderName} · {new Date(m.createdAt).toLocaleTimeString('es-VE')}
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-extrabold text-sm text-slate-950">{m.storeName}</h3>
+                          <VerificationBadge verified={m.verified} size="sm" />
+                          <span className="font-mono text-slate-600">
+                            {m.docType}: {m.docNumber}
+                          </span>
+                          {m.suspended && <span className="font-bold text-red-700">· SUSPENDIDA</span>}
+                        </div>
+                        <p className="text-slate-700">
+                          Propietario (privado): <strong>{m.sellerName}</strong> · {m.email} · {m.phone}
                         </p>
-                        {m.imageUrl && (
-                          <img
-                            src={m.imageUrl}
-                            alt="Adjunto en chat"
-                            className="mb-2 max-h-48 rounded-lg border border-slate-200 object-contain bg-white"
-                          />
+                        <p className="text-slate-700">
+                          Liquidación (privado): {m.payoutBank} · {m.payoutPhone} · {m.payoutDocument}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2 shrink-0">
+                        {!m.verified ? (
+                          <button
+                            type="button"
+                            disabled={busyId === m.id}
+                            onClick={async () => {
+                              setBusyId(m.id);
+                              await adminGrantVerification(m, adminName);
+                              setBusyId(null);
+                              showToast('success', `${m.storeName} marcada como verificada.`);
+                            }}
+                            className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                          >
+                            Verificar tienda
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busyId === m.id}
+                            onClick={async () => {
+                              setBusyId(m.id);
+                              await adminRevokeVerification(m, adminName);
+                              setBusyId(null);
+                              showToast('success', `Verificación retirada a ${m.storeName}.`);
+                            }}
+                            className="px-3 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 font-bold cursor-pointer"
+                          >
+                            Quitar verificación
+                          </button>
                         )}
-                        <p>{m.text}</p>
+                        {!m.suspended ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBanTarget(m);
+                              setBanHours(24);
+                              setBanReason('');
+                            }}
+                            className="px-3 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
+                          >
+                            Suspender
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busyId === m.id}
+                            onClick={async () => {
+                              setBusyId(m.id);
+                              await adminUnsuspendMerchant(m, adminName);
+                              setBusyId(null);
+                              showToast('success', `${m.storeName} reactivada.`);
+                            }}
+                            className="px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold cursor-pointer"
+                          >
+                            Reactivar
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </section>
+          )}
+
+          {/* 4. VERIFICACIONES (KYC COMPRADORES + TIENDAS) */}
+          {section === 'verificaciones' && (
+            <section className="space-y-5">
+              <div className="aev-card p-6 space-y-4">
+                <div>
+                  <h2 className="font-display text-lg font-extrabold text-slate-950">
+                    Revisión biométrica y documental de compradores (KYC)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Inspecciona la fotografía de cédula y la captura facial en vivo antes de aprobar el acceso al marketplace.
+                  </p>
+                </div>
+
+                {kycSessions.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-8 text-center">No hay sesiones KYC enviadas aún.</p>
+                ) : (
+                  <div className="space-y-4">
+                    {kycSessions.map((ses) => (
+                      <div key={ses.id} className="p-4 rounded-2xl border border-slate-200 bg-slate-50 space-y-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="font-extrabold text-sm text-slate-950">
+                              {ses.buyerName} · {ses.cedula}
+                            </p>
+                            <p className="text-slate-600">
+                              Proveedor: <strong>{ses.provider}</strong> · Estado:{' '}
+                              <span
+                                className={`font-bold ${
+                                  ses.status === 'approved'
+                                    ? 'text-emerald-700'
+                                    : ses.status === 'rejected'
+                                      ? 'text-red-700'
+                                      : 'text-amber-700'
+                                }`}
+                              >
+                                {ses.status}
+                              </span>
+                            </p>
+                          </div>
+                          <span className="font-mono text-[11px] text-slate-500">
+                            {new Date(ses.createdAt).toLocaleString('es-VE')}
+                          </span>
+                        </div>
+
+                        <p className="text-slate-700 bg-white p-2.5 rounded-xl border border-slate-200">
+                          {ses.aiPrecheckSummary}
+                        </p>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                          {ses.cedulaImageUrl && (
+                            <a href={ses.cedulaImageUrl} target="_blank" rel="noopener noreferrer" className="block">
+                              <img
+                                src={ses.cedulaImageUrl}
+                                alt="Cédula"
+                                className="w-full h-28 object-cover rounded-xl border border-slate-300 bg-white"
+                              />
+                              <span className="text-[11px] font-bold text-amber-800">Documento cédula</span>
+                            </a>
+                          )}
+                          {ses.faceFrames.map((url, idx) => (
+                            <a key={idx} href={url} target="_blank" rel="noopener noreferrer" className="block">
+                              <img
+                                src={url}
+                                alt={`Rostro ${idx + 1}`}
+                                className="w-full h-28 object-cover rounded-xl border border-slate-300 bg-white"
+                              />
+                              <span className="text-[11px] text-slate-600">Captura rostro #{idx + 1}</span>
+                            </a>
+                          ))}
+                        </div>
+
+                        {ses.status === 'pending_review' && (
+                          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
+                            <input
+                              type="text"
+                              value={kycRejectNotes[ses.id] || ''}
+                              onChange={(e) => setKycRejectNotes((p) => ({ ...p, [ses.id]: e.target.value }))}
+                              placeholder="Nota o motivo de rechazo (si rechazas)"
+                              className="flex-1 min-w-[200px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+                            />
+                            <button
+                              type="button"
+                              disabled={busyId === ses.id}
+                              onClick={async () => {
+                                setBusyId(ses.id);
+                                await adminReviewBuyerKyc(ses, 'approved', 'Aprobado en revisión humana', adminActor);
+                                setBusyId(null);
+                                showToast('success', `KYC aprobado para ${ses.buyerName}.`);
+                              }}
+                              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                            >
+                              Aprobar identidad
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === ses.id}
+                              onClick={async () => {
+                                const note = (kycRejectNotes[ses.id] || '').trim();
+                                if (note.length < 4) {
+                                  showToast('error', 'Escribe el motivo del rechazo para el comprador.');
+                                  return;
+                                }
+                                setBusyId(ses.id);
+                                await adminReviewBuyerKyc(ses, 'rejected', note, adminActor);
+                                setBusyId(null);
+                                showToast('success', `KYC rechazado para ${ses.buyerName}.`);
+                              }}
+                              className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
+                            >
+                              Rechazar
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* 5. PRODUCTOS */}
+          {section === 'productos' && (
+            <section className="aev-card p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h2 className="font-display text-lg font-extrabold text-slate-950">
+                  Catálogo global de productos ({products.length})
+                </h2>
+                <input
+                  type="search"
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  placeholder="Filtrar producto o tienda..."
+                  className="w-full sm:w-72 px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {products
+                  .filter(
+                    (p) =>
+                      !q ||
+                      p.name.toLowerCase().includes(q) ||
+                      p.storeName.toLowerCase().includes(q) ||
+                      p.category.toLowerCase().includes(q)
+                  )
+                  .map((p) => (
+                    <div key={p.id} className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50 flex flex-col justify-between gap-3 text-xs">
+                      <div className="flex gap-3">
+                        <img
+                          src={p.imageUrl}
+                          alt={p.name}
+                          className="w-16 h-16 rounded-xl object-contain bg-white border border-slate-200 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p className="font-bold text-slate-950 truncate">{p.name}</p>
+                          <p className="text-slate-500 truncate">{p.storeName} · {p.category}</p>
+                          <p className="font-mono font-bold text-emerald-700 mt-1 tabular-nums">
+                            ${(p.priceUsd ?? p.price).toFixed(2)} · Stock: {p.stock}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between pt-2 border-t border-slate-200">
+                        <span className={p.moderatedBlocked ? 'text-red-700 font-bold' : 'text-emerald-700 font-semibold'}>
+                          {p.moderatedBlocked ? 'Bloqueado por admin' : 'Visible'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={busyId === p.id}
+                          onClick={async () => {
+                            setBusyId(p.id);
+                            await adminSetProductBlocked(p.id, !p.moderatedBlocked);
+                            setBusyId(null);
+                          }}
+                          className={`px-3 py-1.5 rounded-xl font-bold cursor-pointer ${
+                            p.moderatedBlocked
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-red-600 text-white'
+                          }`}
+                        >
+                          {p.moderatedBlocked ? 'Desbloquear' : 'Bloquear'}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </section>
+          )}
+
+          {/* 6. CATEGORIAS */}
+          {section === 'categorias' && (
+            <section className="aev-card p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-lg font-extrabold text-slate-950">Categorías del marketplace</h2>
+                  <p className="text-xs text-slate-500">Se sincronizan en Compradores y en el alta de productos de Comercios.</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await adminSeedDefaultCategories();
+                    showToast('success', 'Categorías base sincronizadas.');
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-slate-950 text-amber-300 text-xs font-bold cursor-pointer"
+                >
+                  Sembrar categorías predeterminadas
+                </button>
+              </div>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  if (!catName.trim()) return;
+                  const slug = catName.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                  const subcategories = catSubcats
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                  await adminUpsertCategory({
+                    id: slug,
+                    name: catName.trim(),
+                    subcategories,
+                    order: catOrder,
+                    active: true,
+                  });
+                  setCatName('');
+                  setCatSubcats('');
+                  showToast('success', 'Categoría guardada.');
+                }}
+                className="grid grid-cols-1 sm:grid-cols-4 gap-3 p-4 rounded-2xl bg-slate-50 border border-slate-200 items-end text-xs"
+              >
+                <div className="sm:col-span-2">
+                  <label className="block font-bold text-slate-800">Nombre de categoría</label>
+                  <input
+                    type="text"
+                    required
+                    value={catName}
+                    onChange={(e) => setCatName(e.target.value)}
+                    placeholder="Ej. Ferretería"
+                    className="mt-1 w-full px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-800">Subcategorías (coma)</label>
+                  <input
+                    type="text"
+                    value={catSubcats}
+                    onChange={(e) => setCatSubcats(e.target.value)}
+                    placeholder="Herramientas, Pinturas"
+                    className="mt-1 w-full px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <button type="submit" className="px-4 py-2 aev-btn-primary">
+                  Agregar categoría
+                </button>
+              </form>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+                {categories.map((c) => (
+                  <div key={c.id} className="p-3.5 rounded-2xl border border-slate-200 bg-white flex items-center justify-between gap-2">
+                    <div>
+                      <span className="font-bold text-slate-900">{c.name}</span>
+                      {c.subcategories.length > 0 && (
+                        <p className="text-[11px] text-slate-500 mt-0.5">{c.subcategories.join(', ')}</p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void adminDeleteCategory(c.id)}
+                      className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* 7. PEDIDOS (COMPRA GENERAL Y SUBPEDIDOS) */}
+          {section === 'pedidos' && (
+            <section className="aev-card p-6 space-y-4">
+              <h2 className="font-display text-lg font-extrabold text-slate-950">
+                Todos los subpedidos por tienda ({subOrders.length})
+              </h2>
+              <div className="space-y-3">
+                {subOrders.map((so) => (
+                  <div key={so.id} className="p-4 rounded-2xl border border-slate-200 bg-slate-50 text-xs space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-extrabold text-sm text-slate-950">
+                        {so.storeName} · Comprador: {so.buyerName}
+                      </span>
+                      <span className="font-mono text-slate-500">#{so.id.slice(0, 8)}</span>
+                    </div>
+                    <p>
+                      Estado: <strong>{so.status}</strong> · Pago: <strong>{so.paymentStatus}</strong> · Liquidación:{' '}
+                      <strong>{so.payoutStatus}</strong>
+                    </p>
+                    <p className="font-mono tabular-nums text-slate-700">
+                      Productos: ${so.productsSubtotalUsd.toFixed(2)} | Com. 20%: ${so.alExpressCommissionUsd.toFixed(2)} |
+                      Neto tienda 80%: ${so.storeNetProductsUsd.toFixed(2)} | Delivery (0% com.): ${so.deliveryCostUsd.toFixed(2)}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* 8. PAGOS (VERIFICACIÓN MANUAL DE COMPROBANTES) */}
+          {section === 'pagos' && (
+            <section className="aev-card p-6 space-y-4">
+              <div>
+                <h2 className="font-display text-lg font-extrabold text-slate-950">
+                  Verificación de pagos de compradores
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Revisa la referencia bancaria, banco emisor, monto exacto y comprobante antes de autorizar el despacho a las tiendas.
+                </p>
+              </div>
+              {masterPurchases.length === 0 ? (
+                <p className="text-xs text-slate-500 py-8 text-center">No hay compras registradas todavía.</p>
+              ) : (
+                <div className="space-y-4">
+                  {masterPurchases.map((mp) => (
+                    <div key={mp.id} className="p-4 rounded-2xl border border-slate-200 bg-slate-50 space-y-3 text-xs">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-extrabold text-sm text-slate-950">{mp.buyerName}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-lg font-bold ${
+                                mp.paymentStatus === 'approved'
+                                  ? 'bg-emerald-100 text-emerald-900'
+                                  : mp.paymentStatus === 'rejected'
+                                    ? 'bg-red-100 text-red-900'
+                                    : 'bg-amber-100 text-amber-950'
+                              }`}
+                            >
+                              {mp.paymentStatus}
+                            </span>
+                          </div>
+                          <p className="text-slate-600 mt-0.5">
+                            Método: <strong>{mp.paymentMethod}</strong> · Banco origen: {mp.paymentBankOrigin} · Ref:{' '}
+                            <strong className="font-mono">{mp.paymentReference}</strong> · Fecha pago: {mp.paymentDateTime}
+                          </p>
+                          <p className="text-slate-700 font-bold mt-1 tabular-nums">
+                            Total: ${mp.grandTotalUsd.toFixed(2)} USD (Bs. {mp.grandTotalVes.toLocaleString('es-VE')}) · Tasa: {mp.exchangeRate}
+                          </p>
+                        </div>
+                        {mp.paymentProofUrl && (
+                          <a
+                            href={mp.paymentProofUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-300 font-bold text-amber-800 hover:bg-amber-50"
+                          >
+                            Ver comprobante <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        )}
+                      </div>
+
+                      {mp.paymentStatus === 'submitted' && (
+                        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
+                          <input
+                            type="text"
+                            value={paymentRejectNotes[mp.id] || ''}
+                            onChange={(e) => setPaymentRejectNotes((p) => ({ ...p, [mp.id]: e.target.value }))}
+                            placeholder="Motivo (obligatorio solo si rechazas)"
+                            className="flex-1 min-w-[200px] px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                          />
+                          <button
+                            type="button"
+                            disabled={busyId === mp.id}
+                            onClick={() => void handleVerifyPayment(mp, true)}
+                            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                          >
+                            Aprobar pago
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyId === mp.id}
+                            onClick={() => void handleVerifyPayment(mp, false)}
+                            className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
+                          >
+                            Rechazar pago
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* 9. TRANSFERENCIAS A COMERCIOS */}
+          {section === 'transferencias' && (
+            <section className="space-y-6">
+              <div className="aev-card p-6 space-y-4">
+                <div>
+                  <h2 className="font-display text-lg font-extrabold text-slate-950">
+                    Saldos disponibles para transferir (80% productos + 100% delivery)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Solo incluye subpedidos donde el comprador ya confirmó recepción del pedido.
+                  </p>
+                </div>
+
+                {availablePayoutGroups.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-6 text-center">No hay tiendas con saldo disponible por transferir.</p>
+                ) : (
+                  <div className="space-y-3">
+                    {availablePayoutGroups.map((g) => (
+                      <div
+                        key={g.merchantId}
+                        className="p-4 rounded-2xl border border-amber-300 bg-amber-50/70 flex flex-wrap items-center justify-between gap-3 text-xs"
+                      >
+                        <div>
+                          <p className="font-extrabold text-sm text-slate-950">{g.storeName}</p>
+                          <p className="text-slate-700">
+                            {g.subOrders.length} subpedido(s) confirmados · Banco: {g.merchant?.payoutBank || '—'} · Pago Móvil:{' '}
+                            {g.merchant?.payoutPhone || '—'} ({g.merchant?.payoutDocument || '—'})
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <span className="text-lg font-extrabold text-emerald-800 tabular-nums">
+                            ${g.totalUsd.toFixed(2)} USD
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busyId === g.merchantId}
+                            onClick={() => void handleStartPayout(g)}
+                            className="px-4 py-2 aev-btn-dark"
+                          >
+                            Iniciar transferencia
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="aev-card p-6 space-y-4">
+                <h3 className="font-display text-lg font-extrabold text-slate-950">
+                  Historial y confirmación manual de transferencias ({payouts.length})
+                </h3>
+                <div className="space-y-3">
+                  {payouts.map((pay) => (
+                    <div
+                      key={pay.id}
+                      className="p-4 rounded-2xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-extrabold text-sm text-slate-950">{pay.storeName}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-lg font-bold ${
+                              pay.status === 'Pagado'
+                                ? 'bg-emerald-100 text-emerald-900'
+                                : 'bg-amber-100 text-amber-950'
+                            }`}
+                          >
+                            {pay.status}
+                          </span>
+                        </div>
+                        <p className="text-slate-600">
+                          Destino: {pay.bankDestination} · {pay.pagoMovilPhone} · {pay.pagoMovilDoc}
+                        </p>
+                        <p className="font-mono text-slate-700 tabular-nums">
+                          Neto 80%: ${pay.netProductsUsd.toFixed(2)} + Delivery: ${pay.deliveryAmountUsd.toFixed(2)} ={' '}
+                          <strong>${pay.totalTransferUsd.toFixed(2)} USD</strong>
+                        </p>
+                        {pay.referenceNumber && (
+                          <p className="text-emerald-800 font-semibold">
+                            Ref. {pay.referenceNumber} · {pay.paidCurrency} {pay.paidAmount.toFixed(2)} · {pay.transferDate}
+                          </p>
+                        )}
+                      </div>
+                      <div>
+                        {pay.status === 'Transferencia en proceso' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPayoutModal(pay);
+                              setPayCurrency('VES');
+                              setPayAmount(String(round2(pay.totalTransferUsd * (exchangeRate?.rate || pay.exchangeRate || 1))));
+                              setPayRate(String(exchangeRate?.rate || pay.exchangeRate || 0));
+                              setPayRef('');
+                              setPayFile(null);
+                            }}
+                            className="px-4 py-2 aev-btn-primary"
+                          >
+                            Subir comprobante y marcar Pagado
+                          </button>
+                        ) : (
+                          pay.receiptUrl && (
+                            <a
+                              href={pay.receiptUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-amber-800 font-bold hover:underline"
+                            >
+                              Ver comprobante <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )
+                        )}
                       </div>
                     </div>
                   ))}
                 </div>
-
-                {selectedChat.status !== 'closed' ? (
-                  <form onSubmit={handleSendChatMessage} className="p-3 border-t border-slate-200 bg-white space-y-2">
-                    {chatImage && (
-                      <div className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200">
-                        <img src={chatImage} alt="Preview" className="w-12 h-12 rounded-lg object-cover" />
-                        <span className="text-xs text-slate-600 flex-1">Foto lista para enviar</span>
-                        <button
-                          type="button"
-                          onClick={() => setChatImage('')}
-                          className="p-1 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </div>
-                    )}
-                    <div className="flex items-center gap-2">
-                      <label
-                        title="Adjuntar imagen"
-                        className="p-2.5 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer shrink-0"
-                      >
-                        <ImagePlus className="w-4 h-4" />
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={handleAttachChatImage}
-                          className="sr-only"
-                        />
-                      </label>
-                      <input
-                        type="text"
-                        value={chatReply}
-                        onChange={(e) => setChatReply(e.target.value)}
-                        placeholder="Responder directamente como Administrador (IA desconectada)..."
-                        className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-xl"
-                      />
-                      <button
-                        type="submit"
-                        disabled={sendingChatMsg || (!chatReply.trim() && !chatImage)}
-                        className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        {sendingChatMsg ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Send className="w-3.5 h-3.5" />
-                        )}
-                        Responder
-                      </button>
-                    </div>
-                  </form>
-                ) : (
-                  <div className="p-3 border-t border-slate-200 bg-slate-100 text-center text-xs text-slate-600">
-                    Conversación cerrada ({selectedChat.closedBy === 'admin' ? 'por administrador' : 'por comercio'}). La IA fue reactivada para este vendedor.
-                  </div>
-                )}
-              </>
-            )}
-          </section>
-        </div>
-      )}
-
-      {/* TAB 2: CUENTAS, VERIFICACIONES DE RIF/CÉDULA Y BANEOS */}
-      {tab === 'cuentas' && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <h2 className="font-display text-lg font-bold text-slate-950">
-                Cuentas registradas y verificaciones de RIF / Cédula
-              </h2>
-              <p className="text-xs text-slate-500">
-                Administra verificaciones manuales y suspensiones temporales de cualquier tienda en Venezuela.
-              </p>
-            </div>
-            <div className="relative w-full sm:w-80">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="search"
-                value={merchantSearch}
-                onChange={(e) => setMerchantSearch(e.target.value)}
-                placeholder="Buscar tienda, RIF, cédula o correo..."
-                className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-xl"
-              />
-            </div>
-          </div>
-
-          {accountNotice && (
-            <div
-              className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
-                accountNotice.type === 'success'
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  : 'bg-red-50 border-red-200 text-red-900'
-              }`}
-            >
-              {accountNotice.type === 'success' ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-              ) : (
-                <AlertCircle className="w-4 h-4 shrink-0" />
-              )}
-              <span>{accountNotice.text}</span>
-            </div>
+              </div>
+            </section>
           )}
 
-          <div className="space-y-3">
-            {filteredMerchants.map((m) => (
-              <article
-                key={m.id}
-                className="p-4 rounded-xl border border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-              >
-                <div className="space-y-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="font-bold text-sm text-slate-950">{m.storeName}</h3>
-                    <span className="text-xs font-mono text-slate-600">
-                      {m.docType}: {m.docNumber}
-                    </span>
-                    {m.isAdmin && (
-                      <span className="text-[11px] font-bold text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-md">
-                        ADMIN
-                      </span>
-                    )}
-                    <span
-                      className={`text-xs font-semibold inline-flex items-center gap-1 ${
-                        m.verified ? 'text-emerald-700' : 'text-amber-700'
-                      }`}
-                    >
-                      {m.verified ? <BadgeCheck className="w-3.5 h-3.5" /> : <ShieldAlert className="w-3.5 h-3.5" />}
-                      {m.verified ? 'Verificada' : 'No verificada'}
-                    </span>
-                    {m.suspended && (
-                      <span className="text-xs font-bold text-red-700">
-                        · Suspendida {m.suspendedUntil ? `hasta ${new Date(m.suspendedUntil).toLocaleString('es-VE')}` : ''}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-slate-600">
-                    Vendedor: <strong>{m.sellerName}</strong> · {m.email} · {m.phone}
-                  </p>
-                  {m.suspensionReason && m.suspended && (
-                    <p className="text-xs text-red-700">Motivo baneo: {m.suspensionReason}</p>
-                  )}
-                  {m.verificationSummary && (
-                    <p className="text-[11px] text-slate-500">{m.verificationSummary}</p>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {!m.verified ? (
-                    <button
-                      type="button"
-                      disabled={busyMerchantId === m.id}
-                      onClick={() => handleAccountAction(m, 'verify')}
-                      className="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                      Dar verificación
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={busyMerchantId === m.id}
-                      onClick={() => handleAccountAction(m, 'revoke')}
-                      className="px-3 py-2 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <ShieldAlert className="w-3.5 h-3.5" />
-                      Quitar verificación
-                    </button>
-                  )}
-
-                  {!m.suspended ? (
-                    <button
-                      type="button"
-                      disabled={busyMerchantId === m.id || m.id === admin.id}
-                      onClick={() => {
-                        setBanModalTarget(m);
-                        setModalBanHours(24);
-                        setModalBanReason('');
-                      }}
-                      className="px-3 py-2 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Ban className="w-3.5 h-3.5" />
-                      Baneo temporal
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={busyMerchantId === m.id}
-                      onClick={() => handleAccountAction(m, 'unban')}
-                      className="px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <LockOpen className="w-3.5 h-3.5" />
-                      Reactivar
-                    </button>
-                  )}
-                </div>
-              </article>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* Modal baneo desde cuentas */}
-      {banModalTarget && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
-        >
-          <form
-            onSubmit={handleConfirmModalBan}
-            className="w-full max-w-md bg-white border border-slate-200 rounded-2xl p-6 space-y-4 shadow-2xl"
-          >
-            <h3 className="font-display text-lg font-bold text-slate-950">
-              Suspender cuenta temporalmente
-            </h3>
-            <p className="text-xs text-slate-600">
-              Tienda: <strong>{banModalTarget.storeName}</strong> ({banModalTarget.docNumber})
-            </p>
-            <div>
-              <label className="block text-xs font-bold text-slate-800">Duración</label>
-              <select
-                value={modalBanHours}
-                onChange={(e) => setModalBanHours(Number(e.target.value))}
-                className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-xl"
-              >
-                <option value={1}>1 hora</option>
-                <option value={24}>24 horas (1 día)</option>
-                <option value={72}>3 días</option>
-                <option value={168}>7 días</option>
-                <option value={720}>30 días</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-slate-800">Motivo del baneo temporal</label>
-              <textarea
-                rows={2}
-                required
-                value={modalBanReason}
-                onChange={(e) => setModalBanReason(e.target.value)}
-                placeholder="Ej. Incumplimiento de verificación RIF/Cédula o catálogo prohibido"
-                className="mt-1 w-full px-3 py-2 text-sm border border-slate-300 rounded-xl"
-              />
-            </div>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setBanModalTarget(null)}
-                className="px-4 py-2 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="submit"
-                disabled={busyMerchantId === banModalTarget.id}
-                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer"
-              >
-                Confirmar baneo temporal
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
-
-      {/* TAB 3: PREGUNTAS HECHAS A LA IA POR VENDEDORES */}
-      {tab === 'preguntas' && (
-        <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-          <div>
-            <h2 className="font-display text-lg font-bold text-slate-950">
-              Preguntas realizadas a la IA de ayuda
-            </h2>
-            <p className="text-xs text-slate-500">
-              Supervisa las dudas e imágenes que los comercios consultan a la IA y envía una respuesta oficial como administrador si deseas intervenir.
-            </p>
-          </div>
-
-          {aiQuestions.length === 0 ? (
-            <p className="text-sm text-slate-500 py-8 text-center">
-              Aún no se han registrado consultas de vendedores a la IA.
-            </p>
-          ) : (
-            <div className="space-y-4">
-              {aiQuestions.map((q) => (
-                <article key={q.id} className="p-4 rounded-xl border border-slate-200 space-y-3 bg-slate-50">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <span className="font-bold text-slate-950">
-                      {q.storeName} ({q.docType}: {q.docNumber})
-                    </span>
-                    <span className="font-mono text-slate-500 tabular-nums">
-                      {new Date(q.createdAt).toLocaleString('es-VE')}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div className="p-3 rounded-xl bg-white border border-slate-200 text-xs space-y-2">
-                      <p className="font-bold text-rose-700">Pregunta del vendedor:</p>
-                      <p className="text-slate-800 whitespace-pre-wrap">{q.question}</p>
-                      {q.imageUrl && (
-                        <img
-                          src={q.imageUrl}
-                          alt="Foto adjuntada por vendedor"
-                          className="max-h-40 rounded-lg border border-slate-200 object-contain"
-                        />
-                      )}
-                    </div>
-                    <div className="p-3 rounded-xl bg-white border border-slate-200 text-xs space-y-2">
-                      <p className="font-bold text-slate-700">
-                        Respuesta de la IA {q.hasCanvasDraw ? '(incluyó dibujo en canvas)' : ''}:
-                      </p>
-                      <p className="text-slate-700 whitespace-pre-wrap">{q.aiReply}</p>
-                    </div>
-                  </div>
-
-                  {q.adminReply ? (
-                    <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950">
-                      <p className="font-bold">
-                        Respuesta oficial de {q.adminName || 'Administrador'}:
-                      </p>
-                      <p className="mt-1 whitespace-pre-wrap">{q.adminReply}</p>
-                    </div>
-                  ) : (
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        type="text"
-                        value={questionReplies[q.id] || ''}
-                        onChange={(e) =>
-                          setQuestionReplies((prev) => ({ ...prev, [q.id]: e.target.value }))
-                        }
-                        placeholder="Escribir respuesta manual del administrador..."
-                        className="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
-                      />
-                      <button
-                        type="button"
-                        disabled={sendingQuestionId === q.id || !(questionReplies[q.id] || '').trim()}
-                        onClick={() => handleReplyQuestion(q.id)}
-                        className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
-                      >
-                        {sendingQuestionId === q.id ? 'Guardando...' : 'Responder por la IA'}
-                      </button>
-                    </div>
-                  )}
-                </article>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {tab === 'pagos' && <PaymentSettingsPanel />}
-
-      {/* TAB 4: IA TÉCNICA SIN RESTRICCIONES PARA ADMINISTRADOR */}
-      {tab === 'ia_admin' && (
-        <section className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
-          <header className="px-5 py-4 bg-slate-950 text-white flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
-              <Bot className="w-5 h-5 text-rose-400" />
+          {/* 10. REEMBOLSOS A COMPRADORES */}
+          {section === 'reembolsos' && (
+            <section className="aev-card p-6 space-y-4">
               <div>
-                <h2 className="font-display text-base font-bold">
-                  IA Maestra del Administrador (Acceso Técnico Total)
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Responde sobre el código interno, base de datos, seguridad y lectura de fotografías.
+                <h2 className="font-display text-lg font-extrabold text-slate-950">Reembolsos a compradores</h2>
+                <p className="text-xs text-slate-500">
+                  Muestra el Pago Móvil privado del comprador para ejecutar la devolución y adjuntar comprobante.
                 </p>
               </div>
-            </div>
-          </header>
-
-          <div ref={adminAiScrollRef} className="p-4 space-y-4 bg-slate-50 max-h-[480px] overflow-y-auto">
-            {adminAiMessages.map((m, idx) => (
-              <div key={idx} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                <div
-                  className={`max-w-[90%] rounded-2xl px-4 py-3 text-xs leading-relaxed whitespace-pre-wrap ${
-                    m.role === 'user'
-                      ? 'bg-rose-600 text-white rounded-br-sm'
-                      : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm shadow-2xs'
-                  }`}
-                >
-                  {m.imageUrl && (
-                    <img
-                      src={m.imageUrl}
-                      alt="Foto analizada"
-                      className="mb-2 max-h-52 rounded-lg border border-slate-200 object-contain bg-white"
-                    />
-                  )}
-                  <p>{m.text}</p>
+              {refunds.length === 0 ? (
+                <p className="text-xs text-slate-500 py-8 text-center">No hay reembolsos registrados.</p>
+              ) : (
+                <div className="space-y-3">
+                  {refunds.map((ref) => (
+                    <div
+                      key={ref.id}
+                      className="p-4 rounded-2xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-extrabold text-sm text-slate-950">
+                            {ref.buyerName} · ${ref.amountUsd.toFixed(2)} USD
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-lg font-bold ${
+                              ref.status === 'Reembolsado'
+                                ? 'bg-emerald-100 text-emerald-900'
+                                : 'bg-amber-100 text-amber-950'
+                            }`}
+                          >
+                            {ref.status}
+                          </span>
+                        </div>
+                        <p className="text-slate-600">
+                          Tienda: {ref.storeName} · Motivo: {ref.reason}
+                        </p>
+                        <p className="font-semibold text-slate-800">
+                          Pago Móvil comprador: {ref.buyerRefundPagoMovil.bankName} · {ref.buyerRefundPagoMovil.phone} ·{' '}
+                          {ref.buyerRefundPagoMovil.documentId} ({ref.buyerRefundPagoMovil.holderName})
+                        </p>
+                      </div>
+                      <div>
+                        {ref.status !== 'Reembolsado' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRefundModal(ref);
+                              setRefCurrency('VES');
+                              setRefAmount(String(round2(ref.amountUsd * (exchangeRate?.rate || ref.exchangeRate || 1))));
+                              setRefRate(String(exchangeRate?.rate || ref.exchangeRate || 0));
+                              setRefCode('');
+                              setRefFile(null);
+                            }}
+                            className="px-4 py-2 aev-btn-primary"
+                          >
+                            Registrar reembolso
+                          </button>
+                        ) : (
+                          ref.receiptUrl && (
+                            <a
+                              href={ref.receiptUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 font-bold text-amber-800 hover:underline"
+                            >
+                              Comprobante Ref. {ref.referenceNumber} <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              </div>
-            ))}
-            {adminAiLoading && (
-              <div className="flex justify-start">
-                <div className="bg-white border border-slate-200 rounded-2xl px-4 py-2.5 text-xs text-slate-600 flex items-center gap-2">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-600" />
-                  <span>Procesando consulta técnica de administrador...</span>
+              )}
+            </section>
+          )}
+
+          {/* 11. CANCELACIONES Y DISPUTAS */}
+          {section === 'cancelaciones' && (
+            <section className="aev-card p-6 space-y-4">
+              <h2 className="font-display text-lg font-extrabold text-slate-950">
+                Solicitudes de cancelación posteriores a preparación ({cancelRequests.length})
+              </h2>
+              {cancelRequests.length === 0 ? (
+                <p className="text-xs text-slate-500 py-8 text-center">No hay solicitudes pendientes de revisión.</p>
+              ) : (
+                <div className="space-y-3">
+                  {cancelRequests.map((so) => (
+                    <div key={so.id} className="p-4 rounded-2xl border border-slate-200 bg-slate-50 space-y-2.5 text-xs">
+                      <p className="font-extrabold text-sm text-slate-950">
+                        {so.buyerName} → {so.storeName} (${so.totalChargeUsd.toFixed(2)} USD)
+                      </p>
+                      <p className="text-slate-700">
+                        Estado actual: <strong>{so.status}</strong> · Motivo comprador: {so.cancellationReason}
+                      </p>
+                      <div className="flex flex-wrap gap-2">
+                        <input
+                          type="text"
+                          value={cancelNotes[so.id] || ''}
+                          onChange={(e) => setCancelNotes((p) => ({ ...p, [so.id]: e.target.value }))}
+                          placeholder="Resolución administrativa..."
+                          className="flex-1 min-w-[200px] px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                        />
+                        <button
+                          type="button"
+                          disabled={busyId === so.id}
+                          onClick={async () => {
+                            setBusyId(so.id);
+                            await adminResolveCancellationRequest(so, true, cancelNotes[so.id] || 'Aprobado', adminActor);
+                            setBusyId(null);
+                            showToast('success', 'Cancelación aprobada y reembolso creado.');
+                          }}
+                          className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold cursor-pointer"
+                        >
+                          Aprobar y reembolsar
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === so.id}
+                          onClick={async () => {
+                            setBusyId(so.id);
+                            await adminResolveCancellationRequest(so, false, cancelNotes[so.id] || 'No procede', adminActor);
+                            setBusyId(null);
+                            showToast('success', 'Solicitud de cancelación rechazada.');
+                          }}
+                          className="px-4 py-2 rounded-xl bg-red-600 text-white font-bold cursor-pointer"
+                        >
+                          Rechazar solicitud
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              </div>
-            )}
-          </div>
+              )}
+            </section>
+          )}
 
-          <div className="px-4 py-2.5 bg-white border-t border-slate-100 flex flex-wrap gap-1.5">
-            {ADMIN_AI_PROMPTS.map((p) => (
-              <button
-                key={p}
-                type="button"
-                disabled={adminAiLoading}
-                onClick={() => void sendAdminAiQuestion(p)}
-                className="text-[11px] font-medium px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-700 cursor-pointer"
-              >
-                {p}
-              </button>
-            ))}
-          </div>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void sendAdminAiQuestion();
-            }}
-            className="p-4 border-t border-slate-200 bg-white space-y-2.5"
-          >
-            {adminAiImage && (
-              <div className="flex items-center gap-2.5 p-2 rounded-xl bg-slate-50 border border-slate-200">
-                <img src={adminAiImage} alt="Adjunto" className="w-12 h-12 rounded-lg object-cover" />
-                <span className="text-xs text-slate-700 flex-1">Fotografía lista para análisis IA</span>
+          {/* 12. SOPORTE EN VIVO Y TICKETS */}
+          {section === 'soporte' && (
+            <section className="space-y-4">
+              <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setAdminAiImage('')}
-                  className="p-1 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
+                  onClick={() => setSupportSubTab('live')}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                    supportSubTab === 'live' ? 'bg-slate-950 text-amber-300' : 'bg-white border border-slate-200 text-slate-700'
+                  }`}
                 >
-                  <X className="w-4 h-4" />
+                  Chats en vivo ({supportChats.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSupportSubTab('tickets')}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                    supportSubTab === 'tickets' ? 'bg-slate-950 text-amber-300' : 'bg-white border border-slate-200 text-slate-700'
+                  }`}
+                >
+                  Tickets estructurados ({tickets.length})
                 </button>
               </div>
-            )}
-            <div className="flex flex-wrap items-center gap-2">
-              <label
-                title="Adjuntar foto para que la IA la lea"
-                className="p-2.5 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer shrink-0"
-              >
-                <ImagePlus className="w-4 h-4 text-rose-600" />
+
+              {supportSubTab === 'live' ? (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  <div className="lg:col-span-4 aev-card overflow-hidden">
+                    <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 font-bold text-xs text-slate-900">
+                      Chats humanos ({supportChats.length})
+                    </div>
+                    <div className="divide-y divide-slate-100 max-h-[480px] overflow-y-auto">
+                      {supportChats.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          onClick={() => setSelectedChatId(c.id)}
+                          className={`w-full text-left p-3.5 text-xs cursor-pointer ${
+                            c.id === selectedChatId ? 'bg-amber-50' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-slate-950 truncate">{c.displayName}</span>
+                            <span className="font-bold text-amber-800">{c.status}</span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 mt-0.5 truncate">{c.lastMessagePreview}</p>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-8 aev-card overflow-hidden flex flex-col">
+                    {!selectedChat ? (
+                      <p className="p-10 text-center text-xs text-slate-500">Selecciona un chat de la lista.</p>
+                    ) : (
+                      <>
+                        <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div>
+                            <p className="font-extrabold text-sm text-slate-950">
+                              {selectedChat.displayName} ({selectedChat.userRole})
+                            </p>
+                            <p className="text-slate-500">{selectedChat.email} · {selectedChat.docNumber}</p>
+                          </div>
+                          <div className="flex gap-2">
+                            {selectedChat.status === 'waiting_admin' && (
+                              <button
+                                type="button"
+                                onClick={() => void claimSupportChatAsAdmin(selectedChat.id, selectedChat.userUid, adminActor)}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-bold cursor-pointer"
+                              >
+                                Atender (desconectar IA)
+                              </button>
+                            )}
+                            {selectedChat.status !== 'closed' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void closeSupportChat({
+                                    chatId: selectedChat.id,
+                                    ownerUid: selectedChat.userUid,
+                                    closedBy: 'admin',
+                                    actorName: adminName,
+                                  })
+                                }
+                                className="px-3 py-1.5 rounded-xl bg-slate-950 text-white font-bold cursor-pointer"
+                              >
+                                Cerrar chat
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div ref={chatScrollRef} className="p-4 h-72 overflow-y-auto space-y-2.5 bg-slate-50 text-xs">
+                          {chatMessages.map((m) => (
+                            <div key={m.id} className={`flex ${m.senderRole === 'admin' ? 'justify-end' : 'justify-start'}`}>
+                              <div
+                                className={`max-w-[80%] px-3.5 py-2 rounded-2xl ${
+                                  m.senderRole === 'admin'
+                                    ? 'bg-slate-950 text-white'
+                                    : m.senderRole === 'system'
+                                      ? 'bg-amber-100 text-amber-950'
+                                      : 'bg-white border border-slate-200 text-slate-900'
+                                }`}
+                              >
+                                <p className="text-[10px] font-bold opacity-75">{m.senderName}</p>
+                                {m.imageUrl && (
+                                  <img src={m.imageUrl} alt="Adjunto" className="my-1.5 max-h-40 rounded-lg" />
+                                )}
+                                <p>{m.text}</p>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+
+                        {selectedChat.status !== 'closed' && (
+                          <form
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              if (!chatReply.trim() && !chatAttachFile) return;
+                              if (selectedChat.status === 'waiting_admin') {
+                                await claimSupportChatAsAdmin(selectedChat.id, selectedChat.userUid, adminActor);
+                              }
+                              await sendSupportMessage({
+                                chatId: selectedChat.id,
+                                ownerUid: selectedChat.userUid,
+                                senderRole: 'admin',
+                                senderName: `${adminName} (Soporte)`,
+                                text: chatReply,
+                                attachmentFile: chatAttachFile,
+                              });
+                              setChatReply('');
+                              setChatAttachFile(null);
+                            }}
+                            className="p-3 bg-white border-t border-slate-200 flex items-center gap-2"
+                          >
+                            <label className="p-2 rounded-xl border border-slate-300 cursor-pointer">
+                              <Paperclip className="w-4 h-4 text-slate-600" />
+                              <input
+                                type="file"
+                                accept="image/*,.pdf"
+                                onChange={(e) => setChatAttachFile(e.target.files?.[0] || null)}
+                                className="sr-only"
+                              />
+                            </label>
+                            <input
+                              type="text"
+                              value={chatReply}
+                              onChange={(e) => setChatReply(e.target.value)}
+                              placeholder="Responder al usuario..."
+                              className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                            />
+                            <button type="submit" className="px-4 py-2 aev-btn-primary text-xs">
+                              Enviar
+                            </button>
+                          </form>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  <div className="lg:col-span-4 aev-card overflow-hidden">
+                    <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 font-bold text-xs">
+                      Tickets ({tickets.length})
+                    </div>
+                    <div className="divide-y divide-slate-100 max-h-[480px] overflow-y-auto">
+                      {tickets.map((t) => (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => setSelectedTicketId(t.id)}
+                          className={`w-full text-left p-3.5 text-xs cursor-pointer ${
+                            t.id === selectedTicketId ? 'bg-amber-50' : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <p className="font-bold text-slate-950 truncate">{t.subject}</p>
+                          <p className="text-[11px] text-slate-500">
+                            {t.ownerName} ({t.ownerRole}) · {t.status} · {t.priority}
+                          </p>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="lg:col-span-8 aev-card p-5 space-y-4">
+                    {!selectedTicket ? (
+                      <p className="text-xs text-slate-500 text-center py-8">Selecciona un ticket.</p>
+                    ) : (
+                      <>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 text-xs">
+                          <div>
+                            <h3 className="font-extrabold text-sm text-slate-950">{selectedTicket.subject}</h3>
+                            <p className="text-slate-500">
+                              {selectedTicket.ownerName} ({selectedTicket.ownerEmail}) · Cat: {selectedTicket.category}
+                            </p>
+                          </div>
+                          <select
+                            value={selectedTicket.status}
+                            onChange={(e) =>
+                              void adminUpdateTicketStatus(selectedTicket, e.target.value as TicketStatus, adminActor)
+                            }
+                            className="px-3 py-1.5 border border-slate-300 rounded-xl font-bold"
+                          >
+                            <option value="abierto">Abierto</option>
+                            <option value="en_proceso">En proceso</option>
+                            <option value="esperando_usuario">Esperando usuario</option>
+                            <option value="cerrado">Cerrado</option>
+                          </select>
+                        </div>
+
+                        <div className="space-y-2 max-h-72 overflow-y-auto text-xs">
+                          {ticketReplies.map((r) => (
+                            <div
+                              key={r.id}
+                              className={`p-3 rounded-xl ${
+                                r.senderRole === 'admin' ? 'bg-slate-950 text-white' : 'bg-slate-100 text-slate-900'
+                              }`}
+                            >
+                              <p className="text-[10px] font-bold opacity-75">{r.senderName}</p>
+                              <p className="mt-0.5">{r.text}</p>
+                              {r.attachmentUrl && (
+                                <a
+                                  href={r.attachmentUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="underline text-amber-400 text-[11px]"
+                                >
+                                  Ver adjunto
+                                </a>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            if (!ticketReplyText.trim() && !ticketReplyFile) return;
+                            await addTicketReply({
+                              ticket: selectedTicket,
+                              senderRole: 'admin',
+                              senderName: adminName,
+                              text: ticketReplyText,
+                              attachmentFile: ticketReplyFile,
+                            });
+                            setTicketReplyText('');
+                            setTicketReplyFile(null);
+                          }}
+                          className="flex items-center gap-2 pt-2 border-t border-slate-100"
+                        >
+                          <input
+                            type="file"
+                            onChange={(e) => setTicketReplyFile(e.target.files?.[0] || null)}
+                            className="text-[11px] max-w-[160px]"
+                          />
+                          <input
+                            type="text"
+                            value={ticketReplyText}
+                            onChange={(e) => setTicketReplyText(e.target.value)}
+                            placeholder="Responder ticket..."
+                            className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                          />
+                          <button type="submit" className="px-4 py-2 aev-btn-primary text-xs">
+                            Responder
+                          </button>
+                        </form>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* 13. CONVERSACIONES CON IA + IA TÉCNICA ADMIN */}
+          {section === 'ia_logs' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <section className="lg:col-span-6 aev-card p-5 space-y-4">
+                <h2 className="font-display text-base font-extrabold text-slate-950">
+                  Consultas hechas al asistente IA ({aiQuestions.length})
+                </h2>
+                <div className="space-y-3 max-h-[540px] overflow-y-auto text-xs">
+                  {aiQuestions.map((qItem) => (
+                    <div key={qItem.id} className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-2">
+                      <div className="flex justify-between">
+                        <span className="font-bold text-slate-950">
+                          {qItem.displayName} ({qItem.userRole})
+                        </span>
+                        <span className="text-[10px] text-slate-500">
+                          {new Date(qItem.createdAt).toLocaleString('es-VE')}
+                        </span>
+                      </div>
+                      <p className="font-semibold text-slate-800">Pregunta: {qItem.question}</p>
+                      <p className="text-slate-600 bg-white p-2 rounded-xl border border-slate-200">
+                        IA: {qItem.aiReply}
+                      </p>
+                      {qItem.adminReply ? (
+                        <p className="text-emerald-800 font-semibold">
+                          Admin ({qItem.adminName}): {qItem.adminReply}
+                        </p>
+                      ) : (
+                        <div className="flex gap-2">
+                          <input
+                            type="text"
+                            value={aiQuestionReplies[qItem.id] || ''}
+                            onChange={(e) => setAiQuestionReplies((p) => ({ ...p, [qItem.id]: e.target.value }))}
+                            placeholder="Intervenir como admin..."
+                            className="flex-1 px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg"
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const txt = (aiQuestionReplies[qItem.id] || '').trim();
+                              if (!txt) return;
+                              await replyToAiQuestionAsAdmin(qItem.id, adminName, txt);
+                              setAiQuestionReplies((p) => ({ ...p, [qItem.id]: '' }));
+                            }}
+                            className="px-3 py-1.5 aev-btn-dark"
+                          >
+                            Enviar
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              <section className="lg:col-span-6 aev-card overflow-hidden flex flex-col">
+                <div className="px-4 py-3 bg-slate-950 text-white text-xs font-bold flex items-center gap-2">
+                  <Code2 className="w-4 h-4 text-amber-400" />
+                  IA Técnica Administrativa
+                </div>
+                <div className="p-4 h-80 overflow-y-auto space-y-2.5 bg-slate-50 text-xs">
+                  {masterAiMsgs.map((m, idx) => (
+                    <div key={idx} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+                      <div
+                        className={`max-w-[85%] px-3.5 py-2.5 rounded-2xl whitespace-pre-wrap ${
+                          m.role === 'user'
+                            ? 'bg-slate-950 text-white'
+                            : 'bg-white border border-slate-200 text-slate-900'
+                        }`}
+                      >
+                        {m.text}
+                      </div>
+                    </div>
+                  ))}
+                  {masterAiLoading && <p className="text-slate-500">Analizando...</p>}
+                </div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!masterAiInput.trim() || masterAiLoading) return;
+                    const text = masterAiInput.trim();
+                    const userMsg: HelpChatMessage = {
+                      role: 'user',
+                      text,
+                      createdAt: new Date().toISOString(),
+                    };
+                    setMasterAiMsgs((p) => [...p, userMsg]);
+                    setMasterAiInput('');
+                    setMasterAiLoading(true);
+                    try {
+                      const res = await askHelpAssistant({
+                        message: text,
+                        history: masterAiMsgs.slice(-6),
+                        context: { screen: 'admin', isAndroid: device.isAndroid, adminPanel: true },
+                        imageDataUrl: masterAiImage || undefined,
+                      });
+                      setMasterAiMsgs((p) => [
+                        ...p,
+                        { role: 'model', text: res.reply, createdAt: new Date().toISOString() },
+                      ]);
+                      setMasterAiImage('');
+                    } finally {
+                      setMasterAiLoading(false);
+                    }
+                  }}
+                  className="p-3 bg-white border-t border-slate-200 flex gap-2"
+                >
+                  <input
+                    type="text"
+                    value={masterAiInput}
+                    onChange={(e) => setMasterAiInput(e.target.value)}
+                    placeholder="Consulta sobre Firestore, reglas o backend..."
+                    className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                  />
+                  <button type="submit" className="px-4 py-2 aev-btn-primary text-xs">
+                    Consultar
+                  </button>
+                </form>
+              </section>
+            </div>
+          )}
+
+          {/* 14. NOTIFICACIONES */}
+          {section === 'notificaciones' && (
+            <section className="aev-card p-6 max-w-2xl space-y-4">
+              <h2 className="font-display text-lg font-extrabold text-slate-950">Enviar notificaciones</h2>
+              <form onSubmit={handleSendBroadcast} className="space-y-3 text-xs">
+                <div>
+                  <label className="block font-bold text-slate-800">Destinatario</label>
+                  <select
+                    value={notifAudience}
+                    onChange={(e) => setNotifAudience(e.target.value as typeof notifAudience)}
+                    className="mt-1 w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl"
+                  >
+                    <option value="all_buyers">Todos los compradores ({buyers.length})</option>
+                    <option value="all_merchants">Todos los comercios ({merchants.length})</option>
+                    <option value="uid">Usuario específico (UID)</option>
+                  </select>
+                </div>
+                {notifAudience === 'uid' && (
+                  <input
+                    type="text"
+                    required
+                    value={notifTargetUid}
+                    onChange={(e) => setNotifTargetUid(e.target.value)}
+                    placeholder="UID de Firebase Auth del destinatario"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
+                  />
+                )}
                 <input
-                  type="file"
-                  accept="image/*"
-                  onChange={handleAttachAdminAiImage}
-                  className="sr-only"
+                  type="text"
+                  required
+                  value={notifTitle}
+                  onChange={(e) => setNotifTitle(e.target.value)}
+                  placeholder="Título del aviso"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                 />
-              </label>
-              <input
-                type="text"
-                value={adminAiInput}
-                onChange={(e) => setAdminAiInput(e.target.value)}
-                placeholder="Pregunta lo que sea (código interno, Firestore, reglas o fotos)..."
-                className="flex-1 min-w-[200px] px-3.5 py-2.5 text-xs border border-slate-300 rounded-xl"
-              />
-              <button
-                type="submit"
-                disabled={adminAiLoading || (!adminAiInput.trim() && !adminAiImage)}
-                className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <Send className="w-4 h-4" />
-                Enviar
+                <textarea
+                  rows={3}
+                  required
+                  value={notifBody}
+                  onChange={(e) => setNotifBody(e.target.value)}
+                  placeholder="Mensaje..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                />
+                <button type="submit" disabled={busyId === 'notif'} className="px-5 py-2.5 aev-btn-primary">
+                  Enviar notificación ahora
+                </button>
+              </form>
+            </section>
+          )}
+
+          {/* 15. CONFIGURACIÓN, TASA BCV, ROLES ADMIN, AUDITORÍA Y ARCHIVO LEGAL */}
+          {section === 'configuracion' && (
+            <div className="space-y-6">
+              <PaymentSettingsPanel />
+
+              {/* Tasa de cambio manual o automática */}
+              <section className="aev-card p-6 space-y-4">
+                <h3 className="font-display text-lg font-extrabold text-slate-950">
+                  Configuración de tasa USD / VES
+                </h3>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    await adminSaveExchangeRateConfig({
+                      mode: rateMode,
+                      manualRate: Number(manualRateInput),
+                      sourceLabel: rateSourceLabel,
+                    });
+                    await onRefreshRate();
+                    showToast('success', 'Configuración de tasa guardada.');
+                  }}
+                  className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end text-xs"
+                >
+                  <div>
+                    <label className="block font-bold text-slate-800">Modo</label>
+                    <select
+                      value={rateMode}
+                      onChange={(e) => setRateMode(e.target.value as 'bcv_auto' | 'manual_admin')}
+                      className="mt-1 w-full px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                    >
+                      <option value="bcv_auto">BCV Automático</option>
+                      <option value="manual_admin">Tasa Manual Admin</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-800">Tasa manual (VES/USD)</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={manualRateInput}
+                      onChange={(e) => setManualRateInput(e.target.value)}
+                      placeholder={String(exchangeRate?.rate || '')}
+                      className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-800">Etiqueta fuente</label>
+                    <input
+                      type="text"
+                      value={rateSourceLabel}
+                      onChange={(e) => setRateSourceLabel(e.target.value)}
+                      className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-xl"
+                    />
+                  </div>
+                  <button type="submit" className="px-4 py-2 aev-btn-primary">
+                    Guardar tasa
+                  </button>
+                </form>
+              </section>
+
+              {/* Gestión de Roles Admin */}
+              <section className="aev-card p-6 space-y-4">
+                <h3 className="font-display text-lg font-extrabold text-slate-950">
+                  Administradores y Super Administradores
+                </h3>
+                {adminRole === 'super_admin' && (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      await adminSaveAdminRole({
+                        uid: newAdminUid,
+                        email: newAdminEmail,
+                        name: newAdminName,
+                        role: newAdminRole,
+                        active: true,
+                      });
+                      setNewAdminUid('');
+                      setNewAdminEmail('');
+                      setNewAdminName('');
+                      showToast('success', 'Rol de administrador asignado.');
+                    }}
+                    className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 items-end text-xs p-3 rounded-xl bg-slate-50 border border-slate-200"
+                  >
+                    <input
+                      type="text"
+                      required
+                      value={newAdminUid}
+                      onChange={(e) => setNewAdminUid(e.target.value)}
+                      placeholder="UID Firebase"
+                      className="px-2.5 py-2 bg-white border border-slate-300 rounded-lg font-mono"
+                    />
+                    <input
+                      type="email"
+                      required
+                      value={newAdminEmail}
+                      onChange={(e) => setNewAdminEmail(e.target.value)}
+                      placeholder="Correo"
+                      className="px-2.5 py-2 bg-white border border-slate-300 rounded-lg"
+                    />
+                    <input
+                      type="text"
+                      required
+                      value={newAdminName}
+                      onChange={(e) => setNewAdminName(e.target.value)}
+                      placeholder="Nombre"
+                      className="px-2.5 py-2 bg-white border border-slate-300 rounded-lg"
+                    />
+                    <select
+                      value={newAdminRole}
+                      onChange={(e) => setNewAdminRole(e.target.value as 'admin' | 'super_admin')}
+                      className="px-2.5 py-2 bg-white border border-slate-300 rounded-lg"
+                    >
+                      <option value="admin">admin</option>
+                      <option value="super_admin">super_admin</option>
+                    </select>
+                    <button type="submit" className="px-3 py-2 aev-btn-dark">
+                      Guardar rol
+                    </button>
+                  </form>
+                )}
+
+                <div className="space-y-2 text-xs">
+                  {adminsList.map((a) => (
+                    <div key={a.uid} className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between">
+                      <div>
+                        <p className="font-bold text-slate-950">
+                          {a.name} · <span className="font-mono">{a.role}</span>
+                        </p>
+                        <p className="text-slate-500">{a.email} · UID: {a.uid}</p>
+                      </div>
+                      {adminRole === 'super_admin' && a.uid !== adminUid && (
+                        <button
+                          type="button"
+                          onClick={() => void adminRemoveAdminRole(a.uid)}
+                          className="text-red-600 font-bold hover:underline cursor-pointer"
+                        >
+                          Revocar
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              {/* Archivo Contable Inmutable (5+ años) y Auditoría */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <section className="aev-card p-5 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <FileArchive className="w-4 h-4 text-amber-700" />
+                    <h3 className="font-display text-base font-extrabold text-slate-950">
+                      Archivo contable inmutable ({accountingRecords.length})
+                    </h3>
+                  </div>
+                  <div className="space-y-2 max-h-64 overflow-y-auto text-xs">
+                    {accountingRecords.map((r) => (
+                      <div key={r.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                        <p className="font-bold text-slate-950">{r.storeName} · Subpedido #{r.subOrderId.slice(0, 8)}</p>
+                        <p className="font-mono text-slate-700 tabular-nums">
+                          Prod: ${r.productsSubtotalUsd.toFixed(2)} | Com 20%: ${r.alExpressCommissionUsd.toFixed(2)} | Neto: ${r.storeNetProductsUsd.toFixed(2)}
+                        </p>
+                        <p className="text-[10px] text-slate-500">Retención legal hasta: {r.retainedUntil.slice(0, 10)}</p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                <section className="aev-card p-5 space-y-3">
+                  <div className="flex items-center gap-2">
+                    <ClipboardList className="w-4 h-4 text-slate-700" />
+                    <h3 className="font-display text-base font-extrabold text-slate-950">
+                      Registro de auditoría ({auditLogs.length})
+                    </h3>
+                  </div>
+                  <div className="space-y-2 max-h-64 overflow-y-auto text-xs">
+                    {auditLogs.slice(0, 50).map((log) => (
+                      <div key={log.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                        <p className="font-bold text-slate-950">
+                          {log.action} · {log.actorName}
+                        </p>
+                        <p className="text-slate-600">{log.details}</p>
+                        <p className="text-[10px] text-slate-400">{new Date(log.createdAt).toLocaleString('es-VE')}</p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Modal Suspender Comercio */}
+      {banTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await adminSuspendMerchant(banTarget, banReason, banHours, adminName);
+              setBanTarget(null);
+              showToast('success', `${banTarget.storeName} suspendida.`);
+            }}
+            className="w-full max-w-md aev-card p-6 space-y-3 text-xs"
+          >
+            <h3 className="font-display text-base font-extrabold text-slate-950">
+              Suspender {banTarget.storeName}
+            </h3>
+            <select
+              value={banHours}
+              onChange={(e) => setBanHours(Number(e.target.value))}
+              className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+            >
+              <option value={24}>24 horas</option>
+              <option value={72}>3 días</option>
+              <option value={168}>7 días</option>
+              <option value={720}>30 días</option>
+            </select>
+            <textarea
+              required
+              rows={2}
+              value={banReason}
+              onChange={(e) => setBanReason(e.target.value)}
+              placeholder="Motivo de suspensión..."
+              className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setBanTarget(null)} className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer">
+                Cancelar
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-red-600 text-white font-bold cursor-pointer">
+                Suspender
               </button>
             </div>
           </form>
-        </section>
+        </div>
+      )}
+
+      {/* Modal Suspender Comprador */}
+      {buyerBanTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              await adminSuspendBuyer(buyerBanTarget.id, buyerBanReason, adminName);
+              setBuyerBanTarget(null);
+              showToast('success', `${buyerBanTarget.fullName} suspendido.`);
+            }}
+            className="w-full max-w-md aev-card p-6 space-y-3 text-xs"
+          >
+            <h3 className="font-display text-base font-extrabold text-slate-950">
+              Suspender a {buyerBanTarget.fullName}
+            </h3>
+            <textarea
+              required
+              rows={2}
+              value={buyerBanReason}
+              onChange={(e) => setBuyerBanReason(e.target.value)}
+              placeholder="Motivo de suspensión..."
+              className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+            />
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setBuyerBanTarget(null)} className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer">
+                Cancelar
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-red-600 text-white font-bold cursor-pointer">
+                Confirmar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Confirmar Liquidación Pagada */}
+      {payoutModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form onSubmit={handleConfirmPayout} className="w-full max-w-md aev-card p-6 space-y-3 text-xs">
+            <h3 className="font-display text-base font-extrabold text-slate-950">
+              Confirmar transferencia a {payoutModal.storeName}
+            </h3>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={payCurrency}
+                onChange={(e) => setPayCurrency(e.target.value as 'USD' | 'VES')}
+                className="px-3 py-2 border border-slate-300 rounded-xl"
+              >
+                <option value="VES">VES</option>
+                <option value="USD">USD</option>
+              </select>
+              <input
+                type="number"
+                step="0.01"
+                required
+                value={payAmount}
+                onChange={(e) => setPayAmount(e.target.value)}
+                placeholder="Monto pagado"
+                className="px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="number"
+                step="0.01"
+                required
+                value={payRate}
+                onChange={(e) => setPayRate(e.target.value)}
+                placeholder="Tasa BCV"
+                className="px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+              />
+              <input
+                type="date"
+                required
+                value={payDate}
+                onChange={(e) => setPayDate(e.target.value)}
+                className="px-3 py-2 border border-slate-300 rounded-xl"
+              />
+            </div>
+            <input
+              type="text"
+              required
+              value={payRef}
+              onChange={(e) => setPayRef(e.target.value)}
+              placeholder="Referencia bancaria"
+              className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
+            />
+            <div>
+              <label className="block font-bold text-slate-800 mb-1">Comprobante de transferencia *</label>
+              <input
+                type="file"
+                accept="image/*,.pdf"
+                required
+                onChange={(e) => setPayFile(e.target.files?.[0] || null)}
+                className="w-full"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setPayoutModal(null)} className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer">
+                Cancelar
+              </button>
+              <button type="submit" disabled={busyId === payoutModal.id} className="px-4 py-2 aev-btn-primary">
+                Confirmar Pagado
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Confirmar Reembolso */}
+      {refundModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form onSubmit={handleConfirmRefund} className="w-full max-w-md aev-card p-6 space-y-3 text-xs">
+            <h3 className="font-display text-base font-extrabold text-slate-950">
+              Confirmar reembolso a {refundModal.buyerName}
+            </h3>
+            <p className="text-slate-600">
+              Pago Móvil: {refundModal.buyerRefundPagoMovil.bankName} · {refundModal.buyerRefundPagoMovil.phone} ·{' '}
+              {refundModal.buyerRefundPagoMovil.documentId}
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <select
+                value={refCurrency}
+                onChange={(e) => setRefCurrency(e.target.value as 'USD' | 'VES')}
+                className="px-3 py-2 border border-slate-300 rounded-xl"
+              >
+                <option value="VES">VES</option>
+                <option value="USD">USD</option>
+              </select>
+              <input
+                type="number"
+                step="0.01"
+                required
+                value={refAmount}
+                onChange={(e) => setRefAmount(e.target.value)}
+                placeholder="Monto reembolsado"
+                className="px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="number"
+                step="0.01"
+                required
+                value={refRate}
+                onChange={(e) => setRefRate(e.target.value)}
+                placeholder="Tasa BCV"
+                className="px-3 py-2 border border-slate-300 rounded-xl tabular-nums"
+              />
+              <input
+                type="date"
+                required
+                value={refDate}
+                onChange={(e) => setRefDate(e.target.value)}
+                className="px-3 py-2 border border-slate-300 rounded-xl"
+              />
+            </div>
+            <input
+              type="text"
+              required
+              value={refCode}
+              onChange={(e) => setRefCode(e.target.value)}
+              placeholder="Referencia del reembolso"
+              className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
+            />
+            <div>
+              <label className="block font-bold text-slate-800 mb-1">Comprobante de reembolso *</label>
+              <input
+                type="file"
+                accept="image/*,.pdf"
+                required
+                onChange={(e) => setRefFile(e.target.files?.[0] || null)}
+                className="w-full"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setRefundModal(null)} className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer">
+                Cancelar
+              </button>
+              <button type="submit" disabled={busyId === refundModal.id} className="px-4 py-2 aev-btn-primary">
+                Confirmar Reembolso
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </div>
   );

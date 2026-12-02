@@ -1,0 +1,61 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdminEmail() {
+      return isSignedIn() && request.auth.token.email == 'carlosescalonash@gmail.com' && request.auth.token.email_verified == true;
+    }
+
+    // KYC biometric captures (strictly private to owner and admin)
+    match /compradores_kyc/{uid}/{fileName} {
+      allow read: if isOwner(uid) || isAdminEmail();
+      allow write: if isOwner(uid)
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+      allow delete: if isOwner(uid) || isAdminEmail();
+    }
+
+    // Payment proofs & admin transfer/refund receipts
+    match /comprobantes/{uid}/{fileName} {
+      allow read: if isOwner(uid) || isAdminEmail();
+      allow write: if (isOwner(uid) || isAdminEmail())
+        && request.resource.size < 6 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*|application/pdf');
+    }
+
+    // Public store logos & product images
+    match /productos/{uid}/{fileName} {
+      allow read: if true;
+      allow write: if isOwner(uid)
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    // Verified buyer review photos
+    match /resenas/{uid}/{fileName} {
+      allow read: if true;
+      allow write: if isOwner(uid)
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*');
+    }
+
+    // Support chat & ticket attachments
+    match /soporte/{uid}/{fileName} {
+      allow read: if isOwner(uid) || isAdminEmail();
+      allow write: if (isOwner(uid) || isAdminEmail())
+        && request.resource.size < 6 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*|application/pdf|text/plain');
+    }
+  }
+}

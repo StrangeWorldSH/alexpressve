@@ -2,31 +2,40 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
   Eye,
   Headset,
   ImagePlus,
   Loader2,
-  Lock,
   MessageSquareText,
+  Paperclip,
   PhoneOff,
+  Plus,
   Send,
   ShieldCheck,
   Sparkles,
+  Ticket,
   X,
 } from 'lucide-react';
 import {
+  addTicketReply,
   askHelpAssistant,
   closeSupportChat,
+  createSupportTicket,
   getProducts,
+  getSupportWaitEstimate,
   logAiQuestionToFirestore,
   moderateProductContent,
   normalizeImageFileToDataUrl,
   requestHumanSupportChat,
   sendSupportMessage,
-  subscribeMerchantActiveSupportChat,
   subscribeSupportMessages,
+  subscribeTicketReplies,
+  subscribeUserActiveSupportChat,
+  subscribeUserTickets,
 } from '../lib/api';
 import type {
+  BuyerAccount,
   DocType,
   HelpChatMessage,
   MerchantAccount,
@@ -34,59 +43,84 @@ import type {
   ProductModerationResult,
   SupportChatMessage,
   SupportChatSession,
+  SupportTicket,
+  SupportTicketMessage,
+  TicketPriority,
 } from '../types';
 
 interface HelpAssistantProps {
-  screen: 'auth' | 'dashboard';
+  screen: 'auth' | 'dashboard' | 'buyer' | 'admin';
   docType?: DocType;
   isAndroid: boolean;
-  merchantId?: string;
   merchant?: MerchantAccount | null;
+  buyer?: BuyerAccount | null;
 }
 
-const AUTH_PROMPTS = [
-  '¿Puedo crear mi tienda desde teléfono?',
-  '¿Cómo detecta mi calle, carrera o avenida en el mapa?',
-  'Diferencia entre RIF y Cédula',
-  '¿Cómo actualizo mi Cédula a RIF después?',
+const BUYER_PROMPTS = [
+  '¿Cómo funciona el carrito multitienda y el delivery?',
+  '¿Cómo verifico mi identidad con videollamada?',
+  '¿Cuándo puedo cancelar un pedido o pedir reembolso?',
+  '¿A dónde realizo el pago de mi compra?',
 ];
 
-const DASHBOARD_PROMPTS = [
-  '¿Qué revisa la IA en imagen, título y descripción?',
-  '¿Cómo verifico mi cuenta con videollamada IA?',
+const SELLER_PROMPTS = [
+  '¿Cómo se calcula la comisión del 20% y el 80%?',
+  '¿Cuándo pasa mi saldo a Disponible para transferencia?',
+  '¿Cómo configuro tarifas de delivery por zonas?',
   '¿Cómo busco imágenes reales en Google?',
-  '¿Cómo vinculo otro equipo con QR?',
 ];
 
 export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   screen,
   docType,
   isAndroid,
-  merchantId,
   merchant,
+  buyer,
 }) => {
-  const isAuthenticated = screen === 'dashboard' && Boolean(merchantId);
+  const activeUserUid = merchant?.id || buyer?.id || '';
+  const activeUserRole: 'comprador' | 'vendedor' = merchant ? 'vendedor' : 'comprador';
+  const activeDisplayName = merchant?.storeName || buyer?.fullName || 'Usuario';
+  const activeEmail = merchant?.email || buyer?.email || '';
+  const activeDocNumber = merchant?.docNumber || buyer?.cedula || '';
+  const isAuthenticated = Boolean(activeUserUid);
 
   const [open, setOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<'chat' | 'inspect'>('chat');
+  const [activeTab, setActiveTab] = useState<'chat' | 'tickets' | 'inspect'>('chat');
   const [input, setInput] = useState('');
   const [chatImageDataUrl, setChatImageDataUrl] = useState('');
+  const [chatFile, setChatFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
-  const [lastFailedQuestion, setLastFailedQuestion] = useState<string | null>(null);
-  const [messages, setMessages] = useState<HelpChatMessage[]>([
+  const [waitEstimateNote, setWaitEstimateNote] = useState('');
+
+  const [messages, setMessages] = useState<Array<HelpChatMessage & { isSystem?: boolean }>>([
     {
-      role: 'assistant',
-      text: '¡Hola! Soy la IA de ayuda de AlExpressVE. Puedo leer y analizar las fotografías que adjuntes, revisar tus productos y conectarte con un administrador humano si lo necesitas.',
+      role: 'model',
+      text: '¡Hola! Soy el asistente de AlExpressVE. Puedo responder tus dudas sobre compras, verificaciones, tiendas, pagos y soporte.',
+      createdAt: new Date().toISOString(),
     },
   ]);
 
-  // Human support live takeover state
+  // Human support live session
   const [activeSupportChat, setActiveSupportChat] = useState<SupportChatSession | null>(null);
   const [supportMessages, setSupportMessages] = useState<SupportChatMessage[]>([]);
   const [supportBusy, setSupportBusy] = useState(false);
 
-  // Estado de inspección visual y textual (solo tras iniciar sesión)
+  // Tickets
+  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [selectedTicket, setSelectedTicket] = useState<SupportTicket | null>(null);
+  const [ticketReplies, setTicketReplies] = useState<SupportTicketMessage[]>([]);
+  const [creatingTicket, setCreatingTicket] = useState(false);
+  const [tSubject, setTSubject] = useState('');
+  const [tCategory, setTCategory] = useState<SupportTicket['category']>('pedidos');
+  const [tPriority, setTPriority] = useState<TicketPriority>('media');
+  const [tMessage, setTMessage] = useState('');
+  const [tFile, setTFile] = useState<File | null>(null);
+  const [tReplyText, setTReplyText] = useState('');
+  const [tReplyFile, setTReplyFile] = useState<File | null>(null);
+  const [ticketBusy, setTicketBusy] = useState(false);
+
+  // Merchant product inspect
   const [catalogProducts, setCatalogProducts] = useState<Product[]>([]);
   const [selectedProductId, setSelectedProductId] = useState('');
   const [inspectTitle, setInspectTitle] = useState('');
@@ -98,43 +132,59 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   const [inspectResult, setInspectResult] = useState<ProductModerationResult | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
-
   const aiDisconnected = Boolean(activeSupportChat && activeSupportChat.aiDisconnected);
 
   useEffect(() => {
-    if (!isAuthenticated && activeTab === 'inspect') {
-      setActiveTab('chat');
-    }
-  }, [isAuthenticated, activeTab]);
+    if (!merchant && activeTab === 'inspect') setActiveTab('chat');
+  }, [merchant, activeTab]);
 
   useEffect(() => {
-    if (!isAuthenticated || !merchantId) {
+    if (!activeUserUid) {
       setActiveSupportChat(null);
       setSupportMessages([]);
+      setTickets([]);
       return;
     }
-    const unsub = subscribeMerchantActiveSupportChat(merchantId, (session) => {
-      setActiveSupportChat(session);
+    const u1 = subscribeUserActiveSupportChat(activeUserUid, setActiveSupportChat);
+    const u2 = subscribeUserTickets(activeUserUid, (list) => {
+      setTickets(list);
+      setSelectedTicket((cur) => (cur ? list.find((t) => t.id === cur.id) || null : null));
     });
-    return () => unsub();
-  }, [isAuthenticated, merchantId]);
+    return () => {
+      u1();
+      u2();
+    };
+  }, [activeUserUid]);
 
   useEffect(() => {
     if (!activeSupportChat?.id) {
       setSupportMessages([]);
       return;
     }
-    const unsub = subscribeSupportMessages(activeSupportChat.id, setSupportMessages);
-    return () => unsub();
+    return subscribeSupportMessages(activeSupportChat.id, setSupportMessages);
   }, [activeSupportChat?.id]);
 
   useEffect(() => {
-    if (open && activeTab === 'inspect' && isAuthenticated && merchantId) {
-      getProducts(merchantId)
+    if (!selectedTicket?.id) {
+      setTicketReplies([]);
+      return;
+    }
+    return subscribeTicketReplies(selectedTicket.id, setTicketReplies);
+  }, [selectedTicket?.id]);
+
+  useEffect(() => {
+    if (open && isAuthenticated) {
+      void getSupportWaitEstimate().then((r) => setWaitEstimateNote(r.note));
+    }
+  }, [open, isAuthenticated]);
+
+  useEffect(() => {
+    if (open && activeTab === 'inspect' && merchant?.id) {
+      getProducts(merchant.id)
         .then((res) => setCatalogProducts(res.products))
         .catch(() => setCatalogProducts([]));
     }
-  }, [open, activeTab, isAuthenticated, merchantId]);
+  }, [open, activeTab, merchant?.id]);
 
   useEffect(() => {
     if (open && activeTab === 'chat' && scrollRef.current) {
@@ -142,65 +192,71 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     }
   }, [open, activeTab, messages, supportMessages, loading, aiDisconnected]);
 
-  const handleAttachChatImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleAttachChatFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setChatError(null);
     const file = e.target.files?.[0];
     if (!file) return;
-    try {
-      const normalized = await normalizeImageFileToDataUrl(file, 920, 148000);
-      setChatImageDataUrl(normalized);
-    } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'No se pudo cargar la fotografía.');
-    } finally {
-      e.target.value = '';
+    setChatFile(file);
+    if (file.type.startsWith('image/')) {
+      try {
+        const normalized = await normalizeImageFileToDataUrl(file, 920, 145000);
+        setChatImageDataUrl(normalized);
+      } catch {
+        setChatImageDataUrl('');
+      }
     }
+    e.target.value = '';
   };
 
   const handleRequestHumanSupport = async () => {
-    if (!merchant || supportBusy || activeSupportChat) return;
+    if (!activeUserUid || supportBusy || activeSupportChat) return;
     setSupportBusy(true);
     setChatError(null);
     try {
       const lastUserMsg = [...messages].reverse().find((m) => m.role === 'user')?.text;
-      const session = await requestHumanSupportChat(merchant, lastUserMsg);
+      const session = await requestHumanSupportChat({
+        userUid: activeUserUid,
+        userRole: activeUserRole,
+        displayName: activeDisplayName,
+        email: activeEmail,
+        docNumber: activeDocNumber,
+        verified: Boolean(merchant?.verified || buyer?.kycStatus === 'approved'),
+        suspended: Boolean(merchant?.suspended || buyer?.suspended),
+        storeSlug: merchant?.slug,
+        docType: merchant?.docType || 'CEDULA',
+        contextSummary: merchant
+          ? `Tienda ${merchant.storeName} (${merchant.docNumber})`
+          : `Comprador ${buyer?.fullName} (KYC: ${buyer?.kycStatus})`,
+        initialNote: lastUserMsg,
+      });
       setActiveSupportChat(session);
       setMessages((prev) => [
         ...prev,
         {
-          role: 'system',
-          text: 'Solicitaste ayuda humana. La IA se desconectó temporalmente hasta cerrar esta conversación con el administrador.',
+          role: 'model',
+          isSystem: true,
+          text: `Soporte humano conectado. Espera estimada: ~${session.estimatedWaitMinutes} min. La IA se desconectó hasta finalizar la atención.`,
+          createdAt: new Date().toISOString(),
         },
       ]);
     } catch (err) {
-      setChatError(
-        err instanceof Error ? err.message : 'No se pudo enviar la solicitud de ayuda humana.'
-      );
+      setChatError(err instanceof Error ? err.message : 'No se pudo solicitar soporte humano.');
     } finally {
       setSupportBusy(false);
     }
   };
 
   const handleCloseHumanSupport = async () => {
-    if (!activeSupportChat || !merchant || supportBusy) return;
+    if (!activeSupportChat || !activeUserUid || supportBusy) return;
     setSupportBusy(true);
-    setChatError(null);
     try {
       await closeSupportChat({
         chatId: activeSupportChat.id,
-        merchantId: merchant.id,
-        closedBy: 'merchant',
-        actorName: merchant.storeName,
+        ownerUid: activeUserUid,
+        closedBy: 'user',
+        actorName: activeDisplayName,
       });
       setActiveSupportChat(null);
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'system',
-          text: 'Conversación humana cerrada. El administrador se desconectó y la IA de ayuda vuelve a estar activa.',
-        },
-      ]);
-    } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'No se pudo cerrar la conversación.');
     } finally {
       setSupportBusy(false);
     }
@@ -209,67 +265,69 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   const sendQuestion = async (questionText: string) => {
     const trimmed = questionText.trim();
     const attachedImg = chatImageDataUrl;
-    if ((!trimmed && !attachedImg) || loading) return;
-
+    const attachedFile = chatFile;
+    if ((!trimmed && !attachedImg && !attachedFile) || loading) return;
     setChatError(null);
 
-    // If AI is disconnected (human support active), route directly to support_chats/mensajes
-    if (aiDisconnected && activeSupportChat && merchant) {
+    if (aiDisconnected && activeSupportChat && activeUserUid) {
       setLoading(true);
       try {
         await sendSupportMessage({
           chatId: activeSupportChat.id,
-          merchantId: merchant.id,
-          senderRole: 'merchant',
-          senderName: merchant.storeName,
+          ownerUid: activeUserUid,
+          senderRole: activeUserRole === 'comprador' ? 'comprador' : 'merchant',
+          senderName: activeDisplayName,
           text: trimmed,
           imageUrl: attachedImg || undefined,
+          attachmentFile: attachedFile,
         });
         setInput('');
         setChatImageDataUrl('');
+        setChatFile(null);
       } catch (err) {
-        setChatError(err instanceof Error ? err.message : 'No se pudo enviar el mensaje al administrador.');
+        setChatError(err instanceof Error ? err.message : 'No se pudo enviar el mensaje.');
       } finally {
         setLoading(false);
       }
       return;
     }
 
-    const effectiveQuestion =
-      trimmed || 'Lee esta fotografía e indícame lo que ves y si cumple con AlExpressVE.';
-    setLastFailedQuestion(null);
-    const nextHistory: HelpChatMessage[] = [
-      ...messages,
-      {
-        role: 'user',
-        text: effectiveQuestion,
-        imageUrl: attachedImg || undefined,
-      },
-    ];
-    setMessages(nextHistory);
+    const effectiveQuestion = trimmed || 'Analiza esta fotografía.';
+    const userMsg: HelpChatMessage = {
+      role: 'user',
+      text: effectiveQuestion,
+      imagePreview: attachedImg || undefined,
+      createdAt: new Date().toISOString(),
+    };
+    setMessages((prev) => [...prev, userMsg]);
     setInput('');
     setChatImageDataUrl('');
+    setChatFile(null);
     setLoading(true);
 
     try {
+      const historyForApi = messages
+        .filter((m) => !m.isSystem)
+        .slice(-6)
+        .map((m) => ({ role: m.role, text: m.text, createdAt: m.createdAt }));
       const res = await askHelpAssistant({
         message: effectiveQuestion,
-        history: messages.filter((m) => m.role === 'user' || m.role === 'assistant').slice(-6),
+        history: historyForApi,
         context: { screen, docType, isAndroid },
         imageDataUrl: attachedImg || undefined,
       });
 
       setMessages((prev) => [
         ...prev,
-        {
-          role: 'assistant',
-          text: res.reply,
-        },
+        { role: 'model', text: res.reply, createdAt: new Date().toISOString() },
       ]);
 
-      if (merchant) {
+      if (activeUserUid) {
         void logAiQuestionToFirestore({
-          merchant,
+          userUid: activeUserUid,
+          userRole: activeUserRole,
+          displayName: activeDisplayName,
+          docNumber: activeDocNumber,
           question: effectiveQuestion,
           aiReply: res.reply,
           imageUrl: attachedImg || undefined,
@@ -277,15 +335,12 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         });
       }
     } catch (err) {
-      setLastFailedQuestion(effectiveQuestion);
       setMessages((prev) => [
         ...prev,
         {
-          role: 'assistant',
-          text:
-            err instanceof Error
-              ? err.message
-              : 'No pude responder en este momento. Intenta de nuevo en unos segundos.',
+          role: 'model',
+          text: err instanceof Error ? err.message : 'No pude responder en este momento.',
+          createdAt: new Date().toISOString(),
         },
       ]);
     } finally {
@@ -293,34 +348,60 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleCreateTicket = async (e: React.FormEvent) => {
     e.preventDefault();
-    void sendQuestion(input);
+    if (!activeUserUid) return;
+    setTicketBusy(true);
+    try {
+      const created = await createSupportTicket({
+        ownerRole: activeUserRole,
+        ownerName: activeDisplayName,
+        ownerEmail: activeEmail,
+        subject: tSubject,
+        category: tCategory,
+        priority: tPriority,
+        message: tMessage,
+        attachmentFile: tFile,
+      });
+      setCreatingTicket(false);
+      setTSubject('');
+      setTMessage('');
+      setTFile(null);
+      setSelectedTicket(created);
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'No se pudo crear el ticket.');
+    } finally {
+      setTicketBusy(false);
+    }
   };
 
-  const handleSelectExistingProduct = (productId: string) => {
-    setSelectedProductId(productId);
-    setInspectResult(null);
-    setInspectError(null);
-    const found = catalogProducts.find((p) => p.id === productId);
-    if (!found) return;
-    setInspectTitle(found.name);
-    setInspectDescription(found.description || `${found.category} - ${found.subcategory}`);
-    setInspectCategory(found.category);
-    setInspectImageUrl(found.imageUrl);
+  const handleSendTicketReply = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedTicket || !activeUserUid) return;
+    setTicketBusy(true);
+    try {
+      await addTicketReply({
+        ticket: selectedTicket,
+        senderRole: activeUserRole,
+        senderName: activeDisplayName,
+        text: tReplyText,
+        attachmentFile: tReplyFile,
+      });
+      setTReplyText('');
+      setTReplyFile(null);
+    } finally {
+      setTicketBusy(false);
+    }
   };
 
   const handleInspectFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    setInspectError(null);
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const compressed = await normalizeImageFileToDataUrl(file, 800, 148000);
-      setInspectImageUrl(compressed);
-      setSelectedProductId('');
+      setInspectImageUrl(await normalizeImageFileToDataUrl(file, 800, 145000));
       setInspectResult(null);
     } catch (err) {
-      setInspectError(err instanceof Error ? err.message : 'No se pudo cargar la foto.');
+      setInspectError(err instanceof Error ? err.message : 'No se pudo cargar foto.');
     } finally {
       e.target.value = '';
     }
@@ -332,23 +413,22 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     setInspectResult(null);
     setInspecting(true);
     try {
-      const res = await moderateProductContent({
-        title: inspectTitle,
-        description: inspectDescription,
-        category: inspectCategory,
-        imageUrl: inspectImageUrl,
-      });
-      setInspectResult(res);
-    } catch (err) {
-      setInspectError(
-        err instanceof Error ? err.message : 'No se pudo completar la inspección del producto.'
+      setInspectResult(
+        await moderateProductContent({
+          title: inspectTitle,
+          description: inspectDescription,
+          category: inspectCategory,
+          imageUrl: inspectImageUrl,
+        })
       );
+    } catch (err) {
+      setInspectError(err instanceof Error ? err.message : 'Error de inspección.');
     } finally {
       setInspecting(false);
     }
   };
 
-  const prompts = screen === 'dashboard' ? DASHBOARD_PROMPTS : AUTH_PROMPTS;
+  const prompts = merchant ? SELLER_PROMPTS : BUYER_PROMPTS;
 
   return (
     <div className="fixed bottom-20 lg:bottom-6 right-4 sm:right-6 z-40">
@@ -356,233 +436,178 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         <button
           type="button"
           onClick={() => setOpen(true)}
-          aria-label="Abrir IA de ayuda"
-          className="inline-flex items-center gap-2.5 px-4 py-3 rounded-2xl bg-slate-950 hover:bg-slate-900 text-white text-sm font-bold shadow-lg border border-slate-800 transition-transform hover:-translate-y-0.5 cursor-pointer"
+          aria-label="Abrir Asistente y Soporte AlExpressVE"
+          className="inline-flex items-center gap-2.5 px-4 py-3 rounded-2xl bg-slate-950 hover:bg-slate-900 text-white text-sm font-bold shadow-xl border border-amber-400/40 transition-transform hover:-translate-y-0.5 cursor-pointer"
         >
-          <span className="w-7 h-7 rounded-lg bg-rose-600 flex items-center justify-center shrink-0">
-            {aiDisconnected ? (
-              <Headset className="w-4 h-4 text-white" />
-            ) : (
-              <Sparkles className="w-4 h-4 text-white" />
-            )}
+          <span className="w-7 h-7 rounded-lg bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
+            {aiDisconnected ? <Headset className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
           </span>
-          <span>{aiDisconnected ? 'Soporte Humano' : 'IA de Ayuda'}</span>
+          <span>{aiDisconnected ? 'Soporte Humano' : 'Ayuda y Soporte'}</span>
         </button>
       ) : (
         <section
-          aria-label="Asistente IA de ayuda"
-          className="w-[calc(100vw-2rem)] sm:w-[440px] max-h-[86vh] bg-white border border-slate-200 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+          aria-label="Centro de ayuda y soporte"
+          className="w-[calc(100vw-2rem)] sm:w-[440px] max-h-[85vh] bg-white border border-slate-200 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
         >
           <header className="px-4 py-3.5 bg-slate-950 text-white flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
-              <span
-                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-                  aiDisconnected ? 'bg-emerald-600' : 'bg-rose-600'
-                }`}
-              >
-                {aiDisconnected ? (
-                  <Headset className="w-4 h-4 text-white" />
-                ) : (
-                  <MessageSquareText className="w-4 h-4 text-white" />
-                )}
+              <span className="w-8 h-8 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
+                {aiDisconnected ? <Headset className="w-4 h-4" /> : <MessageSquareText className="w-4 h-4" />}
               </span>
               <div className="min-w-0">
                 <h3 className="font-display text-sm font-bold truncate">
-                  {aiDisconnected ? 'Soporte Humano · AlExpressVE' : 'IA de Ayuda · AlExpressVE'}
+                  {aiDisconnected ? 'Soporte Humano · AlExpressVE' : 'Centro de Ayuda · AlExpressVE'}
                 </h3>
-                <p className="text-[11px] text-slate-400 truncate">
+                <p className="text-[11px] text-amber-300 truncate">
                   {aiDisconnected
                     ? activeSupportChat?.status === 'admin_connected'
-                      ? `IA desconectada · Admin ${activeSupportChat.assignedAdminName || ''}`
-                      : 'IA desconectada · Esperando administrador'
-                    : isAuthenticated
-                      ? 'Lectura de fotos, ayuda y moderación activa'
-                      : 'Soporte Venezuela · Lectura de fotos'}
+                      ? `Conectado con ${activeSupportChat.assignedAdminName || 'Administrador'}`
+                      : `Esperando agente (~${activeSupportChat?.estimatedWaitMinutes || 10} min)`
+                    : waitEstimateNote || 'IA de ayuda, soporte humano y tickets'}
                 </p>
               </div>
             </div>
             <button
               type="button"
               onClick={() => setOpen(false)}
-              aria-label="Cerrar IA de ayuda"
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </header>
 
-          {isAuthenticated ? (
-            <div className="grid grid-cols-2 border-b border-slate-200 bg-slate-100 p-1 gap-1">
+          {isAuthenticated && (
+            <div className={`grid ${merchant ? 'grid-cols-3' : 'grid-cols-2'} border-b border-slate-200 bg-slate-100 p-1 gap-1`}>
               <button
                 type="button"
                 onClick={() => setActiveTab('chat')}
-                className={`py-1.5 px-2.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
-                  activeTab === 'chat'
-                    ? 'bg-white text-slate-950 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                className={`py-1.5 px-2 rounded-lg text-xs font-bold cursor-pointer ${
+                  activeTab === 'chat' ? 'bg-white text-slate-950 shadow-2xs' : 'text-slate-600'
                 }`}
               >
-                {aiDisconnected ? 'Chat humano en vivo' : 'Chat IA'}
+                {aiDisconnected ? 'Chat en vivo' : 'Chat IA'}
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab('inspect')}
-                className={`py-1.5 px-2.5 rounded-lg text-xs font-bold transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer ${
-                  activeTab === 'inspect'
-                    ? 'bg-white text-rose-700 shadow-2xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                onClick={() => setActiveTab('tickets')}
+                className={`py-1.5 px-2 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer ${
+                  activeTab === 'tickets' ? 'bg-white text-slate-950 shadow-2xs' : 'text-slate-600'
                 }`}
               >
-                <Eye className="w-3.5 h-3.5" />
-                Revisar producto (IA)
+                <Ticket className="w-3.5 h-3.5 text-amber-600" />
+                Tickets ({tickets.length})
               </button>
-            </div>
-          ) : (
-            <div className="px-4 py-2 bg-slate-100 border-b border-slate-200 flex items-center gap-2 text-[11px] text-slate-600">
-              <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-              <span>
-                Puedes hacer consultas o subir fotos para que la IA las lea. La revisión de catálogo se activa al iniciar sesión.
-              </span>
+              {merchant && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('inspect')}
+                  className={`py-1.5 px-2 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer ${
+                    activeTab === 'inspect' ? 'bg-white text-slate-950 shadow-2xs' : 'text-slate-600'
+                  }`}
+                >
+                  <Eye className="w-3.5 h-3.5 text-amber-600" />
+                  Revisar
+                </button>
+              )}
             </div>
           )}
 
-          {activeTab === 'chat' ? (
+          {activeTab === 'chat' && (
             <>
-              {/* Human Support Takeover Action Bar */}
-              {isAuthenticated && merchant && (
-                <div
-                  className={`px-3.5 py-2 border-b flex items-center justify-between gap-2 text-[11px] ${
-                    aiDisconnected
-                      ? 'bg-amber-50 border-amber-200 text-amber-950'
-                      : 'bg-white border-slate-200 text-slate-700'
-                  }`}
-                >
+              {isAuthenticated && (
+                <div className="px-3.5 py-2 border-b bg-amber-50/70 border-amber-200 flex items-center justify-between gap-2 text-[11px]">
                   {aiDisconnected ? (
                     <>
-                      <span className="font-semibold truncate">
+                      <span className="font-bold text-slate-900 truncate flex items-center gap-1">
+                        <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                         {activeSupportChat?.status === 'admin_connected'
-                          ? `Conectado con ${activeSupportChat.assignedAdminName || 'Administrador'}`
-                          : 'Notificación enviada. Esperando administrador...'}
+                          ? `Atendido por ${activeSupportChat.assignedAdminName || 'Admin'}`
+                          : `En cola (~${activeSupportChat?.estimatedWaitMinutes || 10} min)`}
                       </span>
                       <button
                         type="button"
                         disabled={supportBusy}
-                        onClick={handleCloseHumanSupport}
-                        className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                        onClick={() => void handleCloseHumanSupport()}
+                        className="px-2.5 py-1 rounded-lg bg-slate-950 text-white font-bold inline-flex items-center gap-1 cursor-pointer"
                       >
                         <PhoneOff className="w-3 h-3" />
-                        Cerrar conversación
+                        Cerrar chat
                       </button>
                     </>
                   ) : (
                     <>
-                      <span className="truncate text-slate-500">¿Necesitas un agente humano?</span>
+                      <span className="text-slate-700 font-medium truncate">
+                        {waitEstimateNote || '¿Prefieres hablar con un administrador?'}
+                      </span>
                       <button
                         type="button"
                         disabled={supportBusy}
-                        onClick={handleRequestHumanSupport}
-                        className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                        onClick={() => void handleRequestHumanSupport()}
+                        className="px-2.5 py-1 rounded-lg bg-slate-950 text-amber-400 font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer"
                       >
                         <Headset className="w-3 h-3" />
-                        {supportBusy ? 'Conectando...' : 'Solicitar ayuda Humana'}
+                        Soporte humano
                       </button>
                     </>
                   )}
                 </div>
               )}
 
-              <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 max-h-96">
+              <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 max-h-80">
                 {aiDisconnected ? (
-                  <>
-                    <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-950 text-center">
-                      La IA está desconectada mientras hablas con un administrador. Pulsa <strong>Cerrar conversación</strong> cuando termines para reactivar la IA.
-                    </div>
-                    {supportMessages.map((sm) => (
+                  supportMessages.map((sm) => (
+                    <div
+                      key={sm.id}
+                      className={`flex ${
+                        sm.senderRole === 'comprador' || sm.senderRole === 'merchant'
+                          ? 'justify-end'
+                          : sm.senderRole === 'system'
+                            ? 'justify-center'
+                            : 'justify-start'
+                      }`}
+                    >
                       <div
-                        key={sm.id}
-                        className={`flex ${
-                          sm.senderRole === 'merchant'
-                            ? 'justify-end'
+                        className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-xs ${
+                          sm.senderRole === 'comprador' || sm.senderRole === 'merchant'
+                            ? 'bg-slate-950 text-white'
                             : sm.senderRole === 'system'
-                              ? 'justify-center'
-                              : 'justify-start'
+                              ? 'bg-amber-100 text-slate-900 text-[11px]'
+                              : 'bg-white border border-slate-200 text-slate-900'
                         }`}
                       >
-                        <div
-                          className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
-                            sm.senderRole === 'merchant'
-                              ? 'bg-rose-600 text-white rounded-br-sm'
-                              : sm.senderRole === 'system'
-                                ? 'bg-slate-200 text-slate-800 text-[11px]'
-                                : 'bg-emerald-700 text-white rounded-bl-sm shadow-2xs'
-                          }`}
-                        >
-                          <p className="text-[10px] font-bold opacity-80 mb-1">{sm.senderName}</p>
-                          {sm.imageUrl && (
-                            <img
-                              src={sm.imageUrl}
-                              alt="Adjunto"
-                              className="mb-2 max-h-44 rounded-lg border border-white/20 object-contain bg-white"
-                            />
-                          )}
-                          <p>{sm.text}</p>
-                        </div>
+                        <p className="text-[10px] font-bold opacity-75 mb-0.5">{sm.senderName}</p>
+                        {sm.imageUrl && (
+                          <img src={sm.imageUrl} alt="Adjunto" className="mb-1.5 max-h-40 rounded-lg bg-white" />
+                        )}
+                        <p className="whitespace-pre-wrap">{sm.text}</p>
                       </div>
-                    ))}
-                  </>
+                    </div>
+                  ))
                 ) : (
-                  <>
-                    {messages.map((m, idx) => (
+                  messages.map((m, idx) => (
+                    <div key={idx} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                       <div
-                        key={idx}
-                        className={`flex ${
+                        className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
                           m.role === 'user'
-                            ? 'justify-end'
-                            : m.role === 'system'
-                              ? 'justify-center'
-                              : 'justify-start'
+                            ? 'bg-slate-950 text-white'
+                            : m.isSystem
+                              ? 'bg-amber-50 border border-amber-200 text-amber-950'
+                              : 'bg-white border border-slate-200 text-slate-800'
                         }`}
                       >
-                        <div
-                          className={`max-w-[92%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed whitespace-pre-wrap ${
-                            m.role === 'user'
-                              ? 'bg-rose-600 text-white rounded-br-sm'
-                              : m.role === 'system'
-                                ? 'bg-amber-50 border border-amber-200 text-amber-950 text-[11px]'
-                                : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm shadow-2xs'
-                          }`}
-                        >
-                          {m.imageUrl && (
-                            <img
-                              src={m.imageUrl}
-                              alt="Imagen adjuntada"
-                              className="mb-2 max-h-44 rounded-lg border border-slate-200 object-contain bg-white"
-                            />
-                          )}
-                          <p>{m.text}</p>
-                        </div>
+                        {m.imagePreview && (
+                          <img src={m.imagePreview} alt="Adjunto" className="mb-2 max-h-40 rounded-lg bg-white" />
+                        )}
+                        <p>{m.text}</p>
                       </div>
-                    ))}
-                    {loading && (
-                      <div className="flex justify-start">
-                        <div className="bg-white border border-slate-200 rounded-2xl rounded-bl-sm px-3.5 py-2.5 text-xs text-slate-500 flex items-center gap-2">
-                          <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-600" />
-                          <span>Procesando respuesta y visión IA...</span>
-                        </div>
-                      </div>
-                    )}
-                    {lastFailedQuestion && !loading && (
-                      <div className="flex justify-start">
-                        <button
-                          type="button"
-                          onClick={() => void sendQuestion(lastFailedQuestion)}
-                          className="text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 px-3 py-1.5 rounded-xl transition-colors cursor-pointer"
-                        >
-                          Reintentar consulta
-                        </button>
-                      </div>
-                    )}
-                  </>
+                    </div>
+                  ))
+                )}
+                {loading && (
+                  <div className="flex items-center gap-2 text-xs text-slate-500">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
+                    <span>Consultando respuesta...</span>
+                  </div>
                 )}
               </div>
 
@@ -592,9 +617,8 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                     <button
                       key={p}
                       type="button"
-                      disabled={loading}
                       onClick={() => void sendQuestion(p)}
-                      className="text-[11px] font-medium px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-rose-50 hover:text-rose-700 text-slate-700 transition-colors text-left cursor-pointer"
+                      className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-amber-100 text-slate-800 cursor-pointer text-left"
                     >
                       {p}
                     </button>
@@ -602,228 +626,283 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 </div>
               )}
 
-              <form onSubmit={handleSubmit} className="p-3 border-t border-slate-200 bg-white space-y-2">
-                {chatError && (
-                  <p className="text-[11px] font-semibold text-red-600">{chatError}</p>
-                )}
-                {chatImageDataUrl && (
-                  <div className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200">
-                    <img
-                      src={chatImageDataUrl}
-                      alt="Foto adjunta"
-                      className="w-11 h-11 rounded-lg object-cover border border-slate-200"
-                    />
-                    <span className="text-[11px] text-slate-600 flex-1">
-                      Foto lista para enviar {aiDisconnected ? 'al administrador' : 'a la IA'}
-                    </span>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void sendQuestion(input);
+                }}
+                className="p-3 border-t border-slate-200 bg-white space-y-2"
+              >
+                {chatError && <p className="text-[11px] font-semibold text-red-600">{chatError}</p>}
+                {(chatImageDataUrl || chatFile) && (
+                  <div className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
+                    <span className="flex-1 truncate font-medium">{chatFile?.name || 'Imagen lista'}</span>
                     <button
                       type="button"
-                      onClick={() => setChatImageDataUrl('')}
-                      className="p-1 text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
+                      onClick={() => {
+                        setChatImageDataUrl('');
+                        setChatFile(null);
+                      }}
+                      className="text-red-600 font-bold cursor-pointer"
                     >
-                      <X className="w-3.5 h-3.5" />
+                      Quitar
                     </button>
                   </div>
                 )}
-
                 <div className="flex items-center gap-1.5">
-                  <label
-                    title="Subir foto para que la IA la lea"
-                    className="p-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-700 cursor-pointer shrink-0"
-                  >
-                    <ImagePlus className="w-4 h-4 text-rose-600" />
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={handleAttachChatImage}
-                      className="sr-only"
-                    />
+                  <label className="p-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer shrink-0">
+                    <Paperclip className="w-4 h-4 text-slate-700" />
+                    <input type="file" accept="image/*,.pdf" onChange={handleAttachChatFile} className="sr-only" />
                   </label>
                   <input
                     type="text"
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    maxLength={800}
-                    placeholder={
-                      aiDisconnected
-                        ? 'Escribe al administrador humano...'
-                        : 'Pregunta o sube una foto para que la IA la lea...'
-                    }
-                    className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-600"
+                    placeholder={aiDisconnected ? 'Escribe al administrador...' : 'Escribe tu consulta...'}
+                    className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-300 rounded-xl"
                   />
                   <button
                     type="submit"
-                    disabled={loading || (!input.trim() && !chatImageDataUrl)}
-                    aria-label="Enviar consulta"
-                    className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white transition-colors flex items-center justify-center shrink-0 cursor-pointer"
+                    disabled={loading}
+                    className="px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold cursor-pointer"
                   >
                     <Send className="w-4 h-4" />
                   </button>
                 </div>
               </form>
             </>
-          ) : (
-            <form onSubmit={handleRunInspection} className="flex-1 overflow-y-auto p-4 space-y-3.5 bg-slate-50">
-              <div className="p-3 rounded-xl bg-white border border-slate-200 text-[11px] text-slate-700 flex items-start gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                <span>
-                  La IA visualiza la foto, el título y la descripción de tu producto. Si alguno no es apto para todo público, la plataforma bloqueará su publicación.
-                </span>
-              </div>
+          )}
 
-              {catalogProducts.length > 0 && (
-                <div>
-                  <label htmlFor="ai-select-prod" className="block text-[11px] font-bold text-slate-700">
-                    Cargar un producto publicado (opcional)
-                  </label>
-                  <select
-                    id="ai-select-prod"
-                    value={selectedProductId}
-                    onChange={(e) => handleSelectExistingProduct(e.target.value)}
-                    className="mt-1 w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
-                  >
-                    <option value="">-- Probar borrador manual --</option>
-                    {catalogProducts.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div>
-                <label htmlFor="ai-prod-title" className="block text-[11px] font-bold text-slate-700">
-                  Título del producto
-                </label>
-                <input
-                  id="ai-prod-title"
-                  type="text"
-                  required
-                  maxLength={120}
-                  value={inspectTitle}
-                  onChange={(e) => setInspectTitle(e.target.value)}
-                  placeholder="Ej. Café molido artesanal 500g"
-                  className="mt-1 w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="ai-prod-desc" className="block text-[11px] font-bold text-slate-700">
-                  Descripción del producto
-                </label>
-                <textarea
-                  id="ai-prod-desc"
-                  rows={2}
-                  required
-                  maxLength={500}
-                  value={inspectDescription}
-                  onChange={(e) => setInspectDescription(e.target.value)}
-                  placeholder="Ej. Café tostado medio 100% venezolano en empaque sellado."
-                  className="mt-1 w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="block text-[11px] font-bold text-slate-700">
-                  Imagen del producto a visualizar
-                </label>
-                <div className="flex items-center gap-2">
-                  <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-xs font-semibold text-slate-800 cursor-pointer shrink-0">
-                    <ImagePlus className="w-3.5 h-3.5 text-rose-600" />
-                    Subir foto
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={handleInspectFile}
-                      className="sr-only"
-                    />
-                  </label>
-                  <input
-                    type="url"
-                    value={inspectImageUrl.startsWith('data:') ? '' : inspectImageUrl}
-                    onChange={(e) => {
-                      setInspectImageUrl(e.target.value);
-                      setInspectResult(null);
-                    }}
-                    placeholder="o pega URL https://..."
-                    className="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
-                  />
-                </div>
-                {inspectImageUrl && (
-                  <div className="flex items-center gap-3 pt-1">
-                    <img
-                      src={inspectImageUrl}
-                      alt="Vista previa a revisar"
-                      referrerPolicy="no-referrer"
-                      className="w-16 h-16 rounded-lg object-cover border border-slate-200 bg-white"
-                    />
+          {activeTab === 'tickets' && (
+            <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 max-h-[420px]">
+              {!creatingTicket && !selectedTicket && (
+                <>
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-bold text-slate-800">Tus tickets de soporte</p>
                     <button
                       type="button"
-                      onClick={() => {
-                        setInspectImageUrl('');
-                        setInspectResult(null);
-                      }}
-                      className="text-[11px] font-semibold text-red-600 hover:underline cursor-pointer"
+                      onClick={() => setCreatingTicket(true)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg aev-btn-primary text-xs cursor-pointer"
                     >
-                      Quitar imagen
+                      <Plus className="w-3.5 h-3.5" />
+                      Nuevo ticket
                     </button>
                   </div>
-                )}
-              </div>
-
-              {inspectError && (
-                <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-start gap-2">
-                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                  <span>{inspectError}</span>
-                </div>
+                  {tickets.length === 0 ? (
+                    <div className="p-6 text-center bg-white rounded-xl border border-slate-200 text-xs text-slate-500">
+                      No tienes tickets abiertos. Crea uno si necesitas seguimiento de pagos, envíos o reembolsos.
+                    </div>
+                  ) : (
+                    tickets.map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setSelectedTicket(t)}
+                        className="w-full text-left p-3.5 rounded-xl bg-white border border-slate-200 hover:border-amber-400 space-y-1 cursor-pointer"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-slate-950 truncate">{t.subject}</span>
+                          <span className="text-[10px] font-mono font-bold uppercase px-2 py-0.5 rounded bg-amber-100 text-slate-900">
+                            {t.status}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-600 truncate">{t.lastReplyPreview}</p>
+                      </button>
+                    ))
+                  )}
+                </>
               )}
 
-              {inspectResult && (
-                <div
-                  className={`p-3 rounded-xl border text-xs space-y-2 ${
-                    inspectResult.approved
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
-                      : 'bg-red-50 border-red-200 text-red-950'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 font-bold">
-                    {inspectResult.approved ? (
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    ) : (
-                      <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-                    )}
-                    <span>
-                      {inspectResult.approved
-                        ? 'Apto para publicar'
-                        : 'No apto — publicación bloqueada'}
-                    </span>
+              {creatingTicket && (
+                <form onSubmit={handleCreateTicket} className="space-y-3 bg-white p-4 rounded-xl border border-slate-200">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-extrabold text-slate-950">Abrir Ticket de Soporte</h4>
+                    <button type="button" onClick={() => setCreatingTicket(false)} className="text-xs text-slate-500 underline">
+                      Cancelar
+                    </button>
                   </div>
-                  <div className="flex flex-wrap gap-2 text-[11px] font-semibold">
-                    <span>Imagen: {inspectResult.imageApt ? 'Apta' : 'Rechazada'}</span>
-                    <span>·</span>
-                    <span>Título: {inspectResult.titleApt ? 'Apto' : 'Rechazado'}</span>
-                    <span>·</span>
-                    <span>Descripción: {inspectResult.descriptionApt ? 'Apta' : 'Rechazada'}</span>
+                  <input
+                    type="text"
+                    required
+                    value={tSubject}
+                    onChange={(e) => setTSubject(e.target.value)}
+                    placeholder="Asunto del ticket"
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={tCategory}
+                      onChange={(e) => setTCategory(e.target.value as SupportTicket['category'])}
+                      className="px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white"
+                    >
+                      <option value="pedidos">Pedidos</option>
+                      <option value="pagos">Pagos</option>
+                      <option value="reembolso">Reembolso</option>
+                      <option value="verificacion">Verificación</option>
+                      <option value="soporte_tecnico">Soporte técnico</option>
+                      <option value="otro">Otro</option>
+                    </select>
+                    <select
+                      value={tPriority}
+                      onChange={(e) => setTPriority(e.target.value as TicketPriority)}
+                      className="px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white"
+                    >
+                      <option value="baja">Prioridad baja</option>
+                      <option value="media">Prioridad media</option>
+                      <option value="alta">Prioridad alta</option>
+                    </select>
                   </div>
-                  <p className="leading-relaxed">{inspectResult.reason}</p>
-                  {inspectResult.suggestions.length > 0 && (
-                    <ul className="list-disc pl-4 space-y-0.5 text-[11px]">
-                      {inspectResult.suggestions.map((s, idx) => (
-                        <li key={idx}>{s}</li>
-                      ))}
-                    </ul>
+                  <textarea
+                    rows={3}
+                    required
+                    value={tMessage}
+                    onChange={(e) => setTMessage(e.target.value)}
+                    placeholder="Detalla tu caso..."
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                  />
+                  <input
+                    type="file"
+                    accept="image/*,.pdf"
+                    onChange={(e) => setTFile(e.target.files?.[0] || null)}
+                    className="text-xs"
+                  />
+                  <button
+                    type="submit"
+                    disabled={ticketBusy}
+                    className="w-full py-2.5 rounded-xl aev-btn-dark text-xs cursor-pointer"
+                  >
+                    {ticketBusy ? 'Enviando ticket...' : 'Enviar ticket'}
+                  </button>
+                </form>
+              )}
+
+              {selectedTicket && (
+                <div className="space-y-3">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTicket(null)}
+                    className="text-xs font-bold text-slate-700 underline cursor-pointer"
+                  >
+                    ← Volver a mis tickets
+                  </button>
+                  <div className="p-3 rounded-xl bg-white border border-slate-200">
+                    <p className="text-xs font-bold text-slate-950">{selectedTicket.subject}</p>
+                    <p className="text-[11px] text-slate-500">
+                      Estado: {selectedTicket.status} · Espera est. ~{selectedTicket.estimatedWaitMinutes} min
+                    </p>
+                  </div>
+                  <div className="space-y-2">
+                    {ticketReplies.map((r) => (
+                      <div key={r.id} className="p-3 rounded-xl bg-white border border-slate-200 text-xs space-y-1">
+                        <p className="text-[10px] font-bold text-slate-500">
+                          {r.senderName} ({r.senderRole})
+                        </p>
+                        <p className="text-slate-800">{r.text}</p>
+                        {r.attachmentUrl && (
+                          <a
+                            href={r.attachmentUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-block text-[11px] font-bold text-amber-700 underline"
+                          >
+                            Ver adjunto ({r.attachmentName || 'archivo'})
+                          </a>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  {selectedTicket.status !== 'cerrado' && (
+                    <form onSubmit={handleSendTicketReply} className="space-y-2 bg-white p-3 rounded-xl border border-slate-200">
+                      <input
+                        type="text"
+                        value={tReplyText}
+                        onChange={(e) => setTReplyText(e.target.value)}
+                        placeholder="Responder al ticket..."
+                        className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <input
+                          type="file"
+                          accept="image/*,.pdf"
+                          onChange={(e) => setTReplyFile(e.target.files?.[0] || null)}
+                          className="text-[11px]"
+                        />
+                        <button type="submit" disabled={ticketBusy} className="px-3 py-1.5 rounded-lg aev-btn-primary text-xs cursor-pointer">
+                          Responder
+                        </button>
+                      </div>
+                    </form>
                   )}
                 </div>
               )}
+            </div>
+          )}
 
-              <button
-                type="submit"
-                disabled={inspecting || !inspectTitle.trim() || !inspectDescription.trim()}
-                className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-2 cursor-pointer"
-              >
-                {inspecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Eye className="w-3.5 h-3.5" />}
-                {inspecting ? 'Visualizando imagen y texto...' : 'Analizar producto con IA'}
+          {activeTab === 'inspect' && merchant && (
+            <form onSubmit={handleRunInspection} className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 max-h-[420px]">
+              <div className="p-3 rounded-xl bg-white border border-slate-200 text-[11px] text-slate-700 flex items-start gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <span>La IA evalúa la foto, el título y la descripción antes de publicar.</span>
+              </div>
+              {catalogProducts.length > 0 && (
+                <select
+                  value={selectedProductId}
+                  onChange={(e) => {
+                    setSelectedProductId(e.target.value);
+                    const found = catalogProducts.find((p) => p.id === e.target.value);
+                    if (found) {
+                      setInspectTitle(found.name);
+                      setInspectDescription(found.description);
+                      setInspectCategory(found.category);
+                      setInspectImageUrl(found.imageUrl);
+                    }
+                  }}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+                >
+                  <option value="">-- Probar borrador manual --</option>
+                  {catalogProducts.map((p) => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </select>
+              )}
+              <input
+                type="text"
+                required
+                value={inspectTitle}
+                onChange={(e) => setInspectTitle(e.target.value)}
+                placeholder="Título del producto"
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+              />
+              <textarea
+                rows={2}
+                required
+                value={inspectDescription}
+                onChange={(e) => setInspectDescription(e.target.value)}
+                placeholder="Descripción del producto"
+                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+              />
+              <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white border border-slate-300 text-xs font-bold cursor-pointer">
+                <ImagePlus className="w-3.5 h-3.5 text-amber-600" />
+                Subir foto
+                <input type="file" accept="image/*" onChange={handleInspectFile} className="sr-only" />
+              </label>
+              {inspectError && (
+                <div className="p-2 rounded-xl bg-red-50 text-xs text-red-900 flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4" />
+                  {inspectError}
+                </div>
+              )}
+              {inspectResult && (
+                <div className={`p-3 rounded-xl border text-xs ${inspectResult.approved ? 'bg-emerald-50 border-emerald-200' : 'bg-red-50 border-red-200'}`}>
+                  <p className="font-bold flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4" />
+                    {inspectResult.approved ? 'Apto para publicar' : 'No apto'}
+                  </p>
+                  <p className="mt-1">{inspectResult.reason}</p>
+                </div>
+              )}
+              <button type="submit" disabled={inspecting} className="w-full py-2.5 rounded-xl aev-btn-dark text-xs cursor-pointer">
+                {inspecting ? 'Analizando...' : 'Analizar producto con IA'}
               </button>
             </form>
           )}

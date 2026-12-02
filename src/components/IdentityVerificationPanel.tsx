@@ -654,19 +654,21 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
               <span>La IA no pudo aprobar esta verificación todavía</span>
             </div>
             <p className="text-xs text-amber-900 pl-6">{aiResult.reason}</p>
-            <div className="pl-6 flex flex-wrap gap-3 text-xs font-semibold">
-              <span className={aiResult.checklist.cedulaMatch ? 'text-emerald-700' : 'text-red-700'}>
-                Cédula: {aiResult.checklist.cedulaMatch ? 'Aprobada' : 'Repetir foto'}
-              </span>
-              <span>·</span>
-              <span className={aiResult.checklist.rifMatch ? 'text-emerald-700' : 'text-red-700'}>
-                RIF: {aiResult.checklist.rifMatch ? 'Aprobado' : 'Repetir foto'}
-              </span>
-              <span>·</span>
-              <span className={aiResult.checklist.livenessMatch ? 'text-emerald-700' : 'text-red-700'}>
-                Videollamada facial: {aiResult.checklist.livenessMatch ? 'Aprobada' : 'Repetir videollamada'}
-              </span>
-            </div>
+            {aiResult.checklist && (
+              <div className="pl-6 flex flex-wrap gap-3 text-xs font-semibold">
+                <span className={aiResult.checklist.cedulaMatch ? 'text-emerald-700' : 'text-red-700'}>
+                  Cédula: {aiResult.checklist.cedulaMatch ? 'Aprobada' : 'Repetir foto'}
+                </span>
+                <span>·</span>
+                <span className={aiResult.checklist.rifMatch ? 'text-emerald-700' : 'text-red-700'}>
+                  RIF: {aiResult.checklist.rifMatch ? 'Aprobado' : 'Repetir foto'}
+                </span>
+                <span>·</span>
+                <span className={aiResult.checklist.livenessMatch ? 'text-emerald-700' : 'text-red-700'}>
+                  Videollamada facial: {aiResult.checklist.livenessMatch ? 'Aprobada' : 'Repetir videollamada'}
+                </span>
+              </div>
+            )}
           </div>
         )}
 

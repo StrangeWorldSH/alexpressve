@@ -1,17 +1,12 @@
 import emailjs from '@emailjs/browser';
 import {
   EmailAuthProvider,
-  GoogleAuthProvider,
   createUserWithEmailAndPassword,
-  getRedirectResult,
-  linkWithCredential,
   reauthenticateWithCredential,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithCustomToken,
   signInWithEmailAndPassword,
-  signInWithPopup,
-  signInWithRedirect,
   signOut,
   updateEmail,
   updatePassword,
@@ -35,6 +30,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
+import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage';
 import {
   CLOUDINARY_CONFIG,
   COLLECTIONS,
@@ -45,11 +41,29 @@ import {
   functions,
   handleFirestoreError,
   persistenceReady,
+  storage,
 } from './firebase';
-import { detectDeviceContext } from './device';
+import {
+  calculateSubOrderFinancials,
+  canBuyerCancelDirectly,
+  defaultNotificationPreferences,
+  isAdult18Plus,
+  isValidSubOrderTransition,
+  normalizeBuyerIdentifier,
+  normalizePhoneVEInput,
+  round2,
+} from './commission';
 import { isInsideVenezuela } from './venezuela';
 import type {
+  AdminUserRecord,
   AiQuestionLog,
+  AuditLogEntry,
+  BuyerAccount,
+  BuyerKycSession,
+  BuyerKycStatus,
+  CartItem,
+  CategoryRecord,
+  DeliveryConfig,
   DeviceRecord,
   DocType,
   ExchangeRateInfo,
@@ -59,23 +73,114 @@ import type {
   HelpAssistantResponse,
   HelpChatMessage,
   IdentityVerificationResult,
+  LegalAccountingRecord,
+  MasterPurchase,
   MerchantAccount,
-  Order,
-  OrderStatus,
+  NotificationEventKey,
+  NotificationItem,
+  NotificationPreferences,
+  PagoMovilInfo,
   Product,
   ProductModerationResult,
   PublicStoreDirectoryItem,
   PublicStorePreview,
-  Reservation,
-  ReservationStatus,
+  RefundRecord,
   SeniatVerificationResult,
   StoreLocation,
+  StorePayoutRecord,
+  StoreScheduleDay,
+  SubOrder,
+  SubOrderStatus,
   SupportChatMessage,
   SupportChatSession,
   SupportChatStatus,
+  SupportTicket,
+  SupportTicketMessage,
+  TicketPriority,
+  TicketStatus,
+  UserRole,
+  VerifiedReview,
 } from '../types';
 
 emailjs.init({ publicKey: EMAILJS_CONFIG.PUBLIC_KEY });
+
+export const BOOTSTRAP_SUPER_ADMIN_EMAIL = 'carlosescalonash@gmail.com';
+
+export const DEFAULT_STORE_SCHEDULE: StoreScheduleDay[] = [
+  { day: 'Lun', open: true, from: '08:00', to: '18:00' },
+  { day: 'Mar', open: true, from: '08:00', to: '18:00' },
+  { day: 'Mie', open: true, from: '08:00', to: '18:00' },
+  { day: 'Jue', open: true, from: '08:00', to: '18:00' },
+  { day: 'Vie', open: true, from: '08:00', to: '18:00' },
+  { day: 'Sab', open: true, from: '09:00', to: '16:00' },
+  { day: 'Dom', open: false, from: '09:00', to: '13:00' },
+];
+
+export const DEFAULT_DELIVERY_CONFIG: DeliveryConfig = {
+  mode: 'flat',
+  flatFeeUsd: 2.5,
+  zones: [],
+  conditions: 'Entrega coordinada dentro de Venezuela según zona y horario comercial.',
+};
+
+export const DEFAULT_CATEGORIES: CategoryRecord[] = [
+  {
+    id: 'alimentos-bebidas',
+    name: 'Alimentos y Bebidas',
+    subcategories: ['Víveres', 'Bebidas', 'Despensa', 'Snacks y Dulces'],
+    active: true,
+    order: 1,
+  },
+  {
+    id: 'tecnologia-electronica',
+    name: 'Tecnología y Electrónica',
+    subcategories: ['Teléfonos', 'Accesorios', 'Computación', 'Audio y Video'],
+    active: true,
+    order: 2,
+  },
+  {
+    id: 'hogar-ferreteria',
+    name: 'Hogar y Ferretería',
+    subcategories: ['Electrodomésticos', 'Cocina', 'Herramientas', 'Iluminación'],
+    active: true,
+    order: 3,
+  },
+  {
+    id: 'moda-calzado',
+    name: 'Moda y Calzado',
+    subcategories: ['Ropa Dama', 'Ropa Caballero', 'Calzado', 'Accesorios'],
+    active: true,
+    order: 4,
+  },
+  {
+    id: 'salud-farmacia',
+    name: 'Salud y Farmacia',
+    subcategories: ['Cuidado Diario', 'Vitaminas', 'Primeros Auxilios'],
+    active: true,
+    order: 5,
+  },
+  {
+    id: 'belleza-cuidado',
+    name: 'Belleza y Cuidado Personal',
+    subcategories: ['Skincare', 'Maquillaje', 'Cabello', 'Perfumería'],
+    active: true,
+    order: 6,
+  },
+  {
+    id: 'repuestos-automotriz',
+    name: 'Repuestos y Automotriz',
+    subcategories: ['Lubricantes', 'Filtros', 'Baterías', 'Motos'],
+    active: true,
+    order: 7,
+  },
+  {
+    id: 'deportes-mascotas',
+    name: 'Deportes y Mascotas',
+    subcategories: ['Fitness', 'Alimento Mascotas', 'Accesorios'],
+    active: true,
+    order: 8,
+  },
+];
 
 export function withTimeout<T>(promise: Promise<T>, operation: string, ms = 25000): Promise<T> {
   let timer: number | undefined;
@@ -181,10 +286,7 @@ async function decryptSecretKey(
 }
 
 export function normalizePhoneVE(value: string): string | null {
-  let digits = value.replace(/\D/g, '');
-  if (digits.startsWith('58')) digits = digits.slice(2);
-  if (digits.startsWith('0')) digits = digits.slice(1);
-  return /^(412|414|424|416|426|422|2\d{2})\d{7}$/.test(digits) ? `+58${digits}` : null;
+  return normalizePhoneVEInput(value);
 }
 
 export function slugify(value: string): string {
@@ -216,28 +318,29 @@ function toIsoDate(val: unknown): string {
       nanoseconds?: number;
     };
     try {
-      if (typeof ts.toDate === 'function') {
-        return ts.toDate().toISOString();
-      }
-      if (typeof ts.toMillis === 'function') {
-        return new Date(ts.toMillis()).toISOString();
-      }
+      if (typeof ts.toDate === 'function') return ts.toDate().toISOString();
+      if (typeof ts.toMillis === 'function') return new Date(ts.toMillis()).toISOString();
       if (typeof ts.seconds === 'number' && Number.isFinite(ts.seconds)) {
         const ms = ts.seconds * 1000 + Math.floor((ts.nanoseconds || 0) / 1_000_000);
         return new Date(ms).toISOString();
       }
     } catch {
-      // Fallback to current timestamp if Firestore Timestamp object is malformed
+      // ignore malformed Timestamp
     }
   }
   return new Date().toISOString();
+}
+
+function locationOriginSafe(): string {
+  if (typeof window === 'undefined') return '';
+  return `${window.location.origin}${window.location.pathname}`;
 }
 
 export function mapFirebaseError(error: unknown): string {
   const err = error as { code?: string; message?: string };
   if (err?.message?.startsWith('TIEMPO_AGOTADO:')) {
     const op = err.message.split(':').slice(1).join(':');
-    return `Firebase tardó demasiado al ${op}. Revisa tu conexión o las reglas de Firestore e inténtalo de nuevo.`;
+    return `Firebase tardó demasiado al ${op}. Revisa tu conexión e inténtalo de nuevo.`;
   }
   if (err?.message?.startsWith('{"error":')) {
     try {
@@ -248,7 +351,7 @@ export function mapFirebaseError(error: unknown): string {
     }
   }
   const map: Record<string, string> = {
-    'auth/email-already-in-use': 'Este correo electrónico ya tiene una cuenta en Firebase Auth.',
+    'auth/email-already-in-use': 'Este correo electrónico ya tiene una cuenta registrada.',
     'auth/invalid-email': 'El correo electrónico no es válido.',
     'auth/weak-password': 'La contraseña debe tener al menos 8 caracteres.',
     'auth/invalid-credential': 'Correo o contraseña incorrectos.',
@@ -256,21 +359,10 @@ export function mapFirebaseError(error: unknown): string {
     'auth/wrong-password': 'Correo o contraseña incorrectos.',
     'auth/too-many-requests': 'Demasiados intentos. Intenta nuevamente más tarde.',
     'auth/network-request-failed': 'Sin conexión a internet. Verifica tu red.',
-    'auth/popup-closed-by-user': 'Cerraste la ventana de Google antes de completar el acceso.',
-    'auth/popup-blocked':
-      'El navegador bloqueó la ventana de Google. Puedes usar Correo y contraseña o permitir ventanas emergentes.',
-    'auth/unauthorized-domain': `El dominio "${
-      typeof window !== 'undefined' ? window.location.hostname : ''
-    }" no está en Dominios Autorizados de Firebase para Google Sign-In. Puedes entrar o registrarte al instante usando Correo y contraseña, o agregar este dominio en Firebase Console → Authentication → Settings.`,
-    'auth/operation-not-supported-in-this-environment':
-      'Este navegador móvil restringe las ventanas emergentes de Google. Puedes iniciar sesión o crear tu tienda con Correo y contraseña sin restricciones.',
-    'auth/operation-not-allowed': 'Activa este método de acceso en Firebase Authentication.',
-    'auth/credential-already-in-use': 'Esta credencial ya está vinculada a otra cuenta.',
+    'auth/operation-not-allowed': 'Activa Correo y Contraseña en Firebase Authentication.',
     'auth/requires-recent-login': 'Por seguridad, confirma tu contraseña actual.',
-    'permission-denied':
-      'Firestore rechazó la operación por reglas de seguridad (permission-denied).',
-    'firestore/permission-denied':
-      'Firestore rechazó la operación por reglas de seguridad (permission-denied).',
+    'permission-denied': 'Firestore rechazó la operación por reglas de seguridad (permission-denied).',
+    'firestore/permission-denied': 'Firestore rechazó la operación por reglas de seguridad (permission-denied).',
   };
   return (err.code && map[err.code]) || err.message || 'Ocurrió un error inesperado.';
 }
@@ -331,49 +423,45 @@ function computeClientSeniatCheckDigit(letter: string, eightDigits: string): num
   return rem >= 10 ? 0 : rem;
 }
 
-async function fetchDirectExchangeRate(): Promise<ExchangeRateInfo> {
-  const endpoints = [
-    { url: 'https://ve.dolarapi.com/v1/dolares/oficial', source: 'BCV Oficial (dolarapi)' },
-    { url: 'https://ve.dolarapi.com/v1/dolares/paralelo', source: 'Referencia Paralelo (dolarapi)' },
-  ];
-  for (const ep of endpoints) {
-    try {
-      const r = await fetch(ep.url, { cache: 'no-store' });
-      if (!r.ok) continue;
-      const d = (await r.json()) as {
-        promedio?: number;
-        price?: number;
-        venta?: number;
-        fechaActualizacion?: string;
-      };
-      const rate = Number(d.promedio || d.price || d.venta);
-      if (rate > 0) {
-        return { rate, source: ep.source, updatedAt: d.fechaActualizacion || new Date().toISOString() };
-      }
-    } catch {
-      // try next
-    }
-  }
-  throw new Error('No se pudo obtener la tasa de cambio.');
-}
-
 export async function getExchangeRate(forceFresh = false): Promise<ExchangeRateInfo> {
-  if (isStaticNoBackendHost()) {
-    return fetchDirectExchangeRate();
-  }
   try {
     return await apiFetch<ExchangeRateInfo>(`/api/exchange-rate${forceFresh ? '?fresh=1' : ''}`, {
       cache: 'no-store',
     });
   } catch {
-    return fetchDirectExchangeRate();
+    const endpoints = [
+      { url: 'https://rates.dolarvzla.com/bcv/current.json', source: 'BCV Oficial (dolarvzla)' },
+      { url: 'https://ve.dolarapi.com/v1/dolares/oficial', source: 'BCV Oficial (dolarapi)' },
+    ];
+    for (const ep of endpoints) {
+      try {
+        const r = await fetch(ep.url, { cache: 'no-store' });
+        if (!r.ok) continue;
+        const d = (await r.json()) as {
+          usd?: number;
+          promedio?: number;
+          price?: number;
+          venta?: number;
+          fechaActualizacion?: string;
+        };
+        const rate = Number(d.usd || d.promedio || d.price || d.venta);
+        if (rate > 0) {
+          return {
+            rate,
+            source: ep.source,
+            mode: 'bcv_auto',
+            updatedAt: d.fechaActualizacion || new Date().toISOString(),
+          };
+        }
+      } catch {
+        // try next
+      }
+    }
+    throw new Error('No se pudo obtener la tasa de cambio.');
   }
 }
 
 export async function getMapsConfig(): Promise<{ apiKey: string }> {
-  if (isStaticNoBackendHost()) {
-    return { apiKey: (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string) || '' };
-  }
   try {
     return await apiFetch<{ apiKey: string }>('/api/maps-config');
   } catch {
@@ -382,29 +470,21 @@ export async function getMapsConfig(): Promise<{ apiKey: string }> {
 }
 
 export async function checkVenezuelaGeo(coords?: { lat: number; lng: number }): Promise<GeoCheckResult> {
-  const inside = coords ? isInsideVenezuela(coords.lat, coords.lng) : null;
-  if (coords && inside === false) {
-    return {
-      allowed: false,
-      countryCode: null,
-      inVenezuelaByCoords: false,
-      message: 'La ubicación seleccionada está fuera del territorio de Venezuela.',
-    };
-  }
-  if (isStaticNoBackendHost()) {
-    return {
-      allowed: true,
-      countryCode: 'VE',
-      inVenezuelaByCoords: inside,
-      message: 'Operación exclusiva para Venezuela habilitada.',
-    };
-  }
   const qs = coords
     ? `?lat=${encodeURIComponent(coords.lat)}&lng=${encodeURIComponent(coords.lng)}`
     : '';
   try {
     return await apiFetch<GeoCheckResult>(`/api/geo/check-venezuela${qs}`);
   } catch {
+    const inside = coords ? isInsideVenezuela(coords.lat, coords.lng) : null;
+    if (coords && inside === false) {
+      return {
+        allowed: false,
+        countryCode: null,
+        inVenezuelaByCoords: false,
+        message: 'La ubicación seleccionada está fuera del territorio de Venezuela.',
+      };
+    }
     return {
       allowed: true,
       countryCode: 'VE',
@@ -418,118 +498,66 @@ export async function analyzeLocationAddress(lat: number, lng: number): Promise<
   if (!isInsideVenezuela(lat, lng)) {
     throw new Error('Las coordenadas deben estar dentro del territorio de Venezuela.');
   }
-  if (!isStaticNoBackendHost()) {
-    try {
-      return await apiFetch<GeoAddressAnalysis>('/api/geo/analyze-address', {
-        method: 'POST',
-        body: JSON.stringify({ lat, lng }),
-      });
-    } catch {
-      // Fallback to Nominatim reverse geocoding directly
-    }
-  }
   try {
-    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
-      lat
-    )}&lon=${encodeURIComponent(lng)}&zoom=18&addressdetails=1`;
-    const resp = await fetch(url, {
-      headers: { 'Accept-Language': 'es' },
+    return await apiFetch<GeoAddressAnalysis>('/api/geo/analyze-address', {
+      method: 'POST',
+      body: JSON.stringify({ lat, lng }),
     });
-    if (resp.ok) {
-      const json = (await resp.json()) as { address?: Record<string, string> };
-      const a = json.address || {};
-      const road = a.road || a.pedestrian || a.footway || a.street || '';
-      const sector = a.suburb || a.neighbourhood || a.quarter || a.residential || a.village || '';
-      const city = a.city || a.town || a.municipality || a.county || '';
-      const state = a.state || '';
-      const parts = [road, sector, city, state].filter(Boolean);
-      const lower = road.toLowerCase();
-      const streetType = lower.includes('carrera')
-        ? 'Carrera'
-        : lower.includes('av') || lower.includes('avenida')
-          ? 'Avenida'
-          : lower.includes('calle')
-            ? 'Calle'
-            : road
-              ? 'Vía'
-              : 'Sector';
-      if (parts.length > 0) {
-        return {
-          streetAddress: parts.join(', ').slice(0, 240),
-          streetType,
-          streetName: road || sector || 'Zona Comercial',
-          sector: sector || city || 'Centro',
-          city: city || 'Venezuela',
-          state: state || 'Venezuela',
-          source: 'osm_fallback',
-        };
-      }
-    }
   } catch {
-    // Ignore Nominatim failure and return regional fallback
+    try {
+      const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+        lat
+      )}&lon=${encodeURIComponent(lng)}&zoom=18&addressdetails=1`;
+      const resp = await fetch(url, { headers: { 'Accept-Language': 'es' } });
+      if (resp.ok) {
+        const json = (await resp.json()) as { address?: Record<string, string> };
+        const a = json.address || {};
+        const road = a.road || a.pedestrian || a.footway || a.street || '';
+        const sector = a.suburb || a.neighbourhood || a.quarter || a.residential || a.village || '';
+        const city = a.city || a.town || a.municipality || a.county || '';
+        const state = a.state || '';
+        const parts = [road, sector, city, state].filter(Boolean);
+        const lower = road.toLowerCase();
+        const streetType = lower.includes('carrera')
+          ? 'Carrera'
+          : lower.includes('av') || lower.includes('avenida')
+            ? 'Avenida'
+            : lower.includes('calle')
+              ? 'Calle'
+              : road
+                ? 'Vía'
+                : 'Sector';
+        if (parts.length > 0) {
+          return {
+            streetAddress: parts.join(', ').slice(0, 240),
+            streetType,
+            streetName: road || sector || 'Zona Comercial',
+            sector: sector || city || 'Centro',
+            city: city || 'Venezuela',
+            state: state || 'Venezuela',
+            source: 'osm_fallback',
+          };
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return {
+      streetAddress: `Sector Venezuela (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
+      streetType: 'Sector',
+      streetName: 'Zona',
+      sector: 'Centro',
+      city: 'Venezuela',
+      state: 'Venezuela',
+      source: 've_coords_fallback',
+    };
   }
-  return {
-    streetAddress: `Sector comercial Venezuela (${lat.toFixed(4)}, ${lng.toFixed(4)})`,
-    streetType: 'Sector',
-    streetName: 'Zona Comercial',
-    sector: 'Centro',
-    city: 'Venezuela',
-    state: 'Venezuela',
-    source: 've_coords_fallback',
-  };
-}
-
-function buildStaticHelpReply(
-  message: string,
-  context: { screen: 'auth' | 'dashboard'; docType?: DocType; isAndroid: boolean }
-): string {
-  const q = message.toLowerCase();
-  if (q.includes('ubic') || q.includes('gps') || q.includes('mapa')) {
-    return 'Para fijar tu tienda en Venezuela: presiona "Ubicarme" y concede el permiso de ubicación en tu navegador (icono del candado junto a la URL). También puedes hacer clic directo en el mapa de Venezuela o arrastrar el pin hasta tu dirección.';
-  }
-  if (q.includes('verific') || q.includes('videollamada') || q.includes('cara') || q.includes('identidad')) {
-    return 'Todas las cuentas nuevas inician sin verificar. Entra al apartado "Verificar cuenta" (solo aparece mientras no estés verificado), adjunta tu Cédula (y RIF si aplica) y completa la videollamada guiada con la IA. Una vez aprobada, el apartado desaparecerá y tus clientes verán tu insignia de cuenta verificada.';
-  }
-  if (q.includes('actualizar') || (q.includes('rif') && q.includes('cédula')) || (q.includes('rif') && q.includes('cedula'))) {
-    return 'Si te registraste con Cédula y obtuviste tu RIF, entra en Configuración → General y utiliza el recuadro "Actualizar a RIF" para validar tu nuevo documento con SENIAT y desbloquear la subida directa de fotos.';
-  }
-  if (q.includes('seniat') || q.includes('rif') || q.includes('cédula') || q.includes('cedula')) {
-    return 'AlExpressVE valida el formato y dígito verificador Módulo 11 oficial del SENIAT. Con RIF puedes subir fotos propias de tus productos o buscar en Google; con Cédula debes buscar el nombre exacto del producto y elegir una de las 7 opciones predeterminadas.';
-  }
-  if (q.includes('android') || q.includes('teléfono') || q.includes('telefono') || q.includes('windows') || q.includes('registrar') || q.includes('crear tienda')) {
-    return 'Tanto desde teléfono (Android / iOS) como desde computadora están habilitadas "Crear tienda" e "Iniciar sesión". Completa las 4 secciones (comercio y foto, ubicación IA y delivery, acceso y términos) y entra a tu panel.';
-  }
-  if (
-    q.includes('modera') ||
-    q.includes('revis') ||
-    q.includes('apt') ||
-    q.includes('bloqu') ||
-    q.includes('descrip') ||
-    (q.includes('ia') && (q.includes('imagen') || q.includes('título') || q.includes('titulo') || q.includes('producto')))
-  ) {
-    return context.screen === 'dashboard'
-      ? 'Al iniciar sesión, la IA visualiza la imagen, el título y la descripción antes de publicar o editar un producto. Si detecta contenido prohibido, bloquea la publicación; si las IAs fallan temporalmente, ese paso se omite rápido para no detener tu catálogo.'
-      : 'Cuando inicies sesión con tu comercio, la IA de ayuda podrá visualizar la imagen, el título y la descripción de cada producto y bloqueará cualquiera que no sea apto para todo público.';
-  }
-  if (q.includes('7') || q.includes('producto') || q.includes('imagen') || q.includes('foto')) {
-    return 'Si tu tienda está registrada con Cédula, en "Nuevo producto" escribe el nombre exacto del artículo, pulsa buscar y selecciona 1 de las 7 opciones devueltas. Si tienes RIF, además puedes subir fotos reales desde tu dispositivo.';
-  }
-  if (q.includes('bcv') || q.includes('dolar') || q.includes('dólar') || q.includes('tasa')) {
-    return 'La tasa USD/VES se actualiza automáticamente desde el BCV oficial (y puedes refrescarla manualmente con el botón de tasa en tiempo real) para convertir precios entre dólares y bolívares.';
-  }
-  if (q.includes('qr') || q.includes('secret') || q.includes('clave') || q.includes('dispositivo')) {
-    return 'En Configuración puedes revelar o copiar tu Secret Key cifrada con AES-GCM y generar un QR para vincular rápidamente tu sesión en teléfono o PC sin escribir la contraseña.';
-  }
-  if (q.includes('vendedor') || q.includes('público') || q.includes('publico') || q.includes('privado')) {
-    return 'Tu nombre personal de vendedor es estrictamente interno para validación de la cuenta y nunca se muestra en el enlace público ni en la app de clientes.';
-  }
-  return 'Estoy disponible para ayudarte con AlExpressVE en Venezuela: registro con RIF o Cédula desde teléfono o PC, verificación facial por videollamada IA, actualización a RIF en Configuración y catálogo con tasa BCV en tiempo real. ¿Sobre qué apartado necesitas ayuda?';
 }
 
 export async function normalizeImageFileToDataUrl(
   file: File,
   maxDim = 920,
-  maxLength = 148000
+  maxLength = 145000
 ): Promise<string> {
   const looksLikeImage =
     file.type.startsWith('image/') ||
@@ -545,7 +573,7 @@ export async function normalizeImageFileToDataUrl(
     new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('No se pudo decodificar este formato de imagen en el navegador.'));
+      img.onerror = () => reject(new Error('No se pudo decodificar la imagen en el navegador.'));
       img.src = src;
     });
 
@@ -563,9 +591,7 @@ export async function normalizeImageFileToDataUrl(
     });
     img = await loadImageFromSource(rawDataUrl);
   } finally {
-    if (objectUrl) {
-      URL.revokeObjectURL(objectUrl);
-    }
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
   }
 
   let targetMax = maxDim;
@@ -577,18 +603,14 @@ export async function normalizeImageFileToDataUrl(
     canvas.width = Math.max(1, Math.round((img.width || 640) * scale));
     canvas.height = Math.max(1, Math.round((img.height || 480) * scale));
     const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('No se pudo inicializar el procesador gráfico para leer la foto.');
-    }
+    if (!ctx) throw new Error('No se pudo inicializar el procesador gráfico.');
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
     for (const q of qualities) {
       const dataUrl = canvas.toDataURL('image/jpeg', q);
-      if (dataUrl.length <= maxLength) {
-        return dataUrl;
-      }
+      if (dataUrl.length <= maxLength) return dataUrl;
     }
     targetMax = Math.max(320, Math.round(targetMax * 0.7));
   }
@@ -604,418 +626,13 @@ export async function normalizeImageFileToDataUrl(
   return finalCanvas.toDataURL('image/jpeg', 0.42);
 }
 
-export async function askHelpAssistant(payload: {
-  message: string;
-  history: HelpChatMessage[];
-  context: { screen: 'auth' | 'dashboard'; docType?: DocType; isAndroid: boolean; adminPanel?: boolean };
-  imageDataUrl?: string;
-}): Promise<HelpAssistantResponse> {
-  if (isStaticNoBackendHost()) {
-    if (payload.imageDataUrl || payload.context.adminPanel) {
-      throw new Error(
-        'El análisis multimodal de fotos y la IA técnica de servidor requieren estar conectados al servidor de AlExpressVE. Las consultas de texto y el soporte humano siguen funcionando normalmente.'
-      );
-    }
-    return { reply: buildStaticHelpReply(payload.message, payload.context), mode: 'text' };
-  }
-  try {
-    return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  } catch (err) {
-    if (payload.imageDataUrl || payload.context.adminPanel) {
-      const rawMsg = err instanceof Error ? err.message : '';
-      if (rawMsg.startsWith('API_HTTP_404') || rawMsg.startsWith('API_HTTP_405')) {
-        throw new Error(
-          'El análisis multimodal de fotos y la IA técnica de servidor requieren estar conectados al servidor de AlExpressVE. Las consultas de texto y el soporte humano siguen funcionando normalmente.'
-        );
-      }
-      throw err instanceof Error
-        ? err
-        : new Error('No se pudo procesar tu solicitud con la IA en este momento.');
-    }
-    return { reply: buildStaticHelpReply(payload.message, payload.context), mode: 'text' };
-  }
-}
-
-const UNSAFE_PRODUCT_CLIENT_RE =
-  /\b(nsfw|porn|porno|pornograf[ií]a|desnud[oa]s?|nude|naked|er[oó]tic[oa]|sex(o|ual|shop|toy)?|vibrador|dildo|xxx|hentai|escort|prostituc|onlyfans|gore|cad[aá]ver|decapit|mutila|asesinat|violencia\s+extrema|arma(s)?\s+de\s+fuego|pistola|rev[oó]lver|rifle|munici[oó]n|escopeta|explosiv|dinamita|granada|droga(s)?|coca[ií]na|marihuana|cannabis|hero[ií]na|metanfetamina|fentanilo|suicid|autolesi[oó]n|terroris|racis|naz[ií]|pedofil|menor(es)?\s+sexy|tarjetas?\s+clonad|billetes?\s+fals)\b/i;
-
-export class ProductModerationBlockedError extends Error {
-  moderation: ProductModerationResult;
-  constructor(moderation: ProductModerationResult) {
-    super(
-      moderation.reason ||
-        'Publicación bloqueada: la imagen, el título o la descripción no son aptos para todo público.'
-    );
-    this.name = 'ProductModerationBlockedError';
-    this.moderation = moderation;
-  }
-}
-
-function checkProductContentDeterministic(payload: {
-  title: string;
-  description: string;
-  category?: string;
-  subcategory?: string;
-}): ProductModerationResult {
-  const titleUnsafe = UNSAFE_PRODUCT_CLIENT_RE.test(payload.title);
-  const descUnsafe = UNSAFE_PRODUCT_CLIENT_RE.test(
-    `${payload.description} ${payload.category || ''} ${payload.subcategory || ''}`
-  );
-  if (titleUnsafe || descUnsafe) {
-    return {
-      approved: false,
-      titleApt: !titleUnsafe,
-      descriptionApt: !descUnsafe,
-      imageApt: true,
-      reason:
-        'Publicación bloqueada: el título o la descripción contiene contenido no apto para todo público o prohibido en AlExpressVE.',
-      suggestions: [
-        'Describe un artículo lícito y apto para todo público.',
-        'Evita contenido sexual/NSFW, armas, explosivos, drogas o violencia.',
-      ],
-      evaluatedWithAi: false,
-    };
-  }
-  return {
-    approved: true,
-    titleApt: true,
-    descriptionApt: true,
-    imageApt: true,
-    reason: 'Verificación básica de texto aprobada.',
-    suggestions: [],
-    evaluatedWithAi: false,
-  };
-}
-
-export async function moderateProductContent(payload: {
-  title: string;
-  description: string;
-  category?: string;
-  subcategory?: string;
-  imageUrl?: string;
-}): Promise<ProductModerationResult> {
-  if (!auth.currentUser) {
-    throw new Error('Debes iniciar sesión para que la IA revise tu producto.');
-  }
-  const cleanTitle = payload.title.trim().slice(0, 120);
-  const cleanDescription = payload.description.trim().slice(0, 500);
-  if (cleanTitle.length < 2) {
-    throw new Error('El título del producto debe tener al menos 2 caracteres.');
-  }
-  if (cleanDescription.length < 5) {
-    throw new Error('La descripción del producto debe tener al menos 5 caracteres.');
-  }
-
-  const localCheck = checkProductContentDeterministic({
-    title: cleanTitle,
-    description: cleanDescription,
-    category: payload.category,
-    subcategory: payload.subcategory,
-  });
-  if (!localCheck.approved) {
-    return localCheck;
-  }
-
-  if (isStaticNoBackendHost()) {
-    return {
-      ...localCheck,
-      skippedAi: true,
-      reason: 'Publicación rápida: las IAs no están disponibles en este momento y se omitió la revisión visual.',
-    };
-  }
-
-  try {
-    return await apiFetch<ProductModerationResult>('/api/products/moderate', {
-      method: 'POST',
-      body: JSON.stringify({
-        title: cleanTitle,
-        description: cleanDescription,
-        category: payload.category || '',
-        subcategory: payload.subcategory || '',
-        imageUrl: payload.imageUrl || '',
-      }),
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err || '');
-    if (msg.includes('401') || msg.includes('Sesión') || msg.includes('Token')) {
-      throw err;
-    }
-    return {
-      ...localCheck,
-      skippedAi: true,
-      reason: 'Publicación rápida: las IAs no están disponibles en este momento y se omitió la revisión visual.',
-    };
-  }
-}
-
-export async function verifySeniat(docType: DocType, docNumber: string): Promise<SeniatVerificationResult> {
-  if (!isStaticNoBackendHost()) {
-    try {
-      return await apiFetch<SeniatVerificationResult>('/api/seniat/verify', {
-        method: 'POST',
-        body: JSON.stringify({ docType, docNumber }),
-      });
-    } catch (err) {
-      const withSeniat = err as Error & { seniat?: SeniatVerificationResult };
-      if (withSeniat.seniat) throw err;
-    }
-  }
-
-  const cleaned = docNumber.trim().toUpperCase().replace(/[.\s-]/g, '');
-  if (docType === 'RIF') {
-    const m = cleaned.match(/^([JVEGPC])(\d{6,8})(\d)$/);
-    if (!m) {
-      return {
-        valid: false,
-        normalized: docNumber.trim().toUpperCase(),
-        docType,
-        status: 'invalid_format',
-        taxpayerName: null,
-        ivaAgent: null,
-        ivaContributor: null,
-        source: 'format_check',
-        message: 'Formato de RIF inválido. Usa por ejemplo J-12345678-9.',
-      };
-    }
-    const [, letter, rawBody, checkDigit] = m;
-    const body = rawBody.padStart(8, '0');
-    const expected = computeClientSeniatCheckDigit(letter, body);
-    const normalized = `${letter}-${body}-${checkDigit}`;
-    if (expected !== Number(checkDigit)) {
-      return {
-        valid: false,
-        normalized,
-        docType,
-        status: 'invalid_digit',
-        taxpayerName: null,
-        ivaAgent: null,
-        ivaContributor: null,
-        source: 'math_check',
-        message: `El dígito verificador de ${normalized} no coincide con SENIAT (debería terminar en ${expected}).`,
-      };
-    }
-    return {
-      valid: true,
-      normalized,
-      docType,
-      status: 'valid_format_seniat_unreachable',
-      taxpayerName: null,
-      ivaAgent: null,
-      ivaContributor: null,
-      source: 'math_check',
-      message: `RIF ${normalized} validado matemáticamente según algoritmo oficial SENIAT.`,
-    };
-  }
-
-  const cm = cleaned.match(/^([VE])?(\d{5,9})$/);
-  if (!cm) {
-    return {
-      valid: false,
-      normalized: docNumber.trim().toUpperCase(),
-      docType,
-      status: 'invalid_format',
-      taxpayerName: null,
-      ivaAgent: null,
-      ivaContributor: null,
-      source: 'format_check',
-      message: 'Cédula inválida. Usa por ejemplo V-12345678 o 12345678.',
-    };
-  }
-  const letter = cm[1] || 'V';
-  const num = cm[2];
-  const normalized = `${letter}-${num}`;
-  const body = num.padStart(8, '0').slice(-8);
-  const derivedDigit = computeClientSeniatCheckDigit(letter, body);
-  return {
-    valid: true,
-    normalized,
-    derivedRif: `${letter}-${body}-${derivedDigit}`,
-    docType,
-    status: 'valid_format_seniat_unreachable',
-    taxpayerName: null,
-    ivaAgent: null,
-    ivaContributor: null,
-    source: 'math_check',
-    message: `Cédula ${normalized} validada (RIF personal ${letter}-${body}-${derivedDigit}).`,
-  };
-}
-
-export async function searchGoogleProductImages(queryText: string): Promise<{
-  query: string;
-  options: GoogleImageOption[];
-  groundedWithGemini: boolean;
-}> {
-  if (!isStaticNoBackendHost()) {
-    try {
-      return await apiFetch('/api/products/google-image-search', {
-        method: 'POST',
-        body: JSON.stringify({ query: queryText }),
-      });
-    } catch {
-      // Fallback to public catalogs
-    }
-  }
-
-  const clean = queryText.trim();
-  const collected: GoogleImageOption[] = [];
-
-  try {
-    const mlResp = await fetch(
-      `https://api.mercadolibre.com/sites/MLV/search?q=${encodeURIComponent(clean)}&limit=7`
-    );
-    if (mlResp.ok) {
-      const mlJson = (await mlResp.json()) as {
-        results?: Array<{ id?: string; title?: string; thumbnail?: string; permalink?: string }>;
-      };
-      for (const item of mlJson.results || []) {
-        if (collected.length >= 7) break;
-        if (!item.thumbnail) continue;
-        const hdThumb = item.thumbnail.replace(/^http:/i, 'https:').replace(/-I\.jpg$/i, '-O.jpg');
-        collected.push({
-          id: `mlv-${item.id || collected.length}`,
-          title: item.title || clean,
-          subtitle: 'Catálogo Venezuela (MercadoLibre VE)',
-          imageUrl: hdThumb,
-          originalImageUrl: hdThumb,
-          sourceUrl: item.permalink || 'https://www.mercadolibre.com.ve',
-          sourceHost: 'mercadolibre.com.ve',
-          hasRealPhoto: true,
-        });
-      }
-    }
-  } catch {
-    // ignore and try OpenFoodFacts
-  }
-
-  if (collected.length < 7) {
-    try {
-      const offResp = await fetch(
-        `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(
-          clean
-        )}&search_simple=1&action=process&json=1&page_size=5`
-      );
-      if (offResp.ok) {
-        const offJson = (await offResp.json()) as {
-          products?: Array<{
-            code?: string;
-            product_name?: string;
-            brands?: string;
-            image_front_url?: string;
-            image_url?: string;
-            url?: string;
-          }>;
-        };
-        for (const p of offJson.products || []) {
-          if (collected.length >= 7) break;
-          const img = p.image_front_url || p.image_url;
-          if (!img || !/^https?:\/\//i.test(img)) continue;
-          collected.push({
-            id: `off-${p.code || collected.length}`,
-            title: (p.product_name || clean).slice(0, 80),
-            subtitle: (p.brands || 'OpenFoodFacts').slice(0, 50),
-            imageUrl: img,
-            originalImageUrl: img,
-            sourceUrl: p.url || 'https://world.openfoodfacts.org',
-            sourceHost: 'world.openfoodfacts.org',
-            hasRealPhoto: true,
-          });
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  if (collected.length < 7) {
-    try {
-      const wikiResp = await fetch(
-        `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
-          clean
-        )}&gsrlimit=7&prop=imageinfo&iiprop=url&iiurlwidth=640&format=json&origin=*`
-      );
-      if (wikiResp.ok) {
-        const wikiJson = (await wikiResp.json()) as {
-          query?: {
-            pages?: Record<
-              string,
-              {
-                pageid?: number;
-                title?: string;
-                imageinfo?: Array<{ thumburl?: string; url?: string; descriptionurl?: string }>;
-              }
-            >;
-          };
-        };
-        const pages = Object.values(wikiJson.query?.pages || {});
-        for (const page of pages) {
-          if (collected.length >= 7) break;
-          const info = page.imageinfo?.[0];
-          const img = info?.thumburl || info?.url;
-          if (!img || /\.(svg|pdf|ogg|webm)$/i.test(img)) continue;
-          collected.push({
-            id: `wiki-${page.pageid || collected.length}`,
-            title: (page.title || clean).replace(/^File:/i, '').replace(/\.[^.]+$/, ''),
-            subtitle: 'Wikimedia Commons',
-            imageUrl: img,
-            originalImageUrl: img,
-            sourceUrl: info?.descriptionurl || img,
-            sourceHost: 'commons.wikimedia.org',
-            hasRealPhoto: true,
-          });
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const palettes = [
-    ['#FFF1F2', '#BE123C'],
-    ['#ECFDF5', '#065F46'],
-    ['#F1F5F9', '#0F172A'],
-    ['#FEF3C7', '#92400E'],
-  ];
-  const escapeXml = (s: string) =>
-    s.replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
-
-  while (collected.length < 7) {
-    const idx = collected.length + 1;
-    const [bg, fg] = palettes[(idx - 1) % palettes.length];
-    const safeTitle = escapeXml(clean.slice(0, 34));
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="${bg}"/><rect x="24" y="24" width="352" height="252" rx="16" fill="#FFFFFF" stroke="#E2E8F0"/><rect x="156" y="54" width="88" height="88" rx="20" fill="${bg}"/><path d="M180 86h40l6 34h-52l6-34zm8 0a12 12 0 0 1 24 0" fill="none" stroke="${fg}" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><text x="200" y="184" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#0F172A">${safeTitle}</text><text x="200" y="212" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#64748B">AlExpressVE Catálogo</text><text x="200" y="244" text-anchor="middle" font-family="monospace" font-size="11" fill="${fg}">Opción estándar #${idx}</text></svg>`;
-    const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-    collected.push({
-      id: `preset-${idx}`,
-      title: `${clean} — Opción ${idx}`,
-      subtitle: 'Catálogo estándar AlExpressVE',
-      imageUrl: dataUrl,
-      originalImageUrl: dataUrl,
-      sourceUrl: `https://www.google.com/search?q=${encodeURIComponent(clean)}`,
-      sourceHost: 'google.com',
-      hasRealPhoto: false,
-    });
-  }
-
-  return {
-    query: clean,
-    options: collected.slice(0, 7),
-    groundedWithGemini: false,
-  };
-}
-
 export async function uploadImageCloudinary(
   file: File,
   uid: string,
-  tipo: 'negocio' | 'producto' | 'perfil'
+  tipo: 'negocio' | 'producto' | 'perfil' | 'comprobante' | 'kyc' | 'resena' | 'soporte'
 ): Promise<string> {
-  if (!file.type.startsWith('image/')) {
-    throw new Error('Selecciona un archivo de imagen válido.');
-  }
-  if (file.size > 5 * 1024 * 1024) {
-    throw new Error('La imagen debe pesar 5 MB o menos.');
+  if (file.size > 8 * 1024 * 1024) {
+    throw new Error('El archivo debe pesar 8 MB o menos.');
   }
   const formData = new FormData();
   formData.append('file', file);
@@ -1027,8 +644,8 @@ export async function uploadImageCloudinary(
       method: 'POST',
       body: formData,
     }),
-    'subir la imagen a Cloudinary',
-    45000
+    'subir archivo a Cloudinary',
+    40000
   );
   const data = (await response.json().catch(() => ({}))) as {
     secure_url?: string;
@@ -1040,36 +657,53 @@ export async function uploadImageCloudinary(
   return data.secure_url;
 }
 
-export async function compressAvatarDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const maxDim = 320;
-        let { width, height } = img;
-        if (width > maxDim || height > maxDim) {
-          const ratio = Math.min(maxDim / width, maxDim / height);
-          width = Math.max(1, Math.round(width * ratio));
-          height = Math.max(1, Math.round(height * ratio));
-        }
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('No se pudo procesar la foto de perfil.'));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-        resolve(canvas.toDataURL('image/jpeg', 0.75));
-      };
-      img.onerror = () => reject(new Error('Imagen de perfil inválida.'));
-      img.src = String(reader.result || '');
+const SAFE_ATTACHMENT_MIME_RE = /^(image\/(jpeg|jpg|png|webp|gif)|application\/pdf|text\/plain|text\/csv)$/i;
+
+export async function uploadAsset(
+  file: File,
+  uid: string,
+  folder: 'producto' | 'perfil' | 'comprobante' | 'kyc' | 'resena' | 'soporte'
+): Promise<string> {
+  if (file.size > 6 * 1024 * 1024) {
+    throw new Error('El archivo excede el tamaño máximo permitido de 6 MB.');
+  }
+  const mime = (file.type || '').toLowerCase();
+  const isImage = mime.startsWith('image/');
+  if (mime && !SAFE_ATTACHMENT_MIME_RE.test(mime)) {
+    throw new Error('Formato de archivo no permitido. Usa imágenes (JPG, PNG, WEBP), PDF o texto plano.');
+  }
+
+  if (isImage) {
+    try {
+      return await uploadImageCloudinary(file, uid, folder);
+    } catch {
+      // Fallback to Firebase Storage / compressed data URL below
+    }
+  }
+
+  try {
+    const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60);
+    const bucketMap: Record<typeof folder, string> = {
+      producto: `productos/${uid}`,
+      perfil: `productos/${uid}`,
+      comprobante: `comprobantes/${uid}`,
+      kyc: `compradores_kyc/${uid}`,
+      resena: `resenas/${uid}`,
+      soporte: `soporte/${uid}`,
     };
-    reader.onerror = () => reject(new Error('No se pudo leer el archivo de imagen.'));
-    reader.readAsDataURL(file);
-  });
+    const fileRef = storageRef(storage, `${bucketMap[folder]}/${Date.now()}-${cleanName}`);
+    await withTimeout(uploadBytes(fileRef, file), 'subir archivo a Firebase Storage', 25000);
+    return await getDownloadURL(fileRef);
+  } catch {
+    if (!isImage) {
+      throw new Error('No se pudo subir el documento adjunto a Firebase Storage. Verifica las reglas de Storage o usa una captura de imagen.');
+    }
+    return await normalizeImageFileToDataUrl(file, 900, 140000);
+  }
+}
+
+export async function compressAvatarDataUrl(file: File): Promise<string> {
+  return normalizeImageFileToDataUrl(file, 360, 120000);
 }
 
 async function resolveMandatoryProfilePhoto(
@@ -1079,17 +713,14 @@ async function resolveMandatoryProfilePhoto(
 ): Promise<{ url: string; warning?: string }> {
   if (logoFile) {
     try {
-      const cloudUrl = (await uploadImageCloudinary(logoFile, uid, 'perfil')).slice(0, 1000);
-      return { url: cloudUrl };
+      const url = (await uploadAsset(logoFile, uid, 'perfil')).slice(0, 145000);
+      return { url };
     } catch (uploadErr) {
       try {
         const compressed = await compressAvatarDataUrl(logoFile);
         return {
           url: compressed.slice(0, 145000),
-          warning:
-            uploadErr instanceof Error
-              ? `Foto guardada localmente porque Cloudinary no respondió (${uploadErr.message}).`
-              : 'Foto guardada localmente.',
+          warning: uploadErr instanceof Error ? uploadErr.message : 'Foto guardada localmente.',
         };
       } catch {
         throw new Error('No se pudo procesar la foto de perfil obligatoria.');
@@ -1127,7 +758,7 @@ export async function sendEmailOtp(payload: {
     );
     return { otp, sentViaEmailJs: true };
   } catch (err) {
-    console.warn('EmailJS no pudo enviar OTP; se habilitará registro directo con verificación Firebase:', err);
+    console.warn('EmailJS no pudo enviar OTP:', err);
     return { otp, sentViaEmailJs: false };
   }
 }
@@ -1144,9 +775,7 @@ function buildStoreSlug(storeName: string, uid: string): string {
 function getLocalDeviceId(): string {
   let id = localStorage.getItem('aev_device_id');
   if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
-    id = crypto.randomUUID
-      ? crypto.randomUUID()
-      : bytesToHex(crypto.getRandomValues(new Uint8Array(12)));
+    id = crypto.randomUUID ? crypto.randomUUID() : bytesToHex(crypto.getRandomValues(new Uint8Array(12)));
     localStorage.setItem('aev_device_id', id);
   }
   return id;
@@ -1154,7 +783,6 @@ function getLocalDeviceId(): string {
 
 async function registerDeviceInFirestore(uid: string, deviceName: string): Promise<void> {
   const id = getLocalDeviceId();
-  const path = `${COLLECTIONS.MERCHANTS}/${uid}/${COLLECTIONS.DEVICES}/${id}`;
   const deviceRef = doc(db, COLLECTIONS.MERCHANTS, uid, COLLECTIONS.DEVICES, id);
   const cleanName = (deviceName || 'Dispositivo').trim().slice(0, 100) || 'Dispositivo';
   const cleanUa = navigator.userAgent.slice(0, 220);
@@ -1176,10 +804,8 @@ async function registerDeviceInFirestore(uid: string, deviceName: string): Promi
         creado_en: serverTimestamp(),
       });
     }
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      console.warn(`No se pudo registrar el dispositivo (${path}):`, err);
-    }
+  } catch {
+    // non-fatal
   }
 }
 
@@ -1201,6 +827,53 @@ async function listDevicesFromFirestore(uid: string): Promise<DeviceRecord[]> {
   } catch {
     return [];
   }
+}
+
+function parseDeliveryConfig(data: Record<string, unknown>): DeliveryConfig {
+  const rawMode = String(data.delivery_modo || (data.delivery_habilitado ? 'flat' : 'disabled'));
+  const mode: DeliveryConfig['mode'] =
+    rawMode === 'free' || rawMode === 'flat' || rawMode === 'zones' || rawMode === 'disabled'
+      ? rawMode
+      : data.delivery_habilitado
+        ? 'flat'
+        : 'disabled';
+  const zones = Array.isArray(data.delivery_zonas)
+    ? data.delivery_zonas.map((z: Record<string, unknown>, idx: number) => ({
+        id: String(z.id || `z-${idx}`),
+        name: String(z.nombre || z.name || 'Zona'),
+        cityOrState: String(z.ciudad_estado || z.cityOrState || ''),
+        priceUsd: Number(z.tarifa_usd ?? z.priceUsd ?? 0),
+        maxDistanceKm:
+          typeof z.distancia_max_km === 'number'
+            ? z.distancia_max_km
+            : typeof z.maxDistanceKm === 'number'
+              ? z.maxDistanceKm
+              : undefined,
+        notes: typeof z.notas === 'string' ? z.notas : undefined,
+      }))
+    : [];
+  return {
+    mode,
+    flatFeeUsd: Number(data.delivery_tarifa_fija_usd ?? 2.5),
+    freeOverUsd:
+      typeof data.delivery_gratis_desde_usd === 'number' && data.delivery_gratis_desde_usd > 0
+        ? data.delivery_gratis_desde_usd
+        : undefined,
+    zones,
+    conditions: typeof data.delivery_condiciones === 'string' ? data.delivery_condiciones : undefined,
+  };
+}
+
+function parseStoreSchedule(data: Record<string, unknown>): StoreScheduleDay[] {
+  if (!Array.isArray(data.horarios_semana) || data.horarios_semana.length === 0) {
+    return DEFAULT_STORE_SCHEDULE;
+  }
+  return data.horarios_semana.map((d: Record<string, unknown>, idx: number) => ({
+    day: (String(d.day || d.dia || DEFAULT_STORE_SCHEDULE[idx % 7].day) as StoreScheduleDay['day']),
+    open: Boolean(d.open ?? d.abierto ?? true),
+    from: String(d.from || d.desde || '08:00'),
+    to: String(d.to || d.hasta || '18:00'),
+  }));
 }
 
 function mapFirestoreMerchant(
@@ -1240,31 +913,23 @@ function mapFirestoreMerchant(
     payoutBank: String(data.banco_receptor || ''),
     payoutPhone: String(data.telefono_pago || ''),
     payoutDocument: String(data.cedula_titular_pago || ''),
+    payoutHolderName: typeof data.titular_pago_nombre === 'string' ? data.titular_pago_nombre : undefined,
     email: String(data.email || auth.currentUser?.email || ''),
     description: String(data.descripcion || ''),
     website: String(data.pagina_web || ''),
     address: String(data.direccion || ''),
     location,
     deliveryEnabled: Boolean(data.delivery_habilitado),
+    deliveryConfig: parseDeliveryConfig(data),
+    scheduleSummary: String(data.horarios_resumen || 'Lun - Sáb: 8:00 AM - 6:00 PM'),
+    schedule: parseStoreSchedule(data),
     logoUrl: String(data.foto_perfil || ''),
     verified: Boolean(data.verificado),
-    verifiedAt:
-      typeof data.fecha_verificacion === 'string' && data.fecha_verificacion
-        ? data.fecha_verificacion
-        : undefined,
-    verificationSummary:
-      typeof data.verificacion_resumen === 'string' && data.verificacion_resumen
-        ? data.verificacion_resumen
-        : undefined,
+    verifiedAt: typeof data.fecha_verificacion === 'string' && data.fecha_verificacion ? data.fecha_verificacion : undefined,
+    verificationSummary: typeof data.verificacion_resumen === 'string' && data.verificacion_resumen ? data.verificacion_resumen : undefined,
     suspended: Boolean(data.cuenta_suspendida),
-    suspensionReason:
-      typeof data.suspension_motivo === 'string' && data.suspension_motivo
-        ? data.suspension_motivo
-        : undefined,
-    suspendedUntil:
-      typeof data.suspension_hasta === 'string' && data.suspension_hasta
-        ? data.suspension_hasta
-        : undefined,
+    suspensionReason: typeof data.suspension_motivo === 'string' && data.suspension_motivo ? data.suspension_motivo : undefined,
+    suspendedUntil: typeof data.suspension_hasta === 'string' && data.suspension_hasta ? data.suspension_hasta : undefined,
     accountStatus:
       (data.estado_cuenta as MerchantAccount['accountStatus']) ||
       (data.cuenta_suspendida ? 'suspendida' : 'activa'),
@@ -1274,33 +939,766 @@ function mapFirestoreMerchant(
       typeof data.url_tienda === 'string' && data.url_tienda
         ? data.url_tienda
         : `${locationOriginSafe()}?tienda=${encodeURIComponent(slug)}`,
+    ratingAverage: Number(data.calificacion_promedio || 0),
+    ratingCount: Number(data.calificacion_total || 0),
     devices,
     createdAt: toIsoDate(data.created_at),
     updatedAt: toIsoDate(data.updated_at),
   };
 }
 
-function locationOriginSafe(): string {
-  if (typeof window === 'undefined') return '';
-  return `${window.location.origin}${window.location.pathname}`;
+function mapFirestoreBuyer(uid: string, d: Record<string, unknown>): BuyerAccount {
+  const pm = (d.pago_movil_reembolso as Record<string, unknown>) || {};
+  const prefsRaw = (d.notificaciones_preferencias as Record<string, boolean>) || {};
+  return {
+    id: uid,
+    role: 'comprador',
+    cedula: String(d.cedula || ''),
+    fullName: String(d.nombre_completo || ''),
+    birthDate: String(d.fecha_nacimiento || ''),
+    phone: String(d.telefono || ''),
+    address: String(d.direccion || ''),
+    location: {
+      lat: Number(d.ubicacion_lat ?? 10.4806),
+      lng: Number(d.ubicacion_lng ?? -66.9036),
+      country: 'VE',
+      source: d.ubicacion_fuente === 'gps' ? 'gps' : 'map_click',
+    },
+    refundPagoMovil: {
+      bankName: String(pm.banco || pm.bankName || ''),
+      phone: String(pm.telefono || pm.phone || ''),
+      documentId: String(pm.cedula || pm.documentId || ''),
+      holderName: String(pm.titular || pm.holderName || ''),
+    },
+    email: String(d.email || ''),
+    kycStatus: (d.kyc_estado as BuyerKycStatus) || 'unverified',
+    kycProvider: typeof d.kyc_proveedor === 'string' ? d.kyc_proveedor : undefined,
+    kycSummary: typeof d.kyc_resumen === 'string' ? d.kyc_resumen : undefined,
+    kycRejectionReason: typeof d.kyc_motivo_rechazo === 'string' ? d.kyc_motivo_rechazo : undefined,
+    kycAttempts: Number(d.kyc_intentos || 0),
+    kycUpdatedAt: typeof d.kyc_updated_at === 'string' ? d.kyc_updated_at : undefined,
+    biometricConsentAccepted: Boolean(d.consentimiento_biometrico),
+    biometricConsentAt: typeof d.consentimiento_fecha === 'string' ? d.consentimiento_fecha : undefined,
+    biometricRetentionUntil:
+      typeof d.biometria_retencion_hasta === 'string' ? d.biometria_retencion_hasta : undefined,
+    suspended: Boolean(d.cuenta_suspendida),
+    suspensionReason: typeof d.suspension_motivo === 'string' ? d.suspension_motivo : undefined,
+    notificationPrefs: { ...defaultNotificationPreferences(), ...prefsRaw },
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
 }
+
+export async function writeAuditLog(payload: {
+  actorName: string;
+  actorRole: UserRole | 'system';
+  action: string;
+  targetType: string;
+  targetId: string;
+  details: string;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) return;
+  try {
+    await addDoc(collection(db, COLLECTIONS.AUDIT_LOGS), {
+      actor_uid: user.uid,
+      actor_nombre: payload.actorName.slice(0, 100),
+      actor_rol: payload.actorRole,
+      accion: payload.action.slice(0, 120),
+      objetivo_tipo: payload.targetType.slice(0, 60),
+      objetivo_id: payload.targetId.slice(0, 128),
+      detalles: payload.details.slice(0, 500),
+      created_at: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking audit log
+  }
+}
+
+export async function sendNotification(payload: {
+  targetUid: string;
+  targetRole: 'comprador' | 'vendedor' | 'admin';
+  eventKey: NotificationEventKey;
+  title: string;
+  body: string;
+  linkModule?: 'compradores' | 'comercios' | 'admin';
+  referenceId?: string;
+}): Promise<void> {
+  if (!auth.currentUser || !payload.targetUid) return;
+  try {
+    await addDoc(collection(db, COLLECTIONS.NOTIFICATIONS), {
+      target_uid: payload.targetUid,
+      target_rol: payload.targetRole,
+      evento: payload.eventKey,
+      titulo: payload.title.slice(0, 140),
+      mensaje: payload.body.slice(0, 420),
+      modulo: payload.linkModule || 'compradores',
+      referencia_id: payload.referenceId || '',
+      leida: false,
+      created_at: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking notification
+  }
+}
+
+export function subscribeUserNotifications(
+  uid: string,
+  cb: (items: NotificationItem[]) => void
+): () => void {
+  const q = query(collection(db, COLLECTIONS.NOTIFICATIONS), where('target_uid', '==', uid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs
+        .map((d) => {
+          const x = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            targetUid: String(x.target_uid || uid),
+            targetRole: (x.target_rol as NotificationItem['targetRole']) || 'comprador',
+            eventKey: (x.evento as NotificationEventKey) || 'pedido_confirmado',
+            title: String(x.titulo || ''),
+            body: String(x.mensaje || ''),
+            linkModule: (x.modulo as NotificationItem['linkModule']) || 'compradores',
+            referenceId: typeof x.referencia_id === 'string' ? x.referencia_id : undefined,
+            read: Boolean(x.leida),
+            createdAt: toIsoDate(x.created_at),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      cb(items);
+    },
+    (err) => console.warn('Error cargando notificaciones:', err)
+  );
+}
+
+export async function markNotificationRead(id: string): Promise<void> {
+  await updateDoc(doc(db, COLLECTIONS.NOTIFICATIONS, id), { leida: true }).catch(() => undefined);
+}
+
+export async function markAllNotificationsRead(ids: string[]): Promise<void> {
+  if (ids.length === 0) return;
+  const batch = writeBatch(db);
+  for (const id of ids.slice(0, 40)) {
+    batch.update(doc(db, COLLECTIONS.NOTIFICATIONS, id), { leida: true });
+  }
+  await batch.commit().catch(() => undefined);
+}
+
+export interface DetectedUserContext {
+  uid: string;
+  email: string;
+  buyer: BuyerAccount | null;
+  merchant: MerchantAccount | null;
+  isAdmin: boolean;
+  adminRole: 'admin' | 'super_admin' | null;
+  adminName: string;
+}
+
+export async function detectUserContext(user: User): Promise<DetectedUserContext> {
+  const email = (user.email || '').trim().toLowerCase();
+  const isBootstrap = email === BOOTSTRAP_SUPER_ADMIN_EMAIL && user.emailVerified;
+
+  const [buyerSnap, merchantSnap, adminSnap] = await Promise.all([
+    getDoc(doc(db, COLLECTIONS.BUYERS, user.uid)).catch(() => null),
+    getDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid)).catch(() => null),
+    getDoc(doc(db, COLLECTIONS.ADMINS, user.uid)).catch(() => null),
+  ]);
+
+  const buyer = buyerSnap?.exists()
+    ? mapFirestoreBuyer(user.uid, buyerSnap.data() as Record<string, unknown>)
+    : null;
+  const merchant = merchantSnap?.exists()
+    ? mapFirestoreMerchant(
+        user.uid,
+        merchantSnap.data() as Record<string, unknown>,
+        await listDevicesFromFirestore(user.uid)
+      )
+    : null;
+
+  let isAdmin = isBootstrap || Boolean(merchant?.isAdmin);
+  let adminRole: 'admin' | 'super_admin' | null = isBootstrap
+    ? 'super_admin'
+    : merchant?.isAdmin
+      ? 'admin'
+      : null;
+  let adminName = user.displayName || merchant?.sellerName || buyer?.fullName || email;
+
+  if (adminSnap?.exists()) {
+    const ad = adminSnap.data() as Record<string, unknown>;
+    if (ad.activo === true && (ad.rol === 'admin' || ad.rol === 'super_admin')) {
+      isAdmin = true;
+      adminRole = ad.rol;
+      adminName = String(ad.nombre || adminName);
+    }
+  }
+
+  return {
+    uid: user.uid,
+    email,
+    buyer,
+    merchant,
+    isAdmin,
+    adminRole,
+    adminName,
+  };
+}
+
+// ======================================================
+// BUYER AUTH, PROFILE & KYC
+// ======================================================
+
+export async function loadBuyerByUid(uid: string): Promise<BuyerAccount | null> {
+  const snap = await getDoc(doc(db, COLLECTIONS.BUYERS, uid));
+  if (!snap.exists()) return null;
+  return mapFirestoreBuyer(uid, snap.data() as Record<string, unknown>);
+}
+
+export function subscribeBuyerProfile(uid: string, cb: (buyer: BuyerAccount) => void): () => void {
+  return onSnapshot(
+    doc(db, COLLECTIONS.BUYERS, uid),
+    (snap) => {
+      if (snap.exists()) {
+        cb(mapFirestoreBuyer(uid, snap.data() as Record<string, unknown>));
+      }
+    },
+    (err) => console.warn('Error en suscripción de comprador:', err)
+  );
+}
+
+const KNOWN_BUYER_HASHES_KEY = 'aev_known_buyer_hashes';
+
+export async function hashBuyerIdentifier(kind: 'email' | 'phone', normalized: string): Promise<string> {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(normalized));
+  const hex = Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${kind}_${hex}`;
+}
+
+function saveLocalBuyerHash(hashId: string): void {
+  try {
+    const raw = localStorage.getItem(KNOWN_BUYER_HASHES_KEY);
+    const list = raw ? (JSON.parse(raw) as string[]) : [];
+    if (!list.includes(hashId)) {
+      list.push(hashId);
+      localStorage.setItem(KNOWN_BUYER_HASHES_KEY, JSON.stringify(list.slice(-50)));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function hasLocalBuyerHash(hashId: string): boolean {
+  try {
+    const raw = localStorage.getItem(KNOWN_BUYER_HASHES_KEY);
+    const list = raw ? (JSON.parse(raw) as string[]) : [];
+    return Array.isArray(list) && list.includes(hashId);
+  } catch {
+    return false;
+  }
+}
+
+export async function recordBuyerIdentifierHashes(email: string, phone: string): Promise<void> {
+  const entries: Array<{ kind: 'email' | 'phone'; normalized: string }> = [];
+  const emailNorm = normalizeBuyerIdentifier(email);
+  if (emailNorm && emailNorm.kind === 'email') entries.push(emailNorm);
+  const phoneNorm = normalizeBuyerIdentifier(phone);
+  if (phoneNorm && phoneNorm.kind === 'phone') entries.push(phoneNorm);
+
+  await Promise.allSettled(
+    entries.map(async (entry) => {
+      const hashId = await hashBuyerIdentifier(entry.kind, entry.normalized);
+      saveLocalBuyerHash(hashId);
+      const ref = doc(db, COLLECTIONS.BUYER_IDENTIFIERS, hashId);
+      const existing = await getDoc(ref).catch(() => null);
+      if (existing?.exists()) return;
+      await setDoc(ref, {
+        tipo: entry.kind,
+        existe: true,
+        created_at: serverTimestamp(),
+      }).catch(() => undefined);
+    })
+  );
+}
+
+export async function checkBuyerIdentifierExists(rawInput: string): Promise<{
+  exists: boolean;
+  kind: 'email' | 'phone';
+  normalized: string;
+}> {
+  const parsed = normalizeBuyerIdentifier(rawInput);
+  if (!parsed) {
+    throw new Error(
+      'Ingresa un correo electrónico válido (ej. tucorreo@ejemplo.com) o un teléfono venezolano (ej. 04121234567).'
+    );
+  }
+
+  const hashId = await hashBuyerIdentifier(parsed.kind, parsed.normalized);
+
+  // 1. Fast point-lookup against zero-PII Firestore index
+  try {
+    const snap = await getDoc(doc(db, COLLECTIONS.BUYER_IDENTIFIERS, hashId));
+    if (snap.exists() && snap.data()?.existe === true) {
+      saveLocalBuyerHash(hashId);
+      return { exists: true, kind: parsed.kind, normalized: parsed.normalized };
+    }
+  } catch {
+    // Fallback cleanly to server check if rules not yet deployed remotely
+  }
+
+  // 2. Server-side check (Firestore REST index + Firebase Auth createAuthUri for legacy emails)
+  try {
+    const serverRes = await fetch('/api/buyers/check-identifier', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: rawInput.trim() }),
+    });
+    if (serverRes.ok) {
+      const data = (await serverRes.json()) as { exists?: boolean };
+      if (data.exists === true) {
+        saveLocalBuyerHash(hashId);
+        return { exists: true, kind: parsed.kind, normalized: parsed.normalized };
+      }
+    }
+  } catch {
+    // Ignore transient network errors and check local hash cache
+  }
+
+  // 3. Local hashed fallback on the same browser
+  if (hasLocalBuyerHash(hashId)) {
+    return { exists: true, kind: parsed.kind, normalized: parsed.normalized };
+  }
+
+  return { exists: false, kind: parsed.kind, normalized: parsed.normalized };
+}
+
+export async function registerBuyer(payload: {
+  cedula: string;
+  fullName: string;
+  birthDate: string;
+  phone: string;
+  address: string;
+  location: StoreLocation | null;
+  refundPagoMovil: PagoMovilInfo;
+  email: string;
+  password: string;
+  biometricConsentAccepted: boolean;
+}): Promise<{ buyer: BuyerAccount }> {
+  await persistenceReady;
+
+  const cleanName = payload.fullName.trim().slice(0, 120);
+  const cleanEmail = payload.email.trim().toLowerCase().slice(0, 150);
+  const cleanAddress = payload.address.trim().slice(0, 300);
+  const normalizedPhone = normalizePhoneVE(payload.phone);
+  const normalizedRefundPhone = normalizePhoneVE(payload.refundPagoMovil.phone);
+
+  if (cleanName.length < 3) throw new Error('Ingresa tu nombre completo.');
+  if (!isAdult18Plus(payload.birthDate)) {
+    throw new Error('Debes ser mayor de 18 años para registrarte en AlExpressVE.');
+  }
+  if (!normalizedPhone) throw new Error('Teléfono venezolano inválido. Ej: 04121234567.');
+  if (cleanAddress.length < 5) throw new Error('Ingresa tu dirección de residencia en Venezuela.');
+  if (!payload.location || !isInsideVenezuela(payload.location.lat, payload.location.lng)) {
+    throw new Error('Marca tu ubicación GPS dentro de Venezuela.');
+  }
+  if (
+    !payload.refundPagoMovil.bankName.trim() ||
+    !normalizedRefundPhone ||
+    payload.refundPagoMovil.documentId.trim().length < 5 ||
+    payload.refundPagoMovil.holderName.trim().length < 3
+  ) {
+    throw new Error('Completa los datos privados de Pago Móvil para posibles reembolsos.');
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) throw new Error('Correo electrónico inválido.');
+  if (payload.password.length < 8) throw new Error('La contraseña debe tener al menos 8 caracteres.');
+  if (!payload.biometricConsentAccepted) {
+    throw new Error('Debes aceptar el consentimiento informado para la verificación biométrica.');
+  }
+
+  const seniatCedula = await verifySeniat('CEDULA', payload.cedula);
+  if (!seniatCedula.valid) {
+    throw new Error(seniatCedula.message);
+  }
+
+  let credUser: User | null = null;
+  let createdNew = false;
+
+  try {
+    try {
+      const cred = await withTimeout(
+        createUserWithEmailAndPassword(auth, cleanEmail, payload.password),
+        'registrar comprador en Firebase Auth',
+        25000
+      );
+      credUser = cred.user;
+      createdNew = true;
+    } catch (authErr) {
+      const code = (authErr as { code?: string })?.code;
+      if (code !== 'auth/email-already-in-use') throw authErr;
+      const signInCred = await signInWithEmailAndPassword(auth, cleanEmail, payload.password);
+      const existing = await loadBuyerByUid(signInCred.user.uid);
+      if (existing) throw new Error('Este correo ya tiene una cuenta de comprador registrada. Inicia sesión.');
+      credUser = signInCred.user;
+    }
+
+    const uid = credUser.uid;
+    const nowIso = new Date().toISOString();
+    const retentionUntil = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
+    const prefs = defaultNotificationPreferences();
+
+    const buyerDoc = {
+      uid,
+      rol: 'comprador',
+      cedula: seniatCedula.normalized,
+      nombre_completo: cleanName,
+      fecha_nacimiento: payload.birthDate,
+      telefono: normalizedPhone,
+      direccion: cleanAddress,
+      ubicacion_lat: payload.location.lat,
+      ubicacion_lng: payload.location.lng,
+      ubicacion_fuente: payload.location.source,
+      pago_movil_reembolso: {
+        banco: payload.refundPagoMovil.bankName.trim().slice(0, 80),
+        telefono: normalizedRefundPhone,
+        cedula: payload.refundPagoMovil.documentId.trim().toUpperCase().slice(0, 20),
+        titular: payload.refundPagoMovil.holderName.trim().slice(0, 100),
+      },
+      email: cleanEmail,
+      kyc_estado: 'unverified',
+      kyc_intentos: 0,
+      consentimiento_biometrico: true,
+      consentimiento_fecha: nowIso,
+      biometria_retencion_hasta: retentionUntil,
+      notificaciones_preferencias: prefs,
+      cuenta_suspendida: false,
+      pais: 'VE',
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    };
+
+    try {
+      await setDoc(doc(db, COLLECTIONS.BUYERS, uid), buyerDoc);
+      await updateAuthProfile(credUser, { displayName: cleanName }).catch(() => undefined);
+    } catch (writeErr) {
+      if (createdNew) await credUser.delete().catch(() => undefined);
+      if (isPermissionDenied(writeErr)) {
+        handleFirestoreError(writeErr, OperationType.CREATE, `${COLLECTIONS.BUYERS}/${uid}`);
+      }
+      throw writeErr;
+    }
+
+    const buyer = await loadBuyerByUid(uid);
+    if (!buyer) throw new Error('No se pudo cargar el perfil del comprador.');
+    void recordBuyerIdentifierHashes(buyer.email, buyer.phone);
+    return { buyer };
+  } catch (err) {
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function loginBuyer(email: string, password: string): Promise<BuyerAccount> {
+  await persistenceReady;
+  try {
+    const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+    const buyer = await loadBuyerByUid(cred.user.uid);
+    if (!buyer) {
+      throw new Error('Esta cuenta no tiene perfil de comprador en AlExpressVE Compradores.');
+    }
+    void recordBuyerIdentifierHashes(buyer.email, buyer.phone);
+    return buyer;
+  } catch (err) {
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function updateBuyerNotificationPrefs(
+  uid: string,
+  prefs: NotificationPreferences
+): Promise<void> {
+  await updateDoc(doc(db, COLLECTIONS.BUYERS, uid), {
+    notificaciones_preferencias: prefs,
+    updated_at: serverTimestamp(),
+  });
+}
+
+export async function updateBuyerProfile(
+  uid: string,
+  payload: {
+    phone?: string;
+    address?: string;
+    location?: StoreLocation;
+    refundPagoMovil?: PagoMovilInfo;
+  }
+): Promise<BuyerAccount> {
+  const updates: Record<string, unknown> = { updated_at: serverTimestamp() };
+  if (payload.phone) {
+    const norm = normalizePhoneVE(payload.phone);
+    if (!norm) throw new Error('Teléfono venezolano inválido.');
+    updates.telefono = norm;
+  }
+  if (payload.address) updates.direccion = payload.address.trim().slice(0, 300);
+  if (payload.location) {
+    if (!isInsideVenezuela(payload.location.lat, payload.location.lng)) {
+      throw new Error('Tu ubicación debe estar dentro de Venezuela.');
+    }
+    updates.ubicacion_lat = payload.location.lat;
+    updates.ubicacion_lng = payload.location.lng;
+    updates.ubicacion_fuente = payload.location.source;
+  }
+  if (payload.refundPagoMovil) {
+    const normPm = normalizePhoneVE(payload.refundPagoMovil.phone);
+    if (!normPm) throw new Error('Teléfono de Pago Móvil inválido.');
+    updates.pago_movil_reembolso = {
+      banco: payload.refundPagoMovil.bankName.trim().slice(0, 80),
+      telefono: normPm,
+      cedula: payload.refundPagoMovil.documentId.trim().toUpperCase().slice(0, 20),
+      titular: payload.refundPagoMovil.holderName.trim().slice(0, 100),
+    };
+  }
+  await updateDoc(doc(db, COLLECTIONS.BUYERS, uid), updates);
+  const updated = await loadBuyerByUid(uid);
+  if (!updated) throw new Error('No se encontró el comprador.');
+  void recordBuyerIdentifierHashes(updated.email, updated.phone);
+  return updated;
+}
+
+export async function getKycProviderStatus(): Promise<{
+  configured: boolean;
+  providerName: string | null;
+  mode: string;
+  missingCredentials: string[];
+}> {
+  try {
+    return await apiFetch('/api/kyc/provider-status');
+  } catch {
+    return {
+      configured: false,
+      providerName: null,
+      mode: 'assisted_precheck_human_review',
+      missingCredentials: ['KYC_PROVIDER_NAME', 'KYC_PROVIDER_API_URL', 'KYC_PROVIDER_API_KEY'],
+    };
+  }
+}
+
+export async function submitBuyerKycVerification(payload: {
+  buyer: BuyerAccount;
+  cedulaImage: string;
+  faceFrames: string[];
+  instructions: string[];
+}): Promise<{ result: IdentityVerificationResult; sessionId: string; nextStatus: BuyerKycStatus }> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== payload.buyer.id) throw new Error('Sesión de comprador no activa.');
+
+  const result = await apiFetch<IdentityVerificationResult>('/api/kyc/verify-buyer', {
+    method: 'POST',
+    body: JSON.stringify({
+      fullName: payload.buyer.fullName,
+      cedula: payload.buyer.cedula,
+      birthDate: payload.buyer.birthDate,
+      biometricConsentAccepted: payload.buyer.biometricConsentAccepted,
+      cedulaImage: payload.cedulaImage,
+      faceFrames: payload.faceFrames,
+      instructions: payload.instructions,
+    }),
+  });
+
+  const passedPrecheck =
+    result.verified ||
+    (result.requiresHumanReview &&
+      result.cedulaOk &&
+      result.faceVideoOk &&
+      result.instructionsFollowed);
+  const nextStatus: BuyerKycStatus = passedPrecheck ? 'pending_review' : 'rejected';
+  const nowIso = new Date().toISOString();
+  const deleteAfter = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
+
+  const sessionRef = await addDoc(collection(db, COLLECTIONS.BIOMETRICS), {
+    comprador_uid: user.uid,
+    nombre_comprador: payload.buyer.fullName,
+    cedula: payload.buyer.cedula,
+    estado: nextStatus,
+    proveedor: result.provider || 'assisted_precheck_human_review',
+    external_session_id: result.externalSessionId || '',
+    cedula_imagen_url: payload.cedulaImage.slice(0, 150000),
+    rostros_frames: payload.faceFrames.slice(0, 4).map((f) => f.slice(0, 140000)),
+    instrucciones: payload.instructions.slice(0, 6),
+    precheck_resumen: (result.summary || '').slice(0, 300),
+    precheck_checklist: {
+      cedulaLegible: Boolean(result.cedulaOk),
+      faceDetected: Boolean(result.faceVideoOk),
+      livenessConsistent: Boolean(result.instructionsFollowed),
+      faceMatchesDocument: Boolean(result.faceMatchesDocument ?? true),
+    },
+    consentimiento_fecha: payload.buyer.biometricConsentAt || nowIso,
+    eliminar_despues_de: deleteAfter,
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  });
+
+  await updateDoc(doc(db, COLLECTIONS.BUYERS, user.uid), {
+    kyc_estado: nextStatus,
+    kyc_intentos: (payload.buyer.kycAttempts || 0) + 1,
+    kyc_proveedor: result.provider || 'assisted_precheck_human_review',
+    kyc_resumen: (result.summary || '').slice(0, 300),
+    kyc_motivo_rechazo: nextStatus === 'rejected' ? (result.reason || '').slice(0, 300) : '',
+    kyc_updated_at: nowIso,
+    updated_at: serverTimestamp(),
+  });
+
+  return { result, sessionId: sessionRef.id, nextStatus };
+}
+
+export async function deleteBuyerBiometrics(sessionId: string): Promise<void> {
+  await deleteDoc(doc(db, COLLECTIONS.BIOMETRICS, sessionId));
+}
+
+export function subscribeBuyerKycSessions(
+  buyerUid: string,
+  cb: (sessions: BuyerKycSession[]) => void
+): () => void {
+  const q = query(collection(db, COLLECTIONS.BIOMETRICS), where('comprador_uid', '==', buyerUid));
+  return onSnapshot(q, (snap) => {
+    const list = snap.docs
+      .map((d) => mapKycSession(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    cb(list);
+  });
+}
+
+function mapKycSession(id: string, d: Record<string, unknown>): BuyerKycSession {
+  const chk = (d.precheck_checklist as Record<string, boolean>) || {};
+  return {
+    id,
+    buyerUid: String(d.comprador_uid || ''),
+    buyerName: String(d.nombre_comprador || 'Comprador'),
+    cedula: String(d.cedula || ''),
+    status: (d.estado as BuyerKycStatus) || 'pending_review',
+    provider: String(d.proveedor || 'assisted_precheck_human_review'),
+    externalSessionId: typeof d.external_session_id === 'string' ? d.external_session_id : undefined,
+    cedulaImageUrl: String(d.cedula_imagen_url || ''),
+    faceFrames: Array.isArray(d.rostros_frames) ? (d.rostros_frames as string[]) : [],
+    instructions: Array.isArray(d.instrucciones) ? (d.instrucciones as string[]) : [],
+    aiPrecheckSummary: String(d.precheck_resumen || ''),
+    aiPrecheckChecklist: {
+      cedulaLegible: Boolean(chk.cedulaLegible),
+      faceDetected: Boolean(chk.faceDetected),
+      livenessConsistent: Boolean(chk.livenessConsistent),
+      faceMatchesDocument: Boolean(chk.faceMatchesDocument),
+    },
+    biometricConsentAt: String(d.consentimiento_fecha || ''),
+    deleteAfter: String(d.eliminar_despues_de || ''),
+    reviewedByUid: typeof d.revisado_por_uid === 'string' ? d.revisado_por_uid : undefined,
+    reviewedByName: typeof d.revisado_por_nombre === 'string' ? d.revisado_por_nombre : undefined,
+    reviewNote: typeof d.nota_revision === 'string' ? d.nota_revision : undefined,
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+// ======================================================
+// MERCHANT AUTH & PROFILE
+// ======================================================
 
 export async function loadMerchantByUid(uid: string): Promise<MerchantAccount | null> {
   const path = `${COLLECTIONS.MERCHANTS}/${uid}`;
   try {
-    const snap = await withTimeout(
-      getDoc(doc(db, COLLECTIONS.MERCHANTS, uid)),
-      'consultar el comercio',
-      15000
-    );
+    const snap = await withTimeout(getDoc(doc(db, COLLECTIONS.MERCHANTS, uid)), 'consultar el comercio', 15000);
     if (!snap.exists()) return null;
     const devices = await listDevicesFromFirestore(uid);
     return mapFirestoreMerchant(uid, snap.data() as Record<string, unknown>, devices);
   } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.GET, path);
-    }
+    if (isPermissionDenied(err)) handleFirestoreError(err, OperationType.GET, path);
     throw err;
+  }
+}
+
+export async function verifySeniat(docType: DocType, docNumber: string): Promise<SeniatVerificationResult> {
+  try {
+    return await apiFetch<SeniatVerificationResult>('/api/seniat/verify', {
+      method: 'POST',
+      body: JSON.stringify({ docType, docNumber }),
+    });
+  } catch (err) {
+    const withSeniat = err as Error & { seniat?: SeniatVerificationResult };
+    if (withSeniat.seniat) throw err;
+
+    const cleaned = docNumber.trim().toUpperCase().replace(/[.\s-]/g, '');
+    if (docType === 'RIF') {
+      const m = cleaned.match(/^([JVEGPC])(\d{6,8})(\d)$/);
+      if (!m) {
+        return {
+          valid: false,
+          normalized: docNumber.trim().toUpperCase(),
+          docType,
+          status: 'invalid_format',
+          taxpayerName: null,
+          ivaAgent: null,
+          ivaContributor: null,
+          source: 'format_check',
+          message: 'Formato de RIF inválido. Usa por ejemplo J-12345678-9.',
+        };
+      }
+      const [, letter, rawBody, checkDigit] = m;
+      const body = rawBody.padStart(8, '0');
+      const expected = computeClientSeniatCheckDigit(letter, body);
+      const normalized = `${letter}-${body}-${checkDigit}`;
+      if (expected !== Number(checkDigit)) {
+        return {
+          valid: false,
+          normalized,
+          docType,
+          status: 'invalid_digit',
+          taxpayerName: null,
+          ivaAgent: null,
+          ivaContributor: null,
+          source: 'math_check',
+          message: `El dígito verificador de ${normalized} no coincide con SENIAT (debería terminar en ${expected}).`,
+        };
+      }
+      return {
+        valid: true,
+        normalized,
+        docType,
+        status: 'valid_format_seniat_unreachable',
+        taxpayerName: null,
+        ivaAgent: null,
+        ivaContributor: null,
+        source: 'math_check',
+        message: `RIF ${normalized} validado según algoritmo oficial SENIAT.`,
+      };
+    }
+
+    const cm = cleaned.match(/^([VE])?(\d{5,9})$/);
+    if (!cm) {
+      return {
+        valid: false,
+        normalized: docNumber.trim().toUpperCase(),
+        docType,
+        status: 'invalid_format',
+        taxpayerName: null,
+        ivaAgent: null,
+        ivaContributor: null,
+        source: 'format_check',
+        message: 'Cédula inválida. Usa por ejemplo V-12345678.',
+      };
+    }
+    const letter = cm[1] || 'V';
+    const num = cm[2];
+    const normalized = `${letter}-${num}`;
+    const body = num.padStart(8, '0').slice(-8);
+    const derivedDigit = computeClientSeniatCheckDigit(letter, body);
+    return {
+      valid: true,
+      normalized,
+      derivedRif: `${letter}-${body}-${derivedDigit}`,
+      docType,
+      status: 'valid_format_seniat_unreachable',
+      taxpayerName: null,
+      ivaAgent: null,
+      ivaContributor: null,
+      source: 'math_check',
+      message: `Cédula ${normalized} validada.`,
+    };
   }
 }
 
@@ -1317,11 +1715,7 @@ export async function validateBeforeOtp(payload: {
   address: string;
   hasLogo: boolean;
   location: StoreLocation | null;
-}): Promise<{
-  cleanEmail: string;
-  normalizedPhone: string;
-  seniat: SeniatVerificationResult;
-}> {
+}) {
   const cleanSeller = payload.sellerName.trim();
   const cleanStore = payload.storeName.trim();
   const cleanEmail = payload.email.trim().toLowerCase();
@@ -1337,21 +1731,15 @@ export async function validateBeforeOtp(payload: {
     throw new Error('La página web opcional debe comenzar con https:// o http://.');
   }
   if (!payload.location || !isInsideVenezuela(payload.location.lat, payload.location.lng)) {
-    throw new Error(
-      'Selecciona la ubicación de tu tienda dentro del mapa de Venezuela (usa "Ubicarme" o marca un punto en el mapa).'
-    );
+    throw new Error('Selecciona la ubicación de tu tienda dentro del mapa de Venezuela.');
   }
   if (cleanAddress.length < 4) {
-    throw new Error(
-      'Verifica o completa la dirección en calle/carrera/avenida detectada para mostrar a tus clientes.'
-    );
+    throw new Error('Completa la dirección de tu tienda para tus clientes.');
   }
   if (!normalizedPhone) throw new Error('Número de teléfono venezolano inválido. Ej: 04121234567.');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) throw new Error('Correo electrónico inválido.');
   if (payload.password.length < 8) throw new Error('La contraseña debe tener al menos 8 caracteres.');
-  if (cleanDesc.length < 5) {
-    throw new Error('Agrega una descripción breve de la tienda (mínimo 5 caracteres).');
-  }
+  if (cleanDesc.length < 5) throw new Error('Agrega una descripción breve de la tienda (mínimo 5 caracteres).');
 
   const seniat = await verifySeniat(payload.docType, payload.docNumber);
   if (!seniat.valid) {
@@ -1399,30 +1787,19 @@ export async function registerMerchant(payload: {
   const normalizedPhone = normalizePhoneVE(payload.phone);
   const normalizedPayoutPhone = normalizePhoneVE(payload.payoutPhone);
   const cleanPayoutDocument = payload.payoutDocument.trim().toUpperCase().slice(0, 20);
-  if (!payload.payoutBank.trim() || !normalizedPayoutPhone || cleanPayoutDocument.length < 5) throw new Error('Completa correctamente los datos bancarios para recibir pagos.');
-
+  if (!payload.payoutBank.trim() || !normalizedPayoutPhone || cleanPayoutDocument.length < 5) {
+    throw new Error('Completa correctamente los datos bancarios para recibir liquidaciones.');
+  }
   if (cleanSeller.length < 2) throw new Error('Introduce el nombre completo del vendedor.');
   if (cleanStore.length < 2) throw new Error('Introduce el nombre de la tienda.');
   if (!payload.logoFile && !(payload.logoUrl || '').trim()) {
     throw new Error('La foto de perfil o logo del comercio es obligatoria.');
   }
-  if (cleanWebsite && !/^https?:\/\/.+/i.test(cleanWebsite)) {
-    throw new Error('La página web opcional debe comenzar con https:// o http://.');
-  }
   if (!payload.location || !isInsideVenezuela(payload.location.lat, payload.location.lng)) {
-    throw new Error(
-      'Selecciona la ubicación de tu tienda dentro del mapa de Venezuela (usa "Ubicarme" o marca un punto en el mapa).'
-    );
+    throw new Error('Selecciona la ubicación de tu tienda dentro de Venezuela.');
   }
-  if (cleanAddress.length < 4) {
-    throw new Error('Indica la calle, carrera o avenida de tu tienda para tus clientes.');
-  }
-  if (!normalizedPhone) throw new Error('Número de teléfono venezolano inválido. Ej: 04121234567.');
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) throw new Error('Correo electrónico inválido.');
+  if (!normalizedPhone) throw new Error('Teléfono venezolano inválido.');
   if (payload.password.length < 8) throw new Error('La contraseña debe tener al menos 8 caracteres.');
-  if (cleanDesc.length < 5) {
-    throw new Error('Agrega una descripción breve de la tienda (mínimo 5 caracteres).');
-  }
 
   const seniat = payload.verifiedSeniat || (await verifySeniat(payload.docType, payload.docNumber));
   if (!seniat.valid) {
@@ -1445,43 +1822,14 @@ export async function registerMerchant(payload: {
       createdNewAuthUser = true;
     } catch (authErr) {
       const code = (authErr as { code?: string })?.code;
-      if (code !== 'auth/email-already-in-use') {
-        throw authErr;
+      if (code !== 'auth/email-already-in-use') throw authErr;
+      const signInCred = await signInWithEmailAndPassword(auth, cleanEmail, payload.password);
+      const existingStore = await loadMerchantByUid(signInCred.user.uid);
+      if (existingStore) {
+        await signOut(auth);
+        throw new Error('Este correo ya tiene una tienda registrada en AlExpressVE. Usa "Iniciar sesión".');
       }
-      try {
-        const signInCred = await withTimeout(
-          signInWithEmailAndPassword(auth, cleanEmail, payload.password),
-          'verificar cuenta existente en Firebase Auth',
-          20000
-        );
-        const existingStore = await loadMerchantByUid(signInCred.user.uid);
-        if (existingStore) {
-          await signOut(auth);
-          throw new Error(
-            'Este correo ya tiene una tienda registrada en AlExpressVE. Usa "Iniciar sesión".'
-          );
-        }
-        credUser = signInCred.user;
-        createdNewAuthUser = false;
-      } catch (recoveryErr) {
-        const recCode = (recoveryErr as { code?: string })?.code;
-        if (
-          recCode === 'auth/wrong-password' ||
-          recCode === 'auth/invalid-credential' ||
-          recCode === 'auth/too-many-requests'
-        ) {
-          const customErr = new Error(
-            'Este correo ya existe en Firebase Authentication con otra contraseña o con Google. Puedes entrar en "Iniciar sesión", restablecer tu contraseña o usar "Registrarme con Google".'
-          ) as Error & { code?: string };
-          customErr.code = 'AUTH_EXISTING_DIFFERENT_CREDS';
-          throw customErr;
-        }
-        throw recoveryErr;
-      }
-    }
-
-    if (!credUser) {
-      throw new Error('No se pudo crear la cuenta de comercio en Firebase.');
+      credUser = signInCred.user;
     }
 
     const uid = credUser.uid;
@@ -1506,6 +1854,7 @@ export async function registerMerchant(payload: {
       banco_receptor: payload.payoutBank.trim().slice(0, 80),
       telefono_pago: normalizedPayoutPhone,
       cedula_titular_pago: cleanPayoutDocument,
+      titular_pago_nombre: cleanSeller,
       email: cleanEmail,
       descripcion: cleanDesc,
       slug,
@@ -1522,9 +1871,16 @@ export async function registerMerchant(payload: {
       solicitud_eliminacion: false,
       estado_cuenta: 'activa',
       delivery_habilitado: Boolean(payload.deliveryEnabled),
+      delivery_modo: payload.deliveryEnabled ? 'flat' : 'disabled',
+      delivery_tarifa_fija_usd: payload.deliveryEnabled ? 2.5 : 0,
+      delivery_zonas: [],
+      horarios_resumen: 'Lun - Sáb: 8:00 AM - 6:00 PM',
+      horarios_semana: DEFAULT_STORE_SCHEDULE,
       direccion: cleanAddress,
       foto_perfil: resolvedPhotoUrl,
       pagina_web: cleanWebsite,
+      calificacion_promedio: 0,
+      calificacion_total: 0,
       secret_key_hash: secretBundle.publicFields.secret_key_hash,
       secret_key_version: secretBundle.publicFields.secret_key_version,
       created_at: serverTimestamp(),
@@ -1544,347 +1900,42 @@ export async function registerMerchant(payload: {
       ubicacion_lng: payload.location.lng,
       ubicacion_fuente: payload.location.source,
       delivery_habilitado: Boolean(payload.deliveryEnabled),
+      delivery_modo: payload.deliveryEnabled ? 'flat' : 'disabled',
+      delivery_tarifa_fija_usd: payload.deliveryEnabled ? 2.5 : 0,
+      delivery_zonas: [],
+      horarios_resumen: 'Lun - Sáb: 8:00 AM - 6:00 PM',
+      horarios_semana: DEFAULT_STORE_SCHEDULE,
       foto_perfil: resolvedPhotoUrl,
       whatsapp_publico: normalizedPhone,
       verificado: false,
       cuenta_suspendida: false,
+      calificacion_promedio: 0,
+      calificacion_total: 0,
       pais: 'VE',
       created_at: serverTimestamp(),
       updated_at: serverTimestamp(),
     };
 
     try {
-      await withTimeout(
-        setDoc(doc(db, COLLECTIONS.MERCHANTS, uid), merchantDoc),
-        'guardar el comercio en Firestore',
-        25000
-      );
+      await setDoc(doc(db, COLLECTIONS.MERCHANTS, uid), merchantDoc);
     } catch (writeErr) {
-      if (createdNewAuthUser) {
-        await credUser.delete().catch(() => undefined);
-      } else {
-        await signOut(auth).catch(() => undefined);
-      }
+      if (createdNewAuthUser) await credUser.delete().catch(() => undefined);
       if (isPermissionDenied(writeErr)) {
         handleFirestoreError(writeErr, OperationType.CREATE, `${COLLECTIONS.MERCHANTS}/${uid}`);
       }
       throw writeErr;
     }
 
-    try {
-      await withTimeout(
-        setDoc(doc(db, COLLECTIONS.PUBLIC_STORES, slug), publicStoreDoc),
-        'publicar directorio de tienda en Firestore',
-        20000
-      );
-    } catch (pubErr) {
-      if (isPermissionDenied(pubErr)) {
-        handleFirestoreError(pubErr, OperationType.CREATE, `${COLLECTIONS.PUBLIC_STORES}/${slug}`);
-      }
-      throw pubErr;
-    }
-
-    try {
-      await setDoc(
-        doc(db, COLLECTIONS.MERCHANTS, uid, COLLECTIONS.SECURITY, 'secretKey'),
-        secretBundle.privateFields
-      );
-    } catch (secErr) {
-      if (isPermissionDenied(secErr)) {
-        handleFirestoreError(
-          secErr,
-          OperationType.WRITE,
-          `${COLLECTIONS.MERCHANTS}/${uid}/${COLLECTIONS.SECURITY}/secretKey`
-        );
-      }
-    }
+    await setDoc(doc(db, COLLECTIONS.PUBLIC_STORES, slug), publicStoreDoc);
+    await setDoc(
+      doc(db, COLLECTIONS.MERCHANTS, uid, COLLECTIONS.SECURITY, 'secretKey'),
+      secretBundle.privateFields
+    ).catch(() => undefined);
 
     await signOut(auth);
-
-    return {
-      email: cleanEmail,
-      storeName: cleanStore,
-      seniat,
-      photoWarning,
-    };
+    return { email: cleanEmail, storeName: cleanStore, seniat, photoWarning };
   } catch (err) {
-    const mapped = new Error(mapFirebaseError(err)) as Error & { code?: string };
-    const origCode = (err as { code?: string })?.code;
-    if (origCode) mapped.code = origCode;
-    throw mapped;
-  }
-}
-
-export async function startGoogleAuthFlow(deviceName: string): Promise<
-  | { status: 'authenticated'; merchant: MerchantAccount }
-  | { status: 'needs_store_completion'; user: User }
-  | { status: 'redirecting' }
-> {
-  await persistenceReady;
-  const device = detectDeviceContext();
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: 'select_account' });
-
-  try {
-    const cred = await signInWithPopup(auth, provider);
-    const merchant = await loadMerchantByUid(cred.user.uid);
-    if (merchant) {
-      await registerDeviceInFirestore(cred.user.uid, deviceName);
-      return { status: 'authenticated', merchant };
-    }
-    return { status: 'needs_store_completion', user: cred.user };
-  } catch (err) {
-    const code = (err as { code?: string })?.code || '';
-    const shouldTryRedirect =
-      !device.isEmbeddedIframe &&
-      (code === 'auth/popup-blocked' ||
-        code === 'auth/cancelled-popup-request' ||
-        code === 'auth/operation-not-supported-in-this-environment' ||
-        (device.isMobile && code === 'auth/popup-closed-by-user'));
-
-    if (shouldTryRedirect) {
-      try {
-        if (typeof sessionStorage !== 'undefined') {
-          sessionStorage.setItem('aev_google_redirect_pending', '1');
-        }
-        await signInWithRedirect(auth, provider);
-        return { status: 'redirecting' };
-      } catch (redirectErr) {
-        if (typeof sessionStorage !== 'undefined') {
-          sessionStorage.removeItem('aev_google_redirect_pending');
-        }
-        const mappedRedirect = new Error(mapFirebaseError(redirectErr)) as Error & { code?: string };
-        const rCode = (redirectErr as { code?: string })?.code;
-        if (rCode) mappedRedirect.code = rCode;
-        throw mappedRedirect;
-      }
-    }
-
-    const mapped = new Error(mapFirebaseError(err)) as Error & { code?: string };
-    if (code) mapped.code = code;
-    throw mapped;
-  }
-}
-
-export async function processGoogleRedirectResult(deviceName: string): Promise<
-  | { status: 'authenticated'; merchant: MerchantAccount }
-  | { status: 'needs_store_completion'; user: User }
-  | null
-> {
-  await persistenceReady;
-  try {
-    const result = await getRedirectResult(auth);
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.removeItem('aev_google_redirect_pending');
-    }
-    const user = result?.user;
-    if (!user) return null;
-    const merchant = await loadMerchantByUid(user.uid);
-    if (merchant) {
-      await registerDeviceInFirestore(user.uid, deviceName);
-      return { status: 'authenticated', merchant };
-    }
-    return { status: 'needs_store_completion', user };
-  } catch (err) {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.removeItem('aev_google_redirect_pending');
-    }
-    console.warn('No se pudo completar el retorno de Google Redirect:', err);
-    return null;
-  }
-}
-
-export async function completeGoogleMerchantRegistration(payload: {
-  sellerName: string;
-  storeName: string;
-  docType: DocType;
-  docNumber: string;
-  phone: string;
-  payoutBank: string;
-  payoutPhone: string;
-  payoutDocument: string;
-  password: string;
-  description: string;
-  website?: string;
-  address: string;
-  deliveryEnabled: boolean;
-  location: StoreLocation | null;
-  logoFile?: File | null;
-  logoUrl?: string;
-  deviceName: string;
-}): Promise<{ merchant: MerchantAccount; photoWarning?: string }> {
-  await persistenceReady;
-  const user = auth.currentUser;
-  if (!user || !user.email) {
-    throw new Error('Tu sesión de Google no está activa. Vuelve a pulsar "Registrarme con Google".');
-  }
-
-  const cleanSeller = payload.sellerName.trim().slice(0, 100);
-  const cleanStore = payload.storeName.trim().slice(0, 100);
-  const cleanDesc = payload.description.trim().slice(0, 500);
-  const cleanWebsite = (payload.website || '').trim().slice(0, 300);
-  const cleanAddress = payload.address.trim().slice(0, 300);
-  const cleanEmail = user.email.trim().toLowerCase().slice(0, 150);
-  const normalizedPhone = normalizePhoneVE(payload.phone);
-  const normalizedPayoutPhone = normalizePhoneVE(payload.payoutPhone);
-  const cleanPayoutDocument = payload.payoutDocument.trim().toUpperCase().slice(0, 20);
-  if (!payload.payoutBank.trim() || !normalizedPayoutPhone || cleanPayoutDocument.length < 5) throw new Error('Completa correctamente los datos bancarios para recibir pagos.');
-
-  if (cleanSeller.length < 2) throw new Error('Introduce el nombre del vendedor.');
-  if (cleanStore.length < 2) throw new Error('Introduce el nombre de la tienda.');
-  if (!payload.logoFile && !(payload.logoUrl || '').trim()) {
-    throw new Error('La foto de perfil o logo del comercio es obligatoria.');
-  }
-  if (cleanWebsite && !/^https?:\/\/.+/i.test(cleanWebsite)) {
-    throw new Error('La página web opcional debe comenzar con https:// o http://.');
-  }
-  if (!payload.location || !isInsideVenezuela(payload.location.lat, payload.location.lng)) {
-    throw new Error('Marca la ubicación exacta de tu tienda en el mapa de Venezuela.');
-  }
-  if (cleanAddress.length < 4) {
-    throw new Error('Indica la calle, carrera o avenida de tu tienda para tus clientes.');
-  }
-  if (!normalizedPhone) throw new Error('Teléfono venezolano inválido. Ej: 04121234567.');
-  if (payload.password.length < 8) throw new Error('La contraseña debe tener al menos 8 caracteres.');
-  if (cleanDesc.length < 5) throw new Error('Agrega una descripción breve de la tienda.');
-
-  const seniat = await verifySeniat(payload.docType, payload.docNumber);
-  if (!seniat.valid) {
-    const err = new Error(seniat.message) as Error & { seniat?: SeniatVerificationResult };
-    err.seniat = seniat;
-    throw err;
-  }
-
-  try {
-    const cred = EmailAuthProvider.credential(user.email, payload.password);
-    try {
-      await withTimeout(linkWithCredential(user, cred), 'vincular contraseña segura', 20000);
-    } catch (linkErr) {
-      const code = (linkErr as { code?: string })?.code;
-      if (code !== 'auth/provider-already-linked' && code !== 'auth/credential-already-in-use') {
-        throw linkErr;
-      }
-    }
-
-    const { url: fotoUrl, warning: photoWarning } = await resolveMandatoryProfilePhoto(
-      user.uid,
-      payload.logoFile,
-      payload.logoUrl
-    );
-
-    const secretBundle = await createEncryptedSecretKey(payload.password);
-    const slug = buildStoreSlug(cleanStore, user.uid);
-    const storeUrl = `${locationOriginSafe()}?tienda=${encodeURIComponent(slug)}`.slice(0, 300);
-
-    const merchantDoc = {
-      uid: user.uid,
-      nombre_vendedor: cleanSeller,
-      nombre_tienda: cleanStore,
-      tipo_documento: payload.docType,
-      rif_cedula: seniat.normalized,
-      seniat_status: seniat.status,
-      seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
-      telefono: normalizedPhone,
-      banco_receptor: payload.payoutBank.trim().slice(0, 80),
-      telefono_pago: normalizedPayoutPhone,
-      cedula_titular_pago: cleanPayoutDocument,
-      email: cleanEmail,
-      descripcion: cleanDesc,
-      slug,
-      url_tienda: storeUrl,
-      tipo_comercio: payload.docType === 'RIF' ? 'SUPERMERCADO_GRANDE' : 'PEQUENO_NEGOCIO',
-      rol: 'vendedor',
-      es_administrador: false,
-      pais: 'VE',
-      ubicacion_lat: payload.location.lat,
-      ubicacion_lng: payload.location.lng,
-      ubicacion_fuente: payload.location.source,
-      verificado: false,
-      cuenta_suspendida: false,
-      solicitud_eliminacion: false,
-      estado_cuenta: 'activa',
-      delivery_habilitado: Boolean(payload.deliveryEnabled),
-      direccion: cleanAddress,
-      foto_perfil: fotoUrl,
-      pagina_web: cleanWebsite,
-      secret_key_hash: secretBundle.publicFields.secret_key_hash,
-      secret_key_version: secretBundle.publicFields.secret_key_version,
-      created_at: serverTimestamp(),
-      updated_at: serverTimestamp(),
-    };
-
-    const publicStoreDoc = {
-      vendedor_uid: user.uid,
-      slug,
-      nombre_tienda: cleanStore,
-      tipo_documento: payload.docType,
-      seniat_status: seniat.status,
-      descripcion: cleanDesc,
-      pagina_web: cleanWebsite,
-      direccion: cleanAddress,
-      ubicacion_lat: payload.location.lat,
-      ubicacion_lng: payload.location.lng,
-      ubicacion_fuente: payload.location.source,
-      delivery_habilitado: Boolean(payload.deliveryEnabled),
-      foto_perfil: fotoUrl,
-      whatsapp_publico: normalizedPhone,
-      verificado: false,
-      cuenta_suspendida: false,
-      pais: 'VE',
-      created_at: serverTimestamp(),
-      updated_at: serverTimestamp(),
-    };
-
-    try {
-      await withTimeout(
-        setDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid), merchantDoc),
-        'guardar el comercio en Firestore',
-        25000
-      );
-    } catch (writeErr) {
-      if (isPermissionDenied(writeErr)) {
-        handleFirestoreError(writeErr, OperationType.CREATE, `${COLLECTIONS.MERCHANTS}/${user.uid}`);
-      }
-      throw writeErr;
-    }
-
-    try {
-      await withTimeout(
-        setDoc(doc(db, COLLECTIONS.PUBLIC_STORES, slug), publicStoreDoc),
-        'publicar directorio de tienda en Firestore',
-        20000
-      );
-    } catch (pubErr) {
-      if (isPermissionDenied(pubErr)) {
-        handleFirestoreError(pubErr, OperationType.CREATE, `${COLLECTIONS.PUBLIC_STORES}/${slug}`);
-      }
-      throw pubErr;
-    }
-
-    try {
-      await setDoc(
-        doc(db, COLLECTIONS.MERCHANTS, user.uid, COLLECTIONS.SECURITY, 'secretKey'),
-        secretBundle.privateFields
-      );
-    } catch (secErr) {
-      if (isPermissionDenied(secErr)) {
-        handleFirestoreError(
-          secErr,
-          OperationType.WRITE,
-          `${COLLECTIONS.MERCHANTS}/${user.uid}/${COLLECTIONS.SECURITY}/secretKey`
-        );
-      }
-    }
-
-    await registerDeviceInFirestore(user.uid, payload.deviceName);
-    const merchant = await loadMerchantByUid(user.uid);
-    if (!merchant) throw new Error('No se pudo cargar la tienda recién creada.');
-    return { merchant, photoWarning };
-  } catch (err) {
-    const mapped = new Error(mapFirebaseError(err)) as Error & { seniat?: SeniatVerificationResult };
-    const sErr = err as { seniat?: SeniatVerificationResult };
-    if (sErr.seniat) mapped.seniat = sErr.seniat;
-    throw mapped;
+    throw new Error(mapFirebaseError(err));
   }
 }
 
@@ -1892,20 +1943,13 @@ export async function loginMerchant(payload: {
   email: string;
   password: string;
   deviceName: string;
-}): Promise<
-  | { status: 'authenticated'; merchant: MerchantAccount }
-  | { status: 'needs_store_completion'; user: User }
-> {
+}): Promise<{ status: 'authenticated'; merchant: MerchantAccount }> {
   await persistenceReady;
   try {
-    const cred = await withTimeout(
-      signInWithEmailAndPassword(auth, payload.email.trim().toLowerCase(), payload.password),
-      'iniciar sesión en Firebase Auth',
-      20000
-    );
+    const cred = await signInWithEmailAndPassword(auth, payload.email.trim().toLowerCase(), payload.password);
     const merchant = await loadMerchantByUid(cred.user.uid);
     if (!merchant) {
-      return { status: 'needs_store_completion', user: cred.user };
+      throw new Error('Esta cuenta no tiene un comercio registrado en AlExpressVE Comercios.');
     }
     await registerDeviceInFirestore(cred.user.uid, payload.deviceName);
     return { status: 'authenticated', merchant };
@@ -1922,18 +1966,9 @@ export async function redeemSecretKeyLogin(
   const key = rawSecretKey.trim().toUpperCase();
   if (!key) throw new Error('Introduce tu Secret Key o escanea el código QR.');
   try {
-    const redeem = httpsCallable<{ secretKey: string }, { customToken?: string }>(
-      functions,
-      'redeemSecretKey'
-    );
-    const result = await withTimeout(
-      redeem({ secretKey: key }),
-      'validar Secret Key en Firebase Functions',
-      20000
-    );
-    if (!result.data?.customToken) {
-      throw new Error('Firebase no devolvió una credencial de sesión válida.');
-    }
+    const redeem = httpsCallable<{ secretKey: string }, { customToken?: string }>(functions, 'redeemSecretKey');
+    const result = await withTimeout(redeem({ secretKey: key }), 'validar Secret Key', 20000);
+    if (!result.data?.customToken) throw new Error('Firebase no devolvió una credencial válida.');
     const cred = await signInWithCustomToken(auth, result.data.customToken);
     const merchant = await loadMerchantByUid(cred.user.uid);
     if (!merchant) {
@@ -1943,12 +1978,6 @@ export async function redeemSecretKeyLogin(
     await registerDeviceInFirestore(cred.user.uid, deviceName);
     return { merchant };
   } catch (err) {
-    const code = (err as { code?: string })?.code || '';
-    if (code === 'functions/not-found') {
-      throw new Error(
-        'La Cloud Function "redeemSecretKey" aún no está desplegada en Firebase. Inicia sesión con tu correo y contraseña.'
-      );
-    }
     throw new Error(mapFirebaseError(err));
   }
 }
@@ -1972,6 +2001,13 @@ export async function updateProfile(payload: {
   address?: string;
   location?: StoreLocation;
   deliveryEnabled?: boolean;
+  deliveryConfig?: DeliveryConfig;
+  scheduleSummary?: string;
+  schedule?: StoreScheduleDay[];
+  payoutBank?: string;
+  payoutPhone?: string;
+  payoutDocument?: string;
+  payoutHolderName?: string;
   logoUrl?: string;
   logoFile?: File | null;
   suspended?: boolean;
@@ -1991,17 +2027,13 @@ export async function updateProfile(payload: {
   }
   if (typeof payload.description === 'string') {
     const cleanDesc = payload.description.trim().slice(0, 500);
-    if (cleanDesc.length < 5) {
-      throw new Error('La descripción debe tener al menos 5 caracteres.');
-    }
+    if (cleanDesc.length < 5) throw new Error('La descripción debe tener al menos 5 caracteres.');
     updates.descripcion = cleanDesc;
     publicUpdates.descripcion = cleanDesc;
   }
   if (typeof payload.website === 'string') {
     const w = payload.website.trim().slice(0, 300);
-    if (w && !/^https?:\/\//i.test(w)) {
-      throw new Error('La página web debe comenzar con https:// o http://.');
-    }
+    if (w && !/^https?:\/\//i.test(w)) throw new Error('La página web debe comenzar con https:// o http://.');
     updates.pagina_web = w;
     publicUpdates.pagina_web = w;
   }
@@ -2025,6 +2057,50 @@ export async function updateProfile(payload: {
     updates.delivery_habilitado = payload.deliveryEnabled;
     publicUpdates.delivery_habilitado = payload.deliveryEnabled;
   }
+  if (payload.deliveryConfig) {
+    const enabled = payload.deliveryConfig.mode !== 'disabled';
+    updates.delivery_habilitado = enabled;
+    updates.delivery_modo = payload.deliveryConfig.mode;
+    updates.delivery_tarifa_fija_usd = Math.max(0, round2(payload.deliveryConfig.flatFeeUsd || 0));
+    updates.delivery_gratis_desde_usd = payload.deliveryConfig.freeOverUsd || 0;
+    updates.delivery_condiciones = (payload.deliveryConfig.conditions || '').slice(0, 300);
+    updates.delivery_zonas = (payload.deliveryConfig.zones || []).map((z) => ({
+      id: z.id,
+      nombre: z.name.trim().slice(0, 80),
+      ciudad_estado: z.cityOrState.trim().slice(0, 80),
+      tarifa_usd: Math.max(0, round2(z.priceUsd)),
+      distancia_max_km: z.maxDistanceKm || 0,
+      notas: (z.notes || '').slice(0, 140),
+    }));
+    publicUpdates.delivery_habilitado = enabled;
+    publicUpdates.delivery_modo = updates.delivery_modo;
+    publicUpdates.delivery_tarifa_fija_usd = updates.delivery_tarifa_fija_usd;
+    publicUpdates.delivery_gratis_desde_usd = updates.delivery_gratis_desde_usd;
+    publicUpdates.delivery_condiciones = updates.delivery_condiciones;
+    publicUpdates.delivery_zonas = updates.delivery_zonas;
+  }
+  if (typeof payload.scheduleSummary === 'string') {
+    updates.horarios_resumen = payload.scheduleSummary.trim().slice(0, 180);
+    publicUpdates.horarios_resumen = updates.horarios_resumen;
+  }
+  if (payload.schedule) {
+    updates.horarios_semana = payload.schedule;
+    publicUpdates.horarios_semana = payload.schedule;
+  }
+  if (typeof payload.payoutBank === 'string' && payload.payoutBank.trim()) {
+    updates.banco_receptor = payload.payoutBank.trim().slice(0, 80);
+  }
+  if (typeof payload.payoutPhone === 'string' && payload.payoutPhone.trim()) {
+    const normPayout = normalizePhoneVE(payload.payoutPhone);
+    if (!normPayout) throw new Error('Teléfono Pago Móvil de liquidación inválido.');
+    updates.telefono_pago = normPayout;
+  }
+  if (typeof payload.payoutDocument === 'string' && payload.payoutDocument.trim()) {
+    updates.cedula_titular_pago = payload.payoutDocument.trim().toUpperCase().slice(0, 20);
+  }
+  if (typeof payload.payoutHolderName === 'string' && payload.payoutHolderName.trim()) {
+    updates.titular_pago_nombre = payload.payoutHolderName.trim().slice(0, 100);
+  }
   if (typeof payload.suspended === 'boolean') {
     updates.cuenta_suspendida = payload.suspended;
     updates.estado_cuenta = payload.suspended ? 'suspendida' : 'activa';
@@ -2032,81 +2108,35 @@ export async function updateProfile(payload: {
   }
   if (payload.logoFile) {
     try {
-      const uploaded = (await uploadImageCloudinary(payload.logoFile, user.uid, 'perfil')).slice(0, 1000);
+      const uploaded = (await uploadAsset(payload.logoFile, user.uid, 'perfil')).slice(0, 145000);
       updates.foto_perfil = uploaded;
       publicUpdates.foto_perfil = uploaded;
       await updateAuthProfile(user, { photoURL: uploaded }).catch(() => undefined);
     } catch (uploadErr) {
-      warning =
-        uploadErr instanceof Error
-          ? `Datos guardados, pero la imagen no pudo subirse a Cloudinary (${uploadErr.message}).`
-          : 'Datos guardados sin actualizar imagen.';
+      warning = uploadErr instanceof Error ? uploadErr.message : 'Datos guardados sin actualizar imagen.';
     }
-  } else if (typeof payload.logoUrl === 'string') {
-    const cleanLogo = payload.logoUrl.slice(0, 1000);
+  } else if (typeof payload.logoUrl === 'string' && payload.logoUrl.trim()) {
+    const cleanLogo = payload.logoUrl.slice(0, 145000);
     updates.foto_perfil = cleanLogo;
     publicUpdates.foto_perfil = cleanLogo;
   }
 
-  try {
-    const merchantRef = doc(db, COLLECTIONS.MERCHANTS, user.uid);
-    const snap = await getDoc(merchantRef);
-    if (!snap.exists()) {
-      throw new Error('Comercio no encontrado en Firestore.');
-    }
-    const existingData = snap.data() as Record<string, unknown>;
-    const slug = String(existingData.slug || buildStoreSlug(String(existingData.nombre_tienda || 'tienda'), user.uid));
+  const merchantRef = doc(db, COLLECTIONS.MERCHANTS, user.uid);
+  const snap = await getDoc(merchantRef);
+  if (!snap.exists()) throw new Error('Comercio no encontrado.');
+  const existingData = snap.data() as Record<string, unknown>;
+  const slug = String(existingData.slug || buildStoreSlug(String(existingData.nombre_tienda || 'tienda'), user.uid));
 
-    try {
-      await updateDoc(merchantRef, updates);
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${user.uid}`);
-      }
-      throw err;
-    }
-
-    const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, slug);
-    try {
-      const pubSnap = await getDoc(pubRef);
-      if (pubSnap.exists()) {
-        await updateDoc(pubRef, publicUpdates);
-      } else {
-        await setDoc(pubRef, {
-          vendedor_uid: user.uid,
-          slug,
-          nombre_tienda: String(existingData.nombre_tienda || 'Mi tienda'),
-          tipo_documento: existingData.tipo_documento === 'CEDULA' ? 'CEDULA' : 'RIF',
-          seniat_status: String(existingData.seniat_status || 'valid_format_seniat_unreachable'),
-          descripcion: String(updates.descripcion ?? existingData.descripcion ?? 'Tienda en Venezuela'),
-          pagina_web: String(updates.pagina_web ?? existingData.pagina_web ?? ''),
-          direccion: String(updates.direccion ?? existingData.direccion ?? ''),
-          ubicacion_lat: Number(updates.ubicacion_lat ?? existingData.ubicacion_lat ?? 10.4806),
-          ubicacion_lng: Number(updates.ubicacion_lng ?? existingData.ubicacion_lng ?? -66.9036),
-          ubicacion_fuente:
-            (updates.ubicacion_fuente ?? existingData.ubicacion_fuente) === 'gps' ? 'gps' : 'map_click',
-          delivery_habilitado: Boolean(updates.delivery_habilitado ?? existingData.delivery_habilitado),
-          foto_perfil: String(updates.foto_perfil ?? existingData.foto_perfil ?? ''),
-          whatsapp_publico: String(updates.telefono ?? existingData.telefono ?? '+584120000000'),
-          verificado: Boolean(existingData.verificado),
-          cuenta_suspendida: Boolean(updates.cuenta_suspendida ?? existingData.cuenta_suspendida),
-          pais: 'VE',
-          created_at: serverTimestamp(),
-          updated_at: serverTimestamp(),
-        });
-      }
-    } catch (pubErr) {
-      if (isPermissionDenied(pubErr)) {
-        handleFirestoreError(pubErr, OperationType.WRITE, `${COLLECTIONS.PUBLIC_STORES}/${slug}`);
-      }
-    }
-
-    const merchant = await loadMerchantByUid(user.uid);
-    if (!merchant) throw new Error('No se pudo recargar el comercio.');
-    return { merchant, warning };
-  } catch (err) {
-    throw new Error(mapFirebaseError(err));
+  await updateDoc(merchantRef, updates);
+  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, slug);
+  const pubSnap = await getDoc(pubRef).catch(() => null);
+  if (pubSnap?.exists()) {
+    await updateDoc(pubRef, publicUpdates).catch(() => undefined);
   }
+
+  const merchant = await loadMerchantByUid(user.uid);
+  if (!merchant) throw new Error('No se pudo recargar el comercio.');
+  return { merchant, warning };
 }
 
 export async function verifyMerchantIdentityWithAi(payload: {
@@ -2120,46 +2150,25 @@ export async function verifyMerchantIdentityWithAi(payload: {
   const user = auth.currentUser;
   if (!user) throw new Error('Inicia sesión para verificar tu cuenta.');
 
-  let result: IdentityVerificationResult;
-  try {
-    result = await apiFetch<IdentityVerificationResult>('/api/merchant/verify-identity', {
-      method: 'POST',
-      body: JSON.stringify({
-        docType: payload.merchant.docType,
-        docNumber: payload.merchant.docNumber,
-        sellerName: payload.merchant.sellerName,
-        storeName: payload.merchant.storeName,
-        cedulaImage: payload.cedulaImage,
-        rifImage: payload.rifImage || '',
-        faceFrames: payload.faceFrames,
-        instructions: payload.instructions,
-        videoDurationSec: payload.videoDurationSec,
-      }),
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : '';
-    throw new Error(
-      msg && (msg.includes('tarde') || msg.includes('Cédula') || msg.includes('RIF') || msg.includes('videollamada'))
-        ? msg
-        : 'Las IAs de verificación de identidad no están disponibles en este momento. Por favor, inténtalo más tarde.'
-    );
-  }
+  const result = await apiFetch<IdentityVerificationResult>('/api/merchant/verify-identity', {
+    method: 'POST',
+    body: JSON.stringify({
+      docType: payload.merchant.docType,
+      docNumber: payload.merchant.docNumber,
+      sellerName: payload.merchant.sellerName,
+      storeName: payload.merchant.storeName,
+      cedulaImage: payload.cedulaImage,
+      rifImage: payload.rifImage || '',
+      faceFrames: payload.faceFrames,
+      instructions: payload.instructions,
+      videoDurationSec: payload.videoDurationSec,
+    }),
+  });
 
-  if (typeof result.verified !== 'boolean') {
-    throw new Error(
-      'Las IAs de verificación de identidad no están disponibles en este momento. Por favor, inténtalo más tarde.'
-    );
-  }
-
-  if (!result.verified) {
-    return { result };
-  }
+  if (!result.verified) return { result };
 
   const verifiedAt = new Date().toISOString().slice(0, 45);
-  const summary = (result.summary || 'Identidad, documentos y videollamada aprobados por IA.')
-    .trim()
-    .slice(0, 290);
-
+  const summary = (result.summary || 'Identidad y documentos aprobados.').trim().slice(0, 290);
   const merchantRef = doc(db, COLLECTIONS.MERCHANTS, user.uid);
   const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, payload.merchant.slug);
   const pubSnap = await getDoc(pubRef).catch(() => null);
@@ -2172,24 +2181,12 @@ export async function verifyMerchantIdentityWithAi(payload: {
     updated_at: serverTimestamp(),
   });
   if (pubSnap?.exists()) {
-    batch.update(pubRef, {
-      verificado: true,
-      updated_at: serverTimestamp(),
-    });
+    batch.update(pubRef, { verificado: true, updated_at: serverTimestamp() });
   }
-
-  try {
-    await withTimeout(batch.commit(), 'guardar verificación de cuenta', 20000);
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${user.uid}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
+  await batch.commit();
 
   const updatedMerchant = await loadMerchantByUid(user.uid);
-  if (!updatedMerchant) throw new Error('No se pudo recargar el perfil verificado.');
-  return { result, merchant: updatedMerchant };
+  return { result, merchant: updatedMerchant || undefined };
 }
 
 export async function upgradeMerchantToRif(
@@ -2198,23 +2195,12 @@ export async function upgradeMerchantToRif(
 ): Promise<{ merchant: MerchantAccount; seniat: SeniatVerificationResult }> {
   const user = auth.currentUser;
   if (!user) throw new Error('Sesión no activa.');
-  if (merchant.docType === 'RIF') {
-    throw new Error('Tu cuenta ya se encuentra registrada con RIF.');
-  }
-
+  if (merchant.docType === 'RIF') throw new Error('Tu cuenta ya se encuentra registrada con RIF.');
   const seniat = await verifySeniat('RIF', rawRif);
-  if (!seniat.valid) {
-    const err = new Error(seniat.message) as Error & { seniat?: SeniatVerificationResult };
-    err.seniat = seniat;
-    throw err;
-  }
-
-  const merchantRef = doc(db, COLLECTIONS.MERCHANTS, user.uid);
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, merchant.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
+  if (!seniat.valid) throw new Error(seniat.message);
 
   const batch = writeBatch(db);
-  batch.update(merchantRef, {
+  batch.update(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
     tipo_documento: 'RIF',
     rif_cedula: seniat.normalized,
     seniat_status: seniat.status,
@@ -2222,6 +2208,8 @@ export async function upgradeMerchantToRif(
     tipo_comercio: 'SUPERMERCADO_GRANDE',
     updated_at: serverTimestamp(),
   });
+  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, merchant.slug);
+  const pubSnap = await getDoc(pubRef).catch(() => null);
   if (pubSnap?.exists()) {
     batch.update(pubRef, {
       tipo_documento: 'RIF',
@@ -2229,18 +2217,10 @@ export async function upgradeMerchantToRif(
       updated_at: serverTimestamp(),
     });
   }
-
-  try {
-    await withTimeout(batch.commit(), 'actualizar cuenta a RIF', 20000);
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${user.uid}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
+  await batch.commit();
 
   const updated = await loadMerchantByUid(user.uid);
-  if (!updated) throw new Error('No se pudo recargar el comercio actualizado.');
+  if (!updated) throw new Error('No se pudo recargar el comercio.');
   return { merchant: updated, seniat };
 }
 
@@ -2250,42 +2230,25 @@ export async function changeEmail(payload: {
 }): Promise<{ merchant: MerchantAccount }> {
   const user = auth.currentUser;
   if (!user || !user.email) throw new Error('Sesión no activa.');
+  await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, payload.currentPassword));
+  const clean = payload.newEmail.trim().toLowerCase().slice(0, 150);
   try {
-    await reauthenticateWithCredential(
-      user,
-      EmailAuthProvider.credential(user.email, payload.currentPassword)
-    );
-    const clean = payload.newEmail.trim().toLowerCase().slice(0, 150);
-    try {
-      await updateEmail(user, clean);
-      await sendEmailVerification(user).catch(() => undefined);
-    } catch (emailErr) {
-      const code = (emailErr as { code?: string })?.code;
-      if (code === 'auth/operation-not-allowed') {
-        await verifyBeforeUpdateEmail(user, clean);
-        throw new Error(
-          `Te enviamos un enlace de confirmación a ${clean}. Ábrelo para completar el cambio de correo.`
-        );
-      }
-      throw emailErr;
+    await updateEmail(user, clean);
+    await sendEmailVerification(user).catch(() => undefined);
+  } catch (emailErr) {
+    if ((emailErr as { code?: string })?.code === 'auth/operation-not-allowed') {
+      await verifyBeforeUpdateEmail(user, clean);
+      throw new Error(`Te enviamos un enlace de confirmación a ${clean}.`);
     }
-    try {
-      await updateDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
-        email: clean,
-        updated_at: serverTimestamp(),
-      });
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${user.uid}`);
-      }
-      throw err;
-    }
-    const merchant = await loadMerchantByUid(user.uid);
-    if (!merchant) throw new Error('Comercio no encontrado.');
-    return { merchant };
-  } catch (err) {
-    throw new Error(mapFirebaseError(err));
+    throw emailErr;
   }
+  await updateDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
+    email: clean,
+    updated_at: serverTimestamp(),
+  });
+  const merchant = await loadMerchantByUid(user.uid);
+  if (!merchant) throw new Error('Comercio no encontrado.');
+  return { merchant };
 }
 
 export async function changePassword(payload: {
@@ -2294,83 +2257,40 @@ export async function changePassword(payload: {
 }): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.email) throw new Error('Sesión no activa.');
-  if (payload.newPassword.length < 8) {
-    throw new Error('La nueva contraseña debe tener al menos 8 caracteres.');
-  }
-  try {
-    await reauthenticateWithCredential(
-      user,
-      EmailAuthProvider.credential(user.email, payload.currentPassword)
-    );
-    await updatePassword(user, payload.newPassword);
-    const secretBundle = await createEncryptedSecretKey(payload.newPassword);
-    try {
-      await updateDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
-        ...secretBundle.publicFields,
-        updated_at: serverTimestamp(),
-      });
-      await setDoc(
-        doc(db, COLLECTIONS.MERCHANTS, user.uid, COLLECTIONS.SECURITY, 'secretKey'),
-        secretBundle.privateFields
-      );
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${user.uid}`);
-      }
-      throw err;
-    }
-  } catch (err) {
-    throw new Error(mapFirebaseError(err));
-  }
+  if (payload.newPassword.length < 8) throw new Error('La nueva contraseña debe tener al menos 8 caracteres.');
+  await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, payload.currentPassword));
+  await updatePassword(user, payload.newPassword);
+  const secretBundle = await createEncryptedSecretKey(payload.newPassword);
+  await updateDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
+    ...secretBundle.publicFields,
+    updated_at: serverTimestamp(),
+  });
+  await setDoc(
+    doc(db, COLLECTIONS.MERCHANTS, user.uid, COLLECTIONS.SECURITY, 'secretKey'),
+    secretBundle.privateFields
+  );
 }
 
 export async function revealSecretKey(currentPassword: string): Promise<{ secretKey: string }> {
   const user = auth.currentUser;
   if (!user || !user.email) throw new Error('Sesión no activa.');
-  try {
-    await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, currentPassword));
-    const secRef = doc(db, COLLECTIONS.MERCHANTS, user.uid, COLLECTIONS.SECURITY, 'secretKey');
-    let secSnap;
-    try {
-      secSnap = await getDoc(secRef);
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(
-          err,
-          OperationType.GET,
-          `${COLLECTIONS.MERCHANTS}/${user.uid}/${COLLECTIONS.SECURITY}/secretKey`
-        );
-      }
-      throw err;
-    }
-    let secret: string | null = null;
-    if (secSnap.exists()) {
-      try {
-        secret = await decryptSecretKey(secSnap.data() as Record<string, unknown>, currentPassword);
-      } catch {
-        secret = null;
-      }
-    }
-    if (!secret) {
-      const generated = await createEncryptedSecretKey(currentPassword);
-      try {
-        await updateDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
-          ...generated.publicFields,
-          updated_at: serverTimestamp(),
-        });
-        await setDoc(secRef, generated.privateFields);
-      } catch (err) {
-        if (isPermissionDenied(err)) {
-          handleFirestoreError(err, OperationType.WRITE, `${COLLECTIONS.MERCHANTS}/${user.uid}`);
-        }
-        throw err;
-      }
-      secret = generated.secret;
-    }
-    return { secretKey: secret };
-  } catch (err) {
-    throw new Error(mapFirebaseError(err));
+  await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, currentPassword));
+  const secRef = doc(db, COLLECTIONS.MERCHANTS, user.uid, COLLECTIONS.SECURITY, 'secretKey');
+  const secSnap = await getDoc(secRef);
+  let secret: string | null = null;
+  if (secSnap.exists()) {
+    secret = await decryptSecretKey(secSnap.data() as Record<string, unknown>, currentPassword).catch(() => null);
   }
+  if (!secret) {
+    const generated = await createEncryptedSecretKey(currentPassword);
+    await updateDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
+      ...generated.publicFields,
+      updated_at: serverTimestamp(),
+    });
+    await setDoc(secRef, generated.privateFields);
+    secret = generated.secret;
+  }
+  return { secretKey: secret };
 }
 
 export async function requestAccountDeletion(payload: {
@@ -2379,61 +2299,126 @@ export async function requestAccountDeletion(payload: {
 }): Promise<{ merchant: MerchantAccount }> {
   const user = auth.currentUser;
   if (!user || !user.email) throw new Error('Sesión no activa.');
-  if (payload.confirmation.trim() !== 'ELIMINAR') {
-    throw new Error('Escribe exactamente ELIMINAR para confirmar.');
+  if (payload.confirmation.trim() !== 'ELIMINAR') throw new Error('Escribe exactamente ELIMINAR.');
+  await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, payload.currentPassword));
+  const merchantRef = doc(db, COLLECTIONS.MERCHANTS, user.uid);
+  const snap = await getDoc(merchantRef);
+  const slug = snap.exists() ? String((snap.data() as Record<string, unknown>).slug || '') : '';
+  await updateDoc(merchantRef, {
+    solicitud_eliminacion: true,
+    cuenta_suspendida: true,
+    estado_cuenta: 'eliminacion_solicitada',
+    updated_at: serverTimestamp(),
+  });
+  if (slug) {
+    await updateDoc(doc(db, COLLECTIONS.PUBLIC_STORES, slug), {
+      cuenta_suspendida: true,
+      updated_at: serverTimestamp(),
+    }).catch(() => undefined);
   }
+  const merchant = await loadMerchantByUid(user.uid);
+  if (!merchant) throw new Error('Comercio no encontrado.');
+  return { merchant };
+}
+
+export function subscribeMerchantProfile(uid: string, onUpdate: (merchant: MerchantAccount) => void): () => void {
+  return onSnapshot(
+    doc(db, COLLECTIONS.MERCHANTS, uid),
+    async (snap) => {
+      if (!snap.exists()) return;
+      const devices = await listDevicesFromFirestore(uid);
+      onUpdate(mapFirestoreMerchant(uid, snap.data() as Record<string, unknown>, devices));
+    },
+    (err) => console.warn('Error en suscripción de perfil:', err)
+  );
+}
+
+// ======================================================
+// CATEGORIES, STORES, PRODUCTS & REVIEWS
+// ======================================================
+
+function mapCategoryDoc(id: string, d: Record<string, unknown>): CategoryRecord {
+  return {
+    id,
+    name: String(d.nombre || 'Categoría'),
+    subcategories: Array.isArray(d.subcategorias) ? d.subcategorias.map(String) : [],
+    active: d.activa !== false,
+    order: Number(d.orden || 0),
+    createdAt: toIsoDate(d.created_at),
+  };
+}
+
+export async function listCategories(): Promise<CategoryRecord[]> {
   try {
-    await reauthenticateWithCredential(
-      user,
-      EmailAuthProvider.credential(user.email, payload.currentPassword)
-    );
-    try {
-      const fn = httpsCallable(functions, 'requestAccountDeletion');
-      await withTimeout(fn({ confirmacion: 'ELIMINAR' }), 'solicitar eliminación', 15000);
-    } catch {
-      // Fallback to Firestore deactivation flag if Cloud Function is not deployed
-    }
-    const merchantRef = doc(db, COLLECTIONS.MERCHANTS, user.uid);
-    const snap = await getDoc(merchantRef);
-    const slug = snap.exists() ? String((snap.data() as Record<string, unknown>).slug || '') : '';
-
-    try {
-      await updateDoc(merchantRef, {
-        solicitud_eliminacion: true,
-        cuenta_suspendida: true,
-        estado_cuenta: 'eliminacion_solicitada',
-        updated_at: serverTimestamp(),
-      });
-      if (slug) {
-        await updateDoc(doc(db, COLLECTIONS.PUBLIC_STORES, slug), {
-          cuenta_suspendida: true,
-          updated_at: serverTimestamp(),
-        }).catch(() => undefined);
-      }
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${user.uid}`);
-      }
-      throw err;
-    }
-
-    const merchant = await loadMerchantByUid(user.uid);
-    if (!merchant) throw new Error('Comercio no encontrado.');
-    return { merchant };
-  } catch (err) {
-    throw new Error(mapFirebaseError(err));
+    const snap = await getDocs(collection(db, COLLECTIONS.CATEGORIES));
+    if (snap.empty) return DEFAULT_CATEGORIES;
+    return snap.docs
+      .map((d) => mapCategoryDoc(d.id, d.data() as Record<string, unknown>))
+      .filter((c) => c.active)
+      .sort((a, b) => a.order - b.order);
+  } catch {
+    return DEFAULT_CATEGORIES;
   }
 }
 
-function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid: string): Product {
+export function subscribeCategories(cb: (categories: CategoryRecord[]) => void): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.CATEGORIES),
+    (snap) => {
+      if (snap.empty) {
+        cb(DEFAULT_CATEGORIES);
+        return;
+      }
+      cb(
+        snap.docs
+          .map((d) => mapCategoryDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => a.order - b.order)
+      );
+    },
+    () => cb(DEFAULT_CATEGORIES)
+  );
+}
+
+export async function adminUpsertCategory(cat: CategoryRecord): Promise<void> {
+  const id = cat.id.trim() || slugify(cat.name);
+  await setDoc(doc(db, COLLECTIONS.CATEGORIES, id), {
+    nombre: cat.name.trim().slice(0, 80),
+    subcategorias: cat.subcategories.map((s) => s.trim()).filter(Boolean),
+    activa: cat.active,
+    orden: Number(cat.order || 0),
+    updated_at: serverTimestamp(),
+  });
+}
+
+export async function adminSeedDefaultCategories(): Promise<void> {
+  const batch = writeBatch(db);
+  for (const cat of DEFAULT_CATEGORIES) {
+    batch.set(doc(db, COLLECTIONS.CATEGORIES, cat.id), {
+      nombre: cat.name,
+      subcategorias: cat.subcategories,
+      activa: true,
+      orden: cat.order,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+}
+
+export async function adminDeleteCategory(id: string): Promise<void> {
+  await deleteDoc(doc(db, COLLECTIONS.CATEGORIES, id));
+}
+
+function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid = ''): Product {
   const rawRate = Number(p.tasa_usd_ves || 0);
   const rawUsd = Number(p.precio_usd || 0);
   const rawVes = Number(p.precio_ves || 0);
-  const rawStock = typeof p.stock === 'number' && Number.isFinite(p.stock) ? Math.max(0, Math.floor(p.stock)) : 10;
+  const rawStock = typeof p.stock === 'number' && Number.isFinite(p.stock) ? Math.max(0, Math.floor(p.stock)) : 0;
   return {
     id,
     merchantId: String(p.vendedor_uid || fallbackUid),
     storeName: String(p.nombre_tienda || ''),
+    storeSlug: typeof p.slug_tienda === 'string' ? p.slug_tienda : undefined,
     name: String(p.nombre || ''),
     description: String(p.descripcion || ''),
     category: String(p.categoria || 'Otros'),
@@ -2442,31 +2427,159 @@ function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid: stri
     currency: p.moneda === 'VES' ? 'VES' : 'USD',
     priceUsd: rawUsd > 0 || p.moneda === 'USD' ? rawUsd : null,
     priceVes: rawVes > 0 || p.moneda === 'VES' ? rawVes : null,
+    offerPriceUsd: typeof p.precio_oferta_usd === 'number' && p.precio_oferta_usd > 0 ? p.precio_oferta_usd : null,
+    isOffer: Boolean(p.en_oferta),
+    available: p.disponible !== false && !p.bloqueado_admin,
     exchangeRate: rawRate > 0 ? rawRate : null,
     stock: rawStock,
+    salesCount: Number(p.ventas_totales || 0),
+    ratingAverage: Number(p.calificacion_promedio || 0),
+    ratingCount: Number(p.calificacion_total || 0),
     imageUrl: String(p.foto_url || ''),
     imageSource: p.image_source === 'google_preset' ? 'google_preset' : 'upload',
     googleSourceUrl: typeof p.google_source_url === 'string' && p.google_source_url ? p.google_source_url : undefined,
+    moderatedBlocked: Boolean(p.bloqueado_admin),
     createdAt: toIsoDate(p.created_at),
+    updatedAt: toIsoDate(p.updated_at),
   };
 }
 
 export async function getProducts(uid: string): Promise<{ products: Product[] }> {
   try {
-    const snap = await withTimeout(
-      getDocs(query(collection(db, COLLECTIONS.PRODUCTS), where('vendedor_uid', '==', uid))),
-      'cargar productos',
-      15000
-    );
-    const products = snap.docs
-      .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>, uid))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { products };
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.LIST, COLLECTIONS.PRODUCTS);
-    }
+    const snap = await getDocs(query(collection(db, COLLECTIONS.PRODUCTS), where('vendedor_uid', '==', uid)));
+    return {
+      products: snap.docs
+        .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>, uid))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+    };
+  } catch {
     return { products: [] };
+  }
+}
+
+export async function listAllActiveProducts(): Promise<Product[]> {
+  try {
+    const snap = await getDocs(collection(db, COLLECTIONS.PRODUCTS));
+    return snap.docs
+      .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>))
+      .filter((p) => !p.moderatedBlocked && p.available)
+      .sort((a, b) => (b.salesCount || 0) - (a.salesCount || 0));
+  } catch {
+    return [];
+  }
+}
+
+export function subscribeAllProductsForAdmin(cb: (products: Product[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.PRODUCTS), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    );
+  });
+}
+
+export async function adminSetProductBlocked(productId: string, blocked: boolean): Promise<void> {
+  await updateDoc(doc(db, COLLECTIONS.PRODUCTS, productId), {
+    bloqueado_admin: blocked,
+    disponible: !blocked,
+    updated_at: serverTimestamp(),
+  });
+}
+
+const UNSAFE_PRODUCT_CLIENT_RE =
+  /\b(nsfw|porn|porno|pornograf[ií]a|desnud[oa]s?|nude|naked|er[oó]tic[oa]|sex(o|ual|shop|toy)?|vibrador|dildo|xxx|hentai|escort|prostituc|onlyfans|gore|cad[aá]ver|decapit|mutila|asesinat|violencia\s+extrema|arma(s)?\s+de\s+fuego|pistola|rev[oó]lver|rifle|munici[oó]n|escopeta|explosiv|dinamita|granada|droga(s)?|coca[ií]na|marihuana|cannabis|hero[ií]na|metanfetamina|fentanilo|suicid|autolesi[oó]n|terroris|racis|naz[ií]|pedofil|tarjetas?\s+clonad|billetes?\s+fals)\b/i;
+
+export class ProductModerationBlockedError extends Error {
+  moderation: ProductModerationResult;
+  constructor(moderation: ProductModerationResult) {
+    super(moderation.reason || 'Publicación bloqueada por moderación.');
+    this.name = 'ProductModerationBlockedError';
+    this.moderation = moderation;
+  }
+}
+
+export async function moderateProductContent(payload: {
+  title: string;
+  description: string;
+  category?: string;
+  subcategory?: string;
+  imageUrl?: string;
+}): Promise<ProductModerationResult> {
+  if (!auth.currentUser) throw new Error('Inicia sesión para publicar.');
+  const unsafe =
+    UNSAFE_PRODUCT_CLIENT_RE.test(payload.title) ||
+    UNSAFE_PRODUCT_CLIENT_RE.test(`${payload.description} ${payload.category || ''} ${payload.subcategory || ''}`);
+  if (unsafe) {
+    return {
+      approved: false,
+      titleApt: false,
+      descriptionApt: false,
+      imageApt: true,
+      reason: 'Publicación bloqueada: contenido no apto o prohibido en AlExpressVE.',
+      suggestions: ['Usa títulos e imágenes comerciales aptos para todo público.'],
+      evaluatedWithAi: false,
+    };
+  }
+  try {
+    return await apiFetch<ProductModerationResult>('/api/products/moderate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return {
+      approved: true,
+      titleApt: true,
+      descriptionApt: true,
+      imageApt: true,
+      reason: 'Verificación básica aprobada.',
+      suggestions: [],
+      evaluatedWithAi: false,
+      skippedAi: true,
+    };
+  }
+}
+
+export async function searchGoogleProductImages(queryText: string): Promise<{
+  query: string;
+  options: GoogleImageOption[];
+  groundedWithGemini: boolean;
+}> {
+  try {
+    return await apiFetch('/api/products/google-image-search', {
+      method: 'POST',
+      body: JSON.stringify({ query: queryText }),
+    });
+  } catch {
+    const clean = queryText.trim();
+    const collected: GoogleImageOption[] = [];
+    try {
+      const mlResp = await fetch(
+        `https://api.mercadolibre.com/sites/MLV/search?q=${encodeURIComponent(clean)}&limit=7`
+      );
+      if (mlResp.ok) {
+        const mlJson = (await mlResp.json()) as {
+          results?: Array<{ id?: string; title?: string; thumbnail?: string; permalink?: string }>;
+        };
+        for (const item of mlJson.results || []) {
+          if (collected.length >= 7 || !item.thumbnail) continue;
+          const hdThumb = item.thumbnail.replace(/^http:/i, 'https:').replace(/-I\.jpg$/i, '-O.jpg');
+          collected.push({
+            id: `mlv-${item.id || collected.length}`,
+            title: item.title || clean,
+            subtitle: 'Catálogo Venezuela',
+            imageUrl: hdThumb,
+            originalImageUrl: hdThumb,
+            sourceUrl: item.permalink || 'https://www.mercadolibre.com.ve',
+            sourceHost: 'mercadolibre.com.ve',
+            hasRealPhoto: true,
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return { query: clean, options: collected.slice(0, 7), groundedWithGemini: false };
   }
 }
 
@@ -2480,6 +2593,9 @@ export async function createProduct(payload: {
   price: number;
   currency: 'USD' | 'VES';
   stock: number;
+  isOffer?: boolean;
+  offerPriceUsd?: number | null;
+  available?: boolean;
   imageUrl: string;
   imageFile?: File | null;
   imageSource: 'upload' | 'google_preset';
@@ -2493,25 +2609,13 @@ export async function createProduct(payload: {
   const cleanCategory = payload.category.trim().slice(0, 60);
   const cleanSubcategory = payload.subcategory.trim().slice(0, 80);
   const cleanStock = Math.floor(Number(payload.stock));
+
   if (cleanName.length < 2) throw new Error('El nombre del producto debe tener al menos 2 caracteres.');
-  if (cleanDescription.length < 5) {
-    throw new Error('La descripción del producto debe tener al menos 5 caracteres.');
-  }
-  if (cleanCategory.length < 2) throw new Error('Selecciona una categoría válida.');
-  if (cleanSubcategory.length < 1) throw new Error('Indica la subcategoría del producto.');
+  if (cleanDescription.length < 5) throw new Error('La descripción debe tener al menos 5 caracteres.');
   if (!(payload.price > 0)) throw new Error('El precio debe ser mayor a 0.');
-  if (!Number.isFinite(cleanStock) || cleanStock < 0 || cleanStock > 1000000) {
-    throw new Error('Indica una cantidad disponible (stock) válida entre 0 y 1.000.000.');
-  }
-
+  if (!Number.isFinite(cleanStock) || cleanStock < 0) throw new Error('Stock inválido.');
   if (payload.merchant.docType === 'CEDULA' && payload.imageSource !== 'google_preset') {
-    throw new Error(
-      'Comercios registrados con Cédula deben seleccionar una de las 7 opciones buscadas en Google.'
-    );
-  }
-
-  if (!payload.imageUrl && !payload.imageFile) {
-    throw new Error('Debes incluir una imagen válida para el producto.');
+    throw new Error('Comercios con Cédula deben elegir una de las 7 opciones predeterminadas.');
   }
 
   const moderation = await moderateProductContent({
@@ -2521,42 +2625,24 @@ export async function createProduct(payload: {
     subcategory: cleanSubcategory,
     imageUrl: payload.imageUrl,
   });
-  if (!moderation.approved) {
-    throw new ProductModerationBlockedError(moderation);
-  }
+  if (!moderation.approved) throw new ProductModerationBlockedError(moderation);
 
   let finalImageUrl = payload.imageUrl;
   let photoWarning: string | undefined;
-
   if (payload.imageFile && payload.imageSource === 'upload') {
     try {
-      finalImageUrl = await uploadImageCloudinary(payload.imageFile, user.uid, 'producto');
-    } catch (uploadErr) {
-      if (!finalImageUrl) {
-        throw uploadErr;
-      }
-      photoWarning =
-        'No se pudo subir a Cloudinary; se guardó la vista previa comprimida localmente.';
+      finalImageUrl = await uploadAsset(payload.imageFile, user.uid, 'producto');
+    } catch {
+      photoWarning = 'Se guardó la imagen comprimida localmente.';
     }
   }
-
-  if (!finalImageUrl) {
-    throw new Error('Debes incluir una imagen válida para el producto.');
-  }
+  if (!finalImageUrl) throw new Error('Incluye una imagen válida.');
 
   const rate = payload.exchangeRate && payload.exchangeRate > 0 ? payload.exchangeRate : null;
   const priceUsd =
-    payload.currency === 'USD'
-      ? payload.price
-      : rate
-        ? Number((payload.price / rate).toFixed(2))
-        : null;
+    payload.currency === 'USD' ? payload.price : rate ? round2(payload.price / rate) : 0;
   const priceVes =
-    payload.currency === 'VES'
-      ? payload.price
-      : rate
-        ? Number((payload.price * rate).toFixed(2))
-        : null;
+    payload.currency === 'VES' ? payload.price : rate ? round2(payload.price * rate) : 0;
 
   const docData = {
     vendedor_uid: user.uid,
@@ -2568,10 +2654,20 @@ export async function createProduct(payload: {
     subcategoria: cleanSubcategory,
     precio: payload.price,
     moneda: payload.currency,
-    precio_usd: priceUsd ?? 0,
-    precio_ves: priceVes ?? 0,
+    precio_usd: priceUsd,
+    precio_ves: priceVes,
+    en_oferta: Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0),
+    precio_oferta_usd:
+      payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0
+        ? round2(payload.offerPriceUsd)
+        : 0,
+    disponible: payload.available !== false,
+    bloqueado_admin: false,
     tasa_usd_ves: rate ?? 0,
     stock: cleanStock,
+    ventas_totales: 0,
+    calificacion_promedio: 0,
+    calificacion_total: 0,
     foto_url: finalImageUrl.slice(0, 500000),
     image_source: payload.imageSource,
     google_source_url: (payload.googleSourceUrl || '').slice(0, 1000),
@@ -2579,47 +2675,12 @@ export async function createProduct(payload: {
     updated_at: serverTimestamp(),
   };
 
-  try {
-    let ref;
-    try {
-      ref = await withTimeout(
-        addDoc(collection(db, COLLECTIONS.PRODUCTS), docData),
-        'guardar producto en Firestore',
-        20000
-      );
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.PRODUCTS);
-      }
-      throw err;
-    }
-
-    return {
-      photoWarning,
-      moderation,
-      product: {
-        id: ref.id,
-        merchantId: user.uid,
-        storeName: payload.merchant.storeName,
-        name: cleanName,
-        description: cleanDescription,
-        category: cleanCategory,
-        subcategory: cleanSubcategory,
-        price: payload.price,
-        currency: payload.currency,
-        priceUsd,
-        priceVes,
-        exchangeRate: rate,
-        stock: cleanStock,
-        imageUrl: finalImageUrl,
-        imageSource: payload.imageSource,
-        googleSourceUrl: payload.googleSourceUrl,
-        createdAt: new Date().toISOString(),
-      },
-    };
-  } catch (err) {
-    throw new Error(mapFirebaseError(err));
-  }
+  const ref = await addDoc(collection(db, COLLECTIONS.PRODUCTS), docData);
+  return {
+    photoWarning,
+    moderation,
+    product: mapProductDoc(ref.id, { ...docData, created_at: new Date(), updated_at: new Date() }, user.uid),
+  };
 }
 
 export async function updateProduct(payload: {
@@ -2631,26 +2692,18 @@ export async function updateProduct(payload: {
   price: number;
   currency: 'USD' | 'VES';
   stock: number;
+  isOffer?: boolean;
+  offerPriceUsd?: number | null;
+  available?: boolean;
   exchangeRate: number | null;
 }): Promise<{ product: Product }> {
   const user = auth.currentUser;
   if (!user) throw new Error('Inicia sesión para editar productos.');
-
   const cleanName = payload.name.trim().slice(0, 120);
   const cleanDescription = payload.description.trim().slice(0, 500);
   const cleanCategory = payload.category.trim().slice(0, 60);
   const cleanSubcategory = payload.subcategory.trim().slice(0, 80);
   const cleanStock = Math.floor(Number(payload.stock));
-  if (cleanName.length < 2) throw new Error('El nombre del producto debe tener al menos 2 caracteres.');
-  if (cleanDescription.length < 5) {
-    throw new Error('La descripción del producto debe tener al menos 5 caracteres.');
-  }
-  if (cleanCategory.length < 2) throw new Error('Selecciona una categoría válida.');
-  if (cleanSubcategory.length < 1) throw new Error('Indica la subcategoría.');
-  if (!(payload.price > 0)) throw new Error('El precio debe ser mayor a 0.');
-  if (!Number.isFinite(cleanStock) || cleanStock < 0 || cleanStock > 1000000) {
-    throw new Error('Stock inválido (debe estar entre 0 y 1.000.000).');
-  }
 
   const moderation = await moderateProductContent({
     title: cleanName,
@@ -2659,405 +2712,53 @@ export async function updateProduct(payload: {
     subcategory: cleanSubcategory,
     imageUrl: payload.product.imageUrl,
   });
-  if (!moderation.approved) {
-    throw new ProductModerationBlockedError(moderation);
-  }
+  if (!moderation.approved) throw new ProductModerationBlockedError(moderation);
 
-  const rate =
-    payload.exchangeRate && payload.exchangeRate > 0
-      ? payload.exchangeRate
-      : payload.product.exchangeRate;
-  const priceUsd =
-    payload.currency === 'USD'
-      ? payload.price
-      : rate && rate > 0
-        ? Number((payload.price / rate).toFixed(2))
-        : 0;
-  const priceVes =
-    payload.currency === 'VES'
-      ? payload.price
-      : rate && rate > 0
-        ? Number((payload.price * rate).toFixed(2))
-        : 0;
+  const rate = payload.exchangeRate || payload.product.exchangeRate || 0;
+  const priceUsd = payload.currency === 'USD' ? payload.price : rate > 0 ? round2(payload.price / rate) : 0;
+  const priceVes = payload.currency === 'VES' ? payload.price : rate > 0 ? round2(payload.price * rate) : 0;
 
-  try {
-    await updateDoc(doc(db, COLLECTIONS.PRODUCTS, payload.product.id), {
-      nombre: cleanName,
-      descripcion: cleanDescription,
-      categoria: cleanCategory,
-      subcategoria: cleanSubcategory,
-      precio: payload.price,
-      moneda: payload.currency,
-      precio_usd: priceUsd,
-      precio_ves: priceVes,
-      tasa_usd_ves: rate && rate > 0 ? rate : 0,
+  await updateDoc(doc(db, COLLECTIONS.PRODUCTS, payload.product.id), {
+    nombre: cleanName,
+    descripcion: cleanDescription,
+    categoria: cleanCategory,
+    subcategoria: cleanSubcategory,
+    precio: payload.price,
+    moneda: payload.currency,
+    precio_usd: priceUsd,
+    precio_ves: priceVes,
+    en_oferta: Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0),
+    precio_oferta_usd:
+      payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0
+        ? round2(payload.offerPriceUsd)
+        : 0,
+    disponible: payload.available !== false,
+    tasa_usd_ves: rate,
+    stock: cleanStock,
+    updated_at: serverTimestamp(),
+  });
+
+  return {
+    product: {
+      ...payload.product,
+      name: cleanName,
+      description: cleanDescription,
+      category: cleanCategory,
+      subcategory: cleanSubcategory,
+      price: payload.price,
+      currency: payload.currency,
+      priceUsd,
+      priceVes,
+      isOffer: Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0),
+      offerPriceUsd: payload.isOffer && payload.offerPriceUsd ? round2(payload.offerPriceUsd) : null,
+      available: payload.available !== false,
       stock: cleanStock,
-      updated_at: serverTimestamp(),
-    });
-
-    return {
-      product: {
-        ...payload.product,
-        name: cleanName,
-        description: cleanDescription,
-        category: cleanCategory,
-        subcategory: cleanSubcategory,
-        price: payload.price,
-        currency: payload.currency,
-        priceUsd,
-        priceVes,
-        exchangeRate: rate && rate > 0 ? rate : null,
-        stock: cleanStock,
-      },
-    };
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.PRODUCTS}/${payload.product.id}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
+    },
+  };
 }
 
 export async function deleteProduct(id: string): Promise<void> {
-  try {
-    await deleteDoc(doc(db, COLLECTIONS.PRODUCTS, id));
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.DELETE, `${COLLECTIONS.PRODUCTS}/${id}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
-}
-
-function mapOrderDoc(id: string, p: Record<string, unknown>, fallbackUid: string): Order {
-  const items = Array.isArray(p.productos)
-    ? p.productos.map((x: Record<string, unknown>) => ({
-        productId: String(x.productId || ''),
-        name: String(x.nombre || x.name || 'Producto'),
-        quantity: Number(x.cantidad || x.quantity || 1),
-        unitPriceUsd: Number(x.precio_usd || x.unitPriceUsd || 0),
-      }))
-    : [];
-  return {
-    id,
-    merchantId: String(p.vendedor_uid || fallbackUid),
-    customerName: String(p.nombre_cliente || 'Cliente'),
-    deliveryAddress: String(p.direccion_entrega || 'No indicada'),
-    items,
-    totalUsd: Number(p.total_usd || 0),
-    status: (p.estado as OrderStatus) || 'Pendiente',
-    createdAt: toIsoDate(p.created_at),
-  };
-}
-
-export async function getOrders(uid: string): Promise<{ orders: Order[] }> {
-  try {
-    const snap = await withTimeout(
-      getDocs(query(collection(db, COLLECTIONS.ORDERS), where('vendedor_uid', '==', uid))),
-      'cargar pedidos',
-      15000
-    );
-    const orders = snap.docs
-      .map((d) => mapOrderDoc(d.id, d.data() as Record<string, unknown>, uid))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { orders };
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.LIST, COLLECTIONS.ORDERS);
-    }
-    return { orders: [] };
-  }
-}
-
-export async function createOrder(payload: {
-  merchantId: string;
-  customerName: string;
-  deliveryAddress: string;
-  product: Product;
-  quantity: number;
-}): Promise<{ order: Order }> {
-  const cleanCustomer = payload.customerName.trim().slice(0, 100);
-  const cleanAddress = payload.deliveryAddress.trim().slice(0, 300);
-  if (cleanCustomer.length < 2) throw new Error('Ingresa tu nombre completo (mínimo 2 caracteres).');
-  if (cleanAddress.length < 4) throw new Error('Ingresa una dirección de entrega en Venezuela.');
-
-  const unitPriceUsd =
-    payload.product.priceUsd != null
-      ? payload.product.priceUsd
-      : payload.product.currency === 'USD'
-        ? payload.product.price
-        : payload.product.exchangeRate && payload.product.exchangeRate > 0
-          ? Number((payload.product.price / payload.product.exchangeRate).toFixed(2))
-          : 0;
-  const totalUsd = Number((unitPriceUsd * payload.quantity).toFixed(2));
-  const docData = {
-    vendedor_uid: payload.merchantId,
-    nombre_cliente: cleanCustomer,
-    direccion_entrega: cleanAddress,
-    productos: [
-      {
-        productId: payload.product.id,
-        nombre: payload.product.name,
-        cantidad: payload.quantity,
-        precio_usd: unitPriceUsd,
-      },
-    ],
-    total_usd: totalUsd,
-    estado: 'Pendiente',
-    created_at: serverTimestamp(),
-  };
-
-  try {
-    const ref = await addDoc(collection(db, COLLECTIONS.ORDERS), docData);
-    return {
-      order: {
-        id: ref.id,
-        merchantId: payload.merchantId,
-        customerName: cleanCustomer,
-        deliveryAddress: cleanAddress,
-        items: [
-          {
-            productId: payload.product.id,
-            name: payload.product.name,
-            quantity: payload.quantity,
-            unitPriceUsd,
-          },
-        ],
-        totalUsd,
-        status: 'Pendiente',
-        createdAt: new Date().toISOString(),
-      },
-    };
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.ORDERS);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
-}
-
-export async function updateOrderStatus(id: string, status: OrderStatus): Promise<void> {
-  try {
-    await updateDoc(doc(db, COLLECTIONS.ORDERS, id), { estado: status });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.ORDERS}/${id}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
-}
-
-function mapReservationDoc(
-  id: string,
-  r: Record<string, unknown>,
-  fallbackUid: string
-): Reservation {
-  return {
-    id,
-    merchantId: String(r.vendedor_uid || fallbackUid),
-    storeSlug: String(r.slug_tienda || ''),
-    customerName: String(r.nombre_cliente || 'Cliente'),
-    customerPhone: String(r.telefono_cliente || ''),
-    notes: String(r.notas || ''),
-    productId: String(r.producto_id || ''),
-    productName: String(r.producto_nombre || 'Producto'),
-    quantity: Math.max(1, Number(r.cantidad || 1)),
-    totalUsd: Number(r.total_usd || 0),
-    pickupDate: String(r.fecha_retiro || ''),
-    status: (r.estado as ReservationStatus) || 'Pendiente',
-    createdAt: toIsoDate(r.created_at),
-    updatedAt: toIsoDate(r.updated_at),
-  };
-}
-
-export async function getReservations(uid: string): Promise<{ reservations: Reservation[] }> {
-  try {
-    const snap = await withTimeout(
-      getDocs(query(collection(db, COLLECTIONS.RESERVATIONS), where('vendedor_uid', '==', uid))),
-      'cargar reservas',
-      15000
-    );
-    const reservations = snap.docs
-      .map((d) => mapReservationDoc(d.id, d.data() as Record<string, unknown>, uid))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    return { reservations };
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.LIST, COLLECTIONS.RESERVATIONS);
-    }
-    return { reservations: [] };
-  }
-}
-
-export async function createReservation(payload: {
-  merchantId: string;
-  storeSlug: string;
-  customerName: string;
-  customerPhone: string;
-  notes?: string;
-  product: Product;
-  quantity: number;
-  pickupDate: string;
-}): Promise<{ reservation: Reservation }> {
-  const cleanCustomer = payload.customerName.trim().slice(0, 100);
-  const normalizedPhone = normalizePhoneVE(payload.customerPhone) || payload.customerPhone.trim().slice(0, 25);
-  const cleanNotes = (payload.notes || '').trim().slice(0, 300);
-  const cleanDate = payload.pickupDate.trim().slice(0, 40);
-  const qty = Math.min(99, Math.max(1, Math.floor(payload.quantity)));
-
-  if (cleanCustomer.length < 2) throw new Error('Ingresa tu nombre completo (mínimo 2 caracteres).');
-  if (normalizedPhone.length < 7) {
-    throw new Error('Ingresa un teléfono venezolano válido. Ej: 04121234567.');
-  }
-  if (cleanDate.length < 4) throw new Error('Indica la fecha estimada de retiro o reserva.');
-  if (payload.product.stock > 0 && qty > payload.product.stock) {
-    throw new Error(`Solo hay ${payload.product.stock} unidades disponibles de este producto.`);
-  }
-
-  const unitPriceUsd =
-    payload.product.priceUsd != null
-      ? payload.product.priceUsd
-      : payload.product.currency === 'USD'
-        ? payload.product.price
-        : payload.product.exchangeRate && payload.product.exchangeRate > 0
-          ? Number((payload.product.price / payload.product.exchangeRate).toFixed(2))
-          : 0;
-  const totalUsd = Number((unitPriceUsd * qty).toFixed(2));
-
-  const docData = {
-    vendedor_uid: payload.merchantId,
-    slug_tienda: payload.storeSlug,
-    nombre_cliente: cleanCustomer,
-    telefono_cliente: normalizedPhone,
-    notas: cleanNotes,
-    producto_id: payload.product.id,
-    producto_nombre: payload.product.name.slice(0, 120),
-    cantidad: qty,
-    total_usd: totalUsd,
-    fecha_retiro: cleanDate,
-    estado: 'Pendiente',
-    created_at: serverTimestamp(),
-    updated_at: serverTimestamp(),
-  };
-
-  try {
-    const ref = await addDoc(collection(db, COLLECTIONS.RESERVATIONS), docData);
-    const nowIso = new Date().toISOString();
-    return {
-      reservation: {
-        id: ref.id,
-        merchantId: payload.merchantId,
-        storeSlug: payload.storeSlug,
-        customerName: cleanCustomer,
-        customerPhone: normalizedPhone,
-        notes: cleanNotes,
-        productId: payload.product.id,
-        productName: payload.product.name,
-        quantity: qty,
-        totalUsd,
-        pickupDate: cleanDate,
-        status: 'Pendiente',
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      },
-    };
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.RESERVATIONS);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
-}
-
-export async function updateReservationStatus(
-  id: string,
-  status: ReservationStatus
-): Promise<void> {
-  try {
-    await updateDoc(doc(db, COLLECTIONS.RESERVATIONS, id), {
-      estado: status,
-      updated_at: serverTimestamp(),
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.RESERVATIONS}/${id}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
-}
-
-export async function loadPublicStoreBySlug(slug: string): Promise<{
-  preview: PublicStorePreview;
-  merchantId: string;
-  phone: string;
-} | null> {
-  const cleanSlug = slug.trim().toLowerCase();
-  if (!cleanSlug || cleanSlug.length < 3 || !/^[a-z0-9-]+$/.test(cleanSlug)) {
-    return null;
-  }
-
-  const path = `${COLLECTIONS.PUBLIC_STORES}/${cleanSlug}`;
-  try {
-    const snap = await withTimeout(
-      getDoc(doc(db, COLLECTIONS.PUBLIC_STORES, cleanSlug)),
-      'buscar tienda pública',
-      15000
-    );
-    if (!snap.exists()) return null;
-
-    const data = snap.data() as Record<string, unknown>;
-    const vendedorUid = String(data.vendedor_uid || '');
-    if (!vendedorUid) return null;
-
-    const lat = typeof data.ubicacion_lat === 'number' ? data.ubicacion_lat : null;
-    const lng = typeof data.ubicacion_lng === 'number' ? data.ubicacion_lng : null;
-    const location: StoreLocation | null =
-      lat !== null && lng !== null && isInsideVenezuela(lat, lng)
-        ? {
-            lat,
-            lng,
-            country: 'VE',
-            source: data.ubicacion_fuente === 'gps' ? 'gps' : 'map_click',
-          }
-        : null;
-
-    const { products } = await getProducts(vendedorUid);
-
-    return {
-      merchantId: vendedorUid,
-      phone: String(data.whatsapp_publico || ''),
-      preview: {
-        storeName: String(data.nombre_tienda || 'Tienda'),
-        slug: cleanSlug,
-        docType: data.tipo_documento === 'CEDULA' ? 'CEDULA' : 'RIF',
-        seniatStatus:
-          (data.seniat_status as PublicStorePreview['seniatStatus']) ||
-          'valid_format_seniat_unreachable',
-        description: String(data.descripcion || ''),
-        website: String(data.pagina_web || ''),
-        address: String(data.direccion || ''),
-        location,
-        deliveryEnabled: Boolean(data.delivery_habilitado),
-        logoUrl: String(data.foto_perfil || ''),
-        verified: Boolean(data.verificado),
-        suspended: Boolean(data.cuenta_suspendida),
-        suspensionReason:
-          typeof data.suspension_motivo === 'string' && data.suspension_motivo
-            ? data.suspension_motivo
-            : undefined,
-        suspendedUntil:
-          typeof data.suspension_hasta === 'string' && data.suspension_hasta
-            ? data.suspension_hasta
-            : undefined,
-        products,
-      },
-    };
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.GET, path);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
+  await deleteDoc(doc(db, COLLECTIONS.PRODUCTS, id));
 }
 
 export async function listActivePublicStores(): Promise<PublicStoreDirectoryItem[]> {
@@ -3067,32 +2768,90 @@ export async function listActivePublicStores(): Promise<PublicStoreDirectoryItem
       where('cuenta_suspendida', '==', false),
       where('pais', '==', 'VE')
     );
-    const snap = await withTimeout(getDocs(q), 'listar tiendas activas en Venezuela', 15000);
+    const snap = await getDocs(q);
     return snap.docs
       .map((d) => {
         const data = d.data() as Record<string, unknown>;
+        const lat = typeof data.ubicacion_lat === 'number' ? data.ubicacion_lat : null;
+        const lng = typeof data.ubicacion_lng === 'number' ? data.ubicacion_lng : null;
         return {
+          merchantId: String(data.vendedor_uid || ''),
           slug: String(data.slug || d.id),
           storeName: String(data.nombre_tienda || 'Tienda'),
           docType: data.tipo_documento === 'CEDULA' ? ('CEDULA' as const) : ('RIF' as const),
           description: String(data.descripcion || ''),
           address: String(data.direccion || ''),
+          location:
+            lat !== null && lng !== null
+              ? { lat, lng, country: 'VE' as const, source: (data.ubicacion_fuente === 'gps' ? 'gps' : 'map_click') as 'gps' | 'map_click' }
+              : null,
           deliveryEnabled: Boolean(data.delivery_habilitado),
+          deliveryConfig: parseDeliveryConfig(data),
+          scheduleSummary: String(data.horarios_resumen || 'Lun - Sáb: 8:00 AM - 6:00 PM'),
           logoUrl: String(data.foto_perfil || ''),
+          whatsappPublic: String(data.whatsapp_publico || ''),
           verified: Boolean(data.verificado),
           website: String(data.pagina_web || ''),
+          ratingAverage: Number(data.calificacion_promedio || 0),
+          ratingCount: Number(data.calificacion_total || 0),
         };
       })
       .sort((a, b) => {
         if (a.verified !== b.verified) return a.verified ? -1 : 1;
         return a.storeName.localeCompare(b.storeName, 'es');
       });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      console.warn('No se pudo listar el directorio público de tiendas:', err);
-    }
+  } catch {
     return [];
   }
+}
+
+export async function loadPublicStoreBySlug(slug: string): Promise<{
+  preview: PublicStorePreview;
+  merchantId: string;
+  phone: string;
+} | null> {
+  const cleanSlug = slug.trim().toLowerCase();
+  if (!cleanSlug || !/^[a-z0-9-]+$/.test(cleanSlug)) return null;
+  const snap = await getDoc(doc(db, COLLECTIONS.PUBLIC_STORES, cleanSlug));
+  if (!snap.exists()) return null;
+
+  const data = snap.data() as Record<string, unknown>;
+  const vendedorUid = String(data.vendedor_uid || '');
+  const lat = typeof data.ubicacion_lat === 'number' ? data.ubicacion_lat : null;
+  const lng = typeof data.ubicacion_lng === 'number' ? data.ubicacion_lng : null;
+  const { products } = await getProducts(vendedorUid);
+
+  return {
+    merchantId: vendedorUid,
+    phone: String(data.whatsapp_publico || ''),
+    preview: {
+      merchantId: vendedorUid,
+      storeName: String(data.nombre_tienda || 'Tienda'),
+      slug: cleanSlug,
+      docType: data.tipo_documento === 'CEDULA' ? 'CEDULA' : 'RIF',
+      seniatStatus: (data.seniat_status as PublicStorePreview['seniatStatus']) || 'valid_format_seniat_unreachable',
+      description: String(data.descripcion || ''),
+      website: String(data.pagina_web || ''),
+      address: String(data.direccion || ''),
+      location:
+        lat !== null && lng !== null
+          ? { lat, lng, country: 'VE', source: data.ubicacion_fuente === 'gps' ? 'gps' : 'map_click' }
+          : null,
+      deliveryEnabled: Boolean(data.delivery_habilitado),
+      deliveryConfig: parseDeliveryConfig(data),
+      scheduleSummary: String(data.horarios_resumen || 'Lun - Sáb: 8:00 AM - 6:00 PM'),
+      schedule: parseStoreSchedule(data),
+      logoUrl: String(data.foto_perfil || ''),
+      whatsappPublic: String(data.whatsapp_publico || ''),
+      verified: Boolean(data.verificado),
+      suspended: Boolean(data.cuenta_suspendida),
+      suspensionReason: typeof data.suspension_motivo === 'string' ? data.suspension_motivo : undefined,
+      suspendedUntil: typeof data.suspension_hasta === 'string' ? data.suspension_hasta : undefined,
+      ratingAverage: Number(data.calificacion_promedio || 0),
+      ratingCount: Number(data.calificacion_total || 0),
+      products: products.filter((p) => !p.moderatedBlocked && p.available),
+    },
+  };
 }
 
 export async function getPublicStorePreview(
@@ -3100,6 +2859,7 @@ export async function getPublicStorePreview(
   products: Product[]
 ): Promise<PublicStorePreview> {
   return {
+    merchantId: merchant.id,
     storeName: merchant.storeName,
     slug: merchant.slug,
     docType: merchant.docType,
@@ -3109,31 +2869,1499 @@ export async function getPublicStorePreview(
     address: merchant.address,
     location: merchant.location,
     deliveryEnabled: merchant.deliveryEnabled,
+    deliveryConfig: merchant.deliveryConfig,
+    scheduleSummary: merchant.scheduleSummary,
+    schedule: merchant.schedule,
     logoUrl: merchant.logoUrl,
+    whatsappPublic: merchant.phone,
     verified: merchant.verified,
     suspended: merchant.suspended,
     suspensionReason: merchant.suspensionReason,
     suspendedUntil: merchant.suspendedUntil,
+    ratingAverage: merchant.ratingAverage,
+    ratingCount: merchant.ratingCount,
     products,
   };
 }
 
-export function subscribeMerchantProfile(
-  uid: string,
-  onUpdate: (merchant: MerchantAccount) => void
+export function subscribeStoreReviews(
+  merchantId: string,
+  cb: (reviews: VerifiedReview[]) => void
 ): () => void {
-  const ref = doc(db, COLLECTIONS.MERCHANTS, uid);
-  return onSnapshot(
-    ref,
-    async (snap) => {
-      if (!snap.exists()) return;
-      const devices = await listDevicesFromFirestore(uid);
-      onUpdate(mapFirestoreMerchant(uid, snap.data() as Record<string, unknown>, devices));
-    },
-    (err) => {
-      console.warn('Error en suscripción de perfil:', err);
+  const q = query(collection(db, COLLECTIONS.REVIEWS), where('vendedor_uid', '==', merchantId));
+  return onSnapshot(q, (snap) => {
+    const list = snap.docs
+      .map((d) => {
+        const x = d.data() as Record<string, unknown>;
+        return {
+          id: d.id,
+          subOrderId: String(x.subpedido_id || ''),
+          buyerUid: String(x.comprador_uid || ''),
+          buyerAlias: String(x.comprador_alias || 'Comprador verificado'),
+          merchantId: String(x.vendedor_uid || merchantId),
+          storeSlug: String(x.slug_tienda || ''),
+          productId: typeof x.producto_id === 'string' ? x.producto_id : undefined,
+          rating: Number(x.calificacion || 5),
+          comment: String(x.comentario || ''),
+          imageUrls: Array.isArray(x.imagenes_urls) ? (x.imagenes_urls as string[]) : [],
+          createdAt: toIsoDate(x.created_at),
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    cb(list);
+  });
+}
+
+export async function submitVerifiedReview(payload: {
+  subOrder: SubOrder;
+  buyerName: string;
+  rating: number;
+  comment: string;
+  imageFiles?: File[];
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Inicia sesión para reseñar.');
+  if (payload.subOrder.status !== 'Recepción confirmada') {
+    throw new Error('Solo puedes valorar pedidos con recepción confirmada.');
+  }
+  const cleanRating = Math.min(5, Math.max(1, Math.round(payload.rating)));
+  const cleanComment = payload.comment.trim().slice(0, 600);
+  if (cleanComment.length < 4) throw new Error('Escribe un comentario breve sobre tu experiencia.');
+
+  const imageUrls: string[] = [];
+  for (const file of (payload.imageFiles || []).slice(0, 3)) {
+    const uploaded = await uploadAsset(file, user.uid, 'resena');
+    imageUrls.push(uploaded);
+  }
+
+  const aliasParts = payload.buyerName.trim().split(/\s+/);
+  const alias = aliasParts.length > 1 ? `${aliasParts[0]} ${aliasParts[1][0]}.` : aliasParts[0] || 'Cliente';
+
+  await addDoc(collection(db, COLLECTIONS.REVIEWS), {
+    subpedido_id: payload.subOrder.id,
+    comprador_uid: user.uid,
+    comprador_alias: alias,
+    vendedor_uid: payload.subOrder.merchantId,
+    slug_tienda: payload.subOrder.storeSlug,
+    producto_id: payload.subOrder.items[0]?.productId || '',
+    calificacion: cleanRating,
+    comentario: cleanComment,
+    imagenes_urls: imageUrls,
+    created_at: serverTimestamp(),
+  });
+
+  await updateDoc(doc(db, COLLECTIONS.SUBORDERS, payload.subOrder.id), {
+    resenado: true,
+    updated_at: serverTimestamp(),
+  });
+
+  // Update public store average rating safely
+  const revSnap = await getDocs(
+    query(collection(db, COLLECTIONS.REVIEWS), where('vendedor_uid', '==', payload.subOrder.merchantId))
+  );
+  const ratings = revSnap.docs.map((d) => Number(d.data().calificacion || 5));
+  const avg = ratings.length > 0 ? round2(ratings.reduce((a, b) => a + b, 0) / ratings.length) : cleanRating;
+  await updateDoc(doc(db, COLLECTIONS.PUBLIC_STORES, payload.subOrder.storeSlug), {
+    calificacion_promedio: avg,
+    calificacion_total: ratings.length || 1,
+    updated_at: serverTimestamp(),
+  }).catch(() => undefined);
+}
+
+// ======================================================
+// MULTI-STORE CHECKOUT, SUB-ORDERS, LIFECYCLE & PAYOUTS
+// ======================================================
+
+function mapMasterPurchase(id: string, d: Record<string, unknown>): MasterPurchase {
+  return {
+    id,
+    buyerUid: String(d.comprador_uid || ''),
+    buyerName: String(d.nombre_comprador || ''),
+    buyerPhone: String(d.telefono_comprador || ''),
+    deliveryAddress: String(d.direccion_entrega || ''),
+    deliveryLocation:
+      typeof d.ubicacion_lat === 'number' && typeof d.ubicacion_lng === 'number'
+        ? { lat: d.ubicacion_lat, lng: d.ubicacion_lng, country: 'VE', source: 'gps' }
+        : null,
+    paymentMethod: d.metodo_pago === 'transferencia' ? 'transferencia' : 'pago_movil',
+    paymentBankOrigin: String(d.banco_origen || ''),
+    paymentReference: String(d.referencia_pago || ''),
+    paymentDateTime: String(d.fecha_hora_pago || ''),
+    paymentProofUrl: String(d.comprobante_url || ''),
+    paymentStatus: (d.estado_pago as MasterPurchase['paymentStatus']) || 'submitted',
+    paymentRejectionReason:
+      typeof d.motivo_rechazo_pago === 'string' && d.motivo_rechazo_pago
+        ? d.motivo_rechazo_pago
+        : undefined,
+    productsSubtotalUsd: Number(d.subtotal_productos_usd || 0),
+    deliveryTotalUsd: Number(d.total_delivery_usd || 0),
+    grandTotalUsd: Number(d.total_general_usd || 0),
+    grandTotalVes: Number(d.total_general_ves || 0),
+    exchangeRate: Number(d.tasa_bcv || 0),
+    rateSource: String(d.fuente_tasa || 'BCV'),
+    subOrderIds: Array.isArray(d.subpedidos_ids) ? d.subpedidos_ids.map(String) : [],
+    verifiedByAdminUid: typeof d.admin_uid === 'string' ? d.admin_uid : undefined,
+    verifiedByAdminName: typeof d.admin_nombre === 'string' ? d.admin_nombre : undefined,
+    verifiedAt: typeof d.verificado_at === 'string' ? d.verificado_at : undefined,
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+function mapSubOrder(id: string, d: Record<string, unknown>): SubOrder {
+  const items = Array.isArray(d.productos)
+    ? d.productos.map((x: Record<string, unknown>) => ({
+        productId: String(x.producto_id || x.productId || ''),
+        name: String(x.nombre || 'Producto'),
+        quantity: Number(x.cantidad || 1),
+        unitPriceUsd: Number(x.precio_usd || 0),
+        subtotalUsd: Number(x.subtotal_usd || 0),
+        imageUrl: typeof x.imagen_url === 'string' ? x.imagen_url : undefined,
+      }))
+    : [];
+  return {
+    id,
+    masterPurchaseId: String(d.compra_general_id || ''),
+    buyerUid: String(d.comprador_uid || ''),
+    buyerName: String(d.nombre_comprador || ''),
+    buyerPhone: String(d.telefono_comprador || ''),
+    merchantId: String(d.vendedor_uid || ''),
+    storeSlug: String(d.slug_tienda || ''),
+    storeName: String(d.nombre_tienda || ''),
+    deliveryAddress: String(d.direccion_entrega || ''),
+    deliveryLocation:
+      typeof d.ubicacion_lat === 'number' && typeof d.ubicacion_lng === 'number'
+        ? { lat: d.ubicacion_lat, lng: d.ubicacion_lng, country: 'VE', source: 'gps' }
+        : null,
+    deliveryZoneLabel: String(d.zona_delivery || ''),
+    items,
+    productsSubtotalUsd: Number(d.subtotal_productos_usd || 0),
+    deliveryCostUsd: Number(d.costo_delivery_usd || 0),
+    alExpressCommissionUsd: Number(d.comision_alexpress_usd || 0),
+    storeNetProductsUsd: Number(d.ganancia_tienda_usd || 0),
+    totalChargeUsd: Number(d.total_cobro_usd || 0),
+    exchangeRate: Number(d.tasa_bcv || 0),
+    rateSource: String(d.fuente_tasa || 'BCV'),
+    paymentStatus: (d.estado_pago as SubOrder['paymentStatus']) || 'submitted',
+    status: (d.estado as SubOrderStatus) || 'Comprobante enviado',
+    payoutStatus: (d.estado_liquidacion as SubOrder['payoutStatus']) || 'Pendiente de confirmación del comprador',
+    payoutId: typeof d.liquidacion_id === 'string' && d.liquidacion_id ? d.liquidacion_id : undefined,
+    rejectionReason: typeof d.motivo_rechazo === 'string' && d.motivo_rechazo ? d.motivo_rechazo : undefined,
+    cancellationRequested: Boolean(d.solicitud_cancelacion),
+    cancellationReason: typeof d.motivo_cancelacion === 'string' && d.motivo_cancelacion ? d.motivo_cancelacion : undefined,
+    cancellationStatus: (d.estado_cancelacion as SubOrder['cancellationStatus']) || 'none',
+    buyerConfirmedAt: typeof d.confirmado_comprador_at === 'string' && d.confirmado_comprador_at ? d.confirmado_comprador_at : undefined,
+    archived: Boolean(d.archivado),
+    reviewed: Boolean(d.resenado),
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+export async function submitMultiStoreCheckout(payload: {
+  buyer: BuyerAccount;
+  deliveryAddress: string;
+  deliveryLocation: StoreLocation;
+  paymentMethod: 'pago_movil' | 'transferencia';
+  paymentBankOrigin: string;
+  paymentReference: string;
+  paymentDateTime: string;
+  proofFile: File;
+  exchangeRate: ExchangeRateInfo;
+  storeGroups: Array<{
+    merchantId: string;
+    storeSlug: string;
+    storeName: string;
+    items: CartItem[];
+    deliveryCostUsd: number;
+    deliveryZoneLabel: string;
+  }>;
+}): Promise<{ purchase: MasterPurchase; subOrders: SubOrder[] }> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== payload.buyer.id) throw new Error('Sesión de comprador no activa.');
+  if (payload.buyer.kycStatus !== 'approved') {
+    throw new Error('Tu identidad debe estar verificada y aprobada antes de comprar.');
+  }
+  if (payload.storeGroups.length === 0) throw new Error('El carrito está vacío.');
+  if (!payload.paymentBankOrigin.trim() || payload.paymentReference.trim().length < 4) {
+    throw new Error('Ingresa el banco emisor y el número de referencia del pago.');
+  }
+
+  const proofUrl = await uploadAsset(payload.proofFile, user.uid, 'comprobante');
+  let rate = payload.exchangeRate.rate;
+  let rateSource = payload.exchangeRate.source;
+  let serverValidatedMap: Map<
+    string,
+    {
+      productsSubtotalUsd: number;
+      deliveryCostUsd: number;
+      alExpressCommissionUsd: number;
+      storeNetProductsUsd: number;
+      totalChargeUsd: number;
+    }
+  > | null = null;
+
+  if (!isStaticNoBackendHost()) {
+    const serverValidation = await apiFetch<{
+      exchangeRate: number;
+      rateSource: string;
+      groups: Array<{
+        merchantId: string;
+        productsSubtotalUsd: number;
+        deliveryCostUsd: number;
+        alExpressCommissionUsd: number;
+        storeNetProductsUsd: number;
+        totalChargeUsd: number;
+      }>;
+    }>('/api/orders/validate-checkout', {
+      method: 'POST',
+      body: JSON.stringify({
+        groups: payload.storeGroups.map((g) => ({
+          merchantId: g.merchantId,
+          productsSubtotalUsd: round2(
+            g.items.reduce((acc, item) => acc + item.unitPriceUsd * item.quantity, 0)
+          ),
+          deliveryCostUsd: g.deliveryCostUsd,
+        })),
+      }),
+    });
+    if (serverValidation.exchangeRate > 0) {
+      rate = serverValidation.exchangeRate;
+      rateSource = serverValidation.rateSource || rateSource;
+    }
+    serverValidatedMap = new Map(serverValidation.groups.map((g) => [g.merchantId, g]));
+  }
+
+  const masterRef = doc(collection(db, COLLECTIONS.MASTER_PURCHASES));
+  const subOrderRefs = payload.storeGroups.map(() => doc(collection(db, COLLECTIONS.SUBORDERS)));
+
+  let productsSubtotalSum = 0;
+  let deliveryTotalSum = 0;
+
+  const batch = writeBatch(db);
+  const createdSubOrders: SubOrder[] = [];
+
+  for (let i = 0; i < payload.storeGroups.length; i++) {
+    const group = payload.storeGroups[i];
+    const subRef = subOrderRefs[i];
+    const productsUsd = round2(
+      group.items.reduce((acc, item) => acc + item.unitPriceUsd * item.quantity, 0)
+    );
+    const fin =
+      serverValidatedMap?.get(group.merchantId) ||
+      calculateSubOrderFinancials(productsUsd, group.deliveryCostUsd, rate);
+    productsSubtotalSum = round2(productsSubtotalSum + fin.productsSubtotalUsd);
+    deliveryTotalSum = round2(deliveryTotalSum + fin.deliveryCostUsd);
+
+    const subDoc = {
+      compra_general_id: masterRef.id,
+      comprador_uid: user.uid,
+      nombre_comprador: payload.buyer.fullName,
+      telefono_comprador: payload.buyer.phone,
+      vendedor_uid: group.merchantId,
+      slug_tienda: group.storeSlug,
+      nombre_tienda: group.storeName,
+      direccion_entrega: payload.deliveryAddress.trim().slice(0, 300),
+      ubicacion_lat: payload.deliveryLocation.lat,
+      ubicacion_lng: payload.deliveryLocation.lng,
+      zona_delivery: group.deliveryZoneLabel,
+      productos: group.items.map((it) => ({
+        producto_id: it.productId,
+        nombre: it.productName,
+        cantidad: it.quantity,
+        precio_usd: it.unitPriceUsd,
+        subtotal_usd: round2(it.unitPriceUsd * it.quantity),
+        imagen_url: it.imageUrl,
+      })),
+      subtotal_productos_usd: fin.productsSubtotalUsd,
+      costo_delivery_usd: fin.deliveryCostUsd,
+      comision_alexpress_usd: fin.alExpressCommissionUsd, // 20% SOLO productos
+      ganancia_tienda_usd: fin.storeNetProductsUsd, // 80% SOLO productos
+      total_cobro_usd: fin.totalChargeUsd,
+      tasa_bcv: rate,
+      fuente_tasa: rateSource,
+      estado_pago: 'submitted',
+      estado: 'Comprobante enviado',
+      estado_liquidacion: 'Pendiente de confirmación del comprador',
+      solicitud_cancelacion: false,
+      estado_cancelacion: 'none',
+      archivado: false,
+      resenado: false,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    };
+    batch.set(subRef, subDoc);
+    createdSubOrders.push(mapSubOrder(subRef.id, { ...subDoc, created_at: new Date(), updated_at: new Date() }));
+
+    // Update stock & sales count cleanly
+    for (const it of group.items) {
+      const nextStock = Math.max(0, it.maxStock - it.quantity);
+      batch.update(doc(db, COLLECTIONS.PRODUCTS, it.productId), {
+        stock: nextStock,
+        updated_at: serverTimestamp(),
+      });
+    }
+  }
+
+  const grandTotalUsd = round2(productsSubtotalSum + deliveryTotalSum);
+  const grandTotalVes = rate > 0 ? round2(grandTotalUsd * rate) : 0;
+
+  const masterDoc = {
+    comprador_uid: user.uid,
+    nombre_comprador: payload.buyer.fullName,
+    telefono_comprador: payload.buyer.phone,
+    direccion_entrega: payload.deliveryAddress.trim().slice(0, 300),
+    ubicacion_lat: payload.deliveryLocation.lat,
+    ubicacion_lng: payload.deliveryLocation.lng,
+    metodo_pago: payload.paymentMethod,
+    banco_origen: payload.paymentBankOrigin.trim().slice(0, 80),
+    referencia_pago: payload.paymentReference.trim().slice(0, 60),
+    fecha_hora_pago: payload.paymentDateTime.trim().slice(0, 60),
+    comprobante_url: proofUrl,
+    estado_pago: 'submitted',
+    subtotal_productos_usd: productsSubtotalSum,
+    total_delivery_usd: deliveryTotalSum,
+    total_general_usd: grandTotalUsd,
+    total_general_ves: grandTotalVes,
+    tasa_bcv: rate,
+    fuente_tasa: rateSource,
+    subpedidos_ids: subOrderRefs.map((r) => r.id),
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  };
+  batch.set(masterRef, masterDoc);
+
+  await withTimeout(batch.commit(), 'registrar compra multitienda en Firestore', 25000);
+
+  await sendNotification({
+    targetUid: user.uid,
+    targetRole: 'comprador',
+    eventKey: 'pago_recibido',
+    title: 'Comprobante enviado a AlExpressVE',
+    body: `Recibimos tu comprobante Ref. ${payload.paymentReference} por $${grandTotalUsd.toFixed(2)}. Administración verificará el pago.`,
+    linkModule: 'compradores',
+    referenceId: masterRef.id,
+  });
+
+  await writeAuditLog({
+    actorName: payload.buyer.fullName,
+    actorRole: 'comprador',
+    action: 'COMPRA_COMPROBANTE_ENVIADO',
+    targetType: 'compra_general',
+    targetId: masterRef.id,
+    details: `${payload.storeGroups.length} tiendas · Total $${grandTotalUsd.toFixed(2)} · Ref ${payload.paymentReference}`,
+  });
+
+  return {
+    purchase: mapMasterPurchase(masterRef.id, { ...masterDoc, created_at: new Date(), updated_at: new Date() }),
+    subOrders: createdSubOrders,
+  };
+}
+
+export function subscribeBuyerPurchasesAndSubOrders(
+  buyerUid: string,
+  cb: (data: { purchases: MasterPurchase[]; subOrders: SubOrder[] }) => void
+): () => void {
+  let purchases: MasterPurchase[] = [];
+  let subOrders: SubOrder[] = [];
+
+  const u1 = onSnapshot(
+    query(collection(db, COLLECTIONS.MASTER_PURCHASES), where('comprador_uid', '==', buyerUid)),
+    (snap) => {
+      purchases = snap.docs
+        .map((d) => mapMasterPurchase(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      cb({ purchases, subOrders });
     }
   );
+  const u2 = onSnapshot(
+    query(collection(db, COLLECTIONS.SUBORDERS), where('comprador_uid', '==', buyerUid)),
+    (snap) => {
+      subOrders = snap.docs
+        .map((d) => mapSubOrder(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      cb({ purchases, subOrders });
+    }
+  );
+  return () => {
+    u1();
+    u2();
+  };
+}
+
+export function subscribeMerchantSubOrders(merchantId: string, cb: (subOrders: SubOrder[]) => void): () => void {
+  return onSnapshot(
+    query(collection(db, COLLECTIONS.SUBORDERS), where('vendedor_uid', '==', merchantId)),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapSubOrder(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    }
+  );
+}
+
+export function subscribeMerchantPayouts(merchantId: string, cb: (payouts: StorePayoutRecord[]) => void): () => void {
+  return onSnapshot(
+    query(collection(db, COLLECTIONS.PAYOUTS), where('vendedor_uid', '==', merchantId)),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapPayoutDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    }
+  );
+}
+
+function mapPayoutDoc(id: string, d: Record<string, unknown>): StorePayoutRecord {
+  return {
+    id,
+    merchantId: String(d.vendedor_uid || ''),
+    storeName: String(d.nombre_tienda || ''),
+    subOrderIds: Array.isArray(d.subpedidos_ids) ? d.subpedidos_ids.map(String) : [],
+    productsGrossUsd: Number(d.bruto_productos_usd || 0),
+    commissionUsd: Number(d.comision_alexpress_usd || 0),
+    netProductsUsd: Number(d.neto_tienda_usd || 0),
+    deliveryAmountUsd: Number(d.delivery_total_usd || 0),
+    totalTransferUsd: Number(d.total_transferencia_usd || 0),
+    paidCurrency: d.moneda_pago === 'USD' ? 'USD' : 'VES',
+    paidAmount: Number(d.monto_pagado || 0),
+    exchangeRate: Number(d.tasa_bcv || 0),
+    status: d.estado === 'Pagado' ? 'Pagado' : 'Transferencia en proceso',
+    bankDestination: String(d.banco_destino || ''),
+    pagoMovilPhone: String(d.telefono_pago || ''),
+    pagoMovilDoc: String(d.cedula_pago || ''),
+    referenceNumber: String(d.referencia_bancaria || ''),
+    transferDate: String(d.fecha_transferencia || ''),
+    receiptUrl: String(d.comprobante_url || ''),
+    adminUid: String(d.admin_uid || ''),
+    adminName: String(d.admin_nombre || ''),
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+function mapRefundDoc(id: string, d: Record<string, unknown>): RefundRecord {
+  const pm = (d.pago_movil_comprador as Record<string, unknown>) || {};
+  return {
+    id,
+    masterPurchaseId: String(d.compra_general_id || ''),
+    subOrderId: String(d.subpedido_id || ''),
+    buyerUid: String(d.comprador_uid || ''),
+    buyerName: String(d.nombre_comprador || ''),
+    merchantId: String(d.vendedor_uid || ''),
+    storeName: String(d.nombre_tienda || ''),
+    amountUsd: Number(d.monto_usd || 0),
+    currency: d.moneda === 'USD' ? 'USD' : 'VES',
+    amountPaid: Number(d.monto_pagado || 0),
+    exchangeRate: Number(d.tasa_bcv || 0),
+    reason: String(d.motivo || ''),
+    buyerRefundPagoMovil: {
+      bankName: String(pm.banco || ''),
+      phone: String(pm.telefono || ''),
+      documentId: String(pm.cedula || ''),
+      holderName: String(pm.titular || ''),
+    },
+    status: d.estado === 'Reembolsado' ? 'Reembolsado' : d.estado === 'En proceso' ? 'En proceso' : 'Pendiente',
+    referenceNumber: typeof d.referencia_bancaria === 'string' ? d.referencia_bancaria : undefined,
+    receiptUrl: typeof d.comprobante_url === 'string' ? d.comprobante_url : undefined,
+    refundDate: typeof d.fecha_reembolso === 'string' ? d.fecha_reembolso : undefined,
+    adminUid: typeof d.admin_uid === 'string' ? d.admin_uid : undefined,
+    adminName: typeof d.admin_nombre === 'string' ? d.admin_nombre : undefined,
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+export async function updateSubOrderFulfillment(
+  subOrder: SubOrder,
+  nextStatus: SubOrderStatus,
+  rejectionReason?: string
+): Promise<void> {
+  if (!isValidSubOrderTransition(subOrder.status, nextStatus, 'seller')) {
+    throw new Error(`No está permitido pasar de "${subOrder.status}" a "${nextStatus}" desde la tienda.`);
+  }
+  const updates: Record<string, unknown> = {
+    estado: nextStatus,
+    updated_at: serverTimestamp(),
+  };
+  if (nextStatus === 'Rechazado por tienda') {
+    const cleanReason = (rejectionReason || '').trim().slice(0, 300);
+    if (cleanReason.length < 4) throw new Error('Indica el motivo del rechazo para notificar al comprador.');
+    updates.motivo_rechazo = cleanReason;
+    updates.estado_liquidacion = 'Cancelado';
+  }
+  await updateDoc(doc(db, COLLECTIONS.SUBORDERS, subOrder.id), updates);
+
+  if (nextStatus === 'Rechazado por tienda') {
+    const buyerSnap = await getDoc(doc(db, COLLECTIONS.BUYERS, subOrder.buyerUid)).catch(() => null);
+    const pm = (buyerSnap?.data()?.pago_movil_reembolso as Record<string, string>) || {};
+    await addDoc(collection(db, COLLECTIONS.REFUNDS), {
+      compra_general_id: subOrder.masterPurchaseId,
+      subpedido_id: subOrder.id,
+      comprador_uid: subOrder.buyerUid,
+      nombre_comprador: subOrder.buyerName,
+      vendedor_uid: subOrder.merchantId,
+      nombre_tienda: subOrder.storeName,
+      monto_usd: subOrder.totalChargeUsd,
+      moneda: 'VES',
+      monto_pagado: round2(subOrder.totalChargeUsd * (subOrder.exchangeRate || 1)),
+      tasa_bcv: subOrder.exchangeRate,
+      motivo: `Rechazado por tienda: ${(rejectionReason || '').trim()}`,
+      pago_movil_comprador: pm,
+      estado: 'Pendiente',
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+  }
+
+  const eventMap: Partial<Record<SubOrderStatus, NotificationEventKey>> = {
+    'Pedido recibido por la tienda': 'pedido_confirmado',
+    'Preparando pedido': 'pedido_preparando',
+    'En camino': 'pedido_en_camino',
+    Entregado: 'pedido_entregado',
+    'Rechazado por tienda': 'pedido_cancelado',
+  };
+  await sendNotification({
+    targetUid: subOrder.buyerUid,
+    targetRole: 'comprador',
+    eventKey: eventMap[nextStatus] || 'pedido_confirmado',
+    title: `${subOrder.storeName}: ${nextStatus}`,
+    body:
+      nextStatus === 'Entregado'
+        ? `Tu pedido de ${subOrder.storeName} fue marcado como entregado. Confirma la recepción en "Mis pedidos".`
+        : nextStatus === 'Rechazado por tienda'
+          ? `${subOrder.storeName} rechazó el subpedido (${rejectionReason}). Administración tramitará el reembolso.`
+          : `Tu subpedido en ${subOrder.storeName} ahora está en estado: ${nextStatus}.`,
+    linkModule: 'compradores',
+    referenceId: subOrder.id,
+  });
+}
+
+export async function cancelSubOrderDirectly(
+  subOrder: SubOrder,
+  buyer: BuyerAccount,
+  reason: string
+): Promise<void> {
+  if (!canBuyerCancelDirectly(subOrder.status)) {
+    throw new Error('Este pedido ya está en preparación. Debes enviar una solicitud de cancelación.');
+  }
+  const cleanReason = reason.trim().slice(0, 300) || 'Cancelado por el comprador antes de preparación.';
+  await updateDoc(doc(db, COLLECTIONS.SUBORDERS, subOrder.id), {
+    estado: 'Cancelado',
+    estado_liquidacion: 'Cancelado',
+    motivo_cancelacion: cleanReason,
+    estado_cancelacion: 'approved',
+    archivado: true,
+    updated_at: serverTimestamp(),
+  });
+
+  if (subOrder.paymentStatus === 'approved' || subOrder.paymentStatus === 'submitted') {
+    await addDoc(collection(db, COLLECTIONS.REFUNDS), {
+      compra_general_id: subOrder.masterPurchaseId,
+      subpedido_id: subOrder.id,
+      comprador_uid: buyer.id,
+      nombre_comprador: buyer.fullName,
+      vendedor_uid: subOrder.merchantId,
+      nombre_tienda: subOrder.storeName,
+      monto_usd: subOrder.totalChargeUsd,
+      moneda: 'VES',
+      monto_pagado: round2(subOrder.totalChargeUsd * (subOrder.exchangeRate || 1)),
+      tasa_bcv: subOrder.exchangeRate,
+      motivo: `Cancelación directa del comprador: ${cleanReason}`,
+      pago_movil_comprador: {
+        banco: buyer.refundPagoMovil.bankName,
+        telefono: buyer.refundPagoMovil.phone,
+        cedula: buyer.refundPagoMovil.documentId,
+        titular: buyer.refundPagoMovil.holderName,
+      },
+      estado: 'Pendiente',
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+  }
+
+  await sendNotification({
+    targetUid: subOrder.merchantId,
+    targetRole: 'vendedor',
+    eventKey: 'pedido_cancelado',
+    title: 'Subpedido cancelado por comprador',
+    body: `${buyer.fullName} canceló el pedido #${subOrder.id.slice(0, 8)} antes de iniciar preparación.`,
+    linkModule: 'comercios',
+    referenceId: subOrder.id,
+  });
+}
+
+export async function requestPostPrepCancellation(subOrder: SubOrder, reason: string): Promise<void> {
+  if (subOrder.status !== 'Preparando pedido' && subOrder.status !== 'En camino') {
+    throw new Error('Este pedido no requiere solicitud administrativa.');
+  }
+  const cleanReason = reason.trim().slice(0, 300);
+  if (cleanReason.length < 5) throw new Error('Explica el motivo de la solicitud de cancelación.');
+  await updateDoc(doc(db, COLLECTIONS.SUBORDERS, subOrder.id), {
+    solicitud_cancelacion: true,
+    motivo_cancelacion: cleanReason,
+    estado_cancelacion: 'requested',
+    updated_at: serverTimestamp(),
+  });
+}
+
+export async function confirmBuyerDelivery(subOrder: SubOrder): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== subOrder.buyerUid) throw new Error('Solo el comprador puede confirmar la entrega.');
+  if (subOrder.status !== 'Entregado') {
+    throw new Error('La tienda debe marcar el pedido como "Entregado" antes de confirmar recepción.');
+  }
+  const confirmedAt = new Date().toISOString();
+  const retainedUntil = new Date(Date.now() + 5 * 365 * 24 * 3600 * 1000).toISOString();
+
+  await updateDoc(doc(db, COLLECTIONS.SUBORDERS, subOrder.id), {
+    estado: 'Recepción confirmada',
+    estado_liquidacion: 'Disponible para transferencia',
+    confirmado_comprador_at: confirmedAt,
+    archivado: true,
+    updated_at: serverTimestamp(),
+  });
+
+  // Archive legal accounting record automatically
+  await addDoc(collection(db, COLLECTIONS.ACCOUNTING_RECORDS), {
+    subpedido_id: subOrder.id,
+    compra_general_id: subOrder.masterPurchaseId,
+    comprador_uid: subOrder.buyerUid,
+    vendedor_uid: subOrder.merchantId,
+    nombre_tienda: subOrder.storeName,
+    subtotal_productos_usd: subOrder.productsSubtotalUsd,
+    costo_delivery_usd: subOrder.deliveryCostUsd,
+    comision_alexpress_usd: subOrder.alExpressCommissionUsd,
+    ganancia_tienda_usd: subOrder.storeNetProductsUsd,
+    tasa_bcv: subOrder.exchangeRate,
+    referencia_pago: subOrder.masterPurchaseId,
+    confirmado_at: confirmedAt,
+    retencion_hasta: retainedUntil,
+    created_at: serverTimestamp(),
+  });
+
+  await sendNotification({
+    targetUid: subOrder.merchantId,
+    targetRole: 'vendedor',
+    eventKey: 'pedido_entregado',
+    title: 'Recepción confirmada por el comprador',
+    body: `El comprador confirmó el pedido #${subOrder.id.slice(0, 8)}. Neto de $${subOrder.storeNetProductsUsd.toFixed(2)} + delivery disponible para transferencia.`,
+    linkModule: 'comercios',
+    referenceId: subOrder.id,
+  });
+}
+
+// ======================================================
+// ADMIN CONSOLE QUERIES & ACTIONS
+// ======================================================
+
+export function subscribeAllBuyersForAdmin(cb: (buyers: BuyerAccount[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.BUYERS), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => mapFirestoreBuyer(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    );
+  });
+}
+
+export function subscribeAllKycSessionsForAdmin(cb: (sessions: BuyerKycSession[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.BIOMETRICS), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => mapKycSession(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    );
+  });
+}
+
+export async function adminReviewBuyerKyc(
+  session: BuyerKycSession,
+  decision: 'approved' | 'rejected',
+  reason: string,
+  admin: { uid: string; name: string }
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.BIOMETRICS, session.id), {
+    estado: decision,
+    revisado_por_uid: admin.uid,
+    revisado_por_nombre: admin.name,
+    nota_revision: reason.trim().slice(0, 300),
+    updated_at: serverTimestamp(),
+  });
+  batch.update(doc(db, COLLECTIONS.BUYERS, session.buyerUid), {
+    kyc_estado: decision,
+    kyc_resumen:
+      decision === 'approved'
+        ? `Aprobado manualmente por ${admin.name}`
+        : `Rechazado por ${admin.name}: ${reason.trim()}`,
+    kyc_motivo_rechazo: decision === 'rejected' ? reason.trim().slice(0, 300) : '',
+    kyc_updated_at: nowIso,
+    updated_at: serverTimestamp(),
+  });
+  await batch.commit();
+
+  await sendNotification({
+    targetUid: session.buyerUid,
+    targetRole: 'comprador',
+    eventKey: 'verificacion_identidad',
+    title: decision === 'approved' ? 'Identidad verificada' : 'Verificación KYC rechazada',
+    body:
+      decision === 'approved'
+        ? 'Tu identidad fue aprobada. Ya puedes explorar tiendas y comprar en AlExpressVE.'
+        : `Tu verificación necesita correcciones: ${reason || 'Vuelve a intentar.'}`,
+    linkModule: 'compradores',
+    referenceId: session.id,
+  });
+
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: decision === 'approved' ? 'BUYER_KYC_APPROVED' : 'BUYER_KYC_REJECTED',
+    targetType: 'comprador',
+    targetId: session.buyerUid,
+    details: reason || decision,
+  });
+}
+
+export function subscribeAllMasterPurchasesForAdmin(cb: (items: MasterPurchase[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.MASTER_PURCHASES), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => mapMasterPurchase(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    );
+  });
+}
+
+export function subscribeAllSubOrdersForAdmin(cb: (items: SubOrder[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.SUBORDERS), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => mapSubOrder(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    );
+  });
+}
+
+export function subscribeAllPayoutsForAdmin(cb: (items: StorePayoutRecord[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.PAYOUTS), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => mapPayoutDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    );
+  });
+}
+
+export function subscribeAllRefundsForAdmin(cb: (items: RefundRecord[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.REFUNDS), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => mapRefundDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    );
+  });
+}
+
+export function subscribeBuyerRefunds(buyerUid: string, cb: (items: RefundRecord[]) => void): () => void {
+  return onSnapshot(
+    query(collection(db, COLLECTIONS.REFUNDS), where('comprador_uid', '==', buyerUid)),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapRefundDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    }
+  );
+}
+
+export function subscribeAccountingRecords(cb: (items: LegalAccountingRecord[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.ACCOUNTING_RECORDS), (snap) => {
+    cb(
+      snap.docs.map((d) => {
+        const x = d.data() as Record<string, unknown>;
+        return {
+          id: d.id,
+          subOrderId: String(x.subpedido_id || ''),
+          masterPurchaseId: String(x.compra_general_id || ''),
+          buyerUid: String(x.comprador_uid || ''),
+          merchantId: String(x.vendedor_uid || ''),
+          storeName: String(x.nombre_tienda || ''),
+          productsSubtotalUsd: Number(x.subtotal_productos_usd || 0),
+          deliveryCostUsd: Number(x.costo_delivery_usd || 0),
+          alExpressCommissionUsd: Number(x.comision_alexpress_usd || 0),
+          storeNetProductsUsd: Number(x.ganancia_tienda_usd || 0),
+          exchangeRate: Number(x.tasa_bcv || 0),
+          paymentReference: String(x.referencia_pago || ''),
+          confirmedAt: String(x.confirmado_at || ''),
+          retainedUntil: String(x.retencion_hasta || ''),
+        };
+      })
+    );
+  });
+}
+
+export async function adminVerifyMasterPayment(
+  purchase: MasterPurchase,
+  linkedSubOrders: SubOrder[],
+  approve: boolean,
+  reason: string,
+  admin: { uid: string; name: string }
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.MASTER_PURCHASES, purchase.id), {
+    estado_pago: approve ? 'approved' : 'rejected',
+    motivo_rechazo_pago: approve ? '' : reason.trim().slice(0, 300),
+    admin_uid: admin.uid,
+    admin_nombre: admin.name,
+    verificado_at: nowIso,
+    updated_at: serverTimestamp(),
+  });
+
+  for (const so of linkedSubOrders) {
+    batch.update(doc(db, COLLECTIONS.SUBORDERS, so.id), {
+      estado_pago: approve ? 'approved' : 'rejected',
+      estado: approve ? 'Pago aprobado' : 'Pago pendiente',
+      updated_at: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+
+  await sendNotification({
+    targetUid: purchase.buyerUid,
+    targetRole: 'comprador',
+    eventKey: 'pago_verificado_rechazado',
+    title: approve ? 'Pago aprobado por AlExpressVE' : 'Comprobante rechazado',
+    body: approve
+      ? `Tu pago Ref. ${purchase.paymentReference} fue validado. Las tiendas ya recibieron tus subpedidos.`
+      : `Tu comprobante fue rechazado: ${reason || 'Verifica la referencia e intenta de nuevo.'}`,
+    linkModule: 'compradores',
+    referenceId: purchase.id,
+  });
+
+  if (approve) {
+    for (const so of linkedSubOrders) {
+      await sendNotification({
+        targetUid: so.merchantId,
+        targetRole: 'vendedor',
+        eventKey: 'pedido_confirmado',
+        title: 'Nuevo subpedido pagado',
+        body: `AlExpressVE aprobó un pago para tu tienda ($${so.totalChargeUsd.toFixed(2)}). Ingresa al panel para aceptarlo y prepararlo.`,
+        linkModule: 'comercios',
+        referenceId: so.id,
+      });
+    }
+  }
+
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: approve ? 'PAYMENT_APPROVED' : 'PAYMENT_REJECTED',
+    targetType: 'compra_general',
+    targetId: purchase.id,
+    details: `${approve ? 'Aprobado' : 'Rechazado'} Ref ${purchase.paymentReference} · ${reason}`,
+  });
+}
+
+export async function adminStartStorePayout(
+  merchant: MerchantAccount,
+  eligibleSubOrders: SubOrder[],
+  admin: { uid: string; name: string },
+  exchangeRate: number
+): Promise<string> {
+  if (eligibleSubOrders.length === 0) throw new Error('No hay subpedidos disponibles para transferir.');
+  const productsGross = round2(eligibleSubOrders.reduce((a, b) => a + b.productsSubtotalUsd, 0));
+  const commissionUsd = round2(eligibleSubOrders.reduce((a, b) => a + b.alExpressCommissionUsd, 0));
+  const netProducts = round2(eligibleSubOrders.reduce((a, b) => a + b.storeNetProductsUsd, 0));
+  const deliveryUsd = round2(eligibleSubOrders.reduce((a, b) => a + b.deliveryCostUsd, 0));
+  const totalTransferUsd = round2(netProducts + deliveryUsd);
+
+  const payoutRef = doc(collection(db, COLLECTIONS.PAYOUTS));
+  const batch = writeBatch(db);
+  batch.set(payoutRef, {
+    vendedor_uid: merchant.id,
+    nombre_tienda: merchant.storeName,
+    subpedidos_ids: eligibleSubOrders.map((s) => s.id),
+    bruto_productos_usd: productsGross,
+    comision_alexpress_usd: commissionUsd,
+    neto_tienda_usd: netProducts,
+    delivery_total_usd: deliveryUsd,
+    total_transferencia_usd: totalTransferUsd,
+    moneda_pago: 'VES',
+    monto_pagado: round2(totalTransferUsd * (exchangeRate || 1)),
+    tasa_bcv: exchangeRate || 0,
+    estado: 'Transferencia en proceso',
+    banco_destino: merchant.payoutBank,
+    telefono_pago: merchant.payoutPhone,
+    cedula_pago: merchant.payoutDocument,
+    referencia_bancaria: '',
+    fecha_transferencia: new Date().toISOString().slice(0, 10),
+    comprobante_url: '',
+    admin_uid: admin.uid,
+    admin_nombre: admin.name,
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  });
+  for (const so of eligibleSubOrders) {
+    batch.update(doc(db, COLLECTIONS.SUBORDERS, so.id), {
+      estado_liquidacion: 'Transferencia en proceso',
+      liquidacion_id: payoutRef.id,
+      updated_at: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+
+  await sendNotification({
+    targetUid: merchant.id,
+    targetRole: 'vendedor',
+    eventKey: 'transferencia_comercio',
+    title: 'Liquidación en proceso',
+    body: `Administración inició la transferencia de $${totalTransferUsd.toFixed(2)} hacia ${merchant.payoutBank}.`,
+    linkModule: 'comercios',
+    referenceId: payoutRef.id,
+  });
+
+  return payoutRef.id;
+}
+
+export async function adminConfirmStorePayout(
+  payout: StorePayoutRecord,
+  payload: {
+    currency: 'USD' | 'VES';
+    paidAmount: number;
+    exchangeRate: number;
+    referenceNumber: string;
+    transferDate: string;
+    receiptFile: File;
+  },
+  admin: { uid: string; name: string }
+): Promise<void> {
+  if (payload.referenceNumber.trim().length < 4) throw new Error('Ingresa la referencia bancaria.');
+  const receiptUrl = await uploadAsset(payload.receiptFile, admin.uid, 'comprobante');
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.PAYOUTS, payout.id), {
+    estado: 'Pagado',
+    moneda_pago: payload.currency,
+    monto_pagado: round2(payload.paidAmount),
+    tasa_bcv: payload.exchangeRate,
+    referencia_bancaria: payload.referenceNumber.trim().slice(0, 80),
+    fecha_transferencia: payload.transferDate.slice(0, 40),
+    comprobante_url: receiptUrl,
+    admin_uid: admin.uid,
+    admin_nombre: admin.name,
+    updated_at: serverTimestamp(),
+  });
+  for (const soId of payout.subOrderIds) {
+    batch.update(doc(db, COLLECTIONS.SUBORDERS, soId), {
+      estado_liquidacion: 'Pagado',
+      updated_at: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+
+  await sendNotification({
+    targetUid: payout.merchantId,
+    targetRole: 'vendedor',
+    eventKey: 'transferencia_comercio',
+    title: 'Transferencia pagada',
+    body: `Pago completado (${payload.currency} ${payload.paidAmount.toFixed(2)}) Ref. ${payload.referenceNumber}. Comprobante disponible en Finanzas.`,
+    linkModule: 'comercios',
+    referenceId: payout.id,
+  });
+
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: 'STORE_PAYOUT_PAID',
+    targetType: 'liquidacion',
+    targetId: payout.id,
+    details: `${payout.storeName} · ${payload.currency} ${payload.paidAmount} · Ref ${payload.referenceNumber}`,
+  });
+}
+
+export async function adminProcessRefund(
+  refund: RefundRecord,
+  payload: {
+    currency: 'USD' | 'VES';
+    amountPaid: number;
+    exchangeRate: number;
+    referenceNumber: string;
+    refundDate: string;
+    receiptFile: File;
+  },
+  admin: { uid: string; name: string }
+): Promise<void> {
+  if (payload.referenceNumber.trim().length < 4) throw new Error('Ingresa la referencia del reembolso.');
+  const receiptUrl = await uploadAsset(payload.receiptFile, admin.uid, 'comprobante');
+  await updateDoc(doc(db, COLLECTIONS.REFUNDS, refund.id), {
+    estado: 'Reembolsado',
+    moneda: payload.currency,
+    monto_pagado: round2(payload.amountPaid),
+    tasa_bcv: payload.exchangeRate,
+    referencia_bancaria: payload.referenceNumber.trim().slice(0, 80),
+    fecha_reembolso: payload.refundDate.slice(0, 40),
+    comprobante_url: receiptUrl,
+    admin_uid: admin.uid,
+    admin_nombre: admin.name,
+    updated_at: serverTimestamp(),
+  });
+
+  await sendNotification({
+    targetUid: refund.buyerUid,
+    targetRole: 'comprador',
+    eventKey: 'reembolso_procesado',
+    title: 'Reembolso procesado',
+    body: `Se procesó tu reembolso de $${refund.amountUsd.toFixed(2)} (${payload.currency} ${payload.amountPaid.toFixed(2)}) Ref. ${payload.referenceNumber}.`,
+    linkModule: 'compradores',
+    referenceId: refund.id,
+  });
+
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: 'BUYER_REFUND_PROCESSED',
+    targetType: 'reembolso',
+    targetId: refund.id,
+    details: `${refund.buyerName} · Ref ${payload.referenceNumber}`,
+  });
+}
+
+export async function adminResolveCancellationRequest(
+  subOrder: SubOrder,
+  approve: boolean,
+  note: string,
+  admin: { uid: string; name: string }
+): Promise<void> {
+  await updateDoc(doc(db, COLLECTIONS.SUBORDERS, subOrder.id), {
+    estado_cancelacion: approve ? 'approved' : 'rejected',
+    estado: approve ? 'Cancelado' : subOrder.status,
+    estado_liquidacion: approve ? 'Cancelado' : subOrder.payoutStatus,
+    motivo_cancelacion: `${subOrder.cancellationReason || ''} | Admin: ${note}`.slice(0, 350),
+    archivado: approve,
+    updated_at: serverTimestamp(),
+  });
+
+  if (approve) {
+    const buyerSnap = await getDoc(doc(db, COLLECTIONS.BUYERS, subOrder.buyerUid)).catch(() => null);
+    const pm = (buyerSnap?.data()?.pago_movil_reembolso as Record<string, string>) || {};
+    await addDoc(collection(db, COLLECTIONS.REFUNDS), {
+      compra_general_id: subOrder.masterPurchaseId,
+      subpedido_id: subOrder.id,
+      comprador_uid: subOrder.buyerUid,
+      nombre_comprador: subOrder.buyerName,
+      vendedor_uid: subOrder.merchantId,
+      nombre_tienda: subOrder.storeName,
+      monto_usd: subOrder.totalChargeUsd,
+      moneda: 'VES',
+      monto_pagado: round2(subOrder.totalChargeUsd * (subOrder.exchangeRate || 1)),
+      tasa_bcv: subOrder.exchangeRate,
+      motivo: `Cancelación aprobada por admin: ${note || subOrder.cancellationReason || ''}`,
+      pago_movil_comprador: pm,
+      estado: 'Pendiente',
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+  }
+
+  await sendNotification({
+    targetUid: subOrder.buyerUid,
+    targetRole: 'comprador',
+    eventKey: 'pedido_cancelado',
+    title: approve ? 'Cancelación aprobada' : 'Solicitud de cancelación rechazada',
+    body: approve
+      ? `Tu solicitud de cancelación en ${subOrder.storeName} fue aprobada. Se tramitará tu reembolso.`
+      : `Tu solicitud en ${subOrder.storeName} no procedió: ${note}`,
+    linkModule: 'compradores',
+    referenceId: subOrder.id,
+  });
+}
+
+export async function adminSaveExchangeRateConfig(payload: {
+  mode: 'bcv_auto' | 'manual_admin';
+  manualRate: number;
+  sourceLabel: string;
+}): Promise<void> {
+  await setDoc(doc(db, COLLECTIONS.CONFIG, 'tasa_cambio'), {
+    modo: payload.mode,
+    tasa_manual: Number(payload.manualRate || 0),
+    fuente: payload.sourceLabel.trim() || 'Ajuste Manual AlExpressVE',
+    updated_at: serverTimestamp(),
+  });
+}
+
+export async function adminSuspendBuyer(buyerId: string, reason: string, adminName: string): Promise<void> {
+  await updateDoc(doc(db, COLLECTIONS.BUYERS, buyerId), {
+    cuenta_suspendida: true,
+    suspension_motivo: reason.trim().slice(0, 250) || 'Suspendido por administración.',
+    updated_at: serverTimestamp(),
+  });
+  await writeAuditLog({
+    actorName: adminName,
+    actorRole: 'admin',
+    action: 'BUYER_SUSPENDED',
+    targetType: 'comprador',
+    targetId: buyerId,
+    details: reason,
+  });
+}
+
+export async function adminUnsuspendBuyer(buyerId: string, adminName: string): Promise<void> {
+  await updateDoc(doc(db, COLLECTIONS.BUYERS, buyerId), {
+    cuenta_suspendida: false,
+    suspension_motivo: '',
+    updated_at: serverTimestamp(),
+  });
+  await writeAuditLog({
+    actorName: adminName,
+    actorRole: 'admin',
+    action: 'BUYER_UNSUSPENDED',
+    targetType: 'comprador',
+    targetId: buyerId,
+    details: 'Reactivado',
+  });
+}
+
+export function subscribeAdminsForAdmin(cb: (admins: AdminUserRecord[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.ADMINS), (snap) => {
+    cb(
+      snap.docs.map((d) => {
+        const x = d.data() as Record<string, unknown>;
+        return {
+          uid: d.id,
+          email: String(x.email || ''),
+          name: String(x.nombre || ''),
+          role: x.rol === 'super_admin' ? 'super_admin' : 'admin',
+          active: x.activo !== false,
+          lastOnlineAt: String(x.ultimo_ping_at || ''),
+          createdAt: toIsoDate(x.created_at),
+        };
+      })
+    );
+  });
+}
+
+export async function pingAdminOnline(uid: string, email: string, name: string): Promise<void> {
+  try {
+    const ref = doc(db, COLLECTIONS.ADMINS, uid);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ultimo_ping_at: new Date().toISOString(),
+        updated_at: serverTimestamp(),
+      });
+    } else if (email.toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL) {
+      await setDoc(ref, {
+        uid,
+        email,
+        nombre: name || 'Super Admin',
+        rol: 'super_admin',
+        activo: true,
+        ultimo_ping_at: new Date().toISOString(),
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+export async function adminSaveAdminRole(payload: {
+  uid: string;
+  email: string;
+  name: string;
+  role: 'admin' | 'super_admin';
+  active: boolean;
+}): Promise<void> {
+  await setDoc(doc(db, COLLECTIONS.ADMINS, payload.uid.trim()), {
+    uid: payload.uid.trim(),
+    email: payload.email.trim().toLowerCase(),
+    nombre: payload.name.trim(),
+    rol: payload.role,
+    activo: payload.active,
+    ultimo_ping_at: '',
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  });
+}
+
+export async function adminRemoveAdminRole(uid: string): Promise<void> {
+  await deleteDoc(doc(db, COLLECTIONS.ADMINS, uid));
+}
+
+export function subscribeAuditLogs(cb: (logs: AuditLogEntry[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.AUDIT_LOGS), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => {
+          const x = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            actorUid: String(x.actor_uid || ''),
+            actorName: String(x.actor_nombre || ''),
+            actorRole: (x.actor_rol as AuditLogEntry['actorRole']) || 'system',
+            action: String(x.accion || ''),
+            targetType: String(x.objetivo_tipo || ''),
+            targetId: String(x.objetivo_id || ''),
+            details: String(x.detalles || ''),
+            createdAt: toIsoDate(x.created_at),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    );
+  });
+}
+
+export function subscribeAllMerchantsForAdmin(cb: (merchants: MerchantAccount[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.MERCHANTS), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => mapFirestoreMerchant(d.id, d.data() as Record<string, unknown>, []))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    );
+  });
+}
+
+export async function adminGrantVerification(
+  target: { id: string; slug: string; storeName: string },
+  adminName: string
+): Promise<void> {
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
+    verificado: true,
+    fecha_verificacion: new Date().toISOString().slice(0, 45),
+    verificacion_resumen: `Verificado por administrador (${adminName}).`.slice(0, 290),
+    updated_at: serverTimestamp(),
+  });
+  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
+  const pubSnap = await getDoc(pubRef).catch(() => null);
+  if (pubSnap?.exists()) {
+    batch.update(pubRef, { verificado: true, updated_at: serverTimestamp() });
+  }
+  await batch.commit();
+  await sendNotification({
+    targetUid: target.id,
+    targetRole: 'vendedor',
+    eventKey: 'verificacion_identidad',
+    title: 'Tienda verificada oficialmente',
+    body: `${target.storeName} ahora muestra el check normal de tienda verificada.`,
+    linkModule: 'comercios',
+  });
+}
+
+export async function adminRevokeVerification(
+  target: { id: string; slug: string; storeName: string },
+  adminName: string
+): Promise<void> {
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
+    verificado: false,
+    verificacion_resumen: `Verificación retirada por ${adminName}.`.slice(0, 290),
+    updated_at: serverTimestamp(),
+  });
+  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
+  const pubSnap = await getDoc(pubRef).catch(() => null);
+  if (pubSnap?.exists()) {
+    batch.update(pubRef, { verificado: false, updated_at: serverTimestamp() });
+  }
+  await batch.commit();
+}
+
+export async function adminSuspendMerchant(
+  target: { id: string; slug: string; storeName: string },
+  reason: string,
+  durationHours: number,
+  adminName: string
+): Promise<void> {
+  const cleanReason = reason.trim().slice(0, 280) || 'Suspendido por administración.';
+  const untilIso = new Date(Date.now() + Math.max(1, durationHours) * 3600 * 1000).toISOString().slice(0, 45);
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
+    cuenta_suspendida: true,
+    estado_cuenta: 'suspendida',
+    suspension_motivo: cleanReason,
+    suspension_hasta: untilIso,
+    updated_at: serverTimestamp(),
+  });
+  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
+  const pubSnap = await getDoc(pubRef).catch(() => null);
+  if (pubSnap?.exists()) {
+    batch.update(pubRef, {
+      cuenta_suspendida: true,
+      suspension_motivo: cleanReason,
+      suspension_hasta: untilIso,
+      updated_at: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+  await writeAuditLog({
+    actorName: adminName,
+    actorRole: 'admin',
+    action: 'MERCHANT_SUSPENDED',
+    targetType: 'comercio',
+    targetId: target.id,
+    details: cleanReason,
+  });
+}
+
+export async function adminUnsuspendMerchant(
+  target: { id: string; slug: string; storeName: string },
+  adminName: string
+): Promise<void> {
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
+    cuenta_suspendida: false,
+    estado_cuenta: 'activa',
+    suspension_motivo: '',
+    suspension_hasta: '',
+    updated_at: serverTimestamp(),
+  });
+  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
+  const pubSnap = await getDoc(pubRef).catch(() => null);
+  if (pubSnap?.exists()) {
+    batch.update(pubRef, {
+      cuenta_suspendida: false,
+      suspension_motivo: '',
+      suspension_hasta: '',
+      updated_at: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+  await writeAuditLog({
+    actorName: adminName,
+    actorRole: 'admin',
+    action: 'MERCHANT_UNSUSPENDED',
+    targetType: 'comercio',
+    targetId: target.id,
+    details: 'Reactivado',
+  });
+}
+
+// ======================================================
+// HELP AI, SUPPORT LIVE CHATS & STRUCTURED TICKETS
+// ======================================================
+
+export async function askHelpAssistant(payload: {
+  message: string;
+  history: HelpChatMessage[];
+  context: {
+    screen: 'auth' | 'dashboard' | 'buyer' | 'admin';
+    docType?: DocType;
+    isAndroid: boolean;
+    adminPanel?: boolean;
+  };
+  imageDataUrl?: string;
+}): Promise<HelpAssistantResponse> {
+  try {
+    return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return {
+      reply:
+        'Estoy disponible para orientarte en AlExpressVE: registro obligatorio de compradores mayores de 18 años con verificación KYC, carrito multitienda con pagos a cuentas centrales de AlExpressVE y seguimiento de pedidos. ¿Qué duda tienes?',
+      mode: 'text',
+    };
+  }
+}
+
+export async function getSupportWaitEstimate(): Promise<{
+  onlineAdminsCount: number;
+  queueCount: number;
+  estimatedWaitMinutes: number;
+  note: string;
+}> {
+  try {
+    return await apiFetch('/api/support/wait-estimate');
+  } catch {
+    return {
+      onlineAdminsCount: 0,
+      queueCount: 0,
+      estimatedWaitMinutes: 10,
+      note: 'Tiempo de espera referencial: ~10 minutos.',
+    };
+  }
+}
+
+export async function logAiQuestionToFirestore(payload: {
+  userUid: string;
+  userRole: 'comprador' | 'vendedor';
+  displayName: string;
+  docNumber: string;
+  question: string;
+  aiReply: string;
+  imageUrl?: string;
+  hasCanvasDraw: boolean;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== payload.userUid) return;
+  try {
+    await addDoc(collection(db, COLLECTIONS.AI_QUESTIONS), {
+      user_uid: user.uid,
+      vendedor_uid: payload.userRole === 'vendedor' ? user.uid : '',
+      user_rol: payload.userRole,
+      nombre_tienda: payload.displayName.slice(0, 100),
+      rif_cedula: (payload.docNumber || 'SIN-DOC').slice(0, 30),
+      pregunta: payload.question.trim().slice(0, 1000) || 'Consulta visual',
+      respuesta_ia: payload.aiReply.trim().slice(0, 4000),
+      tiene_dibujo_canvas: Boolean(payload.hasCanvasDraw),
+      respuesta_admin: '',
+      ...(payload.imageUrl && payload.imageUrl.length <= 155000 ? { imagen_url: payload.imageUrl } : {}),
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+  } catch {
+    // non-blocking
+  }
+}
+
+export function subscribeAiQuestionsForAdmin(cb: (items: AiQuestionLog[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.AI_QUESTIONS), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => {
+          const x = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            userUid: String(x.user_uid || x.vendedor_uid || ''),
+            userRole: (x.user_rol === 'comprador' ? 'comprador' : 'vendedor') as 'comprador' | 'vendedor',
+            displayName: String(x.nombre_tienda || 'Usuario'),
+            docNumber: String(x.rif_cedula || ''),
+            question: String(x.pregunta || ''),
+            aiReply: String(x.respuesta_ia || ''),
+            imageUrl: typeof x.imagen_url === 'string' && x.imagen_url ? x.imagen_url : undefined,
+            hasCanvasDraw: Boolean(x.tiene_dibujo_canvas),
+            adminReply: typeof x.respuesta_admin === 'string' && x.respuesta_admin ? x.respuesta_admin : undefined,
+            adminName: typeof x.admin_nombre === 'string' && x.admin_nombre ? x.admin_nombre : undefined,
+            adminRepliedAt: typeof x.respondido_admin_at === 'string' ? x.respondido_admin_at : undefined,
+            createdAt: toIsoDate(x.created_at),
+            updatedAt: toIsoDate(x.updated_at),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    );
+  });
+}
+
+export async function replyToAiQuestionAsAdmin(
+  questionId: string,
+  adminName: string,
+  adminReply: string
+): Promise<void> {
+  await updateDoc(doc(db, COLLECTIONS.AI_QUESTIONS, questionId), {
+    respuesta_admin: adminReply.trim().slice(0, 2000),
+    admin_nombre: adminName.trim().slice(0, 100),
+    respondido_admin_at: new Date().toISOString(),
+    updated_at: serverTimestamp(),
+  });
 }
 
 function mapSupportChatDoc(id: string, d: Record<string, unknown>): SupportChatSession {
@@ -3142,241 +4370,117 @@ function mapSupportChatDoc(id: string, d: Record<string, unknown>): SupportChatS
     statusRaw === 'admin_connected' || statusRaw === 'closed' ? statusRaw : 'waiting_admin';
   return {
     id,
-    merchantId: String(d.vendedor_uid || ''),
-    storeName: String(d.nombre_tienda || 'Comercio'),
-    storeSlug: String(d.slug_tienda || ''),
-    merchantEmail: String(d.email_comercio || ''),
-    docType: d.tipo_documento === 'CEDULA' ? 'CEDULA' : 'RIF',
+    userUid: String(d.user_uid || d.vendedor_uid || ''),
+    userRole: d.user_rol === 'comprador' ? 'comprador' : 'vendedor',
+    displayName: String(d.nombre_tienda || d.nombre_usuario || 'Usuario'),
+    storeSlug: typeof d.slug_tienda === 'string' ? d.slug_tienda : undefined,
+    email: String(d.email_comercio || d.email || ''),
+    docType: d.tipo_documento === 'CEDULA' ? 'CEDULA' : d.tipo_documento === 'RIF' ? 'RIF' : undefined,
     docNumber: String(d.rif_cedula || ''),
     verified: Boolean(d.verificado),
     suspended: Boolean(d.cuenta_suspendida),
+    contextSummary: typeof d.contexto_resumen === 'string' ? d.contexto_resumen : undefined,
+    estimatedWaitMinutes: Number(d.espera_estimada_min || 10),
+    onlineAdminsCount: Number(d.admins_en_linea || 0),
     status,
     aiDisconnected: Boolean(d.ia_desconectada),
     assignedAdminUid: typeof d.admin_uid === 'string' && d.admin_uid ? d.admin_uid : undefined,
     assignedAdminName: typeof d.admin_nombre === 'string' && d.admin_nombre ? d.admin_nombre : undefined,
     lastMessagePreview: String(d.ultimo_mensaje || ''),
-    closedBy: d.cerrado_por === 'admin' || d.cerrado_por === 'merchant' ? d.cerrado_por : undefined,
-    closedAt: typeof d.closed_at === 'string' && d.closed_at ? d.closed_at : undefined,
+    closedBy: d.cerrado_por === 'admin' ? 'admin' : d.cerrado_por ? 'user' : undefined,
+    closedAt: typeof d.closed_at === 'string' ? d.closed_at : undefined,
     createdAt: toIsoDate(d.created_at),
     updatedAt: toIsoDate(d.updated_at),
   };
 }
 
-function mapSupportMessageDoc(id: string, d: Record<string, unknown>): SupportChatMessage {
-  const roleRaw = String(d.remitente_rol || 'merchant');
-  const senderRole: SupportChatMessage['senderRole'] =
-    roleRaw === 'admin' || roleRaw === 'system' ? roleRaw : 'merchant';
-  return {
-    id,
-    chatId: String(d.chat_id || ''),
-    merchantId: String(d.vendedor_uid || ''),
-    senderUid: String(d.remitente_uid || ''),
-    senderRole,
-    senderName: String(d.remitente_nombre || 'Usuario'),
-    text: String(d.texto || ''),
-    imageUrl: typeof d.imagen_url === 'string' && d.imagen_url ? d.imagen_url : undefined,
-    createdAt: toIsoDate(d.created_at),
-  };
-}
-
-function mapAiQuestionDoc(id: string, d: Record<string, unknown>): AiQuestionLog {
-  return {
-    id,
-    merchantId: String(d.vendedor_uid || ''),
-    storeName: String(d.nombre_tienda || 'Comercio'),
-    docType: d.tipo_documento === 'CEDULA' ? 'CEDULA' : 'RIF',
-    docNumber: String(d.rif_cedula || ''),
-    question: String(d.pregunta || ''),
-    aiReply: String(d.respuesta_ia || ''),
-    imageUrl: typeof d.imagen_url === 'string' && d.imagen_url ? d.imagen_url : undefined,
-    hasCanvasDraw: Boolean(d.tiene_dibujo_canvas),
-    adminReply: typeof d.respuesta_admin === 'string' && d.respuesta_admin ? d.respuesta_admin : undefined,
-    adminName: typeof d.admin_nombre === 'string' && d.admin_nombre ? d.admin_nombre : undefined,
-    adminRepliedAt:
-      typeof d.respondido_admin_at === 'string' && d.respondido_admin_at
-        ? d.respondido_admin_at
-        : undefined,
-    createdAt: toIsoDate(d.created_at),
-    updatedAt: toIsoDate(d.updated_at),
-  };
-}
-
-export async function logAiQuestionToFirestore(payload: {
-  merchant: MerchantAccount;
-  question: string;
-  aiReply: string;
-  imageUrl?: string;
-  hasCanvasDraw: boolean;
-}): Promise<void> {
+export async function requestHumanSupportChat(payload: {
+  userUid: string;
+  userRole: 'comprador' | 'vendedor';
+  displayName: string;
+  email: string;
+  docNumber: string;
+  verified: boolean;
+  suspended: boolean;
+  storeSlug?: string;
+  docType?: DocType;
+  contextSummary?: string;
+  initialNote?: string;
+}): Promise<SupportChatSession> {
   const user = auth.currentUser;
-  if (!user || user.uid !== payload.merchant.id) return;
-  const cleanQuestion = payload.question.trim().slice(0, 1000) || 'Consulta visual con fotografía';
-  const cleanReply = payload.aiReply.trim().slice(0, 4000);
-  const storeName = payload.merchant.storeName.trim().slice(0, 100) || 'Comercio';
+  if (!user || user.uid !== payload.userUid) throw new Error('Inicia sesión para hablar con soporte humano.');
+  const wait = await getSupportWaitEstimate();
+  const chatRef = doc(collection(db, COLLECTIONS.SUPPORT_CHATS));
+  const cleanNote = (payload.initialNote || '').trim().slice(0, 380) || 'Solicitó ayuda de soporte en vivo.';
 
-  const docPayload: Record<string, unknown> = {
-    vendedor_uid: user.uid,
-    nombre_tienda: storeName.length >= 2 ? storeName : 'Comercio',
-    tipo_documento: payload.merchant.docType,
-    rif_cedula: (payload.merchant.docNumber || 'SIN-DOC').slice(0, 30),
-    pregunta: cleanQuestion,
-    respuesta_ia: cleanReply,
-    tiene_dibujo_canvas: Boolean(payload.hasCanvasDraw),
-    respuesta_admin: '',
+  await setDoc(chatRef, {
+    user_uid: user.uid,
+    vendedor_uid: payload.userRole === 'vendedor' ? user.uid : '',
+    user_rol: payload.userRole,
+    nombre_tienda: payload.displayName.slice(0, 100),
+    slug_tienda: payload.storeSlug || '',
+    email_comercio: payload.email.slice(0, 150),
+    tipo_documento: payload.docType || 'CEDULA',
+    rif_cedula: payload.docNumber.slice(0, 30),
+    verificado: payload.verified,
+    cuenta_suspendida: payload.suspended,
+    contexto_resumen: (payload.contextSummary || '').slice(0, 280),
+    espera_estimada_min: wait.estimatedWaitMinutes,
+    admins_en_linea: wait.onlineAdminsCount,
+    estado: 'waiting_admin',
+    ia_desconectada: true,
+    admin_uid: '',
+    admin_nombre: '',
+    ultimo_mensaje: cleanNote,
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
-  };
+  });
 
-  if (payload.imageUrl && payload.imageUrl.length <= 155000) {
-    docPayload.imagen_url = payload.imageUrl;
-  }
+  await addDoc(collection(db, COLLECTIONS.SUPPORT_CHATS, chatRef.id, COLLECTIONS.SUPPORT_MESSAGES), {
+    chat_id: chatRef.id,
+    owner_uid: user.uid,
+    vendedor_uid: user.uid,
+    remitente_uid: user.uid,
+    remitente_rol: payload.userRole === 'comprador' ? 'comprador' : 'merchant',
+    remitente_nombre: payload.displayName.slice(0, 100),
+    texto: cleanNote,
+    created_at: serverTimestamp(),
+  });
 
-  try {
-    await addDoc(collection(db, COLLECTIONS.AI_QUESTIONS), docPayload);
-  } catch {
-    // Non-blocking audit log
-  }
+  return mapSupportChatDoc(chatRef.id, {
+    user_uid: user.uid,
+    user_rol: payload.userRole,
+    nombre_tienda: payload.displayName,
+    estado: 'waiting_admin',
+    ia_desconectada: true,
+    espera_estimada_min: wait.estimatedWaitMinutes,
+    admins_en_linea: wait.onlineAdminsCount,
+    ultimo_mensaje: cleanNote,
+  });
 }
 
-export function subscribeAiQuestionsForAdmin(cb: (items: AiQuestionLog[]) => void): () => void {
-  return onSnapshot(
-    collection(db, COLLECTIONS.AI_QUESTIONS),
-    (snap) => {
-      const items = snap.docs
-        .map((d) => mapAiQuestionDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      cb(items);
-    },
-    (err) => {
-      console.warn('Error listando preguntas IA:', err);
-    }
-  );
-}
-
-export async function replyToAiQuestionAsAdmin(
-  questionId: string,
-  adminName: string,
-  adminReply: string
-): Promise<void> {
-  const cleanReply = adminReply.trim().slice(0, 2000);
-  if (!cleanReply) throw new Error('Escribe una respuesta para el comercio.');
-  try {
-    await updateDoc(doc(db, COLLECTIONS.AI_QUESTIONS, questionId), {
-      respuesta_admin: cleanReply,
-      admin_nombre: adminName.trim().slice(0, 100) || 'Administrador',
-      respondido_admin_at: new Date().toISOString().slice(0, 45),
-      updated_at: serverTimestamp(),
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.AI_QUESTIONS}/${questionId}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
-}
-
-export async function requestHumanSupportChat(
-  merchant: MerchantAccount,
-  initialNote?: string
-): Promise<SupportChatSession> {
-  const user = auth.currentUser;
-  if (!user || user.uid !== merchant.id) {
-    throw new Error('Inicia sesión para solicitar ayuda humana de un administrador.');
-  }
-
-  const chatRef = doc(collection(db, COLLECTIONS.SUPPORT_CHATS));
-  const cleanNote =
-    (initialNote || '').trim().slice(0, 380) ||
-    'Solicitó asistencia de un administrador humano en vivo.';
-  const safeStore = merchant.storeName.trim().slice(0, 100) || 'Comercio';
-
-  try {
-    await setDoc(chatRef, {
-      vendedor_uid: user.uid,
-      nombre_tienda: safeStore.length >= 2 ? safeStore : 'Comercio',
-      slug_tienda: merchant.slug,
-      email_comercio: merchant.email.slice(0, 150),
-      tipo_documento: merchant.docType,
-      rif_cedula: (merchant.docNumber || 'SIN-DOC').slice(0, 30),
-      verificado: Boolean(merchant.verified),
-      cuenta_suspendida: Boolean(merchant.suspended),
-      estado: 'waiting_admin',
-      ia_desconectada: true,
-      admin_uid: '',
-      admin_nombre: '',
-      ultimo_mensaje: cleanNote,
-      created_at: serverTimestamp(),
-      updated_at: serverTimestamp(),
-    });
-
-    await addDoc(collection(db, COLLECTIONS.SUPPORT_CHATS, chatRef.id, COLLECTIONS.SUPPORT_MESSAGES), {
-      chat_id: chatRef.id,
-      vendedor_uid: user.uid,
-      remitente_uid: user.uid,
-      remitente_rol: 'merchant',
-      remitente_nombre: safeStore,
-      texto: cleanNote,
-      created_at: serverTimestamp(),
-    });
-
-    const nowIso = new Date().toISOString();
-    return {
-      id: chatRef.id,
-      merchantId: user.uid,
-      storeName: safeStore,
-      storeSlug: merchant.slug,
-      merchantEmail: merchant.email,
-      docType: merchant.docType,
-      docNumber: merchant.docNumber,
-      verified: merchant.verified,
-      suspended: merchant.suspended,
-      status: 'waiting_admin',
-      aiDisconnected: true,
-      lastMessagePreview: cleanNote,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.SUPPORT_CHATS);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
-}
-
-export function subscribeMerchantActiveSupportChat(
+export function subscribeUserActiveSupportChat(
   uid: string,
   cb: (session: SupportChatSession | null) => void
 ): () => void {
-  const q = query(collection(db, COLLECTIONS.SUPPORT_CHATS), where('vendedor_uid', '==', uid));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const active = snap.docs
-        .map((d) => mapSupportChatDoc(d.id, d.data() as Record<string, unknown>))
-        .filter((s) => s.status !== 'closed')
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-      cb(active[0] || null);
-    },
-    (err) => {
-      console.warn('Error en suscripción de soporte humano:', err);
-    }
-  );
+  const q = query(collection(db, COLLECTIONS.SUPPORT_CHATS), where('user_uid', '==', uid));
+  return onSnapshot(q, (snap) => {
+    const active = snap.docs
+      .map((d) => mapSupportChatDoc(d.id, d.data() as Record<string, unknown>))
+      .filter((s) => s.status !== 'closed')
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    cb(active[0] || null);
+  });
 }
 
 export function subscribeAllSupportChatsForAdmin(cb: (chats: SupportChatSession[]) => void): () => void {
-  return onSnapshot(
-    collection(db, COLLECTIONS.SUPPORT_CHATS),
-    (snap) => {
-      const chats = snap.docs
+  return onSnapshot(collection(db, COLLECTIONS.SUPPORT_CHATS), (snap) => {
+    cb(
+      snap.docs
         .map((d) => mapSupportChatDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-      cb(chats);
-    },
-    (err) => {
-      console.warn('Error cargando chats de soporte:', err);
-    }
-  );
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    );
+  });
 }
 
 export function subscribeSupportMessages(
@@ -3386,375 +4490,313 @@ export function subscribeSupportMessages(
   return onSnapshot(
     collection(db, COLLECTIONS.SUPPORT_CHATS, chatId, COLLECTIONS.SUPPORT_MESSAGES),
     (snap) => {
-      const msgs = snap.docs
-        .map((d) => mapSupportMessageDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-      cb(msgs);
-    },
-    (err) => {
-      console.warn('Error cargando mensajes de soporte:', err);
+      cb(
+        snap.docs
+          .map((d) => {
+            const x = d.data() as Record<string, unknown>;
+            return {
+              id: d.id,
+              chatId: String(x.chat_id || chatId),
+              ownerUid: String(x.owner_uid || x.vendedor_uid || ''),
+              senderUid: String(x.remitente_uid || ''),
+              senderRole: (x.remitente_rol as SupportChatMessage['senderRole']) || 'comprador',
+              senderName: String(x.remitente_nombre || 'Usuario'),
+              text: String(x.texto || ''),
+              imageUrl: typeof x.imagen_url === 'string' && x.imagen_url ? x.imagen_url : undefined,
+              attachmentName: typeof x.archivo_nombre === 'string' ? x.archivo_nombre : undefined,
+              createdAt: toIsoDate(x.created_at),
+            };
+          })
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      );
     }
   );
 }
 
 export async function sendSupportMessage(payload: {
   chatId: string;
-  merchantId: string;
-  senderRole: 'merchant' | 'admin' | 'system';
+  ownerUid: string;
+  senderRole: 'comprador' | 'merchant' | 'admin' | 'system';
   senderName: string;
   text: string;
   imageUrl?: string;
+  attachmentFile?: File | null;
 }): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error('Sesión no activa.');
-  const cleanText = payload.text.trim().slice(0, 2000);
-  if (!cleanText && !payload.imageUrl) {
-    throw new Error('Escribe un mensaje o adjunta una fotografía.');
+  let finalUrl = payload.imageUrl;
+  let attachmentName = '';
+  if (payload.attachmentFile) {
+    finalUrl = await uploadAsset(payload.attachmentFile, user.uid, 'soporte');
+    attachmentName = payload.attachmentFile.name;
   }
+  const cleanText = payload.text.trim().slice(0, 2000);
+  if (!cleanText && !finalUrl) throw new Error('Escribe un mensaje o adjunta un archivo.');
 
-  const msgData: Record<string, unknown> = {
+  await addDoc(collection(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId, COLLECTIONS.SUPPORT_MESSAGES), {
     chat_id: payload.chatId,
-    vendedor_uid: payload.merchantId,
+    owner_uid: payload.ownerUid,
+    vendedor_uid: payload.ownerUid,
     remitente_uid: user.uid,
     remitente_rol: payload.senderRole,
-    remitente_nombre: payload.senderName.trim().slice(0, 100) || 'Usuario',
-    texto: cleanText || '[Imagen adjunta]',
+    remitente_nombre: payload.senderName.trim().slice(0, 100),
+    texto: cleanText || `[Adjunto: ${attachmentName || 'Imagen'}]`,
+    ...(finalUrl ? { imagen_url: finalUrl } : {}),
+    ...(attachmentName ? { archivo_nombre: attachmentName } : {}),
     created_at: serverTimestamp(),
-  };
-
-  if (payload.imageUrl && payload.imageUrl.length <= 195000) {
-    msgData.imagen_url = payload.imageUrl;
-  }
-
-  const preview = (cleanText || 'Foto adjunta').slice(0, 380);
-  try {
-    await addDoc(
-      collection(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId, COLLECTIONS.SUPPORT_MESSAGES),
-      msgData
-    );
-    await updateDoc(doc(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId), {
-      ultimo_mensaje: preview,
-      updated_at: serverTimestamp(),
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(
-        err,
-        OperationType.WRITE,
-        `${COLLECTIONS.SUPPORT_CHATS}/${payload.chatId}/${COLLECTIONS.SUPPORT_MESSAGES}`
-      );
-    }
-    throw new Error(mapFirebaseError(err));
-  }
+  });
+  await updateDoc(doc(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId), {
+    ultimo_mensaje: (cleanText || 'Archivo adjunto').slice(0, 380),
+    updated_at: serverTimestamp(),
+  });
 }
 
 export async function claimSupportChatAsAdmin(
   chatId: string,
-  merchantId: string,
-  admin: MerchantAccount
+  ownerUid: string,
+  admin: { uid: string; name: string }
 ): Promise<void> {
-  const adminName = (admin.storeName || admin.sellerName || 'Administrador').trim().slice(0, 100);
-  const welcomeText = `${adminName} (Administrador) se ha conectado al chat. La IA permanecerá desconectada hasta cerrar la conversación.`;
-  try {
-    await updateDoc(doc(db, COLLECTIONS.SUPPORT_CHATS, chatId), {
-      estado: 'admin_connected',
-      ia_desconectada: true,
-      admin_uid: admin.id,
-      admin_nombre: adminName,
-      ultimo_mensaje: welcomeText.slice(0, 380),
-      updated_at: serverTimestamp(),
-    });
-    await addDoc(collection(db, COLLECTIONS.SUPPORT_CHATS, chatId, COLLECTIONS.SUPPORT_MESSAGES), {
-      chat_id: chatId,
-      vendedor_uid: merchantId,
-      remitente_uid: admin.id,
-      remitente_rol: 'system',
-      remitente_nombre: 'Sistema AlExpressVE',
-      texto: welcomeText,
-      created_at: serverTimestamp(),
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.SUPPORT_CHATS}/${chatId}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
+  const welcome = `${admin.name} (Soporte AlExpressVE) se ha conectado al chat.`;
+  await updateDoc(doc(db, COLLECTIONS.SUPPORT_CHATS, chatId), {
+    estado: 'admin_connected',
+    ia_desconectada: true,
+    admin_uid: admin.uid,
+    admin_nombre: admin.name,
+    ultimo_mensaje: welcome,
+    updated_at: serverTimestamp(),
+  });
+  await addDoc(collection(db, COLLECTIONS.SUPPORT_CHATS, chatId, COLLECTIONS.SUPPORT_MESSAGES), {
+    chat_id: chatId,
+    owner_uid: ownerUid,
+    vendedor_uid: ownerUid,
+    remitente_uid: admin.uid,
+    remitente_rol: 'system',
+    remitente_nombre: 'Sistema AlExpressVE',
+    texto: welcome,
+    created_at: serverTimestamp(),
+  });
 }
 
 export async function closeSupportChat(payload: {
   chatId: string;
-  merchantId: string;
-  closedBy: 'merchant' | 'admin';
+  ownerUid: string;
+  closedBy: 'user' | 'admin';
   actorName: string;
 }): Promise<void> {
   const user = auth.currentUser;
-  if (!user) throw new Error('Sesión no activa.');
-
+  if (!user) return;
   const closingText =
     payload.closedBy === 'admin'
-      ? `Conversación cerrada por administrador (${payload.actorName}). La IA de ayuda se ha reactivado.`
-      : `Conversación cerrada por el comercio (${payload.actorName}). La IA de ayuda se ha reactivado.`;
-
-  try {
-    await addDoc(
-      collection(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId, COLLECTIONS.SUPPORT_MESSAGES),
-      {
-        chat_id: payload.chatId,
-        vendedor_uid: payload.merchantId,
-        remitente_uid: user.uid,
-        remitente_rol: payload.closedBy === 'admin' ? 'system' : 'merchant',
-        remitente_nombre: payload.actorName.trim().slice(0, 100) || 'Usuario',
-        texto: closingText,
-        created_at: serverTimestamp(),
-      }
-    );
-
-    await updateDoc(doc(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId), {
-      estado: 'closed',
-      ia_desconectada: false,
-      cerrado_por: payload.closedBy,
-      closed_at: new Date().toISOString().slice(0, 45),
-      ultimo_mensaje: closingText.slice(0, 380),
-      updated_at: serverTimestamp(),
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.SUPPORT_CHATS}/${payload.chatId}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
+      ? `Chat cerrado por ${payload.actorName}. La IA de ayuda se reactivó.`
+      : `Chat cerrado por ${payload.actorName}.`;
+  await addDoc(collection(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId, COLLECTIONS.SUPPORT_MESSAGES), {
+    chat_id: payload.chatId,
+    owner_uid: payload.ownerUid,
+    vendedor_uid: payload.ownerUid,
+    remitente_uid: user.uid,
+    remitente_rol: 'system',
+    remitente_nombre: 'Sistema AlExpressVE',
+    texto: closingText,
+    created_at: serverTimestamp(),
+  });
+  await updateDoc(doc(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId), {
+    estado: 'closed',
+    ia_desconectada: false,
+    cerrado_por: payload.closedBy,
+    closed_at: new Date().toISOString(),
+    ultimo_mensaje: closingText,
+    updated_at: serverTimestamp(),
+  });
 }
 
-export function subscribeAllMerchantsForAdmin(cb: (merchants: MerchantAccount[]) => void): () => void {
+// ======================================================
+// STRUCTURED SUPPORT TICKETS
+// ======================================================
+
+function mapTicketDoc(id: string, d: Record<string, unknown>): SupportTicket {
+  return {
+    id,
+    ownerUid: String(d.owner_uid || ''),
+    ownerRole: d.owner_rol === 'vendedor' ? 'vendedor' : 'comprador',
+    ownerName: String(d.owner_nombre || 'Usuario'),
+    ownerEmail: String(d.owner_email || ''),
+    subject: String(d.asunto || ''),
+    category: (d.categoria as SupportTicket['category']) || 'otro',
+    relatedSubOrderId: typeof d.subpedido_id === 'string' && d.subpedido_id ? d.subpedido_id : undefined,
+    priority: (d.prioridad as TicketPriority) || 'media',
+    status: (d.estado as TicketStatus) || 'abierto',
+    assignedAdminUid: typeof d.admin_uid === 'string' && d.admin_uid ? d.admin_uid : undefined,
+    assignedAdminName: typeof d.admin_nombre === 'string' && d.admin_nombre ? d.admin_nombre : undefined,
+    estimatedWaitMinutes: Number(d.espera_estimada_min || 15),
+    lastReplyPreview: String(d.ultimo_mensaje || ''),
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+export async function createSupportTicket(payload: {
+  ownerRole: 'comprador' | 'vendedor';
+  ownerName: string;
+  ownerEmail: string;
+  subject: string;
+  category: SupportTicket['category'];
+  priority: TicketPriority;
+  relatedSubOrderId?: string;
+  message: string;
+  attachmentFile?: File | null;
+}): Promise<SupportTicket> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Inicia sesión para crear un ticket.');
+  if (payload.subject.trim().length < 4) throw new Error('Ingresa un asunto claro.');
+  if (payload.message.trim().length < 8) throw new Error('Describe tu problema o solicitud.');
+
+  let attachmentUrl = '';
+  let attachmentName = '';
+  if (payload.attachmentFile) {
+    attachmentUrl = await uploadAsset(payload.attachmentFile, user.uid, 'soporte');
+    attachmentName = payload.attachmentFile.name;
+  }
+  const wait = await getSupportWaitEstimate();
+  const ticketRef = doc(collection(db, COLLECTIONS.TICKETS));
+
+  const docData = {
+    owner_uid: user.uid,
+    owner_rol: payload.ownerRole,
+    owner_nombre: payload.ownerName.slice(0, 100),
+    owner_email: payload.ownerEmail.slice(0, 150),
+    asunto: payload.subject.trim().slice(0, 140),
+    categoria: payload.category,
+    subpedido_id: payload.relatedSubOrderId || '',
+    prioridad: payload.priority,
+    estado: 'abierto',
+    espera_estimada_min: wait.estimatedWaitMinutes,
+    ultimo_mensaje: payload.message.trim().slice(0, 320),
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  };
+  await setDoc(ticketRef, docData);
+  await addDoc(collection(db, COLLECTIONS.TICKETS, ticketRef.id, COLLECTIONS.TICKET_REPLIES), {
+    ticket_id: ticketRef.id,
+    owner_uid: user.uid,
+    remitente_uid: user.uid,
+    remitente_rol: payload.ownerRole,
+    remitente_nombre: payload.ownerName.slice(0, 100),
+    texto: payload.message.trim().slice(0, 2000),
+    ...(attachmentUrl ? { adjunto_url: attachmentUrl, adjunto_nombre: attachmentName } : {}),
+    created_at: serverTimestamp(),
+  });
+  return mapTicketDoc(ticketRef.id, docData);
+}
+
+export function subscribeUserTickets(ownerUid: string, cb: (tickets: SupportTicket[]) => void): () => void {
   return onSnapshot(
-    collection(db, COLLECTIONS.MERCHANTS),
+    query(collection(db, COLLECTIONS.TICKETS), where('owner_uid', '==', ownerUid)),
     (snap) => {
-      const list = snap.docs
-        .map((d) => mapFirestoreMerchant(d.id, d.data() as Record<string, unknown>, []))
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      cb(list);
-    },
-    (err) => {
-      console.warn('Error cargando comercios para admin:', err);
+      cb(
+        snap.docs
+          .map((d) => mapTicketDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      );
     }
   );
 }
 
-async function postAdminChatNotice(
-  chatId: string,
-  merchantId: string,
-  adminUid: string,
-  text: string,
-  chatExtraUpdates: Record<string, unknown>
-) {
-  const chatRef = doc(db, COLLECTIONS.SUPPORT_CHATS, chatId);
-  await updateDoc(chatRef, {
-    ...chatExtraUpdates,
-    ultimo_mensaje: text.slice(0, 380),
-    updated_at: serverTimestamp(),
-  }).catch(() => undefined);
+export function subscribeAllTicketsForAdmin(cb: (tickets: SupportTicket[]) => void): () => void {
+  return onSnapshot(collection(db, COLLECTIONS.TICKETS), (snap) => {
+    cb(
+      snap.docs
+        .map((d) => mapTicketDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    );
+  });
+}
 
-  await addDoc(collection(db, COLLECTIONS.SUPPORT_CHATS, chatId, COLLECTIONS.SUPPORT_MESSAGES), {
-    chat_id: chatId,
-    vendedor_uid: merchantId,
-    remitente_uid: adminUid,
-    remitente_rol: 'system',
-    remitente_nombre: 'Moderación AlExpressVE',
-    texto: text,
+export function subscribeTicketReplies(
+  ticketId: string,
+  cb: (replies: SupportTicketMessage[]) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.TICKETS, ticketId, COLLECTIONS.TICKET_REPLIES),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => {
+            const x = d.data() as Record<string, unknown>;
+            return {
+              id: d.id,
+              ticketId: String(x.ticket_id || ticketId),
+              ownerUid: String(x.owner_uid || ''),
+              senderUid: String(x.remitente_uid || ''),
+              senderRole: (x.remitente_rol as SupportTicketMessage['senderRole']) || 'comprador',
+              senderName: String(x.remitente_nombre || 'Usuario'),
+              text: String(x.texto || ''),
+              attachmentUrl: typeof x.adjunto_url === 'string' ? x.adjunto_url : undefined,
+              attachmentName: typeof x.adjunto_nombre === 'string' ? x.adjunto_nombre : undefined,
+              createdAt: toIsoDate(x.created_at),
+            };
+          })
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      );
+    }
+  );
+}
+
+export async function addTicketReply(payload: {
+  ticket: SupportTicket;
+  senderRole: 'comprador' | 'vendedor' | 'admin';
+  senderName: string;
+  text: string;
+  attachmentFile?: File | null;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sesión no activa.');
+  let attachmentUrl = '';
+  let attachmentName = '';
+  if (payload.attachmentFile) {
+    attachmentUrl = await uploadAsset(payload.attachmentFile, user.uid, 'soporte');
+    attachmentName = payload.attachmentFile.name;
+  }
+  const cleanText = payload.text.trim().slice(0, 2000);
+  if (!cleanText && !attachmentUrl) throw new Error('Escribe una respuesta o adjunta un archivo.');
+
+  await addDoc(collection(db, COLLECTIONS.TICKETS, payload.ticket.id, COLLECTIONS.TICKET_REPLIES), {
+    ticket_id: payload.ticket.id,
+    owner_uid: payload.ticket.ownerUid,
+    remitente_uid: user.uid,
+    remitente_rol: payload.senderRole,
+    remitente_nombre: payload.senderName.slice(0, 100),
+    texto: cleanText || `[Archivo: ${attachmentName}]`,
+    ...(attachmentUrl ? { adjunto_url: attachmentUrl, adjunto_nombre: attachmentName } : {}),
     created_at: serverTimestamp(),
-  }).catch(() => undefined);
-}
-
-export async function adminGrantVerification(
-  target: { id: string; slug: string; storeName: string },
-  adminName: string,
-  chatId?: string
-): Promise<void> {
-  const adminUid = auth.currentUser?.uid;
-  if (!adminUid) throw new Error('Sesión de administrador no activa.');
-  const nowIso = new Date().toISOString().slice(0, 45);
-  const summary = `Verificado manualmente por administrador (${adminName.slice(0, 60)}).`.slice(0, 290);
-
-  const merchantRef = doc(db, COLLECTIONS.MERCHANTS, target.id);
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-
-  const batch = writeBatch(db);
-  batch.update(merchantRef, {
-    verificado: true,
-    fecha_verificacion: nowIso,
-    verificacion_resumen: summary,
+  });
+  await updateDoc(doc(db, COLLECTIONS.TICKETS, payload.ticket.id), {
+    ultimo_mensaje: (cleanText || attachmentName).slice(0, 320),
+    estado: payload.senderRole === 'admin' ? 'esperando_usuario' : 'en_proceso',
     updated_at: serverTimestamp(),
   });
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, {
-      verificado: true,
-      updated_at: serverTimestamp(),
-    });
-  }
 
-  try {
-    await withTimeout(batch.commit(), 'otorgar verificación como administrador', 20000);
-    if (chatId) {
-      await postAdminChatNotice(
-        chatId,
-        target.id,
-        adminUid,
-        `El administrador ${adminName} otorgó la verificación oficial a ${target.storeName}.`,
-        { verificado: true }
-      );
-    }
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${target.id}`);
-    }
-    throw new Error(mapFirebaseError(err));
+  if (payload.senderRole === 'admin') {
+    await sendNotification({
+      targetUid: payload.ticket.ownerUid,
+      targetRole: payload.ticket.ownerRole,
+      eventKey: 'soporte_tickets',
+      title: `Respuesta en ticket #${payload.ticket.id.slice(0, 6)}`,
+      body: cleanText.slice(0, 200),
+      linkModule: payload.ticket.ownerRole === 'vendedor' ? 'comercios' : 'compradores',
+      referenceId: payload.ticket.id,
+    });
   }
 }
 
-export async function adminRevokeVerification(
-  target: { id: string; slug: string; storeName: string },
-  adminName: string,
-  chatId?: string
+export async function adminUpdateTicketStatus(
+  ticket: SupportTicket,
+  status: TicketStatus,
+  admin: { uid: string; name: string }
 ): Promise<void> {
-  const adminUid = auth.currentUser?.uid;
-  if (!adminUid) throw new Error('Sesión de administrador no activa.');
-  const summary = `Verificación retirada por administrador (${adminName.slice(0, 60)}).`.slice(0, 290);
-
-  const merchantRef = doc(db, COLLECTIONS.MERCHANTS, target.id);
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-
-  const batch = writeBatch(db);
-  batch.update(merchantRef, {
-    verificado: false,
-    verificacion_resumen: summary,
+  await updateDoc(doc(db, COLLECTIONS.TICKETS, ticket.id), {
+    estado: status,
+    admin_uid: admin.uid,
+    admin_nombre: admin.name,
     updated_at: serverTimestamp(),
   });
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, {
-      verificado: false,
-      updated_at: serverTimestamp(),
-    });
-  }
-
-  try {
-    await withTimeout(batch.commit(), 'retirar verificación como administrador', 20000);
-    if (chatId) {
-      await postAdminChatNotice(
-        chatId,
-        target.id,
-        adminUid,
-        `El administrador ${adminName} retiró la verificación de ${target.storeName}. Deberá verificarse nuevamente.`,
-        { verificado: false }
-      );
-    }
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${target.id}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
-}
-
-export async function adminSuspendMerchant(
-  target: { id: string; slug: string; storeName: string },
-  reason: string,
-  durationHours: number,
-  adminName: string,
-  chatId?: string
-): Promise<void> {
-  const adminUid = auth.currentUser?.uid;
-  if (!adminUid) throw new Error('Sesión de administrador no activa.');
-  const cleanReason =
-    reason.trim().slice(0, 280) || 'Baneo temporal aplicado por moderación administrativa.';
-  const hours = Math.max(1, Math.min(8760, Math.round(durationHours || 24)));
-  const untilIso = new Date(Date.now() + hours * 3600 * 1000).toISOString().slice(0, 45);
-
-  const merchantRef = doc(db, COLLECTIONS.MERCHANTS, target.id);
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-
-  const batch = writeBatch(db);
-  batch.update(merchantRef, {
-    cuenta_suspendida: true,
-    estado_cuenta: 'suspendida',
-    suspension_motivo: cleanReason,
-    suspension_hasta: untilIso,
-    updated_at: serverTimestamp(),
-  });
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, {
-      cuenta_suspendida: true,
-      suspension_motivo: cleanReason,
-      suspension_hasta: untilIso,
-      updated_at: serverTimestamp(),
-    });
-  }
-
-  try {
-    await withTimeout(batch.commit(), 'suspender cuenta temporalmente', 20000);
-    if (chatId) {
-      await postAdminChatNotice(
-        chatId,
-        target.id,
-        adminUid,
-        `Baneo temporal aplicado a ${target.storeName} por ${hours}h (${adminName}). Motivo: ${cleanReason}`,
-        { cuenta_suspendida: true }
-      );
-    }
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${target.id}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
-}
-
-export async function adminUnsuspendMerchant(
-  target: { id: string; slug: string; storeName: string },
-  adminName: string,
-  chatId?: string
-): Promise<void> {
-  const adminUid = auth.currentUser?.uid;
-  if (!adminUid) throw new Error('Sesión de administrador no activa.');
-
-  const merchantRef = doc(db, COLLECTIONS.MERCHANTS, target.id);
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-
-  const batch = writeBatch(db);
-  batch.update(merchantRef, {
-    cuenta_suspendida: false,
-    estado_cuenta: 'activa',
-    suspension_motivo: '',
-    suspension_hasta: '',
-    updated_at: serverTimestamp(),
-  });
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, {
-      cuenta_suspendida: false,
-      suspension_motivo: '',
-      suspension_hasta: '',
-      updated_at: serverTimestamp(),
-    });
-  }
-
-  try {
-    await withTimeout(batch.commit(), 'reactivar cuenta suspendida', 20000);
-    if (chatId) {
-      await postAdminChatNotice(
-        chatId,
-        target.id,
-        adminUid,
-        `El administrador ${adminName} levantó la suspensión de ${target.storeName}. La tienda vuelve a estar activa.`,
-        { cuenta_suspendida: false }
-      );
-    }
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${target.id}`);
-    }
-    throw new Error(mapFirebaseError(err));
-  }
 }

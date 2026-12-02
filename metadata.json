@@ -1,6 +1,6 @@
 {
   "name": "AlExpressVE",
-  "description": "Plataforma comercial para comercios en Venezuela: registro con verificación SENIAT, acceso diferenciado Windows y Android, y catálogo inteligente con búsqueda en Google.",
-  "requestFramePermissions": ["geolocation"],
+  "description": "Ecosistema comercial venezolano AlExpressVE: aplicación para compradores con verificación KYC, panel independiente para comercios y consola central administrativa.",
+  "requestFramePermissions": ["geolocation", "camera"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -8,30 +8,31 @@ export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false
         compact ? 'max-h-64 overflow-y-auto pr-2' : ''
       }`}
     >
-      <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex items-start gap-2.5">
-        <ShieldCheck className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+      <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-2.5">
+        <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
         <div>
-          <p className="font-bold text-slate-900">
+          <p className="font-bold text-slate-950">
             Términos y Condiciones de Uso Comercial — AlExpressVE Venezuela
           </p>
-          <p className="text-[11px] text-slate-500 mt-0.5">
-            Vigente para comercios y compradores dentro de la República Bolivariana de Venezuela.
+          <p className="text-[11px] text-slate-600 mt-0.5">
+            Vigente para compradores, comercios y operaciones dentro de la República Bolivariana de Venezuela.
           </p>
         </div>
       </div>
 
       <section className="space-y-1.5">
-        <h5 className="font-bold text-slate-900">1. Alcance Territorial y Moneda</h5>
+        <h5 className="font-bold text-slate-950">1. Alcance Territorial, Edad Mínima y Moneda</h5>
         <p>
-          AlExpressVE opera exclusivamente para comercios domiciliados en Venezuela. Toda tienda debe
-          registrar un teléfono venezolano válido (+58), ubicación verificada dentro del territorio
-          nacional y precios expresados en Dólares (USD) o Bolívares (VES) referenciados a la tasa
-          oficial publicada por el Banco Central de Venezuela (BCV).
+          AlExpressVE opera exclusivamente dentro de Venezuela. Toda cuenta de comprador requiere
+          mayoría de edad (+18 años), verificación biométrica y validación de identidad antes de
+          ingresar al marketplace. Toda tienda debe registrar un teléfono venezolano válido (+58),
+          ubicación verificada dentro del territorio nacional y precios referenciados a la tasa
+          oficial del Banco Central de Venezuela (BCV).
         </p>
       </section>
 
       <section className="space-y-1.5">
-        <h5 className="font-bold text-slate-900">2. Registro SENIAT (RIF vs. Cédula)</h5>
+        <h5 className="font-bold text-slate-950">2. Registro SENIAT (RIF vs. Cédula)</h5>
         <p>
           El comercio declara bajo fe de juramento que los datos suministrados en su registro (RIF o
           Cédula de Identidad) son reales y le pertenecen. La plataforma valida el dígito verificador
@@ -51,45 +52,44 @@ export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false
       </section>
 
       <section className="space-y-1.5">
-        <h5 className="font-bold text-slate-900">3. Privacidad de Datos y Ubicación en Calle</h5>
+        <h5 className="font-bold text-slate-950">3. Privacidad de Datos y Ubicación</h5>
         <p>
-          El nombre completo personal del representante o vendedor y su documento fiscal se almacenan
-          de forma privada y nunca se exponen en la tienda pública de clientes. Las coordenadas GPS
-          marcadas en el mapa se resguardan internamente para precisión logística, mientras que a los
-          compradores se les presenta la dirección comercial analizada en formato de Calle, Carrera,
-          Avenida y Sector.
+          La cédula, fecha de nacimiento, teléfono, datos bancarios de reembolso o liquidación y el
+          nombre completo personal del propietario se resguardan de forma privada y nunca se muestran
+          públicamente en el perfil de las tiendas.
         </p>
       </section>
 
       <section className="space-y-1.5">
-        <h5 className="font-bold text-slate-900">4. Inventario (Stock), Pedidos y Reservas</h5>
+        <h5 className="font-bold text-slate-950">4. Compras Únicamente Pagadas por Adelantado</h5>
         <p>
-          Cada producto publicado debe declarar su cantidad disponible real (stock). El vendedor se
-          compromete a mantener actualizado su inventario mediante las herramientas de edición del
-          panel y a honrar los pedidos y reservas confirmadas respetando la fecha de retiro o las
-          condiciones de delivery (activado o desactivado según su configuración).
+          AlExpressVE no opera mediante pagos contra entrega, créditos ni reservas/apartados sin pago.
+          Todo pedido nace de un pago verificado por la administración de AlExpressVE a las cuentas
+          centrales oficiales antes de autorizar el despacho por parte del comercio.
         </p>
       </section>
 
       <section className="space-y-1.5">
-        <h5 className="font-bold text-slate-900">5. Distribución de ingresos y comisión de plataforma</h5>
-        <p>Por cada venta completada, el comercio recibirá el 80% del importe de los productos y AlExpressVE retendrá el 20% como comisión de servicio. Ejemplo: en una venta de US$6,00, el comercio recibirá US$4,80 y la comisión será US$1,20. Cualquier coste adicional aplicable deberá mostrarse antes de confirmar el pago.</p>
-        <p>Los pagos al comercio se procesarán después de que el equipo administrativo verifique el comprobante del comprador. El estado «Transferencia en proceso» indica que la transferencia está pendiente de ejecución; «Pagado» solo se mostrará cuando el envío de fondos haya sido confirmado. El registro de datos bancarios no garantiza una transferencia automática.</p>
-      </section>
-
-      <section className="space-y-1.5">
-        <h5 className="font-bold text-slate-900">6. Datos de pago y privacidad</h5>
-        <p>Los datos de banco receptor, teléfono de pago móvil y documento del titular se utilizan para gestionar los pagos al comercio y deben mantenerse actualizados. AlExpressVE limitará su acceso a personal autorizado. Nunca se solicitarán claves bancarias, PIN ni códigos de autenticación.</p>
-      </section>
-
-      <section className="space-y-1.5">
-        <h5 className="font-bold text-slate-900">7. Seguridad, Suspensión y Eliminación</h5>
+        <h5 className="font-bold text-slate-950">5. Distribución de Ingresos, Delivery y Liquidación</h5>
         <p>
-          El comercio es responsable del resguardo de su contraseña y de su Secret Key cifrada.
-          AlExpressVE podrá suspender tiendas que incurran en suplantación de identidad, precios
-          engañosos, incumplimiento reiterado de reservas o publicación de artículos prohibidos por la
-          legislación venezolana. El titular puede suspender o solicitar la eliminación de su cuenta en
-          cualquier momento desde Configuración.
+          Por cada venta confirmada, AlExpressVE retiene una comisión del <strong>20%</strong>{' '}
+          únicamente sobre el valor de los productos y el comercio recibe el <strong>80%</strong>{' '}
+          neto de los productos. El costo del delivery configurado por el comercio tiene{' '}
+          <strong>0% de comisión</strong> y corresponde íntegramente a la tienda.
+        </p>
+        <p>
+          Los fondos pasan a estado <strong>Disponible para transferencia</strong> únicamente después
+          de que el comprador confirme la recepción del pedido. Administración ejecuta y registra
+          manualmente las transferencias con su comprobante bancario.
+        </p>
+      </section>
+
+      <section className="space-y-1.5">
+        <h5 className="font-bold text-slate-950">6. Seguridad, Moderación y Auditoría</h5>
+        <p>
+          AlExpressVE podrá suspender cuentas o bloquear productos que incurran en suplantación de
+          identidad, comprobantes falsos, precios engañosos o artículos prohibidos por la legislación
+          venezolana. Todas las acciones administrativas quedan registradas en auditoría.
         </p>
       </section>
     </div>
@@ -112,23 +112,23 @@ export const TermsModal: React.FC<TermsModalProps> = ({ open, onClose }) => {
       className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
     >
       <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
-        <header className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50">
+        <header className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-amber-400 text-slate-950">
           <div className="flex items-center gap-2.5">
-            <span className="w-8 h-8 rounded-lg bg-rose-600 text-white flex items-center justify-center shrink-0">
+            <span className="w-8 h-8 rounded-lg bg-slate-950 text-amber-400 flex items-center justify-center shrink-0">
               <FileText className="w-4 h-4" />
             </span>
             <div>
-              <h3 id="terms-modal-title" className="font-display text-base font-bold text-slate-950">
+              <h3 id="terms-modal-title" className="font-display text-base font-extrabold text-slate-950">
                 Términos y Condiciones
               </h3>
-              <p className="text-xs text-slate-500">AlExpressVE · Normativa de comercios en Venezuela</p>
+              <p className="text-xs text-slate-800">AlExpressVE · Normativa oficial en Venezuela</p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Cerrar términos y condiciones"
-            className="p-2 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors cursor-pointer"
+            className="p-2 rounded-lg text-slate-900 hover:bg-amber-300 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
