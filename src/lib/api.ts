@@ -657,8 +657,9 @@ export async function askHelpAssistant(payload: {
   const isCapacitorRuntime =
     typeof window !== 'undefined' &&
     (window.location.protocol === 'capacitor:' ||
-      window.location.hostname === 'localhost' ||
-      window.location.hostname === '127.0.0.1');
+      (window.location.protocol === 'https:' &&
+        (window.location.hostname === 'localhost' ||
+          window.location.hostname === '127.0.0.1')));
 
   if (isCapacitorRuntime && !API_BASE_URL) {
     throw new Error(
