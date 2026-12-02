@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   APIProvider,
   AdvancedMarker,
@@ -15,8 +15,10 @@ import {
   Loader2,
   LocateFixed,
   MapPin,
+  MapPinOff,
   ShieldAlert,
   Sparkles,
+  X,
 } from 'lucide-react';
 import { analyzeLocationAddress, getMapsConfig } from '../lib/api';
 import {
@@ -61,7 +63,10 @@ const VE_CITY_PRESETS = [
   { name: 'Puerto Ordaz', lat: 8.2972, lng: -62.7417 },
 ];
 
-const MapStatusObserver: React.FC<{ onMapFailed: () => void }> = ({ onMapFailed }) => {
+const MapStatusObserver: React.FC<{
+  canUseUbicarme: boolean;
+  onMapFailed: () => void;
+}> = ({ canUseUbicarme, onMapFailed }) => {
   const status = useApiLoadingStatus();
   const isLoaded = useApiIsLoaded();
 
@@ -77,7 +82,9 @@ const MapStatusObserver: React.FC<{ onMapFailed: () => void }> = ({ onMapFailed 
       <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2">
         <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
         <span>
-          Google Maps no pudo cargar en este dispositivo. Usa "Ubicarme" o selecciona tu ciudad abajo para fijar tu pin en Venezuela.
+          {canUseUbicarme
+            ? 'Google Maps no pudo cargar en este dispositivo. Usa "Ubicarme" o selecciona tu ciudad abajo para fijar tu pin en Venezuela.'
+            : 'Google Maps no pudo cargar en este dispositivo. Selecciona tu ciudad en Venezuela abajo para fijar tu ubicación.'}
         </span>
       </div>
     );
@@ -111,6 +118,12 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
   const [analyzingStreet, setAnalyzingStreet] = useState(false);
   const [detectedStreet, setDetectedStreet] = useState<GeoAddressAnalysis | null>(null);
   const [permState, setPermState] = useState<'granted' | 'prompt' | 'denied' | 'unknown'>('unknown');
+  const [locationAvailability, setLocationAvailability] = useState<'checking' | 'available' | 'off'>('checking');
+  const [showActivateLocationModal, setShowActivateLocationModal] = useState(false);
+  const [activatingLocation, setActivatingLocation] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [modalInIframeHint, setModalInIframeHint] = useState(false);
+  const modalDismissedRef = useRef(false);
   const [showOpenNewTabHint, setShowOpenNewTabHint] = useState(false);
   const [geoMessage, setGeoMessage] = useState<{
     type: 'info' | 'success' | 'error';
@@ -121,6 +134,8 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
     lng: number;
     zoom: number;
   } | null>(null);
+
+  const canUseUbicarme = locationAvailability === 'available';
 
   useEffect(() => {
     if (apiKey) {
@@ -143,22 +158,88 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
     };
   }, [apiKey]);
 
-  // Observe live browser geolocation permission state (never block Ubicarme based on cached query)
+  // Detect live geolocation permission + device availability.
+  // "Ubicarme" is ONLY exposed when permission is granted AND the device actually provides location.
   useEffect(() => {
+    let active = true;
     let statusObj: PermissionStatus | null = null;
+
+    const markLocationOff = (nextPerm: 'granted' | 'prompt' | 'denied' | 'unknown') => {
+      if (!active) return;
+      setPermState(nextPerm);
+      setLocationAvailability('off');
+      if (!modalDismissedRef.current) {
+        setShowActivateLocationModal(true);
+      }
+    };
+
+    const probeGrantedAvailability = () => {
+      if (!active || !('geolocation' in navigator)) {
+        markLocationOff('denied');
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(
+        () => {
+          if (!active) return;
+          setPermState('granted');
+          setLocationAvailability('available');
+          setShowActivateLocationModal(false);
+          setModalError(null);
+          setModalInIframeHint(false);
+        },
+        () => {
+          // Hardware GPS off, system location disabled, or permission blocked in container
+          markLocationOff('granted');
+        },
+        {
+          enableHighAccuracy: false,
+          timeout: 4500,
+          maximumAge: 60000,
+        }
+      );
+    };
+
+    if (!('geolocation' in navigator)) {
+      markLocationOff('denied');
+      return () => {
+        active = false;
+      };
+    }
+
     if ('permissions' in navigator && navigator.permissions?.query) {
       navigator.permissions
         .query({ name: 'geolocation' as PermissionName })
         .then((perm) => {
+          if (!active) return;
           statusObj = perm;
           setPermState(perm.state);
+          if (perm.state === 'granted') {
+            probeGrantedAvailability();
+          } else {
+            markLocationOff(perm.state);
+          }
+
           perm.onchange = () => {
+            if (!active) return;
             setPermState(perm.state);
+            if (perm.state === 'granted') {
+              probeGrantedAvailability();
+            } else {
+              modalDismissedRef.current = false;
+              markLocationOff(perm.state);
+            }
           };
         })
-        .catch(() => undefined);
+        .catch(() => {
+          markLocationOff('unknown');
+        });
+    } else {
+      // WebView/browser without Permissions API: keep Ubicarme hidden until verified
+      markLocationOff('unknown');
     }
+
     return () => {
+      active = false;
       if (statusObj) {
         statusObj.onchange = null;
       }
@@ -210,12 +291,76 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
     [onChange, runStreetAnalysis]
   );
 
+  const handleDismissActivateModal = () => {
+    modalDismissedRef.current = true;
+    setShowActivateLocationModal(false);
+    setModalError(null);
+  };
+
+  const handleRequestLocationFromModal = () => {
+    if (!('geolocation' in navigator)) {
+      setLocationAvailability('off');
+      setModalError('Tu dispositivo o navegador no soporta geolocalización. Cierra esta ventana para ubicarte manualmente en el mapa de Venezuela.');
+      return;
+    }
+
+    setActivatingLocation(true);
+    setModalError(null);
+    setModalInIframeHint(false);
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setActivatingLocation(false);
+        setPermState('granted');
+        setLocationAvailability('available');
+        modalDismissedRef.current = true;
+        setShowActivateLocationModal(false);
+        const { latitude, longitude } = pos.coords;
+        if (!isInsideVenezuela(latitude, longitude)) {
+          setGeoMessage({
+            type: 'error',
+            text: `Tu ubicación detectada (${formatCoords(latitude, longitude)}) está fuera de Venezuela. Selecciona tu punto manualmente dentro del mapa de Venezuela.`,
+          });
+          return;
+        }
+        setCameraTarget({ lat: latitude, lng: longitude, zoom: 16 });
+        applySelectedPoint(latitude, longitude, 'gps');
+      },
+      (err) => {
+        setActivatingLocation(false);
+        setLocationAvailability('off');
+        const inIframe = window.self !== window.top;
+        if (err.code === err.PERMISSION_DENIED) {
+          setPermState('denied');
+          setModalInIframeHint(inIframe);
+          setModalError(
+            inIframe
+              ? 'El permiso de ubicación está bloqueado o apagado en esta vista. Puedes abrir la web en una pestaña nueva o ubicarte manualmente en el mapa de Venezuela.'
+              : 'Permiso de ubicación denegado. Activa la ubicación en los ajustes de tu dispositivo/navegador o ubícate manualmente en el mapa de Venezuela.'
+          );
+        } else if (err.code === err.POSITION_UNAVAILABLE) {
+          setModalError(
+            'La ubicación (GPS) del dispositivo está apagada o sin señal. Actívala en tu teléfono o PC, o cierra esta ventana para ubicarte por ti mismo en el mapa.'
+          );
+        } else {
+          setModalError(
+            'No se pudo obtener tu ubicación en este momento. Verifica que el GPS esté encendido o ubícate directamente en el mapa de Venezuela.'
+          );
+        }
+      },
+      {
+        enableHighAccuracy: true,
+        timeout: 10000,
+        maximumAge: 0,
+      }
+    );
+  };
+
   const handleLocateMe = () => {
     if (!('geolocation' in navigator)) {
-      setGeoMessage({
-        type: 'error',
-        text: 'Tu navegador no soporta geolocalización. Marca manualmente tu tienda haciendo clic en el mapa.',
-      });
+      setLocationAvailability('off');
+      modalDismissedRef.current = false;
+      setShowActivateLocationModal(true);
       return;
     }
 
@@ -223,19 +368,19 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
     setShowOpenNewTabHint(false);
     setGeoMessage({
       type: 'info',
-      text: 'La web solicita activar tu ubicación y confirmar el permiso en el navegador...',
+      text: 'Obteniendo tu ubicación actual en Venezuela...',
     });
 
-    // Always call getCurrentPosition directly so the browser triggers the permission prompt or reads live GPS
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         setLocating(false);
         setPermState('granted');
+        setLocationAvailability('available');
         const { latitude, longitude } = pos.coords;
         if (!isInsideVenezuela(latitude, longitude)) {
           setGeoMessage({
             type: 'error',
-            text: `Tu ubicación detectada (${formatCoords(latitude, longitude)}) está fuera de Venezuela. AlExpressVE solo funciona para comercios en Venezuela; selecciona tu tienda manualmente haciendo clic dentro del mapa.`,
+            text: `Tu ubicación detectada (${formatCoords(latitude, longitude)}) está fuera de Venezuela. AlExpressVE solo funciona dentro de Venezuela; selecciona tu punto manualmente haciendo clic en el mapa.`,
           });
           return;
         }
@@ -247,22 +392,26 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
         const inIframe = window.self !== window.top;
         if (err.code === err.PERMISSION_DENIED) {
           setPermState('denied');
+          setLocationAvailability('off');
+          modalDismissedRef.current = false;
+          setShowActivateLocationModal(true);
           setShowOpenNewTabHint(inIframe);
           setGeoMessage({
             type: 'error',
-            text: inIframe
-              ? 'La web solicita activar tu ubicación y conceder permiso al navegador. Si tu navegador restringe la ubicación dentro de la vista embebida, ábrela en una pestaña nueva o marca el pin haciendo clic en el mapa.'
-              : 'La web solicita que actives la ubicación de tu dispositivo y selecciones "Permitir" en el icono de candado/ubicación de la barra del navegador.',
+            text: 'La ubicación está apagada o sin permisos. Ubícate manualmente haciendo clic en el mapa de Venezuela.',
           });
         } else if (err.code === err.POSITION_UNAVAILABLE) {
+          setLocationAvailability('off');
+          modalDismissedRef.current = false;
+          setShowActivateLocationModal(true);
           setGeoMessage({
             type: 'error',
-            text: 'La ubicación de tu dispositivo está desactivada o sin señal GPS. Actívala en Windows/Android y presiona "Ubicarme" nuevamente.',
+            text: 'La ubicación de tu dispositivo se apagó o no tiene señal GPS. Actívala o marca tu punto directamente en el mapa de Venezuela.',
           });
         } else {
           setGeoMessage({
             type: 'error',
-            text: 'Tu dispositivo tardó en responder. Verifica que la ubicación esté activada en el sistema o marca tu tienda directamente en el mapa.',
+            text: 'Tu dispositivo tardó en responder. Verifica que la ubicación esté activada o marca tu punto directamente en el mapa.',
           });
         }
       },
@@ -283,25 +432,27 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
             <span>{title}</span>
           </h4>
           <p className="text-xs text-slate-600 mt-0.5">
-            {permState === 'granted'
-              ? 'Ubicación habilitada: presiona "Ubicarme" o haz clic en el mapa.'
-              : 'Presiona "Ubicarme" para que la web solicite activar y compartir tu ubicación, o haz clic en el mapa.'}
+            {canUseUbicarme
+              ? 'Ubicación disponible con permiso: presiona "Ubicarme" o haz clic en el mapa de Venezuela.'
+              : 'Haz clic en el mapa de Google de Venezuela o arrastra el pin para ubicarte por ti mismo.'}
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={handleLocateMe}
-          disabled={locating}
-          className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          {locating ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : (
-            <LocateFixed className="w-3.5 h-3.5 text-rose-400" />
-          )}
-          {locating ? 'Solicitando ubicación...' : 'Ubicarme'}
-        </button>
+        {canUseUbicarme && (
+          <button
+            type="button"
+            onClick={handleLocateMe}
+            disabled={locating}
+            className="inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg bg-slate-950 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {locating ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <LocateFixed className="w-3.5 h-3.5 text-rose-400" />
+            )}
+            {locating ? 'Solicitando ubicación...' : 'Ubicarme'}
+          </button>
+        )}
       </div>
 
       {loadingKey ? (
@@ -318,7 +469,13 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
                 : 'Mapa visual de Google Maps sin clave configurada en este entorno'}
             </p>
             <p className="text-amber-900 mt-0.5">
-              Puedes usar el botón <span className="font-bold">"Ubicarme"</span> (GPS) o seleccionar tu ciudad en Venezuela para fijar las coordenadas:
+              {canUseUbicarme ? (
+                <>
+                  Puedes usar el botón <span className="font-bold">"Ubicarme"</span> (GPS) o seleccionar tu ciudad en Venezuela para fijar las coordenadas:
+                </>
+              ) : (
+                'Selecciona tu ciudad en Venezuela abajo para fijar manualmente tus coordenadas:'
+              )}
             </p>
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -337,7 +494,10 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
       ) : (
         <div className="space-y-2.5">
           <APIProvider apiKey={apiKey} language="es" region="VE">
-            <MapStatusObserver onMapFailed={() => setMapFailed(true)} />
+            <MapStatusObserver
+              canUseUbicarme={canUseUbicarme}
+              onMapFailed={() => setMapFailed(true)}
+            />
             <div className="relative h-72 sm:h-80 w-full rounded-xl overflow-hidden border border-slate-300 bg-slate-200">
               <GoogleMap
                 mapId="DEMO_MAP_ID"
@@ -360,7 +520,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
                     applySelectedPoint(ll.lat, ll.lng, 'map_click');
                   }
                 }}
-                style={{ width: '100%', height: '100%' }}
+                className="w-full h-full"
               >
                 <MapViewportController target={cameraTarget} />
                 {value && (
@@ -464,7 +624,9 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
         <span className="font-medium">
           {value
             ? 'Pin fijado en Venezuela (se guardan las coordenadas y se muestra la calle al cliente)'
-            : 'Haz clic en el mapa o presiona "Ubicarme"'}
+            : canUseUbicarme
+              ? 'Haz clic en el mapa o presiona "Ubicarme"'
+              : 'Haz clic en el mapa de Google de Venezuela para fijar tu ubicación'}
         </span>
         {value && (
           <span className="font-mono font-semibold text-slate-800 tabular-nums">
@@ -472,6 +634,90 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
           </span>
         )}
       </div>
+
+      {showActivateLocationModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="activate-location-modal-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden">
+            <header className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-950 text-white">
+              <div className="flex items-center gap-2.5">
+                <span className="w-9 h-9 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
+                  <MapPinOff className="w-4.5 h-4.5" />
+                </span>
+                <div>
+                  <h3 id="activate-location-modal-title" className="font-display text-base font-extrabold">
+                    Activar Ubicación
+                  </h3>
+                  <p className="text-xs text-slate-300">
+                    Ubicación apagada o sin permiso en la app
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleDismissActivateModal}
+                aria-label="Cerrar ventana de activar ubicación"
+                className="p-2 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </header>
+
+            <div className="p-5 space-y-3 text-xs text-slate-700 leading-relaxed">
+              <p>
+                {permState === 'denied'
+                  ? 'La ubicación está desactivada o sin permiso en tu dispositivo/navegador. Actívala en los ajustes de la app o ubica tu punto por ti mismo en el mapa de Google de Venezuela.'
+                  : 'Activa la ubicación de tu dispositivo y concede permiso para detectarte automáticamente en el mapa. Si prefieres no activarla, puedes ubicarte manualmente haciendo clic en el mapa de Venezuela.'}
+              </p>
+
+              {modalError && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-900 space-y-1.5">
+                  <p className="font-medium">{modalError}</p>
+                  {modalInIframeHint && (
+                    <a
+                      href={window.location.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 font-bold underline text-red-950 hover:text-red-700"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Abrir web en pestaña nueva
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <footer className="px-5 py-4 border-t border-slate-200 bg-slate-50 flex flex-col sm:flex-row gap-2 sm:justify-end">
+              <button
+                type="button"
+                onClick={handleDismissActivateModal}
+                className="px-4 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors cursor-pointer"
+              >
+                Ubicarse manualmente en el mapa
+              </button>
+              <button
+                type="button"
+                onClick={handleRequestLocationFromModal}
+                disabled={activatingLocation}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-extrabold transition-colors cursor-pointer"
+              >
+                {activatingLocation ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <LocateFixed className="w-3.5 h-3.5" />
+                )}
+                {activatingLocation ? 'Verificando ubicación...' : 'Activar Ubicación'}
+              </button>
+            </footer>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
+

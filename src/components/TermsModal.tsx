@@ -56,7 +56,10 @@ export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false
         <p>
           La cédula, fecha de nacimiento, teléfono, datos bancarios de reembolso o liquidación y el
           nombre completo personal del propietario se resguardan de forma privada y nunca se muestran
-          públicamente en el perfil de las tiendas.
+          públicamente en el perfil de las tiendas. Los mapas interactivos de geolocalización integran
+          Google Maps Platform y están sujetos a las Condiciones de Servicio Adicionales de Google Maps
+          y la Política de Privacidad de Google; el acceso a la ubicación del dispositivo requiere
+          consentimiento explícito y revocable del usuario.
         </p>
       </section>
 

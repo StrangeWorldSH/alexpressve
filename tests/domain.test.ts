@@ -242,3 +242,13 @@ test('Google AdSense integration uses legitimate ads.txt, meta tag, async script
   assert.equal(/<canvas|opacity-0|visibility:\s*hidden/i.test(bannerCode), false);
 });
 
+test('VenezuelaMapPicker gates Ubicarme on live permission + availability and renders Activar Ubicación dialog when off', () => {
+  const mapPickerCode = fs.readFileSync('src/components/VenezuelaMapPicker.tsx', 'utf8');
+  assert.equal(mapPickerCode.includes('{canUseUbicarme && ('), true);
+  assert.equal(mapPickerCode.includes('Activar Ubicación'), true);
+  assert.equal(mapPickerCode.includes('showActivateLocationModal'), true);
+  assert.equal(mapPickerCode.includes("internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}"), true);
+  assert.equal(mapPickerCode.includes('mapId="DEMO_MAP_ID"'), true);
+});
+
+
