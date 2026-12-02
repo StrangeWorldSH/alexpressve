@@ -143,12 +143,11 @@ interface GroqMessage {
 const GROQ_TEXT_PREFERRED = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
-  'qwen/qwen3.8-27b',
+  'qwen/qwen3-32b',
+  'llama-3.1-8b-instant',
 ];
 
-const GROQ_VISION_PREFERRED = [
-  'qwen/qwen3.8-27b',
-];
+const GROQ_VISION_PREFERRED: string[] = [];
 
 const groqModelsCache = new Map<string, { models: string[]; expiresAt: number }>();
 const groqDeadModelsByKey = new Map<string, Set<string>>();
@@ -160,7 +159,7 @@ function isChatCapableGroqModel(id: string): boolean {
 
 function isVisionCapableGroqModel(id: string): boolean {
   const lower = id.toLowerCase();
-  return isChatCapableGroqModel(id) && /(llama-4|vision|qwen\/qwen3\.8-27b|meta-models\/muse-spark-open)/i.test(lower);
+  return isChatCapableGroqModel(id) && /(vision|llama-4|qwen.*[-/](vl|vision)|pixtral)/i.test(lower);
 }
 
 async function getGroqModelsForKey(
@@ -1501,9 +1500,7 @@ Reglas reales de la plataforma:
           }
 
           const rawReply = await callGroqChat({
-            model: parsedImage
-              ? 'qwen/qwen3.8-27b'
-              : 'openai/gpt-oss-120b',
+            model: parsedImage ? undefined : 'openai/gpt-oss-120b',
             jsonMode: false,
             messages: groqMessages,
             maxTokens: 800,
@@ -1789,9 +1786,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido con las claves exactas: {"approved":
             });
           }
           const rawReply = await callGroqChat({
-            model: loadedImage.part
-              ? 'qwen/qwen3.8-27b'
-              : 'openai/gpt-oss-120b',
+            model: loadedImage.part ? undefined : 'openai/gpt-oss-120b',
             jsonMode: true,
             timeoutMs: 8500,
             messages: [
@@ -1991,7 +1986,7 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
           }
 
           const rawText = await callGroqChat({
-            model: 'qwen/qwen3.8-27b',
+            model: undefined,
             jsonMode: true,
             maxTokens: 700,
             timeoutMs: 14000,
