@@ -41,21 +41,27 @@ export const functions = getFunctions(
 
 // La persistencia es conveniente, pero no debe bloquear indefinidamente
 // el registro/inicio de sesión si el WebView de Android tarda en inicializarla.
-export const persistenceReady = Promise.race([
-  setPersistence(auth, browserLocalPersistence),
-  new Promise<void>((resolve) => {
-    setTimeout(() => {
+export const persistenceReady = new Promise<void>((resolve) => {
+  const timeout = setTimeout(() => {
+    console.warn(
+      '[Firebase Auth] Persistencia tardó más de 8 segundos; se continúa sin bloquear el acceso.'
+    );
+    resolve();
+  }, 8000);
+
+  setPersistence(auth, browserLocalPersistence)
+    .then(() => {
+      clearTimeout(timeout);
+      resolve();
+    })
+    .catch((error) => {
+      clearTimeout(timeout);
       console.warn(
-        '[Firebase Auth] Persistencia tardó más de 8 segundos; se continúa sin bloquear el acceso.'
+        '[Firebase Auth] Error activando persistencia local; se continúa:',
+        error
       );
       resolve();
-    }, 8000);
-  }),
-]).catch((error) => {
-  console.warn(
-    '[Firebase Auth] Error activando persistencia local; se continúa:',
-    error
-  );
+    });
 });
 
 // ==================================================
