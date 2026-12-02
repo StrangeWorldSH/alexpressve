@@ -453,7 +453,7 @@ async function generateGeminiWithFallback(params: {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err || '');
-      const isTransient = /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|TIMEOUT|500|404|NOT_FOUND|model[^\\n]*(not found|unavailable)|INVALID_ARGUMENT/i.test(msg);
+      const isTransient = /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|TIMEOUT|500|404|NOT_FOUND|model.*(not found|unavailable)|INVALID_ARGUMENT/i.test(msg);
       if (!isTransient) throw err;
       geminiH4CooldownUntil = Date.now() + 90_000;
     }
