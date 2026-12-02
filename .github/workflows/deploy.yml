@@ -1,6 +1,8 @@
-name: Deploy AlExpressVE to GitHub Pages
+name: Validate and deploy AlExpressVE
 
 on:
+  pull_request:
+    branches: ['main', 'master']
   push:
     branches: ['main', 'master']
   workflow_dispatch:
@@ -25,14 +27,21 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'npm'
 
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
-            npm ci --legacy-peer-deps || npm install --legacy-peer-deps --no-audit --no-fund
+            npm ci --legacy-peer-deps
           else
             npm install --legacy-peer-deps --no-audit --no-fund
           fi
+
+      - name: TypeScript validation
+        run: npm run lint
+
+      - name: Domain tests
+        run: npm test
 
       - name: Build Vite production bundle
         env:
@@ -43,14 +52,17 @@ jobs:
           touch dist/.nojekyll
 
       - name: Setup Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
 
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: './dist'
 
   deploy:
+    if: github.event_name != 'pull_request'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
