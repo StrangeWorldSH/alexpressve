@@ -692,7 +692,21 @@ service cloud.firestore {
                 incoming().estado == 'closed'
                 && incoming().ia_desconectada == false
                 && incoming().cerrado_por == 'user'
+                && incoming().closed_at is string
+                && incoming().closed_at.size() > 0
               )
+            )
+            && (
+              incoming().ia_desconectada == existing().get('ia_desconectada', false)
+              || incoming().estado == 'closed'
+            )
+            && (
+              incoming().cerrado_por == existing().get('cerrado_por', '')
+              || incoming().estado == 'closed'
+            )
+            && (
+              incoming().closed_at == existing().get('closed_at', '')
+              || incoming().estado == 'closed'
             )
           )
         );
