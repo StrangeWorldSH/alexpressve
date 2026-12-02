@@ -677,11 +677,25 @@ service cloud.firestore {
         && incoming().updated_at == request.time;
       allow update: if isSignedIn()
         && isValidId(chatId)
+        && incoming().updated_at == request.time
         && (
-          existing().get('user_uid', existing().get('vendedor_uid', '')) == request.auth.uid
-          || isAdmin()
-        )
-        && incoming().updated_at == request.time;
+          isAdmin()
+          || (
+            existing().get('user_uid', existing().get('vendedor_uid', '')) == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ultimo_mensaje', 'estado', 'ia_desconectada', 'cerrado_por', 'closed_at', 'updated_at'
+            ])
+            && (
+              !('estado' in incoming())
+              || incoming().estado == existing().estado
+              || (
+                incoming().estado == 'closed'
+                && incoming().ia_desconectada == false
+                && incoming().cerrado_por == 'user'
+              )
+            )
+          )
+        );
       allow delete: if false;
 
       match /mensajes/{msgId} {
@@ -691,7 +705,13 @@ service cloud.firestore {
         allow create: if isSignedIn()
           && isValidId(chatId)
           && isValidId(msgId)
+          && exists(/databases/$(database)/documents/soporte_chats/$(chatId))
           && incoming().remitente_uid == request.auth.uid
+          && incoming().owner_uid == get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('user_uid', get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('vendedor_uid', ''))
+          && (
+            request.auth.uid == incoming().owner_uid
+            || isAdmin()
+          )
           && incoming().created_at == request.time;
         allow update, delete: if false;
       }
@@ -708,8 +728,15 @@ service cloud.firestore {
         && incoming().updated_at == request.time;
       allow update: if isSignedIn()
         && isValidId(ticketId)
-        && (existing().owner_uid == request.auth.uid || isAdmin())
-        && incoming().updated_at == request.time;
+        && incoming().updated_at == request.time
+        && (
+          isAdmin()
+          || (
+            existing().owner_uid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['ultimo_mensaje', 'estado', 'updated_at'])
+            && incoming().estado in ['en_proceso', 'esperando_usuario', 'abierto']
+          )
+        );
       allow delete: if false;
 
       match /respuestas/{replyId} {
@@ -717,6 +744,12 @@ service cloud.firestore {
         allow create: if isSignedIn()
           && isValidId(ticketId)
           && isValidId(replyId)
+          && exists(/databases/$(database)/documents/tickets_soporte/$(ticketId))
+          && incoming().owner_uid == get(/databases/$(database)/documents/tickets_soporte/$(ticketId)).data.owner_uid
+          && (
+            request.auth.uid == incoming().owner_uid
+            || isAdmin()
+          )
           && incoming().remitente_uid == request.auth.uid
           && incoming().created_at == request.time;
         allow update, delete: if false;
