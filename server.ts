@@ -453,7 +453,7 @@ async function generateGeminiWithFallback(params: {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err || '');
-      const isTransient = /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|TIMEOUT|500/i.test(msg);
+      const isTransient = /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|TIMEOUT|500|404|NOT_FOUND|model[^\\n]*(not found|unavailable)|INVALID_ARGUMENT/i.test(msg);
       if (!isTransient) throw err;
       geminiH4CooldownUntil = Date.now() + 90_000;
     }
@@ -1336,9 +1336,21 @@ ARQUITECTURA INTERNA REAL DE ALEXPRESSVE (visible solo para Administradores veri
     const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     let isAdminUser = false;
     if (bearerToken) {
-      const uid = await verifyFirebaseIdToken(bearerToken);
-      if (uid) {
-        isAdminUser = await verifyMerchantIsAdminFromToken(bearerToken, uid);
+      try {
+        const uid = await verifyFirebaseIdToken(bearerToken);
+        if (uid) {
+          isAdminUser = await verifyMerchantIsAdminFromToken(bearerToken, uid);
+        }
+      } catch (authError) {
+        // Un error temporal al validar la sesión no debe tumbar las consultas
+        // públicas de IA; simplemente no se activa el modo administrador.
+        console.warn(
+          '[AI] No se pudo validar la sesión; se responde en modo público:',
+          sanitizeAiErrorMessage(
+            authError instanceof Error ? authError.message : String(authError)
+          )
+        );
+        isAdminUser = false;
       }
     }
 
