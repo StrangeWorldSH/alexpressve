@@ -16,9 +16,8 @@ import {
   UserCheck,
 } from 'lucide-react';
 import {
-  isStaticNoBackendHost,
   loadPublicStoreBySlug,
-  resolveApiUrl,
+  resolveProductImageSrc,
   subscribeStoreReviews,
 } from '../lib/api';
 import type { ExchangeRateInfo, Product, PublicStorePreview, VerifiedReview } from '../types';
@@ -93,35 +92,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
     return store.products.filter((p) => p.category === categoryFilter);
   }, [store, categoryFilter]);
 
-  const resolveImg = (url: string) => {
-    if (!url) return '';
-    if (url.startsWith('data:') || url.includes('res.cloudinary.com')) return url;
-    const isStaticPages = isStaticNoBackendHost();
-
-    if (url.startsWith('/api/image-proxy?url=')) {
-      if (!isStaticPages) return resolveApiUrl(url);
-      try {
-        const inner = new URLSearchParams(url.split('?')[1] || '').get('url');
-        return inner || url;
-      } catch {
-        return url;
-      }
-    }
-    if (url.startsWith('/api/product-card-svg')) {
-      if (!isStaticPages) return resolveApiUrl(url);
-      const qs = new URLSearchParams(url.split('?')[1] || '');
-      const title = (qs.get('title') || 'Producto').slice(0, 34);
-      const sub = (qs.get('sub') || 'AlExpressVE').slice(0, 28);
-      const safe = (s: string) =>
-        s.replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="#FEF3C7"/><rect x="24" y="24" width="352" height="252" rx="16" fill="#FFFFFF" stroke="#E2E8F0"/><text x="200" y="140" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#0F172A">${safe(title)}</text><text x="200" y="172" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#64748B">${safe(sub)}</text></svg>`;
-      return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
-    }
-    if ((url.startsWith('http://') || url.startsWith('https://')) && !isStaticPages) {
-      return resolveApiUrl(`/api/image-proxy?url=${encodeURIComponent(url)}`);
-    }
-    return url;
-  };
+  const resolveImg = (url: string) => resolveProductImageSrc(url);
 
   const whatsappHref = (product?: Product) => {
     const cleanDigits = merchantPhone.replace(/\D/g, '');

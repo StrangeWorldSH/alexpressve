@@ -49,16 +49,35 @@ const MapViewportController: React.FC<{
   return null;
 };
 
-const MapStatusObserver: React.FC = () => {
+const VE_CITY_PRESETS = [
+  { name: 'Caracas', lat: 10.4806, lng: -66.9036 },
+  { name: 'Valencia', lat: 10.162, lng: -68.0077 },
+  { name: 'Maracaibo', lat: 10.6427, lng: -71.6125 },
+  { name: 'Barquisimeto', lat: 10.0678, lng: -69.3474 },
+  { name: 'Maracay', lat: 10.2469, lng: -67.5958 },
+  { name: 'Puerto La Cruz', lat: 10.2138, lng: -64.6328 },
+  { name: 'Mérida', lat: 8.5897, lng: -71.1561 },
+  { name: 'San Cristóbal', lat: 7.7669, lng: -72.225 },
+  { name: 'Puerto Ordaz', lat: 8.2972, lng: -62.7417 },
+];
+
+const MapStatusObserver: React.FC<{ onMapFailed: () => void }> = ({ onMapFailed }) => {
   const status = useApiLoadingStatus();
   const isLoaded = useApiIsLoaded();
+
+  useEffect(() => {
+    const s = String(status);
+    if (s === 'AUTH_FAILURE' || s === 'FAILED') {
+      onMapFailed();
+    }
+  }, [status, onMapFailed]);
 
   if (String(status) === 'AUTH_FAILURE' || String(status) === 'FAILED') {
     return (
       <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-xs flex items-start gap-2">
         <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
         <span>
-          No se pudo inicializar Google Maps en este momento. Verifica la clave o permisos de la API.
+          Google Maps no pudo cargar en este dispositivo. Usa "Ubicarme" o selecciona tu ciudad abajo para fijar tu pin en Venezuela.
         </span>
       </div>
     );
@@ -87,6 +106,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
     return envKey === 'MY_GOOGLE_MAPS_API_KEY' ? '' : envKey;
   });
   const [loadingKey, setLoadingKey] = useState<boolean>(!apiKey);
+  const [mapFailed, setMapFailed] = useState(false);
   const [locating, setLocating] = useState(false);
   const [analyzingStreet, setAnalyzingStreet] = useState(false);
   const [detectedStreet, setDetectedStreet] = useState<GeoAddressAnalysis | null>(null);
@@ -289,26 +309,20 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
           <Loader2 className="w-4 h-4 animate-spin text-rose-600" />
           <span>Preparando Google Maps...</span>
         </div>
-      ) : !apiKey ? (
+      ) : !apiKey || mapFailed ? (
         <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/80 text-xs text-amber-950 space-y-3">
           <div>
-            <p className="font-bold">Mapa visual de Google Maps sin clave configurada en este entorno</p>
+            <p className="font-bold">
+              {mapFailed
+                ? 'Mapa visual no disponible temporalmente en este dispositivo'
+                : 'Mapa visual de Google Maps sin clave configurada en este entorno'}
+            </p>
             <p className="text-amber-900 mt-0.5">
-              Puedes usar el botón <span className="font-bold">"Ubicarme"</span> (GPS del navegador) o seleccionar tu ciudad en Venezuela para fijar las coordenadas:
+              Puedes usar el botón <span className="font-bold">"Ubicarme"</span> (GPS) o seleccionar tu ciudad en Venezuela para fijar las coordenadas:
             </p>
           </div>
           <div className="flex flex-wrap gap-1.5">
-            {[
-              { name: 'Caracas', lat: 10.4806, lng: -66.9036 },
-              { name: 'Valencia', lat: 10.162, lng: -68.0077 },
-              { name: 'Maracaibo', lat: 10.6427, lng: -71.6125 },
-              { name: 'Barquisimeto', lat: 10.0678, lng: -69.3474 },
-              { name: 'Maracay', lat: 10.2469, lng: -67.5958 },
-              { name: 'Puerto La Cruz', lat: 10.2138, lng: -64.6328 },
-              { name: 'Mérida', lat: 8.5897, lng: -71.1561 },
-              { name: 'San Cristóbal', lat: 7.7669, lng: -72.225 },
-              { name: 'Puerto Ordaz', lat: 8.2972, lng: -62.7417 },
-            ].map((city) => (
+            {VE_CITY_PRESETS.map((city) => (
               <button
                 key={city.name}
                 type="button"
@@ -321,52 +335,70 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
           </div>
         </div>
       ) : (
-        <APIProvider apiKey={apiKey} language="es" region="VE">
-          <MapStatusObserver />
-          <div className="relative h-72 sm:h-80 w-full rounded-xl overflow-hidden border border-slate-300 bg-slate-200">
-            <GoogleMap
-              mapId="DEMO_MAP_ID"
-              defaultCenter={value ? { lat: value.lat, lng: value.lng } : VENEZUELA_MAP_CENTER}
-              defaultZoom={value ? 15 : 6}
-              minZoom={5}
-              maxZoom={19}
-              gestureHandling="greedy"
-              streetViewControl={false}
-              mapTypeControl={false}
-              fullscreenControl={true}
-              restriction={{
-                latLngBounds: VENEZUELA_BOUNDS,
-                strictBounds: false,
-              }}
-              internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-              onClick={(ev) => {
-                const ll = ev.detail.latLng;
-                if (ll) {
-                  applySelectedPoint(ll.lat, ll.lng, 'map_click');
-                }
-              }}
-              style={{ width: '100%', height: '100%' }}
-            >
-              <MapViewportController target={cameraTarget} />
-              {value && (
-                <AdvancedMarker
-                  position={{ lat: value.lat, lng: value.lng }}
-                  draggable={true}
-                  title="Ubicación de tu tienda"
-                  onDragEnd={(ev) => {
-                    const lat = ev.latLng?.lat();
-                    const lng = ev.latLng?.lng();
-                    if (typeof lat === 'number' && typeof lng === 'number') {
-                      applySelectedPoint(lat, lng, 'map_click');
-                    }
-                  }}
-                >
-                  <Pin background="#E11D48" borderColor="#9F1239" glyphColor="#FFFFFF" />
-                </AdvancedMarker>
-              )}
-            </GoogleMap>
+        <div className="space-y-2.5">
+          <APIProvider apiKey={apiKey} language="es" region="VE">
+            <MapStatusObserver onMapFailed={() => setMapFailed(true)} />
+            <div className="relative h-72 sm:h-80 w-full rounded-xl overflow-hidden border border-slate-300 bg-slate-200">
+              <GoogleMap
+                mapId="DEMO_MAP_ID"
+                defaultCenter={value ? { lat: value.lat, lng: value.lng } : VENEZUELA_MAP_CENTER}
+                defaultZoom={value ? 15 : 6}
+                minZoom={5}
+                maxZoom={19}
+                gestureHandling="greedy"
+                streetViewControl={false}
+                mapTypeControl={false}
+                fullscreenControl={true}
+                restriction={{
+                  latLngBounds: VENEZUELA_BOUNDS,
+                  strictBounds: false,
+                }}
+                internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+                onClick={(ev) => {
+                  const ll = ev.detail.latLng;
+                  if (ll) {
+                    applySelectedPoint(ll.lat, ll.lng, 'map_click');
+                  }
+                }}
+                style={{ width: '100%', height: '100%' }}
+              >
+                <MapViewportController target={cameraTarget} />
+                {value && (
+                  <AdvancedMarker
+                    position={{ lat: value.lat, lng: value.lng }}
+                    draggable={true}
+                    title="Ubicación en Venezuela"
+                    onDragEnd={(ev) => {
+                      const lat = ev.latLng?.lat();
+                      const lng = ev.latLng?.lng();
+                      if (typeof lat === 'number' && typeof lng === 'number') {
+                        applySelectedPoint(lat, lng, 'map_click');
+                      }
+                    }}
+                  >
+                    <Pin background="#E11D48" borderColor="#9F1239" glyphColor="#FFFFFF" />
+                  </AdvancedMarker>
+                )}
+              </GoogleMap>
+            </div>
+          </APIProvider>
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="font-bold text-slate-600 mr-1">Acceso rápido por ciudad:</span>
+            {VE_CITY_PRESETS.map((city) => (
+              <button
+                key={city.name}
+                type="button"
+                onClick={() => {
+                  setCameraTarget({ lat: city.lat, lng: city.lng, zoom: 13 });
+                  applySelectedPoint(city.lat, city.lng, 'map_click');
+                }}
+                className="px-2 py-1 rounded-lg bg-white border border-slate-300 hover:border-amber-500 font-semibold text-slate-700 cursor-pointer"
+              >
+                {city.name}
+              </button>
+            ))}
           </div>
-        </APIProvider>
+        </div>
       )}
 
       {geoMessage && (

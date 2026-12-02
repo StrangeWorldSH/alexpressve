@@ -883,9 +883,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             disabled={busyId === b.id}
                             onClick={async () => {
                               setBusyId(b.id);
-                              await adminUnsuspendBuyer(b.id, adminName);
-                              setBusyId(null);
-                              showToast('success', `${b.fullName} reactivado.`);
+                              try {
+                                await adminUnsuspendBuyer(b.id, adminName);
+                                showToast('success', `${b.fullName} reactivado.`);
+                              } catch (err) {
+                                showToast('error', err instanceof Error ? err.message : 'No se pudo reactivar al comprador.');
+                              } finally {
+                                setBusyId(null);
+                              }
                             }}
                             className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
                           >
@@ -957,9 +962,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             disabled={busyId === m.id}
                             onClick={async () => {
                               setBusyId(m.id);
-                              await adminGrantVerification(m, adminName);
-                              setBusyId(null);
-                              showToast('success', `${m.storeName} marcada como verificada.`);
+                              try {
+                                await adminGrantVerification(m, adminName);
+                                showToast('success', `${m.storeName} marcada como verificada.`);
+                              } catch (err) {
+                                showToast('error', err instanceof Error ? err.message : 'No se pudo verificar la tienda.');
+                              } finally {
+                                setBusyId(null);
+                              }
                             }}
                             className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
                           >
@@ -971,9 +981,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             disabled={busyId === m.id}
                             onClick={async () => {
                               setBusyId(m.id);
-                              await adminRevokeVerification(m, adminName);
-                              setBusyId(null);
-                              showToast('success', `Verificación retirada a ${m.storeName}.`);
+                              try {
+                                await adminRevokeVerification(m, adminName);
+                                showToast('success', `Verificación retirada a ${m.storeName}.`);
+                              } catch (err) {
+                                showToast('error', err instanceof Error ? err.message : 'No se pudo retirar la verificación.');
+                              } finally {
+                                setBusyId(null);
+                              }
                             }}
                             className="px-3 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 font-bold cursor-pointer"
                           >
@@ -998,9 +1013,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             disabled={busyId === m.id}
                             onClick={async () => {
                               setBusyId(m.id);
-                              await adminUnsuspendMerchant(m, adminName);
-                              setBusyId(null);
-                              showToast('success', `${m.storeName} reactivada.`);
+                              try {
+                                await adminUnsuspendMerchant(m, adminName);
+                                showToast('success', `${m.storeName} reactivada.`);
+                              } catch (err) {
+                                showToast('error', err instanceof Error ? err.message : 'No se pudo reactivar la tienda.');
+                              } finally {
+                                setBusyId(null);
+                              }
                             }}
                             className="px-3 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold cursor-pointer"
                           >
@@ -1637,9 +1657,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           disabled={busyId === so.id}
                           onClick={async () => {
                             setBusyId(so.id);
-                            await adminResolveCancellationRequest(so, true, cancelNotes[so.id] || 'Aprobado', adminActor);
-                            setBusyId(null);
-                            showToast('success', 'Cancelación aprobada y reembolso creado.');
+                            try {
+                              await adminResolveCancellationRequest(so, true, cancelNotes[so.id] || 'Aprobado', adminActor);
+                              showToast('success', 'Cancelación aprobada y reembolso creado.');
+                            } catch (err) {
+                              showToast('error', err instanceof Error ? err.message : 'No se pudo aprobar la cancelación.');
+                            } finally {
+                              setBusyId(null);
+                            }
                           }}
                           className="px-4 py-2 rounded-xl bg-emerald-600 text-white font-bold cursor-pointer"
                         >
@@ -1650,9 +1675,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           disabled={busyId === so.id}
                           onClick={async () => {
                             setBusyId(so.id);
-                            await adminResolveCancellationRequest(so, false, cancelNotes[so.id] || 'No procede', adminActor);
-                            setBusyId(null);
-                            showToast('success', 'Solicitud de cancelación rechazada.');
+                            try {
+                              await adminResolveCancellationRequest(so, false, cancelNotes[so.id] || 'No procede', adminActor);
+                              showToast('success', 'Solicitud de cancelación rechazada.');
+                            } catch (err) {
+                              showToast('error', err instanceof Error ? err.message : 'No se pudo rechazar la cancelación.');
+                            } finally {
+                              setBusyId(null);
+                            }
                           }}
                           className="px-4 py-2 rounded-xl bg-red-600 text-white font-bold cursor-pointer"
                         >
@@ -1732,7 +1762,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             {selectedChat.status === 'waiting_admin' && (
                               <button
                                 type="button"
-                                onClick={() => void claimSupportChatAsAdmin(selectedChat.id, selectedChat.userUid, adminActor)}
+                                onClick={async () => {
+                                  try {
+                                    await claimSupportChatAsAdmin(selectedChat.id, selectedChat.userUid, adminActor);
+                                    showToast('success', 'Chat atendido. IA desconectada para este usuario.');
+                                  } catch (err) {
+                                    showToast('error', err instanceof Error ? err.message : 'No se pudo reclamar el chat.');
+                                  }
+                                }}
                                 className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-bold cursor-pointer"
                               >
                                 Atender (desconectar IA)
@@ -1741,14 +1778,19 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             {selectedChat.status !== 'closed' && (
                               <button
                                 type="button"
-                                onClick={() =>
-                                  void closeSupportChat({
-                                    chatId: selectedChat.id,
-                                    ownerUid: selectedChat.userUid,
-                                    closedBy: 'admin',
-                                    actorName: adminName,
-                                  })
-                                }
+                                onClick={async () => {
+                                  try {
+                                    await closeSupportChat({
+                                      chatId: selectedChat.id,
+                                      ownerUid: selectedChat.userUid,
+                                      closedBy: 'admin',
+                                      actorName: adminName,
+                                    });
+                                    showToast('success', 'Chat cerrado.');
+                                  } catch (err) {
+                                    showToast('error', err instanceof Error ? err.message : 'No se pudo cerrar el chat.');
+                                  }
+                                }}
                                 className="px-3 py-1.5 rounded-xl bg-slate-950 text-white font-bold cursor-pointer"
                               >
                                 Cerrar chat
@@ -1784,19 +1826,23 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             onSubmit={async (e) => {
                               e.preventDefault();
                               if (!chatReply.trim() && !chatAttachFile) return;
-                              if (selectedChat.status === 'waiting_admin') {
-                                await claimSupportChatAsAdmin(selectedChat.id, selectedChat.userUid, adminActor);
+                              try {
+                                if (selectedChat.status === 'waiting_admin') {
+                                  await claimSupportChatAsAdmin(selectedChat.id, selectedChat.userUid, adminActor);
+                                }
+                                await sendSupportMessage({
+                                  chatId: selectedChat.id,
+                                  ownerUid: selectedChat.userUid,
+                                  senderRole: 'admin',
+                                  senderName: `${adminName} (Soporte)`,
+                                  text: chatReply,
+                                  attachmentFile: chatAttachFile,
+                                });
+                                setChatReply('');
+                                setChatAttachFile(null);
+                              } catch (err) {
+                                showToast('error', err instanceof Error ? err.message : 'No se pudo enviar el mensaje.');
                               }
-                              await sendSupportMessage({
-                                chatId: selectedChat.id,
-                                ownerUid: selectedChat.userUid,
-                                senderRole: 'admin',
-                                senderName: `${adminName} (Soporte)`,
-                                text: chatReply,
-                                attachmentFile: chatAttachFile,
-                              });
-                              setChatReply('');
-                              setChatAttachFile(null);
                             }}
                             className="p-3 bg-white border-t border-slate-200 flex items-center gap-2"
                           >
@@ -1863,9 +1909,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           </div>
                           <select
                             value={selectedTicket.status}
-                            onChange={(e) =>
-                              void adminUpdateTicketStatus(selectedTicket, e.target.value as TicketStatus, adminActor)
-                            }
+                            onChange={async (e) => {
+                              try {
+                                await adminUpdateTicketStatus(selectedTicket, e.target.value as TicketStatus, adminActor);
+                                showToast('success', 'Estado del ticket actualizado.');
+                              } catch (err) {
+                                showToast('error', err instanceof Error ? err.message : 'No se pudo actualizar el ticket.');
+                              }
+                            }}
                             className="px-3 py-1.5 border border-slate-300 rounded-xl font-bold"
                           >
                             <option value="abierto">Abierto</option>
@@ -1903,15 +1954,19 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           onSubmit={async (e) => {
                             e.preventDefault();
                             if (!ticketReplyText.trim() && !ticketReplyFile) return;
-                            await addTicketReply({
-                              ticket: selectedTicket,
-                              senderRole: 'admin',
-                              senderName: adminName,
-                              text: ticketReplyText,
-                              attachmentFile: ticketReplyFile,
-                            });
-                            setTicketReplyText('');
-                            setTicketReplyFile(null);
+                            try {
+                              await addTicketReply({
+                                ticket: selectedTicket,
+                                senderRole: 'admin',
+                                senderName: adminName,
+                                text: ticketReplyText,
+                                attachmentFile: ticketReplyFile,
+                              });
+                              setTicketReplyText('');
+                              setTicketReplyFile(null);
+                            } catch (err) {
+                              showToast('error', err instanceof Error ? err.message : 'No se pudo responder el ticket.');
+                            }
                           }}
                           className="flex items-center gap-2 pt-2 border-t border-slate-100"
                         >
@@ -2031,7 +2086,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       const res = await askHelpAssistant({
                         message: text,
                         history: masterAiMsgs.slice(-6),
-                        context: { screen: 'admin', isAndroid: device.isAndroid, adminPanel: true },
+                        context: { screen: 'admin', userRole: 'admin', isAndroid: device.isAndroid, adminPanel: true },
                         imageDataUrl: masterAiImage || undefined,
                       });
                       setMasterAiMsgs((p) => [
@@ -2039,6 +2094,13 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         { role: 'model', text: res.reply, createdAt: new Date().toISOString() },
                       ]);
                       setMasterAiImage('');
+                    } catch (err) {
+                      const msg = err instanceof Error ? err.message : 'Error al consultar la IA técnica.';
+                      setMasterAiMsgs((p) => [
+                        ...p,
+                        { role: 'model', text: msg, isSystem: true, createdAt: new Date().toISOString() },
+                      ]);
+                      showToast('error', msg);
                     } finally {
                       setMasterAiLoading(false);
                     }
@@ -2123,13 +2185,17 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    await adminSaveExchangeRateConfig({
-                      mode: rateMode,
-                      manualRate: Number(manualRateInput),
-                      sourceLabel: rateSourceLabel,
-                    });
-                    await onRefreshRate();
-                    showToast('success', 'Configuración de tasa guardada.');
+                    try {
+                      await adminSaveExchangeRateConfig({
+                        mode: rateMode,
+                        manualRate: Number(manualRateInput),
+                        sourceLabel: rateSourceLabel,
+                      });
+                      await onRefreshRate();
+                      showToast('success', 'Configuración de tasa guardada.');
+                    } catch (err) {
+                      showToast('error', err instanceof Error ? err.message : 'No se pudo guardar la tasa.');
+                    }
                   }}
                   className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end text-xs"
                 >
@@ -2179,17 +2245,21 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   <form
                     onSubmit={async (e) => {
                       e.preventDefault();
-                      await adminSaveAdminRole({
-                        uid: newAdminUid,
-                        email: newAdminEmail,
-                        name: newAdminName,
-                        role: newAdminRole,
-                        active: true,
-                      });
-                      setNewAdminUid('');
-                      setNewAdminEmail('');
-                      setNewAdminName('');
-                      showToast('success', 'Rol de administrador asignado.');
+                      try {
+                        await adminSaveAdminRole({
+                          uid: newAdminUid,
+                          email: newAdminEmail,
+                          name: newAdminName,
+                          role: newAdminRole,
+                          active: true,
+                        });
+                        setNewAdminUid('');
+                        setNewAdminEmail('');
+                        setNewAdminName('');
+                        showToast('success', 'Rol de administrador asignado.');
+                      } catch (err) {
+                        showToast('error', err instanceof Error ? err.message : 'No se pudo asignar el rol.');
+                      }
                     }}
                     className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 items-end text-xs p-3 rounded-xl bg-slate-50 border border-slate-200"
                   >
@@ -2243,7 +2313,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       {adminRole === 'super_admin' && a.uid !== adminUid && (
                         <button
                           type="button"
-                          onClick={() => void adminRemoveAdminRole(a.uid)}
+                          onClick={async () => {
+                            try {
+                              await adminRemoveAdminRole(a.uid);
+                              showToast('success', `Rol revocado para ${a.name}.`);
+                            } catch (err) {
+                              showToast('error', err instanceof Error ? err.message : 'No se pudo revocar el rol.');
+                            }
+                          }}
                           className="text-red-600 font-bold hover:underline cursor-pointer"
                         >
                           Revocar
@@ -2307,9 +2384,13 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              await adminSuspendMerchant(banTarget, banReason, banHours, adminName);
-              setBanTarget(null);
-              showToast('success', `${banTarget.storeName} suspendida.`);
+              try {
+                await adminSuspendMerchant(banTarget, banReason, banHours, adminName);
+                showToast('success', `${banTarget.storeName} suspendida.`);
+                setBanTarget(null);
+              } catch (err) {
+                showToast('error', err instanceof Error ? err.message : 'No se pudo suspender el comercio.');
+              }
             }}
             className="w-full max-w-md aev-card p-6 space-y-3 text-xs"
           >
@@ -2352,9 +2433,13 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              await adminSuspendBuyer(buyerBanTarget.id, buyerBanReason, adminName);
-              setBuyerBanTarget(null);
-              showToast('success', `${buyerBanTarget.fullName} suspendido.`);
+              try {
+                await adminSuspendBuyer(buyerBanTarget.id, buyerBanReason, adminName);
+                showToast('success', `${buyerBanTarget.fullName} suspendido.`);
+                setBuyerBanTarget(null);
+              } catch (err) {
+                showToast('error', err instanceof Error ? err.message : 'No se pudo suspender al comprador.');
+              }
             }}
             className="w-full max-w-md aev-card p-6 space-y-3 text-xs"
           >

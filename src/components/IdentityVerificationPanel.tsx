@@ -86,6 +86,13 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
   };
 
   useEffect(() => {
+    if (callState === 'recording' && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+      videoRef.current.play().catch(() => undefined);
+    }
+  }, [callState]);
+
+  useEffect(() => {
     return () => {
       clearAllTimers();
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
@@ -147,6 +154,9 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
 
   const finishVideoCall = (startedAt: number) => {
     clearAllTimers();
+    if (framesAccRef.current.length < 2) {
+      captureFrameFromVideo();
+    }
     const elapsed = Math.max(3, (Date.now() - startedAt) / 1000);
     setVideoDurationSec(elapsed);
 
@@ -157,9 +167,35 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
         // ignore
       }
     }
+    const captured = [...framesAccRef.current];
     stopCameraTracks();
-    setFaceFrames([...framesAccRef.current]);
+    if (captured.length < 2) {
+      setFaceFrames([]);
+      setCallState('idle');
+      setCameraError(
+        'La cámara frontal no capturó cuadros válidos en este dispositivo. Verifica los permisos de cámara e inténtalo de nuevo.'
+      );
+      return;
+    }
+    setFaceFrames(captured);
     setCallState('done');
+  };
+
+  const openFrontCameraWithFallback = async (): Promise<MediaStream> => {
+    const candidates: MediaStreamConstraints[] = [
+      { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
+      { video: { facingMode: 'user' }, audio: false },
+      { video: true, audio: false },
+    ];
+    let lastErr: unknown = null;
+    for (const c of candidates) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(c);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('CAMERA_UNAVAILABLE');
   };
 
   const startGuidedVideoCall = async () => {
@@ -187,22 +223,11 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
 
     setCallState('requesting');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-        audio: false,
-      });
+      const stream = await openFrontCameraWithFallback();
       streamRef.current = stream;
       setCallState('recording');
       setActiveStepIdx(0);
       setCountdownSec(8);
-
-      // Attach stream once <video> mounts
-      window.setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play().catch(() => undefined);
-        }
-      }, 60);
 
       if (typeof MediaRecorder !== 'undefined') {
         try {

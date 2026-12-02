@@ -128,6 +128,7 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const timersRef = useRef<number[]>([]);
   const framesAccRef = useRef<string[]>([]);
+  const authErrorRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     void getKycProviderStatus().then(setProviderStatus);
@@ -140,12 +141,31 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
   }, [buyer?.id]);
 
   useEffect(() => {
+    if (callState === 'recording' && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+      videoRef.current.play().catch(() => undefined);
+    }
+  }, [callState]);
+
+  useEffect(() => {
+    if (errorMsg && authErrorRef.current) {
+      authErrorRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [errorMsg]);
+
+  useEffect(() => {
     return () => {
       timersRef.current.forEach((t) => window.clearTimeout(t));
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((tr) => tr.stop());
       }
     };
+  }, []);
+
+  const maxAdultBirthDate = React.useMemo(() => {
+    const d = new Date();
+    d.setFullYear(d.getFullYear() - 18);
+    return d.toISOString().slice(0, 10);
   }, []);
 
   const computedAge = birthDate ? calculateAgeYears(birthDate) : null;
@@ -236,6 +256,20 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
+
+    if (!birthDate || !isAdult18Plus(birthDate)) {
+      setErrorMsg('Debes indicar tu fecha de nacimiento y ser mayor de 18 años para registrarte.');
+      return;
+    }
+    if (!location) {
+      setErrorMsg('Selecciona tu ubicación GPS en Venezuela usando "Ubicarme" o eligiendo tu ciudad en el mapa.');
+      return;
+    }
+    if (!biometricConsent) {
+      setErrorMsg('Debes marcar la casilla de consentimiento biométrico para continuar con la verificación.');
+      return;
+    }
+
     setBusy(true);
     try {
       const { buyer: created } = await registerBuyer({
@@ -286,6 +320,23 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     framesAccRef.current.push(canvas.toDataURL('image/jpeg', 0.72));
   };
 
+  const openFrontCameraWithFallback = async (): Promise<MediaStream> => {
+    const candidates: MediaStreamConstraints[] = [
+      { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
+      { video: { facingMode: 'user' }, audio: false },
+      { video: true, audio: false },
+    ];
+    let lastErr: unknown = null;
+    for (const c of candidates) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(c);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('CAMERA_UNAVAILABLE');
+  };
+
   const startKycVideoCall = async () => {
     setKycError(null);
     setKycResult(null);
@@ -299,21 +350,11 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     setCallState('requesting');
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
-        audio: false,
-      });
+      const stream = await openFrontCameraWithFallback();
       streamRef.current = stream;
       setCallState('recording');
       setStepIdx(0);
       setCountdown(8);
-
-      window.setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play().catch(() => undefined);
-        }
-      }, 80);
 
       timersRef.current.push(window.setTimeout(() => captureFrame(), 1800));
       timersRef.current.push(window.setTimeout(() => setStepIdx(1), 2600));
@@ -327,8 +368,20 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
 
       timersRef.current.push(
         window.setTimeout(() => {
+          if (framesAccRef.current.length < 2) {
+            captureFrame();
+          }
+          const captured = [...framesAccRef.current];
           stopTracks();
-          setFaceFrames([...framesAccRef.current]);
+          if (captured.length < 2) {
+            setFaceFrames([]);
+            setCallState('idle');
+            setKycError(
+              'La cámara frontal no devolvió imagen visible en este dispositivo. Verifica los permisos de cámara o usa Chrome.'
+            );
+            return;
+          }
+          setFaceFrames(captured);
           setCallState('done');
         }, 7800)
       );
@@ -1012,7 +1065,10 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
 
                 <div className="p-6">
                   {errorMsg && (
-                    <div className="mb-4 p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-900 flex items-start gap-2">
+                    <div
+                      ref={authErrorRef}
+                      className="mb-4 p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-900 flex items-start gap-2"
+                    >
                       <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                       <span>{errorMsg}</span>
                     </div>
@@ -1129,6 +1185,8 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                           <input
                             type="date"
                             required
+                            min="1920-01-01"
+                            max={maxAdultBirthDate}
                             value={birthDate}
                             onChange={(e) => setBirthDate(e.target.value)}
                             className={inputCls}
@@ -1273,7 +1331,7 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
 
                       <button
                         type="submit"
-                        disabled={busy || !adultOk || !biometricConsent}
+                        disabled={busy}
                         className="w-full py-3 rounded-xl aev-btn-dark text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
                       >
                         {busy ? (

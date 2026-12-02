@@ -31,6 +31,7 @@ import {
   checkVenezuelaGeo,
   listActivePublicStores,
   loginMerchant,
+  normalizeImageFileToDataUrl,
   normalizePhoneVE,
   redeemSecretKeyLogin,
   registerMerchant,
@@ -218,18 +219,25 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }
   };
 
-  const handleRegLogoChange = (file: File | null) => {
+  const handleRegLogoChange = async (file: File | null) => {
+    setRegError(null);
     if (regLogoUrlRef.current) {
       URL.revokeObjectURL(regLogoUrlRef.current);
       regLogoUrlRef.current = null;
     }
-    setRegLogoFile(file);
-    if (file) {
-      const url = URL.createObjectURL(file);
-      regLogoUrlRef.current = url;
-      setRegLogoPreview(url);
-    } else {
+    if (!file) {
+      setRegLogoFile(null);
       setRegLogoPreview('');
+      return;
+    }
+    try {
+      const normalizedPreview = await normalizeImageFileToDataUrl(file, 480, 120000);
+      setRegLogoFile(file);
+      setRegLogoPreview(normalizedPreview);
+    } catch (err) {
+      setRegLogoFile(null);
+      setRegLogoPreview('');
+      setRegError(err instanceof Error ? err.message : 'No se pudo procesar el logo seleccionado.');
     }
   };
 

@@ -257,7 +257,7 @@ service cloud.firestore {
         && (
           (
             isOwner(buyerId)
-            && incoming().kyc_estado != 'approved'
+            && (incoming().kyc_estado == existing().kyc_estado || incoming().kyc_estado != 'approved')
             && incoming().cuenta_suspendida == existing().cuenta_suspendida
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'telefono', 'direccion', 'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',

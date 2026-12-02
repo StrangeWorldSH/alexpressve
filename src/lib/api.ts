@@ -367,7 +367,29 @@ export function mapFirebaseError(error: unknown): string {
   return (err.code && map[err.code]) || err.message || 'Ocurrió un error inesperado.';
 }
 
-const API_BASE_URL = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '').replace(/\/+$/, '');
+const DEFAULT_PACKAGED_BACKEND_URL =
+  'https://ais-pre-5yray35eclfce4dazs2j7c-210877371724.us-east1.run.app';
+
+function isPackagedAppOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const { protocol, hostname, port } = window.location;
+  if (protocol === 'capacitor:' || protocol === 'file:' || protocol === 'ionic:') {
+    return true;
+  }
+  if (hostname === 'localhost' && !port && protocol === 'https:') {
+    return true;
+  }
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  if (hostname === 'localhost' && !port && /Electron|Android|;\s*wv\)/i.test(ua)) {
+    return true;
+  }
+  return false;
+}
+
+const ENV_API_BASE_URL = (
+  (import.meta.env.VITE_API_BASE_URL as string | undefined) || ''
+).replace(/\/+$/, '');
+const API_BASE_URL = ENV_API_BASE_URL || (isPackagedAppOrigin() ? DEFAULT_PACKAGED_BACKEND_URL : '');
 
 export function resolveApiUrl(path: string): string {
   if (!path.startsWith('/')) return path;
@@ -377,6 +399,37 @@ export function resolveApiUrl(path: string): string {
 export function isStaticNoBackendHost(): boolean {
   if (API_BASE_URL) return false;
   return typeof window !== 'undefined' && window.location.hostname.endsWith('github.io');
+}
+
+export function resolveProductImageSrc(url: string): string {
+  const trimmed = (url || '').trim();
+  if (!trimmed) return './assets/aistudio/favicon_36039323.jpeg';
+  if (trimmed.startsWith('data:') || trimmed.includes('res.cloudinary.com')) return trimmed;
+  const isStaticPages = isStaticNoBackendHost();
+
+  if (trimmed.startsWith('/api/image-proxy?url=')) {
+    if (!isStaticPages) return resolveApiUrl(trimmed);
+    try {
+      const inner = new URLSearchParams(trimmed.split('?')[1] || '').get('url');
+      return inner || trimmed;
+    } catch {
+      return trimmed;
+    }
+  }
+  if (trimmed.startsWith('/api/product-card-svg')) {
+    if (!isStaticPages) return resolveApiUrl(trimmed);
+    const qs = new URLSearchParams(trimmed.split('?')[1] || '');
+    const title = (qs.get('title') || 'Producto').slice(0, 34);
+    const sub = (qs.get('sub') || 'AlExpressVE').slice(0, 28);
+    const safe = (s: string) =>
+      s.replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300"><rect width="400" height="300" fill="#FEF3C7"/><rect x="24" y="24" width="352" height="252" rx="16" fill="#FFFFFF" stroke="#F59E0B"/><text x="200" y="140" text-anchor="middle" font-family="system-ui, sans-serif" font-size="16" font-weight="700" fill="#0F172A">${safe(title)}</text><text x="200" y="172" text-anchor="middle" font-family="system-ui, sans-serif" font-size="12" fill="#64748B">${safe(sub)}</text></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
+  if ((trimmed.startsWith('http://') || trimmed.startsWith('https://')) && !isStaticPages) {
+    return resolveApiUrl(`/api/image-proxy?url=${encodeURIComponent(trimmed)}`);
+  }
+  return trimmed;
 }
 
 async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
@@ -559,71 +612,117 @@ export async function normalizeImageFileToDataUrl(
   maxDim = 920,
   maxLength = 145000
 ): Promise<string> {
-  const looksLikeImage =
-    file.type.startsWith('image/') ||
-    /\.(jpe?g|png|webp|gif|bmp|avif|ico|jfif|heic|heif)$/i.test(file.name);
+  const mime = (file.type || '').toLowerCase();
+  const hasKnownExt = /\.(jpe?g|png|webp|gif|bmp|avif|ico|jfif|heic|heif)$/i.test(file.name);
+  const looksLikeImage = mime.startsWith('image/') || hasKnownExt || (!mime && !/\.(pdf|txt|csv|doc|docx|zip)$/i.test(file.name));
   if (!looksLikeImage) {
     throw new Error('Selecciona un archivo de imagen válido (JPG, PNG, WEBP, GIF o BMP).');
   }
-  if (file.size > 12 * 1024 * 1024) {
-    throw new Error('La imagen no puede superar los 12 MB.');
+  if (file.size > 16 * 1024 * 1024) {
+    throw new Error('La imagen no puede superar los 16 MB.');
   }
 
-  const loadImageFromSource = (src: string): Promise<HTMLImageElement> =>
-    new Promise((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('No se pudo decodificar la imagen en el navegador.'));
-      img.src = src;
-    });
+  let bitmap: ImageBitmap | null = null;
+  let img: HTMLImageElement | null = null;
+  let srcWidth = 0;
+  let srcHeight = 0;
 
-  let img: HTMLImageElement;
-  let objectUrl: string | null = null;
-  try {
-    objectUrl = URL.createObjectURL(file);
-    img = await loadImageFromSource(objectUrl);
-  } catch {
-    const rawDataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('No se pudo leer el archivo seleccionado.'));
-      reader.readAsDataURL(file);
-    });
-    img = await loadImageFromSource(rawDataUrl);
-  } finally {
-    if (objectUrl) URL.revokeObjectURL(objectUrl);
-  }
-
-  let targetMax = maxDim;
-  const qualities = [0.84, 0.72, 0.58, 0.45];
-
-  for (let pass = 0; pass < 3; pass++) {
-    const scale = Math.min(1, targetMax / Math.max(img.width || 1, img.height || 1));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round((img.width || 640) * scale));
-    canvas.height = Math.max(1, Math.round((img.height || 480) * scale));
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('No se pudo inicializar el procesador gráfico.');
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-    for (const q of qualities) {
-      const dataUrl = canvas.toDataURL('image/jpeg', q);
-      if (dataUrl.length <= maxLength) return dataUrl;
+  if (typeof createImageBitmap === 'function') {
+    try {
+      bitmap = await createImageBitmap(file);
+      srcWidth = bitmap.width;
+      srcHeight = bitmap.height;
+    } catch {
+      bitmap = null;
     }
-    targetMax = Math.max(320, Math.round(targetMax * 0.7));
   }
 
-  const finalCanvas = document.createElement('canvas');
-  finalCanvas.width = 320;
-  finalCanvas.height = Math.max(180, Math.round((320 * (img.height || 320)) / Math.max(1, img.width || 320)));
-  const finalCtx = finalCanvas.getContext('2d');
-  if (!finalCtx) throw new Error('No se pudo comprimir la foto.');
-  finalCtx.fillStyle = '#FFFFFF';
-  finalCtx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
-  finalCtx.drawImage(img, 0, 0, finalCanvas.width, finalCanvas.height);
-  return finalCanvas.toDataURL('image/jpeg', 0.42);
+  if (!bitmap) {
+    const loadImageFromSource = (src: string): Promise<HTMLImageElement> =>
+      new Promise((resolve, reject) => {
+        const imageEl = new Image();
+        imageEl.onload = () => resolve(imageEl);
+        imageEl.onerror = () => reject(new Error('No se pudo decodificar la imagen seleccionada.'));
+        imageEl.src = src;
+      });
+
+    let objectUrl: string | null = null;
+    try {
+      objectUrl = URL.createObjectURL(file);
+      img = await loadImageFromSource(objectUrl);
+    } catch {
+      const rawDataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('No se pudo leer el archivo seleccionado.'));
+        reader.readAsDataURL(file);
+      });
+      img = await loadImageFromSource(rawDataUrl);
+    } finally {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+    srcWidth = img.width || 640;
+    srcHeight = img.height || 480;
+  }
+
+  const drawSource = (ctx: CanvasRenderingContext2D, w: number, h: number) => {
+    if (bitmap) {
+      ctx.drawImage(bitmap, 0, 0, w, h);
+    } else if (img) {
+      ctx.drawImage(img, 0, 0, w, h);
+    }
+  };
+
+  try {
+    let targetMax = maxDim;
+    const qualities = [0.84, 0.72, 0.58, 0.45];
+
+    for (let pass = 0; pass < 3; pass++) {
+      const scale = Math.min(1, targetMax / Math.max(srcWidth || 1, srcHeight || 1));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round((srcWidth || 640) * scale));
+      canvas.height = Math.max(1, Math.round((srcHeight || 480) * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('No se pudo inicializar el procesador gráfico.');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      drawSource(ctx, canvas.width, canvas.height);
+
+      for (const q of qualities) {
+        const dataUrl = canvas.toDataURL('image/jpeg', q);
+        if (dataUrl.length <= maxLength) return dataUrl;
+      }
+      targetMax = Math.max(320, Math.round(targetMax * 0.7));
+    }
+
+    const finalCanvas = document.createElement('canvas');
+    finalCanvas.width = 320;
+    finalCanvas.height = Math.max(
+      180,
+      Math.round((320 * (srcHeight || 320)) / Math.max(1, srcWidth || 320))
+    );
+    const finalCtx = finalCanvas.getContext('2d');
+    if (!finalCtx) throw new Error('No se pudo comprimir la foto.');
+    finalCtx.fillStyle = '#FFFFFF';
+    finalCtx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
+    drawSource(finalCtx, finalCanvas.width, finalCanvas.height);
+    return finalCanvas.toDataURL('image/jpeg', 0.42);
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') {
+      bitmap.close();
+    }
+  }
+}
+
+function dataUrlToJpegFile(dataUrl: string, originalName: string): File {
+  const parts = dataUrl.split(',');
+  const bstr = atob(parts[1] || '');
+  const u8 = new Uint8Array(bstr.length);
+  for (let i = 0; i < bstr.length; i++) {
+    u8[i] = bstr.charCodeAt(i);
+  }
+  const baseName = (originalName || 'foto').replace(/\.[^.]+$/, '') || 'foto';
+  return new File([u8], `${baseName}.jpg`, { type: 'image/jpeg' });
 }
 
 export async function uploadImageCloudinary(
@@ -664,25 +763,50 @@ export async function uploadAsset(
   uid: string,
   folder: 'producto' | 'perfil' | 'comprobante' | 'kyc' | 'resena' | 'soporte'
 ): Promise<string> {
-  if (file.size > 6 * 1024 * 1024) {
-    throw new Error('El archivo excede el tamaño máximo permitido de 6 MB.');
+  if (file.size > 14 * 1024 * 1024) {
+    throw new Error('El archivo excede el tamaño máximo permitido de 14 MB.');
   }
   const mime = (file.type || '').toLowerCase();
-  const isImage = mime.startsWith('image/');
-  if (mime && !SAFE_ATTACHMENT_MIME_RE.test(mime)) {
+  const isImageFolder = folder !== 'soporte';
+  const looksLikeImageByName = /\.(jpe?g|png|webp|gif|bmp|avif|jfif|heic|heif)$/i.test(file.name);
+  const isImage =
+    mime.startsWith('image/') ||
+    looksLikeImageByName ||
+    (!mime && isImageFolder && !/\.(pdf|txt|csv|doc|docx|zip)$/i.test(file.name));
+
+  if (mime && !SAFE_ATTACHMENT_MIME_RE.test(mime) && !isImage) {
     throw new Error('Formato de archivo no permitido. Usa imágenes (JPG, PNG, WEBP), PDF o texto plano.');
+  }
+  if (!isImage && file.size > 6 * 1024 * 1024) {
+    throw new Error('El archivo adjunto no puede superar los 6 MB.');
+  }
+
+  let fileToUpload = file;
+  if (
+    isImage &&
+    (!mime ||
+      /heic|heif|bmp|avif/i.test(mime) ||
+      /\.(heic|heif|bmp|avif)$/i.test(file.name) ||
+      file.size > 2.5 * 1024 * 1024)
+  ) {
+    try {
+      const normalized = await normalizeImageFileToDataUrl(file, 1280, 950_000);
+      fileToUpload = dataUrlToJpegFile(normalized, file.name);
+    } catch {
+      // Keep original file if browser cannot pre-normalize
+    }
   }
 
   if (isImage) {
     try {
-      return await uploadImageCloudinary(file, uid, folder);
+      return await uploadImageCloudinary(fileToUpload, uid, folder);
     } catch {
       // Fallback to Firebase Storage / compressed data URL below
     }
   }
 
   try {
-    const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60);
+    const cleanName = fileToUpload.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60);
     const bucketMap: Record<typeof folder, string> = {
       producto: `productos/${uid}`,
       perfil: `productos/${uid}`,
@@ -692,7 +816,7 @@ export async function uploadAsset(
       soporte: `soporte/${uid}`,
     };
     const fileRef = storageRef(storage, `${bucketMap[folder]}/${Date.now()}-${cleanName}`);
-    await withTimeout(uploadBytes(fileRef, file), 'subir archivo a Firebase Storage', 25000);
+    await withTimeout(uploadBytes(fileRef, fileToUpload), 'subir archivo a Firebase Storage', 25000);
     return await getDownloadURL(fileRef);
   } catch {
     if (!isImage) {
@@ -1248,7 +1372,7 @@ export async function checkBuyerIdentifierExists(rawInput: string): Promise<{
 
   // 2. Server-side check (Firestore REST index + Firebase Auth createAuthUri for legacy emails)
   try {
-    const serverRes = await fetch('/api/buyers/check-identifier', {
+    const serverRes = await fetch(resolveApiUrl('/api/buyers/check-identifier'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ identifier: rawInput.trim() }),
@@ -4253,24 +4377,17 @@ export async function askHelpAssistant(payload: {
   history: HelpChatMessage[];
   context: {
     screen: 'auth' | 'dashboard' | 'buyer' | 'admin';
+    userRole?: 'comprador' | 'vendedor' | 'admin';
     docType?: DocType;
     isAndroid: boolean;
     adminPanel?: boolean;
   };
   imageDataUrl?: string;
 }): Promise<HelpAssistantResponse> {
-  try {
-    return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  } catch {
-    return {
-      reply:
-        'Estoy disponible para orientarte en AlExpressVE: registro obligatorio de compradores mayores de 18 años con verificación KYC, carrito multitienda con pagos a cuentas centrales de AlExpressVE y seguimiento de pedidos. ¿Qué duda tienes?',
-      mode: 'text',
-    };
-  }
+  return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function getSupportWaitEstimate(): Promise<{

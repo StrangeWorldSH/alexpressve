@@ -64,16 +64,18 @@ function parseFlexibleImageDataUrl(rawUrl: string): {
   };
 }
 
-const ai = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
       },
-    })
-  : null;
+    },
+  });
+}
 
 function sanitizeAiErrorMessage(msg: string): string {
   return msg
@@ -456,7 +458,8 @@ async function generateGeminiWithFallback(params: {
   timeoutMs?: number;
   label?: string;
 }) {
-  if (!ai) throw new Error('GEMINI_NOT_CONFIGURED');
+  const aiClient = getGeminiClient();
+  if (!aiClient) throw new Error('GEMINI_NOT_CONFIGURED');
   const timeoutMs = params.timeoutMs ?? 24000;
   const label = params.label ?? 'GEMINI';
   const baseConfig = params.config || {};
@@ -464,7 +467,7 @@ async function generateGeminiWithFallback(params: {
   if (Date.now() >= geminiH4CooldownUntil) {
     try {
       return await withAiTimeout(
-        ai.models.generateContent({
+        aiClient.models.generateContent({
           model: 'gemini-4-hydrogen',
           contents: params.contents as never,
           config: {
@@ -486,7 +489,7 @@ async function generateGeminiWithFallback(params: {
   const fallbackConfig = { ...baseConfig };
   delete fallbackConfig.thinkingConfig;
   return await withAiTimeout(
-    ai.models.generateContent({
+    aiClient.models.generateContent({
       model: 'gemini-3.1-flash-lite',
       contents: params.contents as never,
       config: fallbackConfig,
@@ -497,7 +500,7 @@ async function generateGeminiWithFallback(params: {
 }
 
 function getProviderOrder(): Array<'gemini' | 'groq'> {
-  const hasGemini = Boolean(ai);
+  const hasGemini = Boolean(getGeminiClient());
   const readyGroqCount = getReadyGroqKeys(false).length;
   const fallbackGroqCount = getReadyGroqKeys(true).length;
   const hasGroq = fallbackGroqCount > 0;
@@ -786,9 +789,10 @@ async function verifyDocumentWithSeniat(
       };
     }
 
-    if (ai) {
+    const seniatGemini = getGeminiClient();
+    if (seniatGemini) {
       try {
-        const searchResp = await ai.models.generateContent({
+        const searchResp = await seniatGemini.models.generateContent({
           model: 'gemini-4-hydrogen',
           contents: `Busca registros públicos oficiales en Venezuela para el RIF "${normalized}" (o "${letter}${bodyDigits}${digitChar}"). Si encuentras exactamente la razón social asociada a ese RIF en documentos públicos, responde SOLO JSON {"found": true, "taxpayerName": "NOMBRE EXACTO"} y si no aparece con certeza responde {"found": false, "taxpayerName": null}.`,
           config: {
@@ -1016,17 +1020,35 @@ async function fetchAdminRateOverride(): Promise<ExchangeRateInfo | null> {
         manual_rate?: { doubleValue?: number; integerValue?: string };
         updated_at_iso?: { stringValue?: string };
         fuente_label?: { stringValue?: string };
+        modo?: { stringValue?: string };
+        tasa_manual?: { doubleValue?: number; integerValue?: string };
+        fuente?: { stringValue?: string };
+        updated_at?: { timestampValue?: string; stringValue?: string };
       };
     };
-    const enabled = json.fields?.manual_enabled?.booleanValue === true;
+    const f = json.fields;
+    const enabled =
+      f?.modo?.stringValue === 'manual_admin' ||
+      (f?.modo?.stringValue !== 'bcv_auto' && f?.manual_enabled?.booleanValue === true);
     const rawVal = Number(
-      json.fields?.manual_rate?.doubleValue ?? json.fields?.manual_rate?.integerValue ?? 0
+      f?.tasa_manual?.doubleValue ??
+        f?.tasa_manual?.integerValue ??
+        f?.manual_rate?.doubleValue ??
+        f?.manual_rate?.integerValue ??
+        0
     );
     if (enabled && rawVal > 0) {
       return {
         rate: rawVal,
-        source: json.fields?.fuente_label?.stringValue || 'Tasa BCV (Configuración Admin)',
-        updatedAt: json.fields?.updated_at_iso?.stringValue || new Date().toISOString(),
+        source:
+          f?.fuente?.stringValue ||
+          f?.fuente_label?.stringValue ||
+          'Tasa BCV (Configuración Admin)',
+        updatedAt:
+          f?.updated_at_iso?.stringValue ||
+          f?.updated_at?.timestampValue ||
+          f?.updated_at?.stringValue ||
+          new Date().toISOString(),
         mode: 'manual_admin',
         note: 'Tasa oficial fijada manualmente desde AlExpressVE Administración.',
       };
@@ -1213,6 +1235,18 @@ async function createApp() {
     res.json({ apiKey });
   });
 
+  app.get('/api/ai-status', (_req, res) => {
+    const geminiConfigured = Boolean(getGeminiClient());
+    const groqKeys = getConfiguredGroqKeys();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      configured: geminiConfigured || groqKeys.length > 0,
+      geminiConfigured,
+      groqConfigured: groqKeys.length > 0,
+      groqKeyCount: groqKeys.length,
+    });
+  });
+
   app.get('/api/geo/check-venezuela', (req, res) => {
     const countryHeader = String(
       req.headers['cf-ipcountry'] ||
@@ -1372,9 +1406,10 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       try {
         let parsed: ParsedGeo | null = null;
 
-        if (provider === 'gemini' && ai) {
+        const geoGemini = getGeminiClient();
+        if (provider === 'gemini' && geoGemini) {
           const response = await withAiTimeout(
-            ai.models.generateContent({
+            geoGemini.models.generateContent({
               model: 'gemini-4-hydrogen',
               contents: addressPrompt,
               config: {
@@ -1536,7 +1571,13 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               const f = r.document!.fields!;
               const store = f.nombre_tienda?.stringValue || 'Tienda';
               const est = f.estado?.stringValue || 'Pago pendiente';
-              const total = Number(f.total_cobrado_usd?.doubleValue ?? f.subtotal_productos_usd?.doubleValue ?? 0);
+              const total = Number(
+                f.total_cobro_usd?.doubleValue ??
+                  f.total_cobro_usd?.integerValue ??
+                  f.total_cobrado_usd?.doubleValue ??
+                  f.subtotal_productos_usd?.doubleValue ??
+                  0
+              );
               return `- Subpedido #${id.slice(0, 8)} (${store}): Estado "${est}", Total $${total.toFixed(2)}`;
             });
           if (orders.length > 0) {
@@ -1624,7 +1665,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           .slice(-6)
           .filter(
             (h) =>
-              (h?.role === 'user' || h?.role === 'assistant') &&
+              (h?.role === 'user' || h?.role === 'assistant' || h?.role === 'model') &&
               typeof h.text === 'string' &&
               h.text.trim().length > 0
           )
@@ -1671,7 +1712,7 @@ REGLAS ESTRICTAS DE VERACIDAD:
     const providerErrors: string[] = [];
     for (const provider of orderedProviders) {
       try {
-        if (provider === 'gemini' && ai) {
+        if (provider === 'gemini' && getGeminiClient()) {
           const geminiParts: Array<
             { inlineData: { mimeType: string; data: string } } | { text: string }
           > = [];
@@ -1709,9 +1750,13 @@ REGLAS ESTRICTAS DE VERACIDAD:
           const groqMessages: GroqMessage[] = [{ role: 'system', content: baseRules }];
           if (Array.isArray(history)) {
             for (const h of history.slice(-6)) {
-              if ((h?.role === 'user' || h?.role === 'assistant') && typeof h.text === 'string' && h.text.trim()) {
+              if (
+                (h?.role === 'user' || h?.role === 'assistant' || h?.role === 'model') &&
+                typeof h.text === 'string' &&
+                h.text.trim()
+              ) {
                 groqMessages.push({
-                  role: h.role,
+                  role: h.role === 'user' ? 'user' : 'assistant',
                   content: h.text.trim().slice(0, 400),
                 });
               }
@@ -1984,7 +2029,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido con las claves exactas: {"approved":
       try {
         let parsed: ModerationJson | null = null;
 
-        if (provider === 'gemini' && ai) {
+        if (provider === 'gemini' && getGeminiClient()) {
           const contentsParts: Array<
             { inlineData: { mimeType: string; data: string } } | { text: string }
           > = [];
@@ -2244,7 +2289,7 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
             ],
           });
           parsed = parseJsonFromAiText<VerifyAiJson>(rawText);
-        } else if (provider === 'gemini' && ai) {
+        } else if (provider === 'gemini' && getGeminiClient()) {
           const geminiParts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [
             { inlineData: { mimeType: parsedCedula.mimeType, data: parsedCedula.data } },
           ];
@@ -2493,7 +2538,7 @@ Devuelve ÚNICAMENTE JSON válido:
     for (const provider of providers) {
       try {
         let parsed: Partial<typeof precheck> | null = null;
-        if (provider === 'gemini' && ai) {
+        if (provider === 'gemini' && getGeminiClient()) {
           const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [
             { inlineData: { mimeType: parsedCedula.mimeType, data: parsedCedula.data } },
             ...faceFrames.map((f) => ({ inlineData: { mimeType: f.mimeType, data: f.data } })),
@@ -2795,12 +2840,13 @@ Devuelve ÚNICAMENTE JSON válido:
           return { candidates: [] as { title: string; subtitle: string; url: string }[], parsedList: groqList };
         };
 
-        if (!ai || Date.now() < geminiCooldownUntil) {
+        const searchGemini = getGeminiClient();
+        if (!searchGemini || Date.now() < geminiCooldownUntil) {
           return await suggestWithGroq();
         }
         try {
           const response = await withAiTimeout(
-            ai.models.generateContent({
+            searchGemini.models.generateContent({
               model: 'gemini-4-hydrogen',
               contents: `Busca en Google el producto exacto: "${cleanQuery}".
 Devuelve exactamente 7 opciones o presentaciones reales de este producto encontradas en tiendas o catálogos web en Google.
@@ -3107,7 +3153,7 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
       res.json({
         query: cleanQuery,
         options: options.slice(0, 7),
-        groundedWithGemini: Boolean(ai),
+        groundedWithGemini: Boolean(getGeminiClient()),
       });
     } catch (err) {
       console.error('Error en búsqueda de producto:', err);

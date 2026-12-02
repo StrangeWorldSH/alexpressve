@@ -313,7 +313,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       const res = await askHelpAssistant({
         message: effectiveQuestion,
         history: historyForApi,
-        context: { screen, docType, isAndroid },
+        context: { screen, userRole: activeUserRole, docType, isAndroid },
         imageDataUrl: attachedImg || undefined,
       });
 
@@ -335,11 +335,13 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         });
       }
     } catch (err) {
+      const msg = err instanceof Error ? err.message : 'La IA no está disponible en este momento.';
       setMessages((prev) => [
         ...prev,
         {
           role: 'model',
-          text: err instanceof Error ? err.message : 'No pude responder en este momento.',
+          text: `${msg} Si necesitas ayuda inmediata, puedes pulsar "Hablar con soporte humano" o abrir un ticket arriba.`,
+          isSystem: true,
           createdAt: new Date().toISOString(),
         },
       ]);

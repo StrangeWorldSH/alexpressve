@@ -21,6 +21,7 @@ import {
   DEFAULT_STORE_SCHEDULE,
   changeEmail,
   changePassword,
+  normalizeImageFileToDataUrl,
   requestAccountDeletion,
   revealSecretKey,
   updateProfile,
@@ -145,22 +146,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
     }
   }, [revealedSecret]);
 
-  const handleLogoFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLogoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) {
       setLogoFile(null);
       return;
     }
-    if (!file.type.startsWith('image/') || file.size > 5 * 1024 * 1024) {
-      setProfileMsg({ type: 'error', text: 'El logo debe ser una imagen menor a 5 MB.' });
+    try {
+      const normalizedUrl = await normalizeImageFileToDataUrl(file, 480, 120000);
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+      setLogoFile(file);
+      setLogoUrl(normalizedUrl);
+      setProfileMsg(null);
+    } catch (err) {
+      setProfileMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'El logo debe ser una imagen válida (JPG, PNG o WEBP).',
+      });
       setLogoFile(null);
-      return;
+    } finally {
+      e.target.value = '';
     }
-    if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
-    const nextUrl = URL.createObjectURL(file);
-    previewUrlRef.current = nextUrl;
-    setLogoFile(file);
-    setLogoUrl(nextUrl);
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {

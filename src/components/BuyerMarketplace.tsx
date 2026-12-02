@@ -48,6 +48,7 @@ import {
   loadPublicStoreBySlug,
   logoutFirebase,
   requestPostPrepCancellation,
+  resolveProductImageSrc,
   submitMultiStoreCheckout,
   submitVerifiedReview,
   subscribeBuyerPurchasesAndSubOrders,
@@ -210,6 +211,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [editPmDoc, setEditPmDoc] = useState(buyer.refundPagoMovil.documentId);
   const [editPmHolder, setEditPmHolder] = useState(buyer.refundPagoMovil.holderName);
   const [savingProfile, setSavingProfile] = useState(false);
+
+  useEffect(() => {
+    setEditPhone(buyer.phone);
+    setEditAddress(buyer.address);
+    setEditLoc(buyer.location);
+    setEditPmBank(buyer.refundPagoMovil.bankName);
+    setEditPmPhone(buyer.refundPagoMovil.phone);
+    setEditPmDoc(buyer.refundPagoMovil.documentId);
+    setEditPmHolder(buyer.refundPagoMovil.holderName);
+    setCheckoutAddress((prev) => prev || buyer.address);
+    setCheckoutLoc((prev) => prev || buyer.location);
+  }, [buyer]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -1476,8 +1489,13 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                       {group.items.map((it) => (
                         <div key={it.productId} className="p-4 flex items-center gap-3">
                           <img
-                            src={it.imageUrl || './assets/aistudio/favicon_36039323.jpeg'}
+                            src={resolveProductImageSrc(it.imageUrl)}
                             alt={it.productName}
+                            referrerPolicy="no-referrer"
+                            onError={(e) => {
+                              e.currentTarget.onerror = null;
+                              e.currentTarget.src = './assets/aistudio/favicon_36039323.jpeg';
+                            }}
                             className="w-14 h-14 rounded-xl object-cover border border-slate-200 bg-white shrink-0"
                           />
                           <div className="flex-1 min-w-0">
@@ -2163,9 +2181,13 @@ const ProductCard: React.FC<{
       <div>
         <div className="relative aspect-[4/3] bg-slate-100 overflow-hidden">
           <img
-            src={product.imageUrl || './assets/aistudio/favicon_36039323.jpeg'}
+            src={resolveProductImageSrc(product.imageUrl)}
             alt={product.name}
             referrerPolicy="no-referrer"
+            onError={(e) => {
+              e.currentTarget.onerror = null;
+              e.currentTarget.src = './assets/aistudio/favicon_36039323.jpeg';
+            }}
             className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
           />
           {product.isOffer && product.offerPriceUsd && (

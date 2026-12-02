@@ -497,6 +497,7 @@ export default function App() {
           </div>
         ) : (
           <AdminConsole
+            key={userCtx.uid}
             adminUid={userCtx.uid}
             adminEmail={userCtx.email}
             adminName={userCtx.adminName}
@@ -553,6 +554,7 @@ export default function App() {
           </div>
         ) : (
           <MerchantDashboard
+            key={userCtx.merchant.id}
             merchant={userCtx.merchant}
             exchangeRate={exchangeRate}
             onRefreshRate={() => refreshRate(true)}
@@ -619,6 +621,7 @@ export default function App() {
         </div>
       ) : (
         <BuyerMarketplace
+          key={userCtx.buyer.id}
           buyer={userCtx.buyer}
           onBuyerUpdated={(updatedBuyer) =>
             setUserCtx((prev) => (prev ? { ...prev, buyer: updatedBuyer } : prev))
