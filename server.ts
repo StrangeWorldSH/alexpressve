@@ -51,7 +51,7 @@ function parseFlexibleImageDataUrl(rawUrl: string): {
   const meta = trimmed.slice(5, commaIdx).toLowerCase();
   if (!meta.includes(';base64')) return null;
   const rawMime = meta.split(';')[0].trim();
-  if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(rawMime)) return null;
+  if (!/^image\/(png|jpeg|jpg|webp|gif|heic|heif)$/i.test(rawMime)) return null;
   const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
   const base64Data = trimmed.slice(commaIdx + 1).replace(/\s+/g, '');
   if (!base64Data || !/^[A-Za-z0-9+/=]+$/.test(base64Data)) return null;
@@ -463,15 +463,34 @@ async function withAiTimeout<T>(promise: Promise<T>, timeoutMs: number, label: s
 
 let geminiH4CooldownUntil = 0;
 
+function extractGeminiResponseText(response: {
+  text?: string;
+  candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+}): string {
+  try {
+    if (typeof response.text === 'string' && response.text.trim()) {
+      return response.text.trim();
+    }
+  } catch {
+    // Fallback to joining candidate text parts below
+  }
+  const partsText =
+    response.candidates?.[0]?.content?.parts
+      ?.map((p) => (typeof p.text === 'string' ? p.text : ''))
+      .join('') || '';
+  return partsText.trim();
+}
+
 async function generateGeminiWithFallback(params: {
   contents: unknown;
   config?: Record<string, unknown>;
   timeoutMs?: number;
   label?: string;
+  isMultimodal?: boolean;
 }) {
   const aiClient = getGeminiClient();
   if (!aiClient) throw new Error('GEMINI_NOT_CONFIGURED');
-  const timeoutMs = params.timeoutMs ?? 24000;
+  const timeoutMs = params.timeoutMs ?? (params.isMultimodal ? 28000 : 24000);
   const label = params.label ?? 'GEMINI';
   const baseConfig = params.config || {};
 
@@ -486,7 +505,7 @@ async function generateGeminiWithFallback(params: {
             ...baseConfig,
           },
         }),
-        Math.min(timeoutMs, 10000),
+        Math.min(timeoutMs, params.isMultimodal ? 20000 : 12000),
         `${label}_H4`
       );
     } catch (err) {
@@ -505,7 +524,7 @@ async function generateGeminiWithFallback(params: {
       contents: params.contents as never,
       config: fallbackConfig,
     }),
-    Math.max(timeoutMs, 26000),
+    Math.max(timeoutMs, params.isMultimodal ? 28000 : 24000),
     `${label}_LITE`
   );
 }
@@ -525,6 +544,17 @@ function getProviderOrder(): Array<'gemini' | 'groq'> {
     }
     aiProviderTurn = (aiProviderTurn + 1) % 2;
     return aiProviderTurn === 0 ? ['gemini', 'groq'] : ['groq', 'gemini'];
+  }
+  if (hasGemini) return ['gemini'];
+  if (hasGroq) return ['groq'];
+  return [];
+}
+
+function getVisionProviderOrder(): Array<'gemini' | 'groq'> {
+  const hasGemini = Boolean(getGeminiClient());
+  const hasGroq = getReadyGroqKeys(true).length > 0;
+  if (hasGemini && hasGroq) {
+    return Date.now() < geminiCooldownUntil ? ['groq', 'gemini'] : ['gemini', 'groq'];
   }
   if (hasGemini) return ['gemini'];
   if (hasGroq) return ['groq'];
@@ -1262,8 +1292,358 @@ async function readStoredPaymentKeyRecord(idToken: string): Promise<{ hash: stri
   return null;
 }
 
+function normalizeIpAddress(rawIp: string): string {
+  const clean = rawIp.trim().replace(/^\[|\]$/g, '');
+  if (!clean) return 'unknown';
+  const noPrefix = clean.replace(/^::ffff:/i, '');
+  if (noPrefix === '::1') return '127.0.0.1';
+  return noPrefix.slice(0, 80);
+}
+
+function getClientIp(req: Request): string {
+  const cfIp = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'] : '';
+  if (cfIp.trim()) return normalizeIpAddress(cfIp);
+
+  const xff = req.headers['x-forwarded-for'];
+  const xffFirst = Array.isArray(xff)
+    ? xff[0]
+    : typeof xff === 'string'
+      ? xff.split(',')[0]
+      : '';
+  if (xffFirst && xffFirst.trim()) return normalizeIpAddress(xffFirst);
+
+  const xRealIp = typeof req.headers['x-real-ip'] === 'string' ? req.headers['x-real-ip'] : '';
+  if (xRealIp.trim()) return normalizeIpAddress(xRealIp);
+
+  return normalizeIpAddress(req.ip || req.socket.remoteAddress || 'unknown');
+}
+
+interface AdminFirestoreDeviceRecord {
+  exists: boolean;
+  uid: string;
+  email: string;
+  nombre: string;
+  rol: 'admin' | 'super_admin';
+  activo: boolean;
+  authorizedDeviceId: string;
+  authorizedDeviceName: string;
+  authorizedDeviceUa: string;
+  authorizedIp: string;
+  deviceBoundAt: string;
+  lastAccessIp: string;
+  createdAt?: string;
+}
+
+const adminDeviceMemoryFallback = new Map<
+  string,
+  {
+    deviceId: string;
+    deviceName: string;
+    userAgent: string;
+    ip: string;
+    boundAt: string;
+  }
+>();
+
+async function readAdminDocFromFirestore(
+  idToken: string,
+  uid: string
+): Promise<AdminFirestoreDeviceRecord | null> {
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(
+    uid
+  )}`;
+  try {
+    const resp = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (resp.status === 404) {
+      return {
+        exists: false,
+        uid,
+        email: '',
+        nombre: '',
+        rol: 'admin',
+        activo: true,
+        authorizedDeviceId: '',
+        authorizedDeviceName: '',
+        authorizedDeviceUa: '',
+        authorizedIp: '',
+        deviceBoundAt: '',
+        lastAccessIp: '',
+      };
+    }
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as {
+      fields?: {
+        uid?: { stringValue?: string };
+        email?: { stringValue?: string };
+        nombre?: { stringValue?: string };
+        rol?: { stringValue?: string };
+        activo?: { booleanValue?: boolean };
+        dispositivo_autorizado_id?: { stringValue?: string };
+        dispositivo_autorizado_nombre?: { stringValue?: string };
+        dispositivo_autorizado_ua?: { stringValue?: string };
+        ip_autorizada?: { stringValue?: string };
+        dispositivo_vinculado_at?: { stringValue?: string };
+        ultimo_acceso_ip?: { stringValue?: string };
+        created_at?: { timestampValue?: string };
+      };
+    };
+    const f = json.fields || {};
+    return {
+      exists: true,
+      uid: f.uid?.stringValue || uid,
+      email: f.email?.stringValue || '',
+      nombre: f.nombre?.stringValue || '',
+      rol: f.rol?.stringValue === 'super_admin' ? 'super_admin' : 'admin',
+      activo: f.activo?.booleanValue !== false,
+      authorizedDeviceId: f.dispositivo_autorizado_id?.stringValue || '',
+      authorizedDeviceName: f.dispositivo_autorizado_nombre?.stringValue || '',
+      authorizedDeviceUa: f.dispositivo_autorizado_ua?.stringValue || '',
+      authorizedIp: f.ip_autorizada?.stringValue || '',
+      deviceBoundAt: f.dispositivo_vinculado_at?.stringValue || '',
+      lastAccessIp: f.ultimo_acceso_ip?.stringValue || '',
+      createdAt: f.created_at?.timestampValue,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function commitAdminDeviceRecord(params: {
+  idToken: string;
+  uid: string;
+  createDoc: boolean;
+  email: string;
+  nombre: string;
+  rol: 'admin' | 'super_admin';
+  deviceId?: string;
+  deviceName?: string;
+  userAgent?: string;
+  ip?: string;
+  boundAt?: string;
+  bindDeviceFields: boolean;
+  nowIso: string;
+}): Promise<boolean> {
+  const commitUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:commit`;
+  const docName = `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${params.uid}`;
+
+  const fields: Record<string, unknown> = {
+    ultimo_ping_at: { stringValue: params.nowIso },
+  };
+  const fieldPaths: string[] = ['ultimo_ping_at'];
+
+  if (params.ip) {
+    fields.ultimo_acceso_ip = { stringValue: params.ip.slice(0, 80) };
+    fieldPaths.push('ultimo_acceso_ip');
+  }
+
+  if (params.createDoc) {
+    fields.uid = { stringValue: params.uid };
+    fields.email = { stringValue: params.email };
+    fields.nombre = { stringValue: params.nombre.slice(0, 100) || 'Administrador' };
+    fields.rol = { stringValue: params.rol };
+    fields.activo = { booleanValue: true };
+    fieldPaths.push('uid', 'email', 'nombre', 'rol', 'activo');
+  }
+
+  if (params.bindDeviceFields && params.deviceId && params.ip) {
+    fields.dispositivo_autorizado_id = { stringValue: params.deviceId.slice(0, 128) };
+    fields.dispositivo_autorizado_nombre = {
+      stringValue: (params.deviceName || 'Dispositivo').slice(0, 120),
+    };
+    fields.dispositivo_autorizado_ua = { stringValue: (params.userAgent || '').slice(0, 240) };
+    fields.ip_autorizada = { stringValue: params.ip.slice(0, 80) };
+    fields.dispositivo_vinculado_at = { stringValue: params.boundAt || params.nowIso };
+    fieldPaths.push(
+      'dispositivo_autorizado_id',
+      'dispositivo_autorizado_nombre',
+      'dispositivo_autorizado_ua',
+      'ip_autorizada',
+      'dispositivo_vinculado_at'
+    );
+  }
+
+  const updateTransforms: Array<{ fieldPath: string; setToServerValue: 'REQUEST_TIME' }> = [
+    { fieldPath: 'updated_at', setToServerValue: 'REQUEST_TIME' },
+  ];
+  if (params.createDoc) {
+    updateTransforms.push({ fieldPath: 'created_at', setToServerValue: 'REQUEST_TIME' });
+  }
+
+  try {
+    const resp = await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: docName,
+              fields,
+            },
+            updateMask: { fieldPaths },
+            updateTransforms,
+            currentDocument: { exists: !params.createDoc },
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function verifyAdminDeviceAccess(params: {
+  req: Request;
+  idToken: string;
+  uid: string;
+  deviceId: string;
+  deviceName?: string;
+  userAgent?: string;
+  bindIfMissing: boolean;
+}): Promise<{
+  allowed: boolean;
+  firstBinding: boolean;
+  persistedInFirestore: boolean;
+  boundDeviceId: string;
+  boundDeviceName: string;
+  boundIp: string;
+  currentIp: string;
+  boundAt: string;
+  reason?: string;
+}> {
+  const currentIp = getClientIp(params.req);
+  const nowIso = new Date().toISOString();
+  const cleanDeviceId = params.deviceId.trim().slice(0, 128);
+  const cleanDeviceName = (params.deviceName || 'Navegador').trim().slice(0, 120) || 'Navegador';
+  const cleanUa = (params.userAgent || String(params.req.headers['user-agent'] || ''))
+    .trim()
+    .slice(0, 240);
+
+  const claims = await getFirebaseTokenClaims(params.idToken);
+  const stored = await readAdminDocFromFirestore(params.idToken, params.uid);
+  const memFallback = adminDeviceMemoryFallback.get(params.uid);
+
+  const effectiveDeviceId = stored?.authorizedDeviceId || memFallback?.deviceId || '';
+  const effectiveIp = stored?.authorizedIp ? normalizeIpAddress(stored.authorizedIp) : memFallback?.ip || '';
+  const effectiveDeviceName = stored?.authorizedDeviceName || memFallback?.deviceName || cleanDeviceName;
+  const effectiveBoundAt = stored?.deviceBoundAt || memFallback?.boundAt || nowIso;
+
+  if (!effectiveDeviceId || !effectiveIp) {
+    if (!params.bindIfMissing || !cleanDeviceId) {
+      return {
+        allowed: false,
+        firstBinding: false,
+        persistedInFirestore: false,
+        boundDeviceId: '',
+        boundDeviceName: '',
+        boundIp: '',
+        currentIp,
+        boundAt: '',
+        reason: 'Debes abrir la consola administrativa desde el dispositivo principal para registrarlo.',
+      };
+    }
+
+    const isBootstrap = claims?.email === 'carlosescalonash@gmail.com' && Boolean(claims.emailVerified);
+    const defaultRole: 'admin' | 'super_admin' =
+      stored?.exists ? stored.rol : isBootstrap ? 'super_admin' : 'admin';
+
+    const saved = await commitAdminDeviceRecord({
+      idToken: params.idToken,
+      uid: params.uid,
+      createDoc: Boolean(stored && !stored.exists),
+      email: stored?.email || claims?.email || 'admin@alexpressve.com',
+      nombre: stored?.nombre || (isBootstrap ? 'Super Admin' : 'Administrador'),
+      rol: defaultRole,
+      deviceId: cleanDeviceId,
+      deviceName: cleanDeviceName,
+      userAgent: cleanUa,
+      ip: currentIp,
+      boundAt: nowIso,
+      bindDeviceFields: true,
+      nowIso,
+    });
+
+    adminDeviceMemoryFallback.set(params.uid, {
+      deviceId: cleanDeviceId,
+      deviceName: cleanDeviceName,
+      userAgent: cleanUa,
+      ip: currentIp,
+      boundAt: nowIso,
+    });
+
+    return {
+      allowed: true,
+      firstBinding: true,
+      persistedInFirestore: saved,
+      boundDeviceId: cleanDeviceId,
+      boundDeviceName: cleanDeviceName,
+      boundIp: currentIp,
+      currentIp,
+      boundAt: nowIso,
+    };
+  }
+
+  const deviceMatches = Boolean(cleanDeviceId) && cleanDeviceId === effectiveDeviceId;
+  const ipMatches = currentIp === effectiveIp;
+
+  if (!deviceMatches || !ipMatches) {
+    const mismatchDetail =
+      !deviceMatches && !ipMatches
+        ? 'Ni el identificador del dispositivo ni la dirección IP coinciden con el primer equipo autorizado.'
+        : !deviceMatches
+          ? 'Este navegador/dispositivo no coincide con el primer dispositivo registrado para la administración.'
+          : `La dirección IP actual (${currentIp}) no coincide con la IP autorizada en la base de datos (${effectiveIp}).`;
+
+    return {
+      allowed: false,
+      firstBinding: false,
+      persistedInFirestore: Boolean(stored?.authorizedDeviceId),
+      boundDeviceId: effectiveDeviceId,
+      boundDeviceName: effectiveDeviceName,
+      boundIp: effectiveIp,
+      currentIp,
+      boundAt: effectiveBoundAt,
+      reason: mismatchDetail,
+    };
+  }
+
+  if (stored?.exists) {
+    void commitAdminDeviceRecord({
+      idToken: params.idToken,
+      uid: params.uid,
+      createDoc: false,
+      email: stored.email,
+      nombre: stored.nombre,
+      rol: stored.rol,
+      ip: currentIp,
+      bindDeviceFields: false,
+      nowIso,
+    });
+  }
+
+  return {
+    allowed: true,
+    firstBinding: false,
+    persistedInFirestore: Boolean(stored?.authorizedDeviceId),
+    boundDeviceId: effectiveDeviceId,
+    boundDeviceName: effectiveDeviceName,
+    boundIp: effectiveIp,
+    currentIp,
+    boundAt: effectiveBoundAt,
+  };
+}
+
 async function createApp() {
   const app = express();
+  app.set('trust proxy', true);
   app.use((req, res, next) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     if (req.path.startsWith('/api/')) {
@@ -1273,7 +1653,7 @@ async function createApp() {
         res.setHeader('Access-Control-Allow-Origin', origin === 'null' ? '*' : origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Admin-Device-Id');
       }
       if (req.method === 'OPTIONS') {
         if (origin && !allowed) {
@@ -1308,6 +1688,67 @@ async function createApp() {
     next();
   };
 
+  app.post('/api/admin/device-lock/verify', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({
+        allowed: false,
+        error: 'Esta cuenta no tiene privilegios de administrador activos en AlExpressVE.',
+      });
+      return;
+    }
+
+    const body = req.body as {
+      deviceId?: unknown;
+      deviceName?: unknown;
+      userAgent?: unknown;
+    };
+    const headerDeviceId =
+      typeof req.headers['x-admin-device-id'] === 'string' ? req.headers['x-admin-device-id'] : '';
+    const rawDeviceId =
+      typeof body?.deviceId === 'string' && body.deviceId.trim()
+        ? body.deviceId.trim()
+        : headerDeviceId.trim();
+
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(rawDeviceId)) {
+      res.status(400).json({
+        allowed: false,
+        error: 'Identificador de dispositivo inválido o faltante.',
+      });
+      return;
+    }
+
+    const result = await verifyAdminDeviceAccess({
+      req,
+      idToken,
+      uid,
+      deviceId: rawDeviceId,
+      deviceName: typeof body?.deviceName === 'string' ? body.deviceName : undefined,
+      userAgent: typeof body?.userAgent === 'string' ? body.userAgent : undefined,
+      bindIfMissing: true,
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.allowed) {
+      res.status(403).json({
+        allowed: false,
+        code: 'ADMIN_DEVICE_LOCKED',
+        error:
+          'Acceso administrativo bloqueado: la consola solo puede abrirse desde el primer dispositivo e IP registrados en la base de datos.',
+        reason: result.reason,
+        boundDeviceName: result.boundDeviceName,
+        boundIp: result.boundIp,
+        currentIp: result.currentIp,
+        boundAt: result.boundAt,
+      });
+      return;
+    }
+
+    res.json(result);
+  });
+
   app.get('/api/admin/payment-settings/status', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
     const uid = req.uid || '';
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
@@ -1315,6 +1756,21 @@ async function createApp() {
     if (!role.isAdmin) {
       res.status(403).json({ error: 'Esta función requiere una cuenta administradora autorizada.' });
       return;
+    }
+    const headerDeviceId =
+      typeof req.headers['x-admin-device-id'] === 'string' ? req.headers['x-admin-device-id'].trim() : '';
+    if (headerDeviceId) {
+      const lockCheck = await verifyAdminDeviceAccess({
+        req,
+        idToken,
+        uid,
+        deviceId: headerDeviceId,
+        bindIfMissing: false,
+      });
+      if (!lockCheck.allowed && lockCheck.boundDeviceId) {
+        res.status(403).json({ error: lockCheck.reason || 'Dispositivo o IP no autorizados para administración.' });
+        return;
+      }
     }
     res.setHeader('Cache-Control', 'no-store');
     if ((process.env.ADMIN_PAYMENT_ACCESS_KEY || '').trim()) {
@@ -1337,6 +1793,21 @@ async function createApp() {
     if (!role.isAdmin) {
       res.status(403).json({ error: 'Esta función requiere una cuenta administradora autorizada.' });
       return;
+    }
+    const headerDeviceId =
+      typeof req.headers['x-admin-device-id'] === 'string' ? req.headers['x-admin-device-id'].trim() : '';
+    if (headerDeviceId) {
+      const lockCheck = await verifyAdminDeviceAccess({
+        req,
+        idToken,
+        uid,
+        deviceId: headerDeviceId,
+        bindIfMissing: false,
+      });
+      if (!lockCheck.allowed && lockCheck.boundDeviceId) {
+        res.status(403).json({ error: lockCheck.reason || 'Dispositivo o IP no autorizados para administración.' });
+        return;
+      }
     }
 
     const now = Date.now();
@@ -2208,7 +2679,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       }
     }
 
-    const { message, history, context, imageDataUrl } = req.body as {
+    const { message, history, context, imageDataUrl, imageUrl } = req.body as {
       message?: string;
       history?: Array<{ role?: string; text?: string }>;
       context?: {
@@ -2219,10 +2690,26 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         adminPanel?: boolean;
       };
       imageDataUrl?: string;
+      imageUrl?: string;
     };
 
-    const rawImageInput = typeof imageDataUrl === 'string' ? imageDataUrl.trim() : '';
-    const parsedImage = rawImageInput ? parseFlexibleImageDataUrl(rawImageInput) : null;
+    const rawImageInput =
+      typeof imageDataUrl === 'string' && imageDataUrl.trim()
+        ? imageDataUrl.trim()
+        : typeof imageUrl === 'string' && imageUrl.trim()
+          ? imageUrl.trim()
+          : '';
+    let parsedImage = rawImageInput ? parseFlexibleImageDataUrl(rawImageInput) : null;
+    if (rawImageInput && !parsedImage) {
+      const loadedExternal = await loadImagePartForGemini(rawImageInput);
+      if (loadedExternal.part) {
+        parsedImage = {
+          mimeType: loadedExternal.part.inlineData.mimeType,
+          data: loadedExternal.part.inlineData.data,
+          fullUrl: `data:${loadedExternal.part.inlineData.mimeType};base64,${loadedExternal.part.inlineData.data}`,
+        };
+      }
+    }
     if (rawImageInput && !parsedImage) {
       res.status(400).json({
         error: 'La imagen adjunta no tiene un formato válido o supera el tamaño permitido (usa JPG, PNG o WEBP).',
@@ -2237,19 +2724,14 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     const effectiveMessage =
       cleanMessage || 'Analiza detalladamente esta imagen y dime qué observas y si es apta para AlExpressVE.';
 
-    const providers = getProviderOrder();
-    if (providers.length === 0) {
+    const orderedProviders = parsedImage ? getVisionProviderOrder() : getProviderOrder();
+    if (orderedProviders.length === 0) {
       res.status(503).json({
         error:
           'La IA de ayuda requiere GEMINI_API_KEY o GROQ_API_KEYS configurada en los secretos del servidor.',
       });
       return;
     }
-
-    const orderedProviders: Array<'gemini' | 'groq'> =
-      parsedImage && providers.includes('gemini') && Date.now() >= geminiCooldownUntil
-        ? ['gemini', ...providers.filter((p) => p !== 'gemini')]
-        : providers;
 
     const safeHistory = Array.isArray(history)
       ? history
@@ -2278,27 +2760,33 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       }`,
       `Dispositivo: ${context?.isAndroid ? 'Móvil / APK Android' : 'Web / Escritorio Windows'}`,
       context?.docType ? `Documento de la tienda: ${context.docType}` : '',
-      parsedImage ? 'El usuario adjuntó una fotografía real para análisis visual.' : '',
+      parsedImage ? 'VISIÓN ACTIVA: El usuario adjuntó una imagen real en este mensaje; obsérvala y descríbela directamente.' : '',
       isAdminUser ? 'ROL VERIFICADO: ADMINISTRADOR DEL SISTEMA.' : '',
     ]
       .filter(Boolean)
       .join(' | ');
 
     const prompt = `${safeHistory ? `Historial reciente:\n${safeHistory}\n\n` : ''}${
-      groundedData ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA RESPONDER; NO INVENTES NINGÚN DATO FUERA DE ESTO):\n${groundedData}\n\n` : ''
-    }Contexto del usuario: ${ctxLines}\nSolicitud actual: ${effectiveMessage}`;
+      groundedData ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA CONSULTAS DE CATÁLOGO/TIENDAS/PEDIDOS):\n${groundedData}\n\n` : ''
+    }Contexto del usuario: ${ctxLines}\n${
+      parsedImage
+        ? 'IMPORTANTE: Tienes una imagen adjunta en este turno. Examínala visualmente, lee cualquier texto visible en ella y responde directamente sobre su contenido.\n'
+        : ''
+    }Solicitud actual: ${effectiveMessage}`;
 
     const baseRules = isAdminUser
       ? `Eres la IA Maestra y Asistente Técnico de AlExpressVE hablando con un ADMINISTRADOR VERIFICADO.
 Responde en español claro y completo basándote únicamente en datos reales.
+Cuando se adjunte una imagen, analízala visualmente en detalle (objetos, capturas de pantalla, errores, texto legible, comprobantes o productos) y responde basándote en lo que ves.
 ${ADMIN_CODEBASE_KNOWLEDGE}`
       : `Eres el asistente oficial de AlExpressVE (comercio electrónico exclusivo de Venezuela).
-Responde siempre en español claro, preciso y amable (máximo 5 frases).
-REGLAS ESTRICTAS DE VERACIDAD:
-1. NUNCA inventes productos, precios, tiendas, ofertas, estados de pedidos ni tiempos ficticios. Usa ÚNICAMENTE los DATOS REALES DE FIRESTORE incluidos en el contexto. Si un producto o pedido no aparece en los datos reales, dilo con honestidad.
-2. En AlExpressVE NO existen reservas ni apartados de productos, NO existe pago contra entrega, NO existe Stripe ni Cashea, ni compras sin cuenta ni acceso con Google. Todo comprador es 18+ y verificado.
-3. Si el usuario pregunta por envíos, pagos (Pago Móvil o Transferencia a cuentas AlExpressVE), comisiones (20% productos / 80% tienda, 0% en delivery) o seguimiento de pedidos, responde con precisión.
-4. Si el usuario necesita atención de un administrador humano, puede usar "Hablar con soporte humano" o abrir un ticket desde el Centro de Ayuda.`;
+Responde siempre en español claro, preciso y amable (máximo 5 frases, o más si explicas una imagen compleja).
+REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
+1. NUNCA inventes productos, precios, tiendas, ofertas, estados de pedidos ni tiempos ficticios. Para datos del catálogo/tiendas usa ÚNICAMENTE los DATOS REALES DE FIRESTORE incluidos en el contexto.
+2. REGLA DE VISIÓN DE IMÁGENES: Si el usuario adjunta una fotografía o captura de pantalla, TIENES CAPACIDAD DE VISIÓN MULTIMODAL. Observa directamente la imagen adjunta, describe lo que ves o lee el texto visible para responder la pregunta del usuario (no rechaces ver la imagen por la regla de Firestore).
+3. En AlExpressVE NO existen reservas ni apartados de productos, NO existe pago contra entrega, NO existe Stripe ni Cashea, ni compras sin cuenta ni acceso con Google. Todo comprador es 18+ y verificado.
+4. Si el usuario pregunta por envíos, pagos (Pago Móvil o Transferencia a cuentas AlExpressVE), comisiones (20% productos / 80% tienda, 0% en delivery) o seguimiento de pedidos, responde con precisión.
+5. Si el usuario necesita atención de un administrador humano, puede usar "Hablar con soporte humano" o abrir un ticket desde el Centro de Ayuda.`;
 
     const providerErrors: string[] = [];
     for (const provider of orderedProviders) {
@@ -2315,23 +2803,20 @@ REGLAS ESTRICTAS DE VERACIDAD:
           geminiParts.push({ text: prompt });
 
           const response = await generateGeminiWithFallback({
-            contents: { parts: geminiParts },
+            contents: [{ role: 'user', parts: geminiParts }],
             config: {
               systemInstruction: baseRules,
             },
-            timeoutMs: 26000,
+            timeoutMs: parsedImage ? 28000 : 24000,
             label: 'GEMINI_HELP',
+            isMultimodal: Boolean(parsedImage),
           });
 
-          const partsText =
-            response.candidates?.[0]?.content?.parts
-              ?.map((p) => (typeof p.text === 'string' ? p.text : ''))
-              .join('') || '';
-          const finalReply = (response.text || partsText).trim();
+          const finalReply = extractGeminiResponseText(response);
           if (finalReply) {
             res.json({
               reply: finalReply,
-              mode: 'text',
+              mode: parsedImage ? 'vision' : isAdminUser ? 'admin' : 'text',
               isAdminMode: isAdminUser,
             });
             return;
@@ -2356,9 +2841,13 @@ REGLAS ESTRICTAS DE VERACIDAD:
 
           const groqGroundedText = `${
             groundedData
-              ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA RESPONDER; NO INVENTES NINGÚN DATO FUERA DE ESTO):\n${groundedData}\n\n`
+              ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA CONSULTAS DE CATÁLOGO/TIENDAS/PEDIDOS):\n${groundedData}\n\n`
               : ''
-          }Contexto del usuario: ${ctxLines}\nSolicitud actual: ${effectiveMessage}`;
+          }Contexto del usuario: ${ctxLines}\n${
+            parsedImage
+              ? 'IMPORTANTE: Observa directamente la imagen adjunta y responde sobre lo que ves.\n'
+              : ''
+          }Solicitud actual: ${effectiveMessage}`;
 
           if (parsedImage) {
             groqMessages.push({
@@ -2388,13 +2877,13 @@ REGLAS ESTRICTAS DE VERACIDAD:
             jsonMode: false,
             messages: groqMessages,
             maxTokens: 800,
-            timeoutMs: 11000,
+            timeoutMs: parsedImage ? 18000 : 12000,
           });
 
           if (rawReply) {
             res.json({
               reply: rawReply,
-              mode: 'text',
+              mode: parsedImage ? 'vision' : isAdminUser ? 'admin' : 'text',
               isAdminMode: isAdminUser,
             });
             return;
@@ -2582,7 +3071,7 @@ REGLAS ESTRICTAS DE VERACIDAD:
     }
 
     const loadedImage = await loadImagePartForGemini(rawImageUrl);
-    const providers = getProviderOrder();
+    const providers = loadedImage.part ? getVisionProviderOrder() : getProviderOrder();
 
     if (providers.length === 0) {
       res.json({
@@ -2636,7 +3125,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido con las claves exactas: {"approved":
           contentsParts.push({ text: inspectionPrompt });
 
           const response = await generateGeminiWithFallback({
-            contents: { parts: contentsParts },
+            contents: [{ role: 'user', parts: contentsParts }],
             config: {
               responseMimeType: 'application/json',
               responseSchema: {
@@ -2655,10 +3144,11 @@ Devuelve ÚNICAMENTE un objeto JSON válido con las claves exactas: {"approved":
                 required: ['approved', 'titleApt', 'descriptionApt', 'imageApt', 'reason', 'suggestions'],
               },
             },
-            timeoutMs: 14000,
+            timeoutMs: loadedImage.part ? 20000 : 14000,
             label: 'GEMINI_MODERATE',
+            isMultimodal: Boolean(loadedImage.part),
           });
-          parsed = parseJsonFromAiText<ModerationJson>(response.text || '');
+          parsed = parseJsonFromAiText<ModerationJson>(extractGeminiResponseText(response));
         } else if (provider === 'groq') {
           const groqParts: GroqContentPart[] = [{ type: 'text', text: inspectionPrompt }];
           if (loadedImage.part) {
@@ -2803,7 +3293,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido con las claves exactas: {"approved":
       return;
     }
 
-    const providers = getProviderOrder();
+    const providers = getVisionProviderOrder();
     if (providers.length === 0) {
       res.status(503).json({
         verified: false,
@@ -2877,7 +3367,7 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
             model: 'meta-llama/llama-4-scout-17b-16e-instruct',
             jsonMode: true,
             maxTokens: 700,
-            timeoutMs: 14000,
+            timeoutMs: 18000,
             messages: [
               {
                 role: 'system',
@@ -2901,7 +3391,7 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
           geminiParts.push({ text: promptText });
 
           const response = await generateGeminiWithFallback({
-            contents: { parts: geminiParts },
+            contents: [{ role: 'user', parts: geminiParts }],
             config: {
               responseMimeType: 'application/json',
               responseSchema: {
@@ -2928,10 +3418,11 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
                 ],
               },
             },
-            timeoutMs: 18000,
+            timeoutMs: 24000,
             label: 'GEMINI_KYC',
+            isMultimodal: true,
           });
-          parsed = parseJsonFromAiText<VerifyAiJson>(response.text || '');
+          parsed = parseJsonFromAiText<VerifyAiJson>(extractGeminiResponseText(response));
         }
 
         if (parsed && typeof parsed.verified === 'boolean') {
@@ -3146,7 +3637,7 @@ Devuelve ÚNICAMENTE JSON válido:
     };
 
     let precheck: BuyerPrecheckJson | null = null;
-    const providers = getProviderOrder();
+    const providers = getVisionProviderOrder();
     const providerErrors: string[] = [];
 
     for (const provider of providers) {
@@ -3159,7 +3650,7 @@ Devuelve ÚNICAMENTE JSON válido:
             { text: promptText },
           ];
           const r = await generateGeminiWithFallback({
-            contents: { parts },
+            contents: [{ role: 'user', parts }],
             config: {
               responseMimeType: 'application/json',
               responseSchema: {
@@ -3182,10 +3673,11 @@ Devuelve ÚNICAMENTE JSON válido:
                 ],
               },
             },
-            timeoutMs: 16000,
+            timeoutMs: 24000,
             label: 'BUYER_KYC_PRECHECK',
+            isMultimodal: true,
           });
-          parsed = parseJsonFromAiText<Partial<BuyerPrecheckJson>>(r.text || '');
+          parsed = parseJsonFromAiText<Partial<BuyerPrecheckJson>>(extractGeminiResponseText(r));
         } else if (provider === 'groq') {
           const content: GroqContentPart[] = [
             { type: 'text', text: promptText },

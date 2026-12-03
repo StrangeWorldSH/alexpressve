@@ -79,6 +79,12 @@ service cloud.firestore {
         && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 100
         && data.rol in ['admin', 'super_admin']
         && data.activo is bool
+        && (!('dispositivo_autorizado_id' in data) || (data.dispositivo_autorizado_id is string && data.dispositivo_autorizado_id.size() <= 128))
+        && (!('dispositivo_autorizado_nombre' in data) || (data.dispositivo_autorizado_nombre is string && data.dispositivo_autorizado_nombre.size() <= 120))
+        && (!('dispositivo_autorizado_ua' in data) || (data.dispositivo_autorizado_ua is string && data.dispositivo_autorizado_ua.size() <= 240))
+        && (!('ip_autorizada' in data) || (data.ip_autorizada is string && data.ip_autorizada.size() <= 80))
+        && (!('dispositivo_vinculado_at' in data) || (data.dispositivo_vinculado_at is string && data.dispositivo_vinculado_at.size() <= 50))
+        && (!('ultimo_acceso_ip' in data) || (data.ultimo_acceso_ip is string && data.ultimo_acceso_ip.size() <= 80))
         && data.created_at is timestamp
         && data.updated_at is timestamp;
     }
@@ -312,11 +318,15 @@ service cloud.firestore {
         && data.created_at is timestamp;
     }
 
-    // 0. Admin Roles Directory
+    // 0. Admin Roles Directory (with immutable first-device + IP lock)
     match /admins_alexpress/{uid} {
       allow get: if isOwner(uid) || isAdmin();
       allow list: if isAdmin();
-      allow create: if (isSuperAdmin() || (isOwner(uid) && isBootstrapSuperAdmin()))
+      allow create: if (
+          isSuperAdmin()
+          || (isOwner(uid) && isBootstrapSuperAdmin())
+          || (isOwner(uid) && isAdmin() && incoming().rol == 'admin' && incoming().activo == true)
+        )
         && isValidId(uid)
         && isValidAdminDoc(incoming(), uid)
         && incoming().created_at == request.time
@@ -327,13 +337,40 @@ service cloud.firestore {
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && (
+          existing().get('dispositivo_autorizado_id', '') == ''
+          || (
+            incoming().get('dispositivo_autorizado_id', '') == existing().get('dispositivo_autorizado_id', '')
+            && incoming().get('ip_autorizada', '') == existing().get('ip_autorizada', '')
+            && incoming().get('dispositivo_vinculado_at', '') == existing().get('dispositivo_vinculado_at', '')
+          )
+        )
+        && (
           isSuperAdmin()
           || (
             isOwner(uid)
             && isAdmin()
             && incoming().rol == existing().rol
             && incoming().activo == existing().activo
-            && incoming().diff(existing()).affectedKeys().hasOnly(['ultimo_ping_at', 'updated_at'])
+            && (
+              (
+                existing().get('dispositivo_autorizado_id', '') == ''
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'dispositivo_autorizado_id',
+                  'dispositivo_autorizado_nombre',
+                  'dispositivo_autorizado_ua',
+                  'ip_autorizada',
+                  'dispositivo_vinculado_at',
+                  'ultimo_acceso_ip',
+                  'ultimo_ping_at',
+                  'updated_at'
+                ])
+              )
+              || incoming().diff(existing()).affectedKeys().hasOnly([
+                'ultimo_ping_at',
+                'ultimo_acceso_ip',
+                'updated_at'
+              ])
+            )
           )
         );
       allow delete: if isSuperAdmin() && uid != request.auth.uid;

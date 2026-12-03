@@ -186,7 +186,25 @@ export interface AdminUserRecord {
   role: 'admin' | 'super_admin';
   active: boolean;
   lastOnlineAt: string;
+  authorizedDeviceId?: string;
+  authorizedDeviceName?: string;
+  authorizedIp?: string;
+  deviceBoundAt?: string;
+  lastAccessIp?: string;
   createdAt: string;
+}
+
+export interface AdminDeviceLockStatus {
+  allowed: boolean;
+  firstBinding: boolean;
+  persistedInFirestore: boolean;
+  boundDeviceId: string;
+  boundDeviceName: string;
+  boundIp: string;
+  currentIp: string;
+  boundAt: string;
+  reason?: string;
+  code?: string;
 }
 
 export interface Product {

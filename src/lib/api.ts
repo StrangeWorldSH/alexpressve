@@ -56,8 +56,10 @@ import {
   normalizePhoneVEInput,
   round2,
 } from './commission';
+import { detectDeviceContext } from './device';
 import { isInsideVenezuela } from './venezuela';
 import type {
+  AdminDeviceLockStatus,
   AdminUserRecord,
   AiQuestionLog,
   AuditLogEntry,
@@ -502,6 +504,13 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
   }
+  if (url.startsWith('/api/admin/') && typeof localStorage !== 'undefined') {
+    try {
+      headers.set('X-Admin-Device-Id', getLocalDeviceId());
+    } catch {
+      // ignore
+    }
+  }
   if (auth.currentUser) {
     try {
       const idToken = await auth.currentUser.getIdToken();
@@ -526,7 +535,8 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
       !contentType.includes('application/json') ||
       resp.status === 404 ||
       resp.status === 405 ||
-      resp.status >= 502);
+      resp.status === 502 ||
+      resp.status === 504);
 
   // Auto-failover to Railway / same-origin / Cloud Run backend if primary origin failed, 404'd, or served static HTML
   if (needsFallback) {
@@ -604,8 +614,10 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     const err = new Error(data.error || fallbackMessage) as Error & {
       seniat?: SeniatVerificationResult;
       status?: number;
+      payload?: unknown;
     };
     err.status = resp.status;
+    err.payload = data;
     if (data.seniat) err.seniat = data.seniat;
     throw err;
   }
@@ -5090,6 +5102,11 @@ export function subscribeAdminsForAdmin(
             role: x.rol === 'super_admin' ? 'super_admin' : 'admin',
             active: x.activo !== false,
             lastOnlineAt: String(x.ultimo_ping_at || ''),
+            authorizedDeviceId: String(x.dispositivo_autorizado_id || ''),
+            authorizedDeviceName: String(x.dispositivo_autorizado_nombre || ''),
+            authorizedIp: String(x.ip_autorizada || ''),
+            deviceBoundAt: String(x.dispositivo_vinculado_at || ''),
+            lastAccessIp: String(x.ultimo_acceso_ip || ''),
             createdAt: toIsoDate(x.created_at),
           };
         })
@@ -5100,6 +5117,140 @@ export function subscribeAdminsForAdmin(
       onError?.(err);
     }
   );
+}
+
+export async function verifyOrBindAdminDevice(params: {
+  uid: string;
+  email: string;
+  name: string;
+}): Promise<AdminDeviceLockStatus> {
+  const deviceId = getLocalDeviceId();
+  const devCtx = detectDeviceContext();
+  const cleanUa = (typeof navigator !== 'undefined' ? navigator.userAgent : '').slice(0, 220);
+
+  if (!isStaticNoBackendHost()) {
+    try {
+      return await apiFetch<AdminDeviceLockStatus>('/api/admin/device-lock/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          deviceId,
+          deviceName: devCtx.deviceName,
+          userAgent: cleanUa,
+        }),
+      });
+    } catch (err) {
+      const e = err as {
+        status?: number;
+        isBackendOffline?: boolean;
+        payload?: Partial<AdminDeviceLockStatus>;
+        message?: string;
+      };
+      if (e?.status === 403 && e?.payload?.code === 'ADMIN_DEVICE_LOCKED') {
+        return {
+          allowed: false,
+          firstBinding: false,
+          persistedInFirestore: true,
+          boundDeviceId: String(e.payload.boundDeviceId || ''),
+          boundDeviceName: String(e.payload.boundDeviceName || 'Dispositivo principal'),
+          boundIp: String(e.payload.boundIp || ''),
+          currentIp: String(e.payload.currentIp || ''),
+          boundAt: String(e.payload.boundAt || ''),
+          reason: e.payload.reason || e.message,
+          code: 'ADMIN_DEVICE_LOCKED',
+        };
+      }
+      if (!e?.isBackendOffline && e?.status !== 404 && e?.status !== 405) {
+        throw err;
+      }
+    }
+  }
+
+  // Static-host fallback: enforce device lock in Firestore directly
+  const ref = doc(db, COLLECTIONS.ADMINS, params.uid);
+  const snap = await getDoc(ref);
+  const nowIso = new Date().toISOString();
+  if (snap.exists()) {
+    const data = snap.data() as Record<string, unknown>;
+    const storedId = String(data.dispositivo_autorizado_id || '').trim();
+    const storedIp = String(data.ip_autorizada || '').trim();
+    const storedName = String(data.dispositivo_autorizado_nombre || 'Dispositivo principal');
+    const storedBoundAt = String(data.dispositivo_vinculado_at || '');
+    if (storedId) {
+      if (storedId !== deviceId) {
+        return {
+          allowed: false,
+          firstBinding: false,
+          persistedInFirestore: true,
+          boundDeviceId: storedId,
+          boundDeviceName: storedName,
+          boundIp: storedIp || 'desconocida',
+          currentIp: 'static-client',
+          boundAt: storedBoundAt,
+          reason: 'Este navegador/dispositivo no coincide con el primer dispositivo autorizado para administración.',
+          code: 'ADMIN_DEVICE_LOCKED',
+        };
+      }
+      return {
+        allowed: true,
+        firstBinding: false,
+        persistedInFirestore: true,
+        boundDeviceId: storedId,
+        boundDeviceName: storedName,
+        boundIp: storedIp || 'static-client',
+        currentIp: storedIp || 'static-client',
+        boundAt: storedBoundAt,
+      };
+    }
+
+    await updateDoc(ref, {
+      dispositivo_autorizado_id: deviceId,
+      dispositivo_autorizado_nombre: devCtx.deviceName.slice(0, 120),
+      dispositivo_autorizado_ua: cleanUa,
+      ip_autorizada: 'static-client',
+      dispositivo_vinculado_at: nowIso,
+      ultimo_acceso_ip: 'static-client',
+      ultimo_ping_at: nowIso,
+      updated_at: serverTimestamp(),
+    });
+    return {
+      allowed: true,
+      firstBinding: true,
+      persistedInFirestore: true,
+      boundDeviceId: deviceId,
+      boundDeviceName: devCtx.deviceName,
+      boundIp: 'static-client',
+      currentIp: 'static-client',
+      boundAt: nowIso,
+    };
+  }
+
+  const isBootstrap = params.email.toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL;
+  await setDoc(ref, {
+    uid: params.uid,
+    email: params.email.toLowerCase(),
+    nombre: params.name || (isBootstrap ? 'Super Admin' : 'Administrador'),
+    rol: isBootstrap ? 'super_admin' : 'admin',
+    activo: true,
+    ultimo_ping_at: nowIso,
+    dispositivo_autorizado_id: deviceId,
+    dispositivo_autorizado_nombre: devCtx.deviceName.slice(0, 120),
+    dispositivo_autorizado_ua: cleanUa,
+    ip_autorizada: 'static-client',
+    dispositivo_vinculado_at: nowIso,
+    ultimo_acceso_ip: 'static-client',
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  });
+  return {
+    allowed: true,
+    firstBinding: true,
+    persistedInFirestore: true,
+    boundDeviceId: deviceId,
+    boundDeviceName: devCtx.deviceName,
+    boundIp: 'static-client',
+    currentIp: 'static-client',
+    boundAt: nowIso,
+  };
 }
 
 export async function pingAdminOnline(uid: string, email: string, name: string): Promise<void> {
@@ -5409,7 +5560,7 @@ export async function askHelpAssistant(payload: {
     });
   } catch (err) {
     const e = err as { status?: number; isBackendOffline?: boolean };
-    if (e?.isBackendOffline || e?.status === 405 || e?.status === 404 || e?.status === 503) {
+    if (e?.isBackendOffline || e?.status === 405 || e?.status === 404) {
       throw new Error('STATIC_NO_BACKEND_AI');
     }
     throw err;

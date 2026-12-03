@@ -354,4 +354,38 @@ test('Firestore catalog/category queries comply with firestore.rules list restri
   assert.equal(mapPickerCode.includes("setMapMode('google')"), true);
 });
 
+test('AI vision endpoints prioritize vision-capable models and handle non-typed image uploads', () => {
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('getVisionProviderOrder'), true);
+  assert.equal(serverCode.includes('extractGeminiResponseText'), true);
+  assert.equal(serverCode.includes('REGLA DE VISIÓN DE IMÁGENES'), true);
+  assert.equal(serverCode.includes('loadImagePartForGemini(rawImageInput)'), true);
 
+  const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
+  assert.equal(helpCode.includes('attachingImage'), true);
+  assert.equal(helpCode.includes('Vista previa'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('e?.status === 503'), false);
+});
+
+test('Admin first-device and IP lock is enforced in Firestore rules, server API, and App gate', () => {
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
+    entities: { AdminUser: { properties: Record<string, unknown> } };
+  };
+  assert.ok(blueprint.entities.AdminUser.properties.dispositivo_autorizado_id);
+  assert.ok(blueprint.entities.AdminUser.properties.ip_autorizada);
+
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rulesCode.includes("existing().get('dispositivo_autorizado_id', '') == ''"), true);
+  assert.equal(rulesCode.includes("incoming().get('ip_autorizada', '') == existing().get('ip_autorizada', '')"), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('/api/admin/device-lock/verify'), true);
+  assert.equal(serverCode.includes('getClientIp(params.req)'), true);
+  assert.equal(serverCode.includes('ADMIN_DEVICE_LOCKED'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('verifyOrBindAdminDevice'), true);
+  assert.equal(appCode.includes("adminDeviceLock.status === 'blocked'"), true);
+});

@@ -98,6 +98,7 @@ import {
 import { round2 } from '../lib/commission';
 import { detectDeviceContext } from '../lib/device';
 import type {
+  AdminDeviceLockStatus,
   AdminUserRecord,
   AiQuestionLog,
   AppModule,
@@ -129,6 +130,7 @@ interface AdminConsoleProps {
   adminEmail: string;
   adminName: string;
   adminRole: 'admin' | 'super_admin';
+  deviceLockInfo?: AdminDeviceLockStatus | null;
   exchangeRate: ExchangeRateInfo | null;
   onRefreshRate: () => Promise<void>;
   onLogout: () => void;
@@ -157,6 +159,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   adminEmail,
   adminName,
   adminRole,
+  deviceLockInfo,
   exchangeRate,
   onRefreshRate,
   onLogout,
@@ -662,8 +665,11 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 <p className="font-display text-sm sm:text-base font-extrabold text-slate-950 truncate">
                   AlExpressVE Administración · {navItems.find((i) => i.id === section)?.label}
                 </p>
-                <p className="text-[11px] font-mono font-bold text-slate-900 tabular-nums">
+                <p className="text-[11px] font-mono font-bold text-slate-900 tabular-nums truncate">
                   BCV: {exchangeRate ? `Bs. ${exchangeRate.rate.toFixed(2)}` : '—'} · Admins en línea: {onlineAdminsCount || 1}
+                  {deviceLockInfo?.boundIp
+                    ? ` · Equipo único IP: ${deviceLockInfo.boundIp}`
+                    : ''}
                 </p>
               </div>
             </div>
@@ -2241,9 +2247,12 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     setMasterAiImage('');
                     setMasterAiLoading(true);
                     try {
+                      const historyForApi = masterAiMsgs
+                        .slice(-6)
+                        .map((m) => ({ role: m.role, text: m.text, createdAt: m.createdAt }));
                       const res = await askHelpAssistant({
                         message: text,
-                        history: masterAiMsgs.slice(-6),
+                        history: historyForApi,
                         context: { screen: 'admin', userRole: 'admin', isAndroid: device.isAndroid, adminPanel: true },
                         imageDataUrl: imgSnapshot || undefined,
                       });
@@ -2266,11 +2275,18 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 >
                   {masterAiImage && (
                     <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
-                      <span className="font-semibold text-slate-700 truncate">Imagen lista para análisis</span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <img
+                          src={masterAiImage}
+                          alt="Vista previa"
+                          className="w-8 h-8 rounded-lg object-cover border border-slate-200 bg-white shrink-0"
+                        />
+                        <span className="font-semibold text-slate-700 truncate">Imagen lista para análisis visual</span>
+                      </div>
                       <button
                         type="button"
                         onClick={() => setMasterAiImage('')}
-                        className="text-red-600 font-bold cursor-pointer"
+                        className="text-red-600 font-bold cursor-pointer shrink-0"
                       >
                         Quitar
                       </button>
@@ -2503,6 +2519,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           {a.name} · <span className="font-mono">{a.role}</span>
                         </p>
                         <p className="text-slate-500">{a.email} · UID: {a.uid}</p>
+                        {a.authorizedIp ? (
+                          <p className="text-[11px] font-mono text-emerald-800 mt-0.5">
+                            Único dispositivo autorizado: {a.authorizedDeviceName || 'Registrado'} · IP: {a.authorizedIp}
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-amber-700 mt-0.5">
+                            Pendiente de vincular primer dispositivo e IP al entrar a la consola.
+                          </p>
+                        )}
                       </div>
                       {adminRole === 'super_admin' && a.uid !== adminUid && (
                         <button

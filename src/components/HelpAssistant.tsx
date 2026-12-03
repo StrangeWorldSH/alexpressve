@@ -224,20 +224,49 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     }
   }, [open, activeTab, messages, supportMessages, loading, aiDisconnected]);
 
+  const [attachingImage, setAttachingImage] = useState(false);
+
   const handleAttachChatFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setChatError(null);
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    setChatFile(file);
-    if (file.type.startsWith('image/')) {
+
+    const mime = (file.type || '').toLowerCase();
+    const hasImageExt = /\.(jpe?g|png|webp|gif|bmp|avif|ico|jfif|heic|heif)$/i.test(file.name);
+    const isPdf = mime === 'application/pdf' || /\.pdf$/i.test(file.name);
+    const isLikelyImage =
+      mime.startsWith('image/') || hasImageExt || (!mime && !/\.(pdf|txt|csv|doc|docx|zip|rar)$/i.test(file.name));
+
+    if (!aiDisconnected && !isLikelyImage) {
+      setChatFile(null);
+      setChatImageDataUrl('');
+      setChatError(
+        isPdf
+          ? 'El chat con IA solo analiza imágenes (JPG, PNG, WEBP). Para enviar PDF usa "Soporte humano" o "Tickets".'
+          : 'Formato no soportado para el chat con IA. Adjunta una imagen JPG, PNG o WEBP.'
+      );
+      return;
+    }
+
+    if (isLikelyImage) {
+      setAttachingImage(true);
+      setChatFile(file);
       try {
         const normalized = await normalizeImageFileToDataUrl(file, 920, 145000);
         setChatImageDataUrl(normalized);
-      } catch {
+      } catch (err) {
+        setChatFile(null);
         setChatImageDataUrl('');
+        setChatError(err instanceof Error ? err.message : 'No se pudo procesar la imagen seleccionada.');
+      } finally {
+        setAttachingImage(false);
       }
+      return;
     }
-    e.target.value = '';
+
+    setChatFile(file);
+    setChatImageDataUrl('');
   };
 
   const handleRequestHumanSupport = async () => {
@@ -298,7 +327,15 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     const trimmed = questionText.trim();
     const attachedImg = chatImageDataUrl;
     const attachedFile = chatFile;
+    if (attachingImage) {
+      setChatError('Espera un instante mientras se procesa la imagen adjunta.');
+      return;
+    }
     if ((!trimmed && !attachedImg && !attachedFile) || loading) return;
+    if (!aiDisconnected && attachedFile && !attachedImg) {
+      setChatError('La imagen adjunta no pudo procesarse para la IA. Adjúntala nuevamente en JPG, PNG o WEBP.');
+      return;
+    }
     setChatError(null);
 
     if (aiDisconnected && activeSupportChat && activeUserUid) {
@@ -677,9 +714,18 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 className="p-3 border-t border-slate-200 bg-white space-y-2"
               >
                 {chatError && <p className="text-[11px] font-semibold text-red-600">{chatError}</p>}
-                {(chatImageDataUrl || chatFile) && (
+                {(attachingImage || chatImageDataUrl || chatFile) && (
                   <div className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
-                    <span className="flex-1 truncate font-medium">{chatFile?.name || 'Imagen lista'}</span>
+                    {chatImageDataUrl && (
+                      <img
+                        src={chatImageDataUrl}
+                        alt="Vista previa"
+                        className="w-9 h-9 rounded-lg object-cover border border-slate-200 bg-white shrink-0"
+                      />
+                    )}
+                    <span className="flex-1 truncate font-medium">
+                      {attachingImage ? 'Procesando imagen para IA...' : chatFile?.name || 'Imagen lista'}
+                    </span>
                     <button
                       type="button"
                       onClick={() => {
@@ -695,19 +741,24 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 <div className="flex items-center gap-1.5">
                   <label className="p-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer shrink-0">
                     <Paperclip className="w-4 h-4 text-slate-700" />
-                    <input type="file" accept="image/*,.pdf" onChange={handleAttachChatFile} className="sr-only" />
+                    <input
+                      type="file"
+                      accept={aiDisconnected ? 'image/*,.pdf' : 'image/*'}
+                      onChange={handleAttachChatFile}
+                      className="sr-only"
+                    />
                   </label>
                   <input
                     type="text"
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    placeholder={aiDisconnected ? 'Escribe al administrador...' : 'Escribe tu consulta...'}
+                    placeholder={aiDisconnected ? 'Escribe al administrador...' : 'Escribe tu consulta o adjunta una foto...'}
                     className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-300 rounded-xl"
                   />
                   <button
                     type="submit"
-                    disabled={loading}
-                    className="px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold cursor-pointer"
+                    disabled={loading || attachingImage}
+                    className="px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold cursor-pointer disabled:opacity-60"
                   >
                     <Send className="w-4 h-4" />
                   </button>

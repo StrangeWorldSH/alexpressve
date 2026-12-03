@@ -22,6 +22,7 @@ import {
   subscribeMerchantProfile,
   subscribeUserNotifications,
   updateBuyerNotificationPrefs,
+  verifyOrBindAdminDevice,
   verifyPasswordResetOobCode,
   type DetectedUserContext,
 } from './lib/api';
@@ -29,6 +30,7 @@ import { detectDeviceContext } from './lib/device';
 import { auth } from './lib/firebase';
 import { triggerBrowserPushNotification } from './lib/notifications';
 import type {
+  AdminDeviceLockStatus,
   AppModule,
   ExchangeRateInfo,
   GeoCheckResult,
@@ -90,6 +92,11 @@ export default function App() {
   const [adminResetMsg, setAdminResetMsg] = useState<string | null>(null);
   const [adminLoginAttempted, setAdminLoginAttempted] = useState(false);
   const [adminRecoveryOpen, setAdminRecoveryOpen] = useState(false);
+  const [adminDeviceLock, setAdminDeviceLock] = useState<{
+    status: 'idle' | 'checking' | 'allowed' | 'blocked';
+    info: AdminDeviceLockStatus | null;
+    error?: string;
+  }>({ status: 'idle', info: null });
 
   // Firebase ?mode=resetPassword&oobCode=... redirect handler
   const [urlResetCode, setUrlResetCode] = useState<string | null>(() => {
@@ -317,6 +324,52 @@ export default function App() {
     }
   }, [checkingAuth, activeModule, firebaseUser, userCtx, adminLoginAttempted, syncUrl]);
 
+  // Enforce first-device + IP lock whenever an admin opens the Admin Console
+  useEffect(() => {
+    if (checkingAuth || activeModule !== 'admin' || !firebaseUser || !userCtx?.isAdmin) {
+      setAdminDeviceLock({ status: 'idle', info: null });
+      return;
+    }
+
+    let cancelled = false;
+    setAdminDeviceLock({ status: 'checking', info: null });
+
+    verifyOrBindAdminDevice({
+      uid: userCtx.uid,
+      email: userCtx.email,
+      name: userCtx.adminName,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.allowed) {
+          setAdminDeviceLock({ status: 'allowed', info: res });
+        } else {
+          setAdminDeviceLock({
+            status: 'blocked',
+            info: res,
+            error:
+              res.reason ||
+              'Este dispositivo o dirección IP no coincide con el primer equipo autorizado para la administración.',
+          });
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setAdminDeviceLock({
+          status: 'blocked',
+          info: null,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo verificar el dispositivo e IP autorizados para la consola administrativa.',
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [checkingAuth, activeModule, firebaseUser, userCtx?.isAdmin, userCtx?.uid, userCtx?.email, userCtx?.adminName]);
+
   const unreadNotifications = useMemo(
     () => notifications.filter((n) => !n.read).length,
     [notifications]
@@ -328,6 +381,7 @@ export default function App() {
     setUserCtx(null);
     setNotifications([]);
     setAdminLoginAttempted(false);
+    setAdminDeviceLock({ status: 'idle', info: null });
     seenNotificationIdsRef.current = null;
   };
 
@@ -569,6 +623,74 @@ export default function App() {
               </div>
             </div>
           </div>
+        ) : adminDeviceLock.status === 'idle' || adminDeviceLock.status === 'checking' ? (
+          <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+            <div className="max-w-md w-full bg-white border border-amber-300 rounded-3xl p-7 text-center space-y-3 shadow-lg">
+              <ShieldCheck className="w-10 h-10 text-amber-600 mx-auto animate-pulse" />
+              <h1 className="font-display text-lg font-extrabold text-slate-950">
+                Verificando dispositivo e IP autorizados...
+              </h1>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Comprobando que este sea el único equipo e IP registrados en la base de datos para acceder a la administración.
+              </p>
+            </div>
+          </div>
+        ) : adminDeviceLock.status === 'blocked' ? (
+          <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+            <div className="max-w-md w-full bg-white border border-rose-200 rounded-3xl p-7 text-center space-y-4 shadow-lg">
+              <Lock className="w-10 h-10 text-rose-600 mx-auto" />
+              <h1 className="font-display text-xl font-extrabold text-slate-950">
+                Dispositivo no autorizado para Administración
+              </h1>
+              <p className="text-xs text-slate-700 leading-relaxed">
+                {adminDeviceLock.error ||
+                  'La consola administrativa quedó bloqueada exclusivamente al primer dispositivo e IP que la abrieron.'}
+              </p>
+              {adminDeviceLock.info && (
+                <div className="text-left p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-[11px] font-mono space-y-1 text-slate-700">
+                  <p>
+                    <span className="font-bold text-slate-950">Equipo autorizado:</span>{' '}
+                    {adminDeviceLock.info.boundDeviceName || 'Registrado'}
+                  </p>
+                  {adminDeviceLock.info.boundIp && (
+                    <p>
+                      <span className="font-bold text-slate-950">IP autorizada en BD:</span>{' '}
+                      {adminDeviceLock.info.boundIp}
+                    </p>
+                  )}
+                  {adminDeviceLock.info.currentIp && (
+                    <p>
+                      <span className="font-bold text-rose-700">Tu IP actual:</span>{' '}
+                      {adminDeviceLock.info.currentIp}
+                    </p>
+                  )}
+                </div>
+              )}
+              <div className="flex flex-wrap justify-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchModule('compradores')}
+                  className="px-4 py-2 rounded-xl bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
+                >
+                  Ir a Compradores
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchModule('comercios')}
+                  className="px-4 py-2 rounded-xl bg-slate-100 text-slate-900 text-xs font-bold cursor-pointer"
+                >
+                  Ir a Comercios
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold cursor-pointer"
+                >
+                  Cerrar sesión
+                </button>
+              </div>
+            </div>
+          </div>
         ) : (
           <AdminConsole
             key={userCtx.uid}
@@ -576,6 +698,7 @@ export default function App() {
             adminEmail={userCtx.email}
             adminName={userCtx.adminName}
             adminRole={userCtx.adminRole || 'admin'}
+            deviceLockInfo={adminDeviceLock.info}
             exchangeRate={exchangeRate}
             onRefreshRate={() => refreshRate(true)}
             onLogout={() => void handleLogout()}

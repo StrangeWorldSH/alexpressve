@@ -11,6 +11,12 @@
         "rol": { "type": "string", "enum": ["admin", "super_admin"] },
         "activo": { "type": "boolean" },
         "ultimo_ping_at": { "type": "string", "maxLength": 50 },
+        "dispositivo_autorizado_id": { "type": "string", "maxLength": 128 },
+        "dispositivo_autorizado_nombre": { "type": "string", "maxLength": 120 },
+        "dispositivo_autorizado_ua": { "type": "string", "maxLength": 240 },
+        "ip_autorizada": { "type": "string", "maxLength": 80 },
+        "dispositivo_vinculado_at": { "type": "string", "maxLength": 50 },
+        "ultimo_acceso_ip": { "type": "string", "maxLength": 80 },
         "created_at": { "type": "string", "format": "date-time" },
         "updated_at": { "type": "string", "format": "date-time" }
       },
