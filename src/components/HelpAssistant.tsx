@@ -204,7 +204,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       void getSupportWaitEstimate().then((r) => setWaitEstimateNote(r.note));
     }
     if (open) {
-      void getAiStatus(false)
+      void getAiStatus(true)
         .then((s) => setAiOnline(s.configured))
         .catch(() => setAiOnline(false));
     }
@@ -349,6 +349,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         imageDataUrl: attachedImg || undefined,
       });
 
+      setAiOnline(true);
       setMessages((prev) => [
         ...prev,
         { role: 'model', text: res.reply, createdAt: new Date().toISOString() },

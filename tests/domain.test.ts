@@ -266,6 +266,8 @@ test('Static host client guards prevent 404/405 API errors and parse dolarvzla c
   assert.equal(apiCode.includes('d.current?.usd'), true);
   assert.equal(apiCode.includes('STATIC_NO_BACKEND_AI'), true);
   assert.equal(apiCode.includes('resolveRuntimeApiBaseUrl'), true);
+  assert.equal(apiCode.includes('sanitizeApiBaseUrl'), true);
+  assert.equal(apiCode.includes("url.startsWith('/api/') &&\n    !ENV_API_BASE_URL"), false);
   assert.ok(fs.existsSync('src/components/VenezuelaFallbackMinimap.tsx'));
 });
 

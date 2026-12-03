@@ -399,32 +399,51 @@ export function mapFirebaseError(error: unknown): string {
   return (err.code && map[err.code]) || err.message || 'Ocurrió un error inesperado.';
 }
 
-const ENV_API_BASE_URL = (
-  (import.meta.env.VITE_API_BASE_URL as string | undefined) || ''
-).replace(/\/+$/, '');
+function sanitizeApiBaseUrl(raw: string | undefined): string {
+  const cleaned = (raw || '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .replace(/\/+$/, '');
+  if (!cleaned || /^MY_[A-Z0-9_]+$/i.test(cleaned)) return '';
+  if (/^https?:\/\//i.test(cleaned)) return cleaned;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?$/i.test(cleaned)) return `https://${cleaned}`;
+  return '';
+}
+
+const ENV_API_BASE_URL = sanitizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL as string | undefined);
 
 function resolveRuntimeApiBaseUrl(): string {
-  if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
   if (typeof window !== 'undefined') {
+    const host = window.location.hostname;
+    const isStaticHost =
+      isPackagedAppOrigin() ||
+      host.endsWith('github.io') ||
+      host.endsWith('web.app') ||
+      host.endsWith('firebaseapp.com');
+
+    // Inside a live Express preview/host (e.g. AI Studio dev or localhost), never trap /api/* on an expired ais-* sandbox URL
+    if (ENV_API_BASE_URL) {
+      const envIsAiStudioSandbox = /^https:\/\/ais-(?:dev|pre)-[^/]+\.run\.app$/i.test(ENV_API_BASE_URL);
+      if (!isStaticHost && envIsAiStudioSandbox && !ENV_API_BASE_URL.includes(host)) {
+        return '';
+      }
+      return ENV_API_BASE_URL;
+    }
+
     const win = window as unknown as {
       __ALEXPRESS_API_BASE_URL__?: string;
       __ALEXPRESS_DESKTOP__?: { apiBaseUrl?: string };
     };
-    const injected = (win.__ALEXPRESS_API_BASE_URL__ || win.__ALEXPRESS_DESKTOP__?.apiBaseUrl || '')
-      .trim()
-      .replace(/\/+$/, '');
+    const injected = sanitizeApiBaseUrl(
+      win.__ALEXPRESS_API_BASE_URL__ || win.__ALEXPRESS_DESKTOP__?.apiBaseUrl
+    );
     if (injected) return injected;
-    const host = window.location.hostname;
-    if (
-      isPackagedAppOrigin() ||
-      host.endsWith('github.io') ||
-      host.endsWith('web.app') ||
-      host.endsWith('firebaseapp.com')
-    ) {
+    if (isStaticHost) {
       return DEFAULT_PACKAGED_BACKEND_URL;
     }
+    return '';
   }
-  return '';
+  return ENV_API_BASE_URL;
 }
 
 const API_BASE_URL = resolveRuntimeApiBaseUrl();
@@ -503,17 +522,26 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   let contentType = resp?.headers.get('content-type') || '';
   const needsFallback =
     url.startsWith('/api/') &&
-    !ENV_API_BASE_URL &&
     (!resp ||
       !contentType.includes('application/json') ||
       resp.status === 404 ||
       resp.status === 405 ||
       resp.status >= 502);
 
-  // Auto-failover to Railway / Cloud Run backend if primary origin failed or served static HTML
+  // Auto-failover to Railway / same-origin / Cloud Run backend if primary origin failed, 404'd, or served static HTML
   if (needsFallback) {
     const currentOrigin = discoveredBackendBaseUrl || API_BASE_URL;
-    for (const candidate of FALLBACK_BACKEND_CANDIDATES) {
+    const host = typeof window !== 'undefined' ? window.location.hostname : '';
+    const isStaticOrigin =
+      isPackagedAppOrigin() ||
+      host.endsWith('github.io') ||
+      host.endsWith('web.app') ||
+      host.endsWith('firebaseapp.com');
+    const candidates = [
+      ...FALLBACK_BACKEND_CANDIDATES,
+      ...(!isStaticOrigin && currentOrigin !== '' ? [''] : []),
+    ];
+    for (const candidate of candidates) {
       if (candidate === currentOrigin) continue;
       try {
         const retryResp = await fetch(`${candidate}${url}`, {
@@ -535,7 +563,7 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   }
 
   if (!resp) {
-    backendOfflineUntil = Date.now() + 45_000;
+    backendOfflineUntil = Date.now() + 15_000;
     const netErr = new Error(
       fetchErr instanceof Error && fetchErr.message
         ? 'No se pudo conectar con el servidor backend configurado.'
@@ -548,7 +576,7 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
 
   if (!contentType.includes('application/json')) {
     if (resp.status === 404 || resp.status === 405 || resp.ok) {
-      backendOfflineUntil = Date.now() + 45_000;
+      backendOfflineUntil = Date.now() + 15_000;
     }
     const fallbackMessage =
       resp.status === 405 || resp.status === 404 || resp.ok
@@ -5235,6 +5263,9 @@ export async function getAiStatus(probe = false): Promise<{
   groqKeyCount: number;
   groqHealthyCount?: number;
 }> {
+  if (probe) {
+    backendOfflineUntil = 0;
+  }
   if (isStaticNoBackendHost() || (!probe && isBackendCurrentlyOffline())) {
     return {
       configured: false,
@@ -5274,6 +5305,7 @@ export async function askHelpAssistant(payload: {
   if (isStaticNoBackendHost()) {
     throw new Error('STATIC_NO_BACKEND_AI');
   }
+  backendOfflineUntil = 0;
   try {
     return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
       method: 'POST',
