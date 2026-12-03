@@ -13,7 +13,6 @@ import {
   Plus,
   Send,
   ShieldCheck,
-  Sparkles,
   Ticket,
   X,
 } from 'lucide-react';
@@ -508,24 +507,48 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
 
   const prompts = merchant ? SELLER_PROMPTS : BUYER_PROMPTS;
 
+  const hasTopStickyHeader = Boolean(
+    merchant || (buyer && buyer.kycStatus === 'approved') || screen === 'auth' || screen === 'admin'
+  );
+
   return (
-    <div className="fixed bottom-20 lg:bottom-6 right-4 sm:right-6 z-40">
+    <div
+      className={`fixed ${
+        hasTopStickyHeader ? 'top-[4.35rem]' : 'top-3 sm:top-4'
+      } right-3 sm:right-5 z-40`}
+    >
       {!open ? (
         <button
           type="button"
           onClick={() => setOpen(true)}
-          aria-label="Abrir Asistente y Soporte AlExpressVE"
-          className="inline-flex items-center gap-2.5 px-4 py-3 rounded-2xl bg-slate-950 hover:bg-slate-900 text-white text-sm font-bold shadow-xl border border-amber-400/40 transition-transform hover:-translate-y-0.5 cursor-pointer"
+          aria-label="Abrir Asistente Gemini ¿Necesitas ayuda?"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-900 text-white text-xs font-bold shadow-lg border border-amber-400/40 transition-transform hover:-translate-y-0.5 cursor-pointer"
         >
-          <span className="w-7 h-7 rounded-lg bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
-            {aiDisconnected ? <Headset className="w-4 h-4" /> : <Sparkles className="w-4 h-4" />}
+          <span className="w-5 h-5 rounded-md bg-slate-900 border border-slate-700/80 flex items-center justify-center shrink-0">
+            {aiDisconnected ? (
+              <Headset className="w-3.5 h-3.5 text-amber-400" />
+            ) : (
+              <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" aria-hidden="true">
+                <defs>
+                  <linearGradient id="aev-gemini-btn-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stopColor="#4285F4" />
+                    <stop offset="50%" stopColor="#9B72CB" />
+                    <stop offset="100%" stopColor="#D96570" />
+                  </linearGradient>
+                </defs>
+                <path
+                  fill="url(#aev-gemini-btn-grad)"
+                  d="M12 1.5C12 7.2 16.8 12 22.5 12C16.8 12 12 16.8 12 22.5C12 16.8 7.2 12 1.5 12C7.2 12 12 7.2 12 1.5Z"
+                />
+              </svg>
+            )}
           </span>
-          <span>{aiDisconnected ? 'Soporte Humano' : 'Ayuda y Soporte'}</span>
+          <span>{aiDisconnected ? 'Soporte Humano' : '¿Necesitas ayuda?'}</span>
         </button>
       ) : (
         <section
           aria-label="Centro de ayuda y soporte"
-          className="w-[calc(100vw-2rem)] sm:w-[440px] max-h-[85vh] bg-white border border-slate-200 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+          className="w-[calc(100vw-1.5rem)] sm:w-[420px] max-h-[calc(100vh-5.5rem)] bg-white border border-slate-200 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
         >
           <header className="px-4 py-3.5 bg-slate-950 text-white flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">

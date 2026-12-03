@@ -92,6 +92,7 @@ import {
   subscribeAllTicketsForAdmin,
   subscribeAuditLogs,
   subscribeCategories,
+  subscribePrimaryAdminDeviceLock,
   subscribeSupportMessages,
   subscribeTicketReplies,
 } from '../lib/api';
@@ -112,6 +113,7 @@ import type {
   MasterPurchase,
   MerchantAccount,
   NotificationEventKey,
+  PrimaryAdminDeviceRecord,
   Product,
   RefundRecord,
   StorePayoutRecord,
@@ -187,6 +189,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [aiQuestions, setAiQuestions] = useState<AiQuestionLog[]>([]);
   const [adminsList, setAdminsList] = useState<AdminUserRecord[]>([]);
+  const [primaryDeviceLock, setPrimaryDeviceLock] = useState<PrimaryAdminDeviceRecord | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [accountingRecords, setAccountingRecords] = useState<LegalAccountingRecord[]>([]);
 
@@ -308,6 +311,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       subscribeAllTicketsForAdmin(setTickets, onSubError),
       subscribeAiQuestionsForAdmin(setAiQuestions, onSubError),
       subscribeAdminsForAdmin(setAdminsList, onSubError),
+      subscribePrimaryAdminDeviceLock(setPrimaryDeviceLock, onSubError),
       subscribeAuditLogs(setAuditLogs, onSubError),
       subscribeAccountingRecords(setAccountingRecords, onSubError),
     ];
@@ -667,8 +671,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 </p>
                 <p className="text-[11px] font-mono font-bold text-slate-900 tabular-nums truncate">
                   BCV: {exchangeRate ? `Bs. ${exchangeRate.rate.toFixed(2)}` : '—'} · Admins en línea: {onlineAdminsCount || 1}
-                  {deviceLockInfo?.boundIp
-                    ? ` · Equipo único IP: ${deviceLockInfo.boundIp}`
+                  {(primaryDeviceLock?.authorizedIp || deviceLockInfo?.boundIp)
+                    ? ` · Único equipo (administradores) IP: ${primaryDeviceLock?.authorizedIp || deviceLockInfo?.boundIp}`
                     : ''}
                 </p>
               </div>
@@ -2451,6 +2455,25 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 <h3 className="font-display text-lg font-extrabold text-slate-950">
                   Administradores y Super Administradores
                 </h3>
+                {(primaryDeviceLock || deviceLockInfo?.boundIp) && (
+                  <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs space-y-1">
+                    <p className="font-bold text-emerald-950">
+                      Único dispositivo autorizado en Firebase (colección <span className="font-mono">administradores</span>)
+                    </p>
+                    <p className="font-mono text-[11px] text-emerald-900">
+                      Equipo: {primaryDeviceLock?.authorizedDeviceName || deviceLockInfo?.boundDeviceName || 'Registrado'} · IP:{' '}
+                      {primaryDeviceLock?.authorizedIp || deviceLockInfo?.boundIp}
+                    </p>
+                    {(primaryDeviceLock?.adminEmail || deviceLockInfo?.boundAdminEmail) && (
+                      <p className="text-[11px] text-emerald-800">
+                        Registrado por: {primaryDeviceLock?.adminEmail || deviceLockInfo?.boundAdminEmail}
+                        {(primaryDeviceLock?.deviceBoundAt || deviceLockInfo?.boundAt)
+                          ? ` · ${new Date(primaryDeviceLock?.deviceBoundAt || deviceLockInfo?.boundAt || '').toLocaleString('es-VE')}`
+                          : ''}
+                      </p>
+                    )}
+                  </div>
+                )}
                 {adminRole === 'super_admin' && (
                   <form
                     onSubmit={async (e) => {

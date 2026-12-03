@@ -371,21 +371,40 @@ test('AI vision endpoints prioritize vision-capable models and handle non-typed 
 
 test('Admin first-device and IP lock is enforced in Firestore rules, server API, and App gate', () => {
   const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
-    entities: { AdminUser: { properties: Record<string, unknown> } };
+    entities: {
+      AdminUser: { properties: Record<string, unknown> };
+      AdminAuthorizedDevice: { properties: Record<string, unknown> };
+    };
+    firestore: Record<string, unknown>;
   };
   assert.ok(blueprint.entities.AdminUser.properties.dispositivo_autorizado_id);
   assert.ok(blueprint.entities.AdminUser.properties.ip_autorizada);
+  assert.ok(blueprint.entities.AdminAuthorizedDevice.properties.dispositivo_autorizado_id);
+  assert.ok(blueprint.entities.AdminAuthorizedDevice.properties.ip_autorizada);
+  assert.ok(blueprint.firestore['/administradores/{docId}']);
 
   const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
   assert.equal(rulesCode.includes("existing().get('dispositivo_autorizado_id', '') == ''"), true);
   assert.equal(rulesCode.includes("incoming().get('ip_autorizada', '') == existing().get('ip_autorizada', '')"), true);
+  assert.equal(rulesCode.includes('match /administradores/{docId}'), true);
+  assert.equal(rulesCode.includes('isValidAdministradorDeviceDoc(incoming())'), true);
+  assert.equal(rulesCode.includes("docId == 'dispositivo_principal'"), true);
+
+  const firebaseCode = fs.readFileSync('src/lib/firebase.ts', 'utf8');
+  assert.equal(firebaseCode.includes("ADMINISTRADORES: 'administradores'"), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('/api/admin/device-lock/verify'), true);
   assert.equal(serverCode.includes('getClientIp(params.req)'), true);
   assert.equal(serverCode.includes('ADMIN_DEVICE_LOCKED'), true);
+  assert.equal(serverCode.includes('documents/administradores/'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('COLLECTIONS.ADMINISTRADORES'), true);
+  assert.equal(apiCode.includes('subscribePrimaryAdminDeviceLock'), true);
 
   const appCode = fs.readFileSync('src/App.tsx', 'utf8');
   assert.equal(appCode.includes('verifyOrBindAdminDevice'), true);
   assert.equal(appCode.includes("adminDeviceLock.status === 'blocked'"), true);
 });
+

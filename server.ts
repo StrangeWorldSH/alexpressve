@@ -1334,9 +1334,29 @@ interface AdminFirestoreDeviceRecord {
   createdAt?: string;
 }
 
+interface PrimaryAdminLockRecord {
+  exists: boolean;
+  adminUid: string;
+  adminEmail: string;
+  adminNombre: string;
+  authorizedDeviceId: string;
+  authorizedDeviceName: string;
+  authorizedDeviceUa: string;
+  authorizedIp: string;
+  deviceBoundAt: string;
+  lastAccessIp: string;
+  lastPingAt: string;
+  createdAt?: string;
+}
+
+const PRIMARY_ADMIN_LOCK_DOC_ID = 'dispositivo_principal';
+
 const adminDeviceMemoryFallback = new Map<
   string,
   {
+    adminUid: string;
+    adminEmail: string;
+    adminNombre: string;
     deviceId: string;
     deviceName: string;
     userAgent: string;
@@ -1408,6 +1428,153 @@ async function readAdminDocFromFirestore(
     };
   } catch {
     return null;
+  }
+}
+
+async function readPrimaryAdminLockFromFirestore(
+  idToken: string
+): Promise<PrimaryAdminLockRecord | null> {
+  const docUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/administradores/${PRIMARY_ADMIN_LOCK_DOC_ID}`;
+  try {
+    const resp = await fetch(docUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (resp.status === 404) {
+      return {
+        exists: false,
+        adminUid: '',
+        adminEmail: '',
+        adminNombre: '',
+        authorizedDeviceId: '',
+        authorizedDeviceName: '',
+        authorizedDeviceUa: '',
+        authorizedIp: '',
+        deviceBoundAt: '',
+        lastAccessIp: '',
+        lastPingAt: '',
+      };
+    }
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as {
+      fields?: {
+        admin_uid?: { stringValue?: string };
+        admin_email?: { stringValue?: string };
+        admin_nombre?: { stringValue?: string };
+        dispositivo_autorizado_id?: { stringValue?: string };
+        dispositivo_autorizado_nombre?: { stringValue?: string };
+        dispositivo_autorizado_ua?: { stringValue?: string };
+        ip_autorizada?: { stringValue?: string };
+        dispositivo_vinculado_at?: { stringValue?: string };
+        ultimo_acceso_ip?: { stringValue?: string };
+        ultimo_ping_at?: { stringValue?: string };
+        created_at?: { timestampValue?: string };
+      };
+    };
+    const f = json.fields || {};
+    return {
+      exists: true,
+      adminUid: f.admin_uid?.stringValue || '',
+      adminEmail: f.admin_email?.stringValue || '',
+      adminNombre: f.admin_nombre?.stringValue || '',
+      authorizedDeviceId: f.dispositivo_autorizado_id?.stringValue || '',
+      authorizedDeviceName: f.dispositivo_autorizado_nombre?.stringValue || '',
+      authorizedDeviceUa: f.dispositivo_autorizado_ua?.stringValue || '',
+      authorizedIp: f.ip_autorizada?.stringValue || '',
+      deviceBoundAt: f.dispositivo_vinculado_at?.stringValue || '',
+      lastAccessIp: f.ultimo_acceso_ip?.stringValue || '',
+      lastPingAt: f.ultimo_ping_at?.stringValue || '',
+      createdAt: f.created_at?.timestampValue,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function commitPrimaryAdminLockToFirestore(params: {
+  idToken: string;
+  createDoc: boolean;
+  adminUid: string;
+  adminEmail: string;
+  adminNombre: string;
+  deviceId: string;
+  deviceName: string;
+  userAgent: string;
+  ip: string;
+  boundAt: string;
+  nowIso: string;
+}): Promise<boolean> {
+  const commitUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:commit`;
+  const docName = `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/administradores/${PRIMARY_ADMIN_LOCK_DOC_ID}`;
+
+  const fields: Record<string, unknown> = {
+    ultimo_ping_at: { stringValue: params.nowIso.slice(0, 50) },
+    ultimo_acceso_ip: { stringValue: params.ip.slice(0, 80) },
+  };
+  const fieldPaths: string[] = ['ultimo_ping_at', 'ultimo_acceso_ip'];
+
+  if (params.createDoc) {
+    fields.admin_uid = { stringValue: params.adminUid.slice(0, 128) };
+    fields.admin_email = { stringValue: (params.adminEmail || 'admin@alexpressve.com').slice(0, 150) };
+    fields.admin_nombre = {
+      stringValue: (params.adminNombre.trim().length >= 2 ? params.adminNombre.trim() : 'Administrador').slice(0, 100),
+    };
+    fields.dispositivo_autorizado_id = { stringValue: params.deviceId.slice(0, 128) };
+    fields.dispositivo_autorizado_nombre = {
+      stringValue: (params.deviceName || 'Dispositivo').slice(0, 120),
+    };
+    fields.dispositivo_autorizado_ua = { stringValue: (params.userAgent || '').slice(0, 240) };
+    fields.ip_autorizada = { stringValue: params.ip.slice(0, 80) };
+    fields.dispositivo_vinculado_at = { stringValue: params.boundAt.slice(0, 50) };
+    fieldPaths.push(
+      'admin_uid',
+      'admin_email',
+      'admin_nombre',
+      'dispositivo_autorizado_id',
+      'dispositivo_autorizado_nombre',
+      'dispositivo_autorizado_ua',
+      'ip_autorizada',
+      'dispositivo_vinculado_at'
+    );
+  }
+
+  const updateTransforms: Array<{ fieldPath: string; setToServerValue: 'REQUEST_TIME' }> = [
+    { fieldPath: 'updated_at', setToServerValue: 'REQUEST_TIME' },
+  ];
+  if (params.createDoc) {
+    updateTransforms.push({ fieldPath: 'created_at', setToServerValue: 'REQUEST_TIME' });
+  }
+
+  try {
+    const resp = await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        writes: [
+          {
+            update: {
+              name: docName,
+              fields,
+            },
+            updateMask: { fieldPaths },
+            updateTransforms,
+            currentDocument: { exists: !params.createDoc },
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      console.warn('[AlExpressVE] Error escribiendo en administradores/dispositivo_principal:', resp.status, errText);
+    }
+    return resp.ok;
+  } catch (err) {
+    console.warn('[AlExpressVE] Excepción escribiendo en administradores/dispositivo_principal:', err);
+    return false;
   }
 }
 
@@ -1512,6 +1679,8 @@ async function verifyAdminDeviceAccess(params: {
   allowed: boolean;
   firstBinding: boolean;
   persistedInFirestore: boolean;
+  collectionName: string;
+  boundAdminEmail: string;
   boundDeviceId: string;
   boundDeviceName: string;
   boundIp: string;
@@ -1528,13 +1697,16 @@ async function verifyAdminDeviceAccess(params: {
     .slice(0, 240);
 
   const claims = await getFirebaseTokenClaims(params.idToken);
-  const stored = await readAdminDocFromFirestore(params.idToken, params.uid);
-  const memFallback = adminDeviceMemoryFallback.get(params.uid);
+  const primaryLock = await readPrimaryAdminLockFromFirestore(params.idToken);
+  const memFallback = adminDeviceMemoryFallback.get(PRIMARY_ADMIN_LOCK_DOC_ID);
 
-  const effectiveDeviceId = stored?.authorizedDeviceId || memFallback?.deviceId || '';
-  const effectiveIp = stored?.authorizedIp ? normalizeIpAddress(stored.authorizedIp) : memFallback?.ip || '';
-  const effectiveDeviceName = stored?.authorizedDeviceName || memFallback?.deviceName || cleanDeviceName;
-  const effectiveBoundAt = stored?.deviceBoundAt || memFallback?.boundAt || nowIso;
+  const effectiveDeviceId = primaryLock?.authorizedDeviceId || memFallback?.deviceId || '';
+  const effectiveIp = primaryLock?.authorizedIp
+    ? normalizeIpAddress(primaryLock.authorizedIp)
+    : memFallback?.ip || '';
+  const effectiveDeviceName = primaryLock?.authorizedDeviceName || memFallback?.deviceName || cleanDeviceName;
+  const effectiveBoundAt = primaryLock?.deviceBoundAt || memFallback?.boundAt || nowIso;
+  const effectiveAdminEmail = primaryLock?.adminEmail || memFallback?.adminEmail || '';
 
   if (!effectiveDeviceId || !effectiveIp) {
     if (!params.bindIfMissing || !cleanDeviceId) {
@@ -1542,36 +1714,60 @@ async function verifyAdminDeviceAccess(params: {
         allowed: false,
         firstBinding: false,
         persistedInFirestore: false,
+        collectionName: 'administradores',
+        boundAdminEmail: '',
         boundDeviceId: '',
         boundDeviceName: '',
         boundIp: '',
         currentIp,
         boundAt: '',
-        reason: 'Debes abrir la consola administrativa desde el dispositivo principal para registrarlo.',
+        reason: 'Debes abrir la consola administrativa desde el dispositivo principal para registrarlo en administradores.',
       };
     }
 
+    const adminRoleDoc = await readAdminDocFromFirestore(params.idToken, params.uid);
     const isBootstrap = claims?.email === 'carlosescalonash@gmail.com' && Boolean(claims.emailVerified);
     const defaultRole: 'admin' | 'super_admin' =
-      stored?.exists ? stored.rol : isBootstrap ? 'super_admin' : 'admin';
+      adminRoleDoc?.exists ? adminRoleDoc.rol : isBootstrap ? 'super_admin' : 'admin';
+    const resolvedEmail = adminRoleDoc?.email || claims?.email || 'admin@alexpressve.com';
+    const resolvedName = adminRoleDoc?.nombre || (isBootstrap ? 'Super Admin' : 'Administrador');
 
-    const saved = await commitAdminDeviceRecord({
+    const savedPrimary = await commitPrimaryAdminLockToFirestore({
       idToken: params.idToken,
-      uid: params.uid,
-      createDoc: Boolean(stored && !stored.exists),
-      email: stored?.email || claims?.email || 'admin@alexpressve.com',
-      nombre: stored?.nombre || (isBootstrap ? 'Super Admin' : 'Administrador'),
-      rol: defaultRole,
+      createDoc: true,
+      adminUid: params.uid,
+      adminEmail: resolvedEmail,
+      adminNombre: resolvedName,
       deviceId: cleanDeviceId,
       deviceName: cleanDeviceName,
       userAgent: cleanUa,
       ip: currentIp,
       boundAt: nowIso,
-      bindDeviceFields: true,
       nowIso,
     });
 
-    adminDeviceMemoryFallback.set(params.uid, {
+    if (adminRoleDoc) {
+      void commitAdminDeviceRecord({
+        idToken: params.idToken,
+        uid: params.uid,
+        createDoc: !adminRoleDoc.exists,
+        email: resolvedEmail,
+        nombre: resolvedName,
+        rol: defaultRole,
+        deviceId: cleanDeviceId,
+        deviceName: cleanDeviceName,
+        userAgent: cleanUa,
+        ip: currentIp,
+        boundAt: nowIso,
+        bindDeviceFields: !adminRoleDoc.authorizedDeviceId,
+        nowIso,
+      });
+    }
+
+    adminDeviceMemoryFallback.set(PRIMARY_ADMIN_LOCK_DOC_ID, {
+      adminUid: params.uid,
+      adminEmail: resolvedEmail,
+      adminNombre: resolvedName,
       deviceId: cleanDeviceId,
       deviceName: cleanDeviceName,
       userAgent: cleanUa,
@@ -1582,7 +1778,9 @@ async function verifyAdminDeviceAccess(params: {
     return {
       allowed: true,
       firstBinding: true,
-      persistedInFirestore: saved,
+      persistedInFirestore: savedPrimary,
+      collectionName: 'administradores',
+      boundAdminEmail: resolvedEmail,
       boundDeviceId: cleanDeviceId,
       boundDeviceName: cleanDeviceName,
       boundIp: currentIp,
@@ -1597,15 +1795,17 @@ async function verifyAdminDeviceAccess(params: {
   if (!deviceMatches || !ipMatches) {
     const mismatchDetail =
       !deviceMatches && !ipMatches
-        ? 'Ni el identificador del dispositivo ni la dirección IP coinciden con el primer equipo autorizado.'
+        ? 'Ni el identificador del dispositivo ni la dirección IP coinciden con el primer equipo autorizado en la colección administradores.'
         : !deviceMatches
-          ? 'Este navegador/dispositivo no coincide con el primer dispositivo registrado para la administración.'
-          : `La dirección IP actual (${currentIp}) no coincide con la IP autorizada en la base de datos (${effectiveIp}).`;
+          ? 'Este navegador/dispositivo no coincide con el primer dispositivo registrado en administradores para la administración.'
+          : `La dirección IP actual (${currentIp}) no coincide con la IP autorizada en administradores (${effectiveIp}).`;
 
     return {
       allowed: false,
       firstBinding: false,
-      persistedInFirestore: Boolean(stored?.authorizedDeviceId),
+      persistedInFirestore: Boolean(primaryLock?.authorizedDeviceId),
+      collectionName: 'administradores',
+      boundAdminEmail: effectiveAdminEmail,
       boundDeviceId: effectiveDeviceId,
       boundDeviceName: effectiveDeviceName,
       boundIp: effectiveIp,
@@ -1615,16 +1815,18 @@ async function verifyAdminDeviceAccess(params: {
     };
   }
 
-  if (stored?.exists) {
-    void commitAdminDeviceRecord({
+  if (primaryLock?.exists) {
+    void commitPrimaryAdminLockToFirestore({
       idToken: params.idToken,
-      uid: params.uid,
       createDoc: false,
-      email: stored.email,
-      nombre: stored.nombre,
-      rol: stored.rol,
+      adminUid: primaryLock.adminUid || params.uid,
+      adminEmail: effectiveAdminEmail,
+      adminNombre: primaryLock.adminNombre || 'Administrador',
+      deviceId: effectiveDeviceId,
+      deviceName: effectiveDeviceName,
+      userAgent: cleanUa,
       ip: currentIp,
-      bindDeviceFields: false,
+      boundAt: effectiveBoundAt,
       nowIso,
     });
   }
@@ -1632,7 +1834,9 @@ async function verifyAdminDeviceAccess(params: {
   return {
     allowed: true,
     firstBinding: false,
-    persistedInFirestore: Boolean(stored?.authorizedDeviceId),
+    persistedInFirestore: Boolean(primaryLock?.authorizedDeviceId),
+    collectionName: 'administradores',
+    boundAdminEmail: effectiveAdminEmail,
     boundDeviceId: effectiveDeviceId,
     boundDeviceName: effectiveDeviceName,
     boundIp: effectiveIp,
@@ -1735,9 +1939,11 @@ async function createApp() {
       res.status(403).json({
         allowed: false,
         code: 'ADMIN_DEVICE_LOCKED',
+        collectionName: 'administradores',
         error:
-          'Acceso administrativo bloqueado: la consola solo puede abrirse desde el primer dispositivo e IP registrados en la base de datos.',
+          'Acceso administrativo bloqueado: la consola solo puede abrirse desde el primer dispositivo e IP registrados en la colección administradores.',
         reason: result.reason,
+        boundAdminEmail: result.boundAdminEmail,
         boundDeviceName: result.boundDeviceName,
         boundIp: result.boundIp,
         currentIp: result.currentIp,

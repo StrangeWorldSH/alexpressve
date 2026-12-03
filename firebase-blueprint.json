@@ -22,6 +22,39 @@
       },
       "required": ["uid", "email", "nombre", "rol", "activo", "ultimo_ping_at", "created_at", "updated_at"]
     },
+    "AdminAuthorizedDevice": {
+      "title": "AdminAuthorizedDevice",
+      "description": "Single authorized admin console device and IP lock registered in the administradores collection upon first access.",
+      "type": "object",
+      "properties": {
+        "admin_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "admin_email": { "type": "string", "format": "email", "maxLength": 150 },
+        "admin_nombre": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "dispositivo_autorizado_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "dispositivo_autorizado_nombre": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "dispositivo_autorizado_ua": { "type": "string", "maxLength": 240 },
+        "ip_autorizada": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "dispositivo_vinculado_at": { "type": "string", "maxLength": 50 },
+        "ultimo_acceso_ip": { "type": "string", "maxLength": 80 },
+        "ultimo_ping_at": { "type": "string", "maxLength": 50 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "admin_uid",
+        "admin_email",
+        "admin_nombre",
+        "dispositivo_autorizado_id",
+        "dispositivo_autorizado_nombre",
+        "dispositivo_autorizado_ua",
+        "ip_autorizada",
+        "dispositivo_vinculado_at",
+        "ultimo_acceso_ip",
+        "ultimo_ping_at",
+        "created_at",
+        "updated_at"
+      ]
+    },
     "Buyer": {
       "title": "Buyer",
       "description": "Private buyer profile (18+, KYC verified, private Pago Móvil refund account).",
@@ -253,6 +286,7 @@
   },
   "firestore": {
     "/admins_alexpress/{uid}": { "schema": { "$ref": "#/entities/AdminUser" }, "description": "Admin and super_admin roles." },
+    "/administradores/{docId}": { "schema": { "$ref": "#/entities/AdminAuthorizedDevice" }, "description": "First authorized device and IP allowed to open the admin console." },
     "/configuracion_alexpress/{configId}": { "schema": { "$ref": "#/entities/PlatformConfig" }, "description": "Platform configuration and restricted admin payment vault." },
     "/compradores_alexpress/{buyerId}": { "schema": { "$ref": "#/entities/Buyer" }, "description": "Private buyer profiles." },
     "/identificadores_compradores/{hashId}": { "schema": { "$ref": "#/entities/BuyerIdentifierIndex" }, "description": "Zero-PII SHA-256 buyer existence lookup." },

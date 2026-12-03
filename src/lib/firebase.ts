@@ -7,6 +7,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 export const COLLECTIONS = {
   ADMINS: 'admins_alexpress',
+  ADMINISTRADORES: 'administradores',
   BUYERS: 'compradores_alexpress',
   BUYER_IDENTIFIERS: 'identificadores_compradores',
   BIOMETRICS: 'biometria_verificaciones',

@@ -89,6 +89,33 @@ service cloud.firestore {
         && data.updated_at is timestamp;
     }
 
+    function isValidAdministradorDeviceDoc(data) {
+      return data.keys().hasAll([
+          'admin_uid', 'admin_email', 'admin_nombre',
+          'dispositivo_autorizado_id', 'dispositivo_autorizado_nombre', 'dispositivo_autorizado_ua',
+          'ip_autorizada', 'dispositivo_vinculado_at', 'ultimo_acceso_ip', 'ultimo_ping_at',
+          'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'admin_uid', 'admin_email', 'admin_nombre',
+          'dispositivo_autorizado_id', 'dispositivo_autorizado_nombre', 'dispositivo_autorizado_ua',
+          'ip_autorizada', 'dispositivo_vinculado_at', 'ultimo_acceso_ip', 'ultimo_ping_at',
+          'created_at', 'updated_at'
+        ])
+        && isValidId(data.admin_uid)
+        && data.admin_email is string && data.admin_email.size() >= 5 && data.admin_email.size() <= 150
+        && data.admin_nombre is string && data.admin_nombre.size() >= 2 && data.admin_nombre.size() <= 100
+        && data.dispositivo_autorizado_id is string && data.dispositivo_autorizado_id.size() >= 1 && data.dispositivo_autorizado_id.size() <= 128 && data.dispositivo_autorizado_id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.dispositivo_autorizado_nombre is string && data.dispositivo_autorizado_nombre.size() >= 1 && data.dispositivo_autorizado_nombre.size() <= 120
+        && data.dispositivo_autorizado_ua is string && data.dispositivo_autorizado_ua.size() <= 240
+        && data.ip_autorizada is string && data.ip_autorizada.size() >= 1 && data.ip_autorizada.size() <= 80
+        && data.dispositivo_vinculado_at is string && data.dispositivo_vinculado_at.size() >= 1 && data.dispositivo_vinculado_at.size() <= 50
+        && data.ultimo_acceso_ip is string && data.ultimo_acceso_ip.size() <= 80
+        && data.ultimo_ping_at is string && data.ultimo_ping_at.size() <= 50
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
     function isValidBuyer(data, buyerId) {
       return data.keys().hasAll([
           'uid', 'rol', 'cedula', 'nombre_completo', 'fecha_nacimiento',
@@ -374,6 +401,37 @@ service cloud.firestore {
           )
         );
       allow delete: if isSuperAdmin() && uid != request.auth.uid;
+    }
+
+    // 0a. Primary Admin Device & IP Lock (administradores)
+    match /administradores/{docId} {
+      allow get: if isAdmin() && isValidId(docId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && docId == 'dispositivo_principal'
+        && isValidAdministradorDeviceDoc(incoming())
+        && incoming().admin_uid == request.auth.uid
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isAdmin()
+        && docId == 'dispositivo_principal'
+        && isValidAdministradorDeviceDoc(incoming())
+        && incoming().admin_uid == existing().admin_uid
+        && incoming().admin_email == existing().admin_email
+        && incoming().admin_nombre == existing().admin_nombre
+        && incoming().dispositivo_autorizado_id == existing().dispositivo_autorizado_id
+        && incoming().dispositivo_autorizado_nombre == existing().dispositivo_autorizado_nombre
+        && incoming().dispositivo_autorizado_ua == existing().dispositivo_autorizado_ua
+        && incoming().ip_autorizada == existing().ip_autorizada
+        && incoming().dispositivo_vinculado_at == existing().dispositivo_vinculado_at
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'ultimo_ping_at',
+          'ultimo_acceso_ip',
+          'updated_at'
+        ]);
+      allow delete: if false;
     }
 
     // 0b. Platform Configuration (public safe config + restricted admin payment security vault)

@@ -649,9 +649,19 @@ export default function App() {
               {adminDeviceLock.info && (
                 <div className="text-left p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-[11px] font-mono space-y-1 text-slate-700">
                   <p>
+                    <span className="font-bold text-slate-950">Colección Firebase:</span>{' '}
+                    {adminDeviceLock.info.collectionName || 'administradores'}
+                  </p>
+                  <p>
                     <span className="font-bold text-slate-950">Equipo autorizado:</span>{' '}
                     {adminDeviceLock.info.boundDeviceName || 'Registrado'}
                   </p>
+                  {adminDeviceLock.info.boundAdminEmail && (
+                    <p>
+                      <span className="font-bold text-slate-950">Admin vinculador:</span>{' '}
+                      {adminDeviceLock.info.boundAdminEmail}
+                    </p>
+                  )}
                   {adminDeviceLock.info.boundIp && (
                     <p>
                       <span className="font-bold text-slate-950">IP autorizada en BD:</span>{' '}

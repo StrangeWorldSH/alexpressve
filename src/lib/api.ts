@@ -86,6 +86,7 @@ import type {
   NotificationItem,
   NotificationPreferences,
   PagoMovilInfo,
+  PrimaryAdminDeviceRecord,
   Product,
   ProductModerationResult,
   PublicStoreDirectoryItem,
@@ -5119,6 +5120,42 @@ export function subscribeAdminsForAdmin(
   );
 }
 
+export function subscribePrimaryAdminDeviceLock(
+  cb: (record: PrimaryAdminDeviceRecord | null) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const path = `${COLLECTIONS.ADMINISTRADORES}/dispositivo_principal`;
+  return onSnapshot(
+    doc(db, COLLECTIONS.ADMINISTRADORES, 'dispositivo_principal'),
+    (snap) => {
+      if (!snap.exists()) {
+        cb(null);
+        return;
+      }
+      const x = snap.data() as Record<string, unknown>;
+      cb({
+        id: snap.id,
+        adminUid: String(x.admin_uid || ''),
+        adminEmail: String(x.admin_email || ''),
+        adminName: String(x.admin_nombre || ''),
+        authorizedDeviceId: String(x.dispositivo_autorizado_id || ''),
+        authorizedDeviceName: String(x.dispositivo_autorizado_nombre || ''),
+        authorizedDeviceUa: String(x.dispositivo_autorizado_ua || ''),
+        authorizedIp: String(x.ip_autorizada || ''),
+        deviceBoundAt: String(x.dispositivo_vinculado_at || ''),
+        lastAccessIp: String(x.ultimo_acceso_ip || ''),
+        lastPingAt: String(x.ultimo_ping_at || ''),
+        createdAt: toIsoDate(x.created_at),
+        updatedAt: toIsoDate(x.updated_at),
+      });
+    },
+    (err) => {
+      console.warn(`Error leyendo ${path}:`, err);
+      onError?.(err);
+    }
+  );
+}
+
 export async function verifyOrBindAdminDevice(params: {
   uid: string;
   email: string;
@@ -5150,6 +5187,8 @@ export async function verifyOrBindAdminDevice(params: {
           allowed: false,
           firstBinding: false,
           persistedInFirestore: true,
+          collectionName: String(e.payload.collectionName || COLLECTIONS.ADMINISTRADORES),
+          boundAdminEmail: String(e.payload.boundAdminEmail || ''),
           boundDeviceId: String(e.payload.boundDeviceId || ''),
           boundDeviceName: String(e.payload.boundDeviceName || 'Dispositivo principal'),
           boundIp: String(e.payload.boundIp || ''),
@@ -5165,9 +5204,15 @@ export async function verifyOrBindAdminDevice(params: {
     }
   }
 
-  // Static-host fallback: enforce device lock in Firestore directly
-  const ref = doc(db, COLLECTIONS.ADMINS, params.uid);
-  const snap = await getDoc(ref);
+  // Static-host fallback: enforce single-device lock in Firestore collection `administradores`
+  const lockPath = `${COLLECTIONS.ADMINISTRADORES}/dispositivo_principal`;
+  const ref = doc(db, COLLECTIONS.ADMINISTRADORES, 'dispositivo_principal');
+  let snap;
+  try {
+    snap = await getDoc(ref);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, lockPath);
+  }
   const nowIso = new Date().toISOString();
   if (snap.exists()) {
     const data = snap.data() as Record<string, unknown>;
@@ -5175,25 +5220,36 @@ export async function verifyOrBindAdminDevice(params: {
     const storedIp = String(data.ip_autorizada || '').trim();
     const storedName = String(data.dispositivo_autorizado_nombre || 'Dispositivo principal');
     const storedBoundAt = String(data.dispositivo_vinculado_at || '');
+    const storedAdminEmail = String(data.admin_email || '');
     if (storedId) {
       if (storedId !== deviceId) {
         return {
           allowed: false,
           firstBinding: false,
           persistedInFirestore: true,
+          collectionName: COLLECTIONS.ADMINISTRADORES,
+          boundAdminEmail: storedAdminEmail,
           boundDeviceId: storedId,
           boundDeviceName: storedName,
           boundIp: storedIp || 'desconocida',
           currentIp: 'static-client',
           boundAt: storedBoundAt,
-          reason: 'Este navegador/dispositivo no coincide con el primer dispositivo autorizado para administración.',
+          reason:
+            'Este navegador/dispositivo no coincide con el primer dispositivo registrado en la colección administradores.',
           code: 'ADMIN_DEVICE_LOCKED',
         };
       }
+      await updateDoc(ref, {
+        ultimo_acceso_ip: storedIp || 'static-client',
+        ultimo_ping_at: nowIso,
+        updated_at: serverTimestamp(),
+      }).catch(() => undefined);
       return {
         allowed: true,
         firstBinding: false,
         persistedInFirestore: true,
+        collectionName: COLLECTIONS.ADMINISTRADORES,
+        boundAdminEmail: storedAdminEmail,
         boundDeviceId: storedId,
         boundDeviceName: storedName,
         boundIp: storedIp || 'static-client',
@@ -5201,8 +5257,16 @@ export async function verifyOrBindAdminDevice(params: {
         boundAt: storedBoundAt,
       };
     }
+  }
 
-    await updateDoc(ref, {
+  const isBootstrap = params.email.toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL;
+  const resolvedName = (params.name || (isBootstrap ? 'Super Admin' : 'Administrador')).slice(0, 100);
+  const resolvedEmail = params.email.toLowerCase().slice(0, 150);
+  try {
+    await setDoc(ref, {
+      admin_uid: params.uid,
+      admin_email: resolvedEmail,
+      admin_nombre: resolvedName,
       dispositivo_autorizado_id: deviceId,
       dispositivo_autorizado_nombre: devCtx.deviceName.slice(0, 120),
       dispositivo_autorizado_ua: cleanUa,
@@ -5210,41 +5274,18 @@ export async function verifyOrBindAdminDevice(params: {
       dispositivo_vinculado_at: nowIso,
       ultimo_acceso_ip: 'static-client',
       ultimo_ping_at: nowIso,
+      created_at: serverTimestamp(),
       updated_at: serverTimestamp(),
     });
-    return {
-      allowed: true,
-      firstBinding: true,
-      persistedInFirestore: true,
-      boundDeviceId: deviceId,
-      boundDeviceName: devCtx.deviceName,
-      boundIp: 'static-client',
-      currentIp: 'static-client',
-      boundAt: nowIso,
-    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, lockPath);
   }
-
-  const isBootstrap = params.email.toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL;
-  await setDoc(ref, {
-    uid: params.uid,
-    email: params.email.toLowerCase(),
-    nombre: params.name || (isBootstrap ? 'Super Admin' : 'Administrador'),
-    rol: isBootstrap ? 'super_admin' : 'admin',
-    activo: true,
-    ultimo_ping_at: nowIso,
-    dispositivo_autorizado_id: deviceId,
-    dispositivo_autorizado_nombre: devCtx.deviceName.slice(0, 120),
-    dispositivo_autorizado_ua: cleanUa,
-    ip_autorizada: 'static-client',
-    dispositivo_vinculado_at: nowIso,
-    ultimo_acceso_ip: 'static-client',
-    created_at: serverTimestamp(),
-    updated_at: serverTimestamp(),
-  });
   return {
     allowed: true,
     firstBinding: true,
     persistedInFirestore: true,
+    collectionName: COLLECTIONS.ADMINISTRADORES,
+    boundAdminEmail: resolvedEmail,
     boundDeviceId: deviceId,
     boundDeviceName: devCtx.deviceName,
     boundIp: 'static-client',

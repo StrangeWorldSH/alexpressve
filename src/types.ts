@@ -198,6 +198,8 @@ export interface AdminDeviceLockStatus {
   allowed: boolean;
   firstBinding: boolean;
   persistedInFirestore: boolean;
+  collectionName?: string;
+  boundAdminEmail?: string;
   boundDeviceId: string;
   boundDeviceName: string;
   boundIp: string;
@@ -205,6 +207,22 @@ export interface AdminDeviceLockStatus {
   boundAt: string;
   reason?: string;
   code?: string;
+}
+
+export interface PrimaryAdminDeviceRecord {
+  id: string;
+  adminUid: string;
+  adminEmail: string;
+  adminName: string;
+  authorizedDeviceId: string;
+  authorizedDeviceName: string;
+  authorizedDeviceUa: string;
+  authorizedIp: string;
+  deviceBoundAt: string;
+  lastAccessIp: string;
+  lastPingAt: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface Product {
