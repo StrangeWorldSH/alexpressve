@@ -408,3 +408,32 @@ test('Admin first-device and IP lock is enforced in Firestore rules, server API,
   assert.equal(appCode.includes("adminDeviceLock.status === 'blocked'"), true);
 });
 
+test('HelpAssistant supports auto-teleport collision avoidance, press-and-drag, full media, and environment capture', async () => {
+  const { findSafeFloatingPosition } = await import('../src/lib/environment.ts');
+  const pos = findSafeFloatingPosition({
+    currentLeft: 1020,
+    currentTop: 70,
+    btnWidth: 166,
+    btnHeight: 36,
+    viewportWidth: 1200,
+    viewportHeight: 800,
+    hasTopHeader: true,
+    obstacles: [{ left: 1000, top: 60, right: 1190, bottom: 120, weight: 14 }],
+  });
+  // Must relocate away from the overlapping top-right obstacle
+  assert.notEqual(pos.top, 70);
+  assert.equal(pos.overlapScore, 0);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('parseFlexibleMediaDataUrl'), true);
+  assert.equal(serverCode.includes('environmentImageDataUrl'), true);
+  assert.equal(serverCode.includes('transcribeAudioWithGroq'), true);
+
+  const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
+  assert.equal(helpCode.includes('handleButtonPointerDown'), true);
+  assert.equal(helpCode.includes('runAutoTeleportCheck'), true);
+  assert.equal(helpCode.includes('captureAppEnvironmentContext'), true);
+  assert.equal(helpCode.includes('image/*,video/*,audio/*,.pdf,.txt,.csv'), true);
+});
+
+

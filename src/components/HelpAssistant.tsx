@@ -1,13 +1,18 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  Compass,
   Eye,
+  EyeOff,
+  FileText,
+  Film,
   Headset,
   ImagePlus,
   Loader2,
   MessageSquareText,
+  Music,
   Paperclip,
   PhoneOff,
   Plus,
@@ -34,7 +39,15 @@ import {
   subscribeUserActiveSupportChat,
   subscribeUserTickets,
 } from '../lib/api';
+import {
+  captureAppEnvironmentContext,
+  clampButtonPosition,
+  collectViewportObstacles,
+  findSafeFloatingPosition,
+  processMediaFileForAi,
+} from '../lib/environment';
 import type {
+  AiMediaAttachment,
   BuyerAccount,
   DocType,
   HelpChatMessage,
@@ -57,18 +70,21 @@ interface HelpAssistantProps {
 }
 
 const BUYER_PROMPTS = [
+  '¿Qué ves en mi pantalla y qué hago aquí?',
   '¿Cómo funciona el carrito multitienda y el delivery?',
   '¿Cómo verifico mi identidad con videollamada?',
-  '¿Cuándo puedo cancelar un pedido o pedir reembolso?',
   '¿A dónde realizo el pago de mi compra?',
 ];
 
 const SELLER_PROMPTS = [
+  '¿Qué ves en mi panel actual y qué sigue?',
   '¿Cómo se calcula la comisión del 20% y el 80%?',
   '¿Cuándo pasa mi saldo a Disponible para transferencia?',
   '¿Cómo configuro tarifas de delivery por zonas?',
-  '¿Cómo busco imágenes reales en Google?',
 ];
+
+const STORAGE_POS_KEY = 'aev_help_btn_pos_v1';
+const STORAGE_MODE_KEY = 'aev_help_btn_mode_v1';
 
 function getStaticOfficialGuideNote(question: string): string | null {
   const q = question.toLowerCase();
@@ -93,6 +109,39 @@ function getStaticOfficialGuideNote(question: string): string | null {
   return null;
 }
 
+function readInitialButtonMode(): 'auto' | 'manual' {
+  if (typeof window === 'undefined') return 'auto';
+  try {
+    return localStorage.getItem(STORAGE_MODE_KEY) === 'manual' ? 'manual' : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+function readInitialButtonPos(hasTopHeader: boolean): { left: number; top: number } {
+  const defaultTop = hasTopHeader ? 70 : 12;
+  if (typeof window === 'undefined') {
+    return { left: 240, top: defaultTop };
+  }
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const defaultPos = { left: Math.max(10, vw - 178), top: defaultTop };
+  try {
+    if (localStorage.getItem(STORAGE_MODE_KEY) === 'manual') {
+      const raw = localStorage.getItem(STORAGE_POS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { left?: unknown; top?: unknown };
+        if (typeof parsed.left === 'number' && typeof parsed.top === 'number') {
+          return clampButtonPosition(parsed.left, parsed.top, 166, 36, vw, vh, 10);
+        }
+      }
+    }
+  } catch {
+    // ignore storage parse failure
+  }
+  return defaultPos;
+}
+
 export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   screen,
   docType,
@@ -107,19 +156,50 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   const activeDocNumber = merchant?.docNumber || buyer?.cedula || '';
   const isAuthenticated = Boolean(activeUserUid);
 
+  const hasTopStickyHeader = Boolean(
+    merchant || (buyer && buyer.kycStatus === 'approved') || screen === 'auth' || screen === 'admin'
+  );
+
   const [open, setOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<'chat' | 'tickets' | 'inspect'>('chat');
   const [input, setInput] = useState('');
   const [chatImageDataUrl, setChatImageDataUrl] = useState('');
   const [chatFile, setChatFile] = useState<File | null>(null);
+  const [mediaAttachments, setMediaAttachments] = useState<AiMediaAttachment[]>([]);
+  const [watchEnvironment, setWatchEnvironment] = useState(true);
+  const [dragOverPanel, setDragOverPanel] = useState(false);
   const [loading, setLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [waitEstimateNote, setWaitEstimateNote] = useState('');
 
+  // Floating button smart teleport + press-and-drag state
+  const [positionMode, setPositionMode] = useState<'auto' | 'manual'>(() => readInitialButtonMode());
+  const [btnPos, setBtnPos] = useState<{ left: number; top: number }>(() =>
+    readInitialButtonPos(hasTopStickyHeader)
+  );
+  const [isDragging, setIsDragging] = useState(false);
+  const [teleportPulse, setTeleportPulse] = useState(false);
+
+  const btnRef = useRef<HTMLButtonElement | null>(null);
+  const btnPosRef = useRef(btnPos);
+  btnPosRef.current = btnPos;
+  const suppressNextClickRef = useRef(false);
+  const dragStateRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originLeft: number;
+    originTop: number;
+    didDrag: boolean;
+    holdReady: boolean;
+    holdTimer: number | null;
+  } | null>(null);
+
   const [messages, setMessages] = useState<Array<HelpChatMessage & { isSystem?: boolean }>>([
     {
       role: 'model',
-      text: '¡Hola! Soy el asistente de AlExpressVE. Puedo responder tus dudas sobre compras, verificaciones, tiendas, pagos y soporte.',
+      text: '¡Hola! Soy el asistente Gemini de AlExpressVE. Veo tu entorno actual y puedo analizar fotos, videos, audios o PDFs que adjuntes.',
       createdAt: new Date().toISOString(),
     },
   ]);
@@ -157,6 +237,194 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const aiDisconnected = Boolean(activeSupportChat && activeSupportChat.aiDisconnected);
+
+  const getBtnDimensions = useCallback(() => {
+    const rect = btnRef.current?.getBoundingClientRect();
+    return {
+      width: rect && rect.width > 40 ? Math.round(rect.width) : 166,
+      height: rect && rect.height > 20 ? Math.round(rect.height) : 36,
+    };
+  }, []);
+
+  const runAutoTeleportCheck = useCallback(() => {
+    if (open || positionMode !== 'auto' || isDragging || typeof window === 'undefined') return;
+    const { width, height } = getBtnDimensions();
+    const obstacles = collectViewportObstacles();
+    const current = btnPosRef.current;
+    const best = findSafeFloatingPosition({
+      currentLeft: current.left,
+      currentTop: current.top,
+      btnWidth: width,
+      btnHeight: height,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      hasTopHeader: hasTopStickyHeader,
+      obstacles,
+    });
+    if (Math.abs(best.left - current.left) > 2 || Math.abs(best.top - current.top) > 2) {
+      setBtnPos({ left: best.left, top: best.top });
+      setTeleportPulse(true);
+      window.setTimeout(() => setTeleportPulse(false), 260);
+    }
+  }, [open, positionMode, isDragging, hasTopStickyHeader, getBtnDimensions]);
+
+  // Keep button safely inside viewport when resizing in any mode
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => {
+      const { width, height } = getBtnDimensions();
+      if (positionMode === 'manual') {
+        setBtnPos((prev) =>
+          clampButtonPosition(prev.left, prev.top, width, height, window.innerWidth, window.innerHeight, 10)
+        );
+      } else {
+        runAutoTeleportCheck();
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [positionMode, getBtnDimensions, runAutoTeleportCheck]);
+
+  // Auto-teleport scheduler: watches scrolls, layout/DOM mutations, screen switches
+  useEffect(() => {
+    if (open || positionMode !== 'auto' || isDragging || typeof window === 'undefined') return;
+
+    const initialTimer = window.setTimeout(runAutoTeleportCheck, 140);
+    let debounceTimer: number | null = null;
+    const scheduleCheck = (delay = 160) => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        runAutoTeleportCheck();
+      }, delay);
+    };
+
+    const onScroll = () => scheduleCheck(140);
+    window.addEventListener('scroll', onScroll, { passive: true, capture: true });
+
+    let observer: MutationObserver | null = null;
+    if (typeof MutationObserver !== 'undefined') {
+      observer = new MutationObserver((mutations) => {
+        const relevant = mutations.some((m) => {
+          const targetEl = m.target instanceof Element ? m.target : null;
+          return !targetEl?.closest('[data-help-assistant-root="true"]');
+        });
+        if (relevant) scheduleCheck(220);
+      });
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
+      });
+    }
+
+    const intervalId = window.setInterval(runAutoTeleportCheck, 1700);
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      window.removeEventListener('scroll', onScroll, true);
+      observer?.disconnect();
+      window.clearInterval(intervalId);
+    };
+  }, [open, positionMode, isDragging, screen, merchant?.id, buyer?.id, runAutoTeleportCheck]);
+
+  // Global pointer listeners while pressing/dragging button
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const ds = dragStateRef.current;
+      if (!ds || !ds.active || e.pointerId !== ds.pointerId) return;
+      const dx = e.clientX - ds.startX;
+      const dy = e.clientY - ds.startY;
+      const dist = Math.hypot(dx, dy);
+
+      if (!ds.didDrag && (dist > 6 || (ds.holdReady && dist > 2))) {
+        ds.didDrag = true;
+        setIsDragging(true);
+      }
+
+      if (ds.didDrag) {
+        const { width, height } = getBtnDimensions();
+        const clamped = clampButtonPosition(
+          ds.originLeft + dx,
+          ds.originTop + dy,
+          width,
+          height,
+          window.innerWidth,
+          window.innerHeight,
+          10
+        );
+        setBtnPos(clamped);
+      }
+    };
+
+    const finishDrag = (e: PointerEvent) => {
+      const ds = dragStateRef.current;
+      if (!ds || !ds.active || e.pointerId !== ds.pointerId) return;
+      if (ds.holdTimer) window.clearTimeout(ds.holdTimer);
+      const moved = ds.didDrag;
+      dragStateRef.current = null;
+      setIsDragging(false);
+
+      if (moved) {
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 250);
+        setPositionMode('manual');
+        try {
+          localStorage.setItem(STORAGE_MODE_KEY, 'manual');
+          localStorage.setItem(STORAGE_POS_KEY, JSON.stringify(btnPosRef.current));
+        } catch {
+          // ignore storage write error
+        }
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+    };
+  }, [getBtnDimensions]);
+
+  const handleButtonPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const holdTimer = window.setTimeout(() => {
+      if (dragStateRef.current && dragStateRef.current.pointerId === e.pointerId) {
+        dragStateRef.current.holdReady = true;
+        setIsDragging(true);
+      }
+    }, 150);
+
+    dragStateRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      originLeft: btnPosRef.current.left,
+      originTop: btnPosRef.current.top,
+      didDrag: false,
+      holdReady: false,
+      holdTimer,
+    };
+  };
+
+  const handleResetAutoPosition = () => {
+    setPositionMode('auto');
+    try {
+      localStorage.removeItem(STORAGE_MODE_KEY);
+      localStorage.removeItem(STORAGE_POS_KEY);
+    } catch {
+      // ignore
+    }
+    window.setTimeout(runAutoTeleportCheck, 80);
+  };
 
   useEffect(() => {
     if (!merchant && activeTab === 'inspect') setActiveTab('chat');
@@ -225,47 +493,82 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
 
   const [attachingImage, setAttachingImage] = useState(false);
 
-  const handleAttachChatFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const attachFilesToChat = async (fileList: FileList | File[]) => {
     setChatError(null);
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+    const files = Array.from(fileList).slice(0, 4);
+    if (files.length === 0) return;
 
-    const mime = (file.type || '').toLowerCase();
-    const hasImageExt = /\.(jpe?g|png|webp|gif|bmp|avif|ico|jfif|heic|heif)$/i.test(file.name);
-    const isPdf = mime === 'application/pdf' || /\.pdf$/i.test(file.name);
-    const isLikelyImage =
-      mime.startsWith('image/') || hasImageExt || (!mime && !/\.(pdf|txt|csv|doc|docx|zip|rar)$/i.test(file.name));
-
-    if (!aiDisconnected && !isLikelyImage) {
-      setChatFile(null);
-      setChatImageDataUrl('');
-      setChatError(
-        isPdf
-          ? 'El chat con IA solo analiza imágenes (JPG, PNG, WEBP). Para enviar PDF usa "Soporte humano" o "Tickets".'
-          : 'Formato no soportado para el chat con IA. Adjunta una imagen JPG, PNG o WEBP.'
-      );
-      return;
-    }
-
-    if (isLikelyImage) {
-      setAttachingImage(true);
+    if (aiDisconnected) {
+      const file = files[0];
+      const mime = (file.type || '').toLowerCase();
+      const isImg =
+        mime.startsWith('image/') ||
+        /\.(jpe?g|png|webp|gif|bmp|avif|ico|jfif|heic|heif)$/i.test(file.name);
       setChatFile(file);
-      try {
-        const normalized = await normalizeImageFileToDataUrl(file, 920, 145000);
-        setChatImageDataUrl(normalized);
-      } catch (err) {
-        setChatFile(null);
+      if (isImg) {
+        setAttachingImage(true);
+        try {
+          const normalized = await normalizeImageFileToDataUrl(file, 1280, 350_000);
+          setChatImageDataUrl(normalized);
+        } catch (err) {
+          setChatFile(null);
+          setChatImageDataUrl('');
+          setChatError(err instanceof Error ? err.message : 'No se pudo procesar la imagen.');
+        } finally {
+          setAttachingImage(false);
+        }
+      } else {
         setChatImageDataUrl('');
-        setChatError(err instanceof Error ? err.message : 'No se pudo procesar la imagen seleccionada.');
-      } finally {
-        setAttachingImage(false);
       }
       return;
     }
 
-    setChatFile(file);
-    setChatImageDataUrl('');
+    setAttachingImage(true);
+    try {
+      const processed: AiMediaAttachment[] = [];
+      for (const file of files) {
+        const item = await processMediaFileForAi(file);
+        processed.push(item);
+      }
+      setMediaAttachments((prev) => [...prev, ...processed].slice(0, 4));
+      const firstPreview = processed.find((p) => p.previewUrl || (p.kind === 'image' && p.dataUrl));
+      if (firstPreview) {
+        setChatImageDataUrl(firstPreview.previewUrl || firstPreview.dataUrl || '');
+      }
+      setChatFile(files[0]);
+    } catch (err) {
+      setChatError(err instanceof Error ? err.message : 'No se pudo procesar el archivo multimedia.');
+    } finally {
+      setAttachingImage(false);
+    }
+  };
+
+  const handleAttachChatFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (files && files.length > 0) {
+      await attachFilesToChat(files);
+    }
+    e.target.value = '';
+  };
+
+  const handlePasteMedia = async (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const mediaFiles = items
+      .filter((it) => it.kind === 'file')
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => Boolean(f));
+    if (mediaFiles.length > 0) {
+      e.preventDefault();
+      await attachFilesToChat(mediaFiles);
+    }
+  };
+
+  const handleDropFiles = async (e: React.DragEvent<HTMLElement>) => {
+    e.preventDefault();
+    setDragOverPanel(false);
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      await attachFilesToChat(e.dataTransfer.files);
+    }
   };
 
   const handleRequestHumanSupport = async () => {
@@ -326,15 +629,13 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     const trimmed = questionText.trim();
     const attachedImg = chatImageDataUrl;
     const attachedFile = chatFile;
+    const attachedList = mediaAttachments;
+
     if (attachingImage) {
-      setChatError('Espera un instante mientras se procesa la imagen adjunta.');
+      setChatError('Espera un instante mientras se procesa el archivo adjunto.');
       return;
     }
-    if ((!trimmed && !attachedImg && !attachedFile) || loading) return;
-    if (!aiDisconnected && attachedFile && !attachedImg) {
-      setChatError('La imagen adjunta no pudo procesarse para la IA. Adjúntala nuevamente en JPG, PNG o WEBP.');
-      return;
-    }
+    if ((!trimmed && !attachedImg && !attachedFile && attachedList.length === 0) || loading) return;
     setChatError(null);
 
     if (aiDisconnected && activeSupportChat && activeUserUid) {
@@ -352,6 +653,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         setInput('');
         setChatImageDataUrl('');
         setChatFile(null);
+        setMediaAttachments([]);
       } catch (err) {
         setChatError(err instanceof Error ? err.message : 'No se pudo enviar el mensaje.');
       } finally {
@@ -360,17 +662,26 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       return;
     }
 
-    const effectiveQuestion = trimmed || 'Analiza esta fotografía.';
+    const effectiveQuestion =
+      trimmed ||
+      (attachedList.length > 0
+        ? `Analiza el medio adjunto (${attachedList.map((a) => a.name).join(', ')}).`
+        : 'Analiza este medio adjunto.');
+
+    const firstAtt = attachedList[0];
     const userMsg: HelpChatMessage = {
       role: 'user',
       text: effectiveQuestion,
-      imagePreview: attachedImg || undefined,
+      imagePreview: firstAtt?.previewUrl || attachedImg || undefined,
+      mediaKind: firstAtt?.kind,
+      mediaName: attachedList.length > 0 ? attachedList.map((a) => a.name).join(', ') : attachedFile?.name,
       createdAt: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, userMsg]);
     setInput('');
     setChatImageDataUrl('');
     setChatFile(null);
+    setMediaAttachments([]);
     setLoading(true);
 
     try {
@@ -378,11 +689,25 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         .filter((m) => !m.isSystem)
         .slice(-6)
         .map((m) => ({ role: m.role, text: m.text, createdAt: m.createdAt }));
+
+      const envSnapshot = captureAppEnvironmentContext({
+        screen,
+        userRole: activeUserRole,
+        includeVisualSnapshot: watchEnvironment,
+      });
+
+      const primaryImage =
+        firstAtt?.kind === 'image' ? firstAtt.dataUrl : attachedImg || undefined;
+
       const res = await askHelpAssistant({
         message: effectiveQuestion,
         history: historyForApi,
         context: { screen, userRole: activeUserRole, docType, isAndroid },
-        imageDataUrl: attachedImg || undefined,
+        imageDataUrl: primaryImage,
+        mediaAttachments: attachedList.length > 0 ? attachedList : undefined,
+        environmentContext: envSnapshot.summary,
+        environmentImageDataUrl: watchEnvironment ? envSnapshot.visualSnapshotDataUrl : undefined,
+        visibleMediaUrls: watchEnvironment ? envSnapshot.visibleMediaUrls : undefined,
       });
 
       setAiOnline(true);
@@ -399,7 +724,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
           docNumber: activeDocNumber,
           question: effectiveQuestion,
           aiReply: res.reply,
-          imageUrl: attachedImg || undefined,
+          imageUrl: firstAtt?.previewUrl || attachedImg || undefined,
           hasCanvasDraw: false,
         });
       }
@@ -475,7 +800,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      setInspectImageUrl(await normalizeImageFileToDataUrl(file, 800, 145000));
+      setInspectImageUrl(await normalizeImageFileToDataUrl(file, 960, 260_000));
       setInspectResult(null);
     } catch (err) {
       setInspectError(err instanceof Error ? err.message : 'No se pudo cargar foto.');
@@ -507,22 +832,66 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
 
   const prompts = merchant ? SELLER_PROMPTS : BUYER_PROMPTS;
 
-  const hasTopStickyHeader = Boolean(
-    merchant || (buyer && buyer.kycStatus === 'approved') || screen === 'auth' || screen === 'admin'
-  );
+  // Compute safe viewport coordinates for opened drawer near the current button location
+  const getOpenPanelPosition = (): React.CSSProperties => {
+    if (typeof window === 'undefined') {
+      return { right: 12, top: hasTopStickyHeader ? 70 : 12 };
+    }
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (vw < 640) {
+      return {
+        left: 12,
+        top: hasTopStickyHeader ? 70 : 12,
+      };
+    }
+    const panelW = 420;
+    const panelH = Math.min(560, vh - 32);
+    const { width: btnW } = getBtnDimensions();
+    const targetLeft =
+      btnPos.left + btnW / 2 > vw / 2
+        ? btnPos.left + btnW - panelW
+        : btnPos.left;
+    const clampedLeft = Math.min(vw - panelW - 14, Math.max(14, targetLeft));
+    const clampedTop = Math.min(
+      vh - panelH - 14,
+      Math.max(hasTopStickyHeader ? 70 : 14, btnPos.top)
+    );
+    return {
+      left: Math.round(clampedLeft),
+      top: Math.round(clampedTop),
+    };
+  };
 
   return (
     <div
-      className={`fixed ${
-        hasTopStickyHeader ? 'top-[4.35rem]' : 'top-3 sm:top-4'
-      } right-3 sm:right-5 z-40`}
+      data-help-assistant-root="true"
+      className="fixed z-40"
+      style={open ? getOpenPanelPosition() : { left: btnPos.left, top: btnPos.top }}
     >
       {!open ? (
         <button
+          ref={btnRef}
           type="button"
-          onClick={() => setOpen(true)}
+          onPointerDown={handleButtonPointerDown}
+          onClick={() => {
+            if (suppressNextClickRef.current) return;
+            setOpen(true);
+          }}
+          title="Mantén presionado y arrastra para mover, o pulsa para abrir"
           aria-label="Abrir Asistente Gemini ¿Necesitas ayuda?"
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-900 text-white text-xs font-bold shadow-lg border border-amber-400/40 transition-transform hover:-translate-y-0.5 cursor-pointer"
+          style={{
+            transition: isDragging
+              ? 'none'
+              : 'transform 180ms cubic-bezier(0.22,1,0.36,1), box-shadow 180ms ease',
+          }}
+          className={`touch-none select-none inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-900 text-white text-xs font-bold shadow-lg border ${
+            isDragging
+              ? 'border-amber-400 scale-105 cursor-grabbing ring-2 ring-amber-400/50'
+              : teleportPulse
+                ? 'border-sky-400 scale-105 cursor-grab'
+                : 'border-amber-400/40 cursor-grab hover:-translate-y-0.5'
+          }`}
         >
           <span className="w-5 h-5 rounded-md bg-slate-900 border border-slate-700/80 flex items-center justify-center shrink-0">
             {aiDisconnected ? (
@@ -548,16 +917,24 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       ) : (
         <section
           aria-label="Centro de ayuda y soporte"
-          className="w-[calc(100vw-1.5rem)] sm:w-[420px] max-h-[calc(100vh-5.5rem)] bg-white border border-slate-200 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOverPanel(true);
+          }}
+          onDragLeave={() => setDragOverPanel(false)}
+          onDrop={(e) => void handleDropFiles(e)}
+          className={`w-[calc(100vw-1.5rem)] sm:w-[420px] max-h-[calc(100vh-5.5rem)] bg-white border ${
+            dragOverPanel ? 'border-amber-500 ring-2 ring-amber-400/50' : 'border-slate-200'
+          } rounded-2xl shadow-2xl flex flex-col overflow-hidden`}
         >
-          <header className="px-4 py-3.5 bg-slate-950 text-white flex items-center justify-between gap-3">
+          <header className="px-4 py-3.5 bg-slate-950 text-white flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="w-8 h-8 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
                 {aiDisconnected ? <Headset className="w-4 h-4" /> : <MessageSquareText className="w-4 h-4" />}
               </span>
               <div className="min-w-0">
                 <h3 className="font-display text-sm font-bold truncate">
-                  {aiDisconnected ? 'Soporte Humano · AlExpressVE' : 'Centro de Ayuda · AlExpressVE'}
+                  {aiDisconnected ? 'Soporte Humano · AlExpressVE' : 'Centro de Ayuda · Gemini IA'}
                 </h3>
                 <p className="text-[11px] text-amber-300 truncate">
                   {aiDisconnected
@@ -566,17 +943,31 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                       : `Esperando agente (~${activeSupportChat?.estimatedWaitMinutes || 10} min)`
                     : aiOnline === false
                       ? 'Soporte humano y tickets disponibles'
-                      : waitEstimateNote || 'IA en línea (Gemini + Groq), soporte humano y tickets'}
+                      : waitEstimateNote || 'Ve tu entorno + fotos, videos, audio y PDF'}
                 </p>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => setOpen(false)}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <div className="flex items-center gap-1 shrink-0">
+              {positionMode === 'manual' && (
+                <button
+                  type="button"
+                  onClick={handleResetAutoPosition}
+                  title="Reactivar teletransporte automático para no tapar botones"
+                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-amber-300 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Compass className="w-3 h-3" />
+                  Auto
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                aria-label="Cerrar asistente"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
           </header>
 
           {isAuthenticated && (
@@ -617,31 +1008,40 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
 
           {activeTab === 'chat' && (
             <>
-              {isAuthenticated && (
-                <div className="px-3.5 py-2 border-b bg-amber-50/70 border-amber-200 flex items-center justify-between gap-2 text-[11px]">
-                  {aiDisconnected ? (
-                    <>
-                      <span className="font-bold text-slate-900 truncate flex items-center gap-1">
-                        <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                        {activeSupportChat?.status === 'admin_connected'
-                          ? `Atendido por ${activeSupportChat.assignedAdminName || 'Admin'}`
-                          : `En cola (~${activeSupportChat?.estimatedWaitMinutes || 10} min)`}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={supportBusy}
-                        onClick={() => void handleCloseHumanSupport()}
-                        className="px-2.5 py-1 rounded-lg bg-slate-950 text-white font-bold inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <PhoneOff className="w-3 h-3" />
-                        Cerrar chat
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <span className="text-slate-700 font-medium truncate">
-                        {waitEstimateNote || '¿Prefieres hablar con un administrador?'}
-                      </span>
+              <div className="px-3.5 py-2 border-b bg-amber-50/70 border-amber-200 flex items-center justify-between gap-2 text-[11px]">
+                {aiDisconnected && isAuthenticated ? (
+                  <>
+                    <span className="font-bold text-slate-900 truncate flex items-center gap-1">
+                      <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                      {activeSupportChat?.status === 'admin_connected'
+                        ? `Atendido por ${activeSupportChat.assignedAdminName || 'Admin'}`
+                        : `En cola (~${activeSupportChat?.estimatedWaitMinutes || 10} min)`}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={supportBusy}
+                      onClick={() => void handleCloseHumanSupport()}
+                      className="px-2.5 py-1 rounded-lg bg-slate-950 text-white font-bold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <PhoneOff className="w-3 h-3" />
+                      Cerrar chat
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setWatchEnvironment((v) => !v)}
+                      className={`px-2 py-1 rounded-lg font-bold inline-flex items-center gap-1 cursor-pointer border ${
+                        watchEnvironment
+                          ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                          : 'bg-white text-slate-600 border-slate-300'
+                      }`}
+                    >
+                      {watchEnvironment ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                      {watchEnvironment ? 'Viendo entorno' : 'Entorno pausado'}
+                    </button>
+                    {isAuthenticated ? (
                       <button
                         type="button"
                         disabled={supportBusy}
@@ -651,10 +1051,14 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                         <Headset className="w-3 h-3" />
                         Soporte humano
                       </button>
-                    </>
-                  )}
-                </div>
-              )}
+                    ) : (
+                      <span className="text-[10px] text-slate-600 truncate">
+                        Foto, video, audio, PDF o Ctrl+V
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
 
               <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 max-h-80">
                 {aiDisconnected ? (
@@ -701,6 +1105,18 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                         {m.imagePreview && (
                           <img src={m.imagePreview} alt="Adjunto" className="mb-2 max-h-40 rounded-lg bg-white" />
                         )}
+                        {m.mediaName && !m.imagePreview && (
+                          <div className="mb-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 text-amber-300 text-[10px] font-mono">
+                            {m.mediaKind === 'audio' ? (
+                              <Music className="w-3 h-3" />
+                            ) : m.mediaKind === 'video' ? (
+                              <Film className="w-3 h-3" />
+                            ) : (
+                              <FileText className="w-3 h-3" />
+                            )}
+                            <span className="truncate max-w-[200px]">{m.mediaName}</span>
+                          </div>
+                        )}
                         <p>{m.text}</p>
                       </div>
                     </div>
@@ -709,7 +1125,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 {loading && (
                   <div className="flex items-center gap-2 text-xs text-slate-500">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
-                    <span>Consultando respuesta...</span>
+                    <span>Analizando medios y entorno...</span>
                   </div>
                 )}
               </div>
@@ -737,36 +1153,89 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 className="p-3 border-t border-slate-200 bg-white space-y-2"
               >
                 {chatError && <p className="text-[11px] font-semibold text-red-600">{chatError}</p>}
-                {(attachingImage || chatImageDataUrl || chatFile) && (
-                  <div className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
-                    {chatImageDataUrl && (
-                      <img
-                        src={chatImageDataUrl}
-                        alt="Vista previa"
-                        className="w-9 h-9 rounded-lg object-cover border border-slate-200 bg-white shrink-0"
-                      />
+                {(attachingImage || mediaAttachments.length > 0 || chatImageDataUrl || chatFile) && (
+                  <div className="space-y-1.5">
+                    {attachingImage && (
+                      <div className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
+                        <span>Procesando medio para la IA...</span>
+                      </div>
                     )}
-                    <span className="flex-1 truncate font-medium">
-                      {attachingImage ? 'Procesando imagen para IA...' : chatFile?.name || 'Imagen lista'}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setChatImageDataUrl('');
-                        setChatFile(null);
-                      }}
-                      className="text-red-600 font-bold cursor-pointer"
-                    >
-                      Quitar
-                    </button>
+                    {mediaAttachments.length > 0 ? (
+                      mediaAttachments.map((att, idx) => (
+                        <div
+                          key={`${att.name}-${idx}`}
+                          className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px]"
+                        >
+                          {att.previewUrl || (att.kind === 'image' && att.dataUrl) ? (
+                            <img
+                              src={att.previewUrl || att.dataUrl}
+                              alt="Vista previa"
+                              className="w-9 h-9 rounded-lg object-cover border border-slate-200 bg-white shrink-0"
+                            />
+                          ) : att.kind === 'audio' ? (
+                            <Music className="w-4 h-4 text-amber-600 shrink-0" />
+                          ) : att.kind === 'video' ? (
+                            <Film className="w-4 h-4 text-amber-600 shrink-0" />
+                          ) : (
+                            <FileText className="w-4 h-4 text-amber-600 shrink-0" />
+                          )}
+                          <span className="flex-1 truncate font-medium">
+                            {att.name} ({att.kind})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setMediaAttachments((prev) => prev.filter((_, i) => i !== idx));
+                              if (mediaAttachments.length <= 1) {
+                                setChatImageDataUrl('');
+                                setChatFile(null);
+                              }
+                            }}
+                            className="text-red-600 font-bold cursor-pointer"
+                          >
+                            Quitar
+                          </button>
+                        </div>
+                      ))
+                    ) : (
+                      (chatImageDataUrl || chatFile) && (
+                        <div className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
+                          {chatImageDataUrl && (
+                            <img
+                              src={chatImageDataUrl}
+                              alt="Vista previa"
+                              className="w-9 h-9 rounded-lg object-cover border border-slate-200 bg-white shrink-0"
+                            />
+                          )}
+                          <span className="flex-1 truncate font-medium">
+                            {chatFile?.name || 'Medio listo'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setChatImageDataUrl('');
+                              setChatFile(null);
+                            }}
+                            className="text-red-600 font-bold cursor-pointer"
+                          >
+                            Quitar
+                          </button>
+                        </div>
+                      )
+                    )}
                   </div>
                 )}
                 <div className="flex items-center gap-1.5">
-                  <label className="p-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer shrink-0">
+                  <label
+                    title="Adjuntar foto, video, audio o PDF"
+                    className="p-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer shrink-0"
+                  >
                     <Paperclip className="w-4 h-4 text-slate-700" />
                     <input
                       type="file"
-                      accept={aiDisconnected ? 'image/*,.pdf' : 'image/*'}
+                      multiple={!aiDisconnected}
+                      accept={aiDisconnected ? 'image/*,.pdf' : 'image/*,video/*,audio/*,.pdf,.txt,.csv'}
                       onChange={handleAttachChatFile}
                       className="sr-only"
                     />
@@ -775,7 +1244,12 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                     type="text"
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
-                    placeholder={aiDisconnected ? 'Escribe al administrador...' : 'Escribe tu consulta o adjunta una foto...'}
+                    onPaste={(e) => void handlePasteMedia(e)}
+                    placeholder={
+                      aiDisconnected
+                        ? 'Escribe al administrador...'
+                        : 'Pregunta o adjunta foto, video, audio o PDF...'
+                    }
                     className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-300 rounded-xl"
                   />
                   <button

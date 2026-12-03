@@ -51,13 +51,55 @@ function parseFlexibleImageDataUrl(rawUrl: string): {
   const meta = trimmed.slice(5, commaIdx).toLowerCase();
   if (!meta.includes(';base64')) return null;
   const rawMime = meta.split(';')[0].trim();
-  if (!/^image\/(png|jpeg|jpg|webp|gif|heic|heif)$/i.test(rawMime)) return null;
+  if (!/^image\/(png|jpeg|jpg|webp|gif|heic|heif|avif|bmp)$/i.test(rawMime)) return null;
   const mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
   const base64Data = trimmed.slice(commaIdx + 1).replace(/\s+/g, '');
   if (!base64Data || !/^[A-Za-z0-9+/=]+$/.test(base64Data)) return null;
   const estimatedBytes = Math.floor((base64Data.length * 3) / 4);
-  if (estimatedBytes > 4.5 * 1024 * 1024) return null;
+  if (estimatedBytes > 5 * 1024 * 1024) return null;
   return {
+    mimeType,
+    data: base64Data,
+    fullUrl: `data:${mimeType};base64,${base64Data}`,
+  };
+}
+
+function parseFlexibleMediaDataUrl(rawUrl: string): {
+  kind: 'image' | 'video' | 'audio' | 'document';
+  mimeType: string;
+  data: string;
+  fullUrl: string;
+} | null {
+  if (!rawUrl || typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  const commaIdx = trimmed.indexOf(',');
+  if (!trimmed.startsWith('data:') || commaIdx === -1) return null;
+  const meta = trimmed.slice(5, commaIdx).toLowerCase();
+  if (!meta.includes(';base64')) return null;
+  const rawMime = meta.split(';')[0].trim();
+
+  let kind: 'image' | 'video' | 'audio' | 'document' | null = null;
+  let mimeType = rawMime;
+  if (/^image\/(png|jpeg|jpg|webp|gif|heic|heif|avif|bmp)$/i.test(rawMime)) {
+    kind = 'image';
+    mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+  } else if (/^video\/(mp4|webm|quicktime|mpeg|3gpp|x-m4v|x-matroska)$/i.test(rawMime)) {
+    kind = 'video';
+  } else if (/^audio\/(mpeg|mp3|wav|x-wav|wave|ogg|webm|mp4|aac|flac|x-m4a|opus)$/i.test(rawMime)) {
+    kind = 'audio';
+    mimeType = rawMime === 'audio/mp3' ? 'audio/mpeg' : rawMime === 'audio/x-m4a' ? 'audio/mp4' : rawMime;
+  } else if (rawMime === 'application/pdf') {
+    kind = 'document';
+  }
+
+  if (!kind) return null;
+  const base64Data = trimmed.slice(commaIdx + 1).replace(/\s+/g, '');
+  if (!base64Data || !/^[A-Za-z0-9+/=]+$/.test(base64Data)) return null;
+  const estimatedBytes = Math.floor((base64Data.length * 3) / 4);
+  if (estimatedBytes > 13 * 1024 * 1024) return null;
+
+  return {
+    kind,
     mimeType,
     data: base64Data,
     fullUrl: `data:${mimeType};base64,${base64Data}`,
@@ -419,6 +461,46 @@ async function callGroqChat(params: {
   throw lastErr instanceof Error ? lastErr : new Error('GROQ_ALL_KEYS_FAILED');
 }
 
+async function transcribeAudioWithGroq(mimeType: string, base64Data: string): Promise<string | null> {
+  const keys = getRotatedGroqKeys();
+  if (keys.length === 0) return null;
+  const ext = mimeType.includes('wav')
+    ? 'wav'
+    : mimeType.includes('ogg')
+      ? 'ogg'
+      : mimeType.includes('mp4') || mimeType.includes('m4a')
+        ? 'm4a'
+        : mimeType.includes('webm')
+          ? 'webm'
+          : 'mp3';
+  const buffer = Buffer.from(base64Data, 'base64');
+  for (const key of keys.slice(0, 3)) {
+    try {
+      const form = new FormData();
+      form.append('file', new Blob([buffer], { type: mimeType }), `audio.${ext}`);
+      form.append('model', 'whisper-large-v3-turbo');
+      form.append('language', 'es');
+      const resp = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${key}`,
+          'User-Agent': 'AlExpressVE/1.0',
+        },
+        body: form,
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!resp.ok) continue;
+      const json = (await resp.json()) as { text?: string };
+      if (json.text && json.text.trim()) {
+        return json.text.trim();
+      }
+    } catch {
+      // try next key
+    }
+  }
+  return null;
+}
+
 function parseJsonFromAiText<T>(rawText: string): T | null {
   const trimmed = rawText.trim();
   if (!trimmed) return null;
@@ -465,8 +547,16 @@ let geminiH4CooldownUntil = 0;
 
 function extractGeminiResponseText(response: {
   text?: string;
-  candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
 }): string {
+  const parts = response.candidates?.[0]?.content?.parts || [];
+  const nonThoughtText = parts
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text || '')
+    .join('')
+    .trim();
+  if (nonThoughtText) return nonThoughtText;
+
   try {
     if (typeof response.text === 'string' && response.text.trim()) {
       return response.text.trim();
@@ -474,10 +564,9 @@ function extractGeminiResponseText(response: {
   } catch {
     // Fallback to joining candidate text parts below
   }
-  const partsText =
-    response.candidates?.[0]?.content?.parts
-      ?.map((p) => (typeof p.text === 'string' ? p.text : ''))
-      .join('') || '';
+  const partsText = parts
+    .map((p) => (typeof p.text === 'string' ? p.text : ''))
+    .join('');
   return partsText.trim();
 }
 
@@ -490,7 +579,7 @@ async function generateGeminiWithFallback(params: {
 }) {
   const aiClient = getGeminiClient();
   if (!aiClient) throw new Error('GEMINI_NOT_CONFIGURED');
-  const timeoutMs = params.timeoutMs ?? (params.isMultimodal ? 28000 : 24000);
+  const timeoutMs = params.timeoutMs ?? (params.isMultimodal ? 32000 : 24000);
   const label = params.label ?? 'GEMINI';
   const baseConfig = params.config || {};
 
@@ -505,7 +594,7 @@ async function generateGeminiWithFallback(params: {
             ...baseConfig,
           },
         }),
-        Math.min(timeoutMs, params.isMultimodal ? 20000 : 12000),
+        Math.min(timeoutMs, params.isMultimodal ? 26000 : 12000),
         `${label}_H4`
       );
     } catch (err) {
@@ -524,7 +613,7 @@ async function generateGeminiWithFallback(params: {
       contents: params.contents as never,
       config: fallbackConfig,
     }),
-    Math.max(timeoutMs, params.isMultimodal ? 28000 : 24000),
+    Math.max(timeoutMs, params.isMultimodal ? 34000 : 24000),
     `${label}_LITE`
   );
 }
@@ -1870,7 +1959,7 @@ async function createApp() {
     }
     next();
   });
-  app.use(express.json({ limit: '6mb' }));
+  app.use(express.json({ limit: '24mb' }));
 
   interface FirebaseAuthRequest extends Request {
     uid?: string;
@@ -2885,7 +2974,17 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       }
     }
 
-    const { message, history, context, imageDataUrl, imageUrl } = req.body as {
+    const {
+      message,
+      history,
+      context,
+      imageDataUrl,
+      imageUrl,
+      mediaAttachments,
+      environmentContext,
+      environmentImageDataUrl,
+      visibleMediaUrls,
+    } = req.body as {
       message?: string;
       history?: Array<{ role?: string; text?: string }>;
       context?: {
@@ -2897,7 +2996,29 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       };
       imageDataUrl?: string;
       imageUrl?: string;
+      mediaAttachments?: Array<{
+        kind?: string;
+        name?: string;
+        mimeType?: string;
+        dataUrl?: string;
+        previewUrl?: string;
+        fallbackFrames?: string[];
+        textContent?: string;
+      }>;
+      environmentContext?: string;
+      environmentImageDataUrl?: string;
+      visibleMediaUrls?: string[];
     };
+
+    const parsedMediaItems: Array<{
+      kind: 'image' | 'video' | 'audio' | 'document';
+      name: string;
+      mimeType: string;
+      data?: string;
+      fullUrl?: string;
+      fallbackImages: Array<{ mimeType: string; data: string; fullUrl: string }>;
+      textContent?: string;
+    }> = [];
 
     const rawImageInput =
       typeof imageDataUrl === 'string' && imageDataUrl.trim()
@@ -2907,30 +3028,136 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           : '';
     let parsedImage = rawImageInput ? parseFlexibleImageDataUrl(rawImageInput) : null;
     if (rawImageInput && !parsedImage) {
-      const loadedExternal = await loadImagePartForGemini(rawImageInput);
-      if (loadedExternal.part) {
-        parsedImage = {
-          mimeType: loadedExternal.part.inlineData.mimeType,
-          data: loadedExternal.part.inlineData.data,
-          fullUrl: `data:${loadedExternal.part.inlineData.mimeType};base64,${loadedExternal.part.inlineData.data}`,
-        };
+      const parsedGeneric = parseFlexibleMediaDataUrl(rawImageInput);
+      if (parsedGeneric) {
+        parsedMediaItems.push({
+          kind: parsedGeneric.kind,
+          name: 'adjunto',
+          mimeType: parsedGeneric.mimeType,
+          data: parsedGeneric.data,
+          fullUrl: parsedGeneric.fullUrl,
+          fallbackImages: [],
+        });
+      } else {
+        const loadedExternal = await loadImagePartForGemini(rawImageInput);
+        if (loadedExternal.part) {
+          parsedImage = {
+            mimeType: loadedExternal.part.inlineData.mimeType,
+            data: loadedExternal.part.inlineData.data,
+            fullUrl: `data:${loadedExternal.part.inlineData.mimeType};base64,${loadedExternal.part.inlineData.data}`,
+          };
+        }
       }
     }
-    if (rawImageInput && !parsedImage) {
+    if (parsedImage) {
+      parsedMediaItems.push({
+        kind: 'image',
+        name: 'imagen_adjunta',
+        mimeType: parsedImage.mimeType,
+        data: parsedImage.data,
+        fullUrl: parsedImage.fullUrl,
+        fallbackImages: [parsedImage],
+      });
+    }
+
+    if (Array.isArray(mediaAttachments)) {
+      for (const att of mediaAttachments.slice(0, 4)) {
+        if (!att || typeof att !== 'object') continue;
+        const safeName = typeof att.name === 'string' ? att.name.trim().slice(0, 80) : 'medio';
+        const fallbackImgs: Array<{ mimeType: string; data: string; fullUrl: string }> = [];
+        if (Array.isArray(att.fallbackFrames)) {
+          for (const frame of att.fallbackFrames.slice(0, 3)) {
+            const p = typeof frame === 'string' ? parseFlexibleImageDataUrl(frame) : null;
+            if (p) fallbackImgs.push(p);
+          }
+        }
+        if (typeof att.dataUrl === 'string' && att.dataUrl.trim()) {
+          const parsedM = parseFlexibleMediaDataUrl(att.dataUrl.trim());
+          if (parsedM) {
+            if (parsedM.kind === 'image' && fallbackImgs.length === 0) {
+              fallbackImgs.push({ mimeType: parsedM.mimeType, data: parsedM.data, fullUrl: parsedM.fullUrl });
+            }
+            parsedMediaItems.push({
+              kind: parsedM.kind,
+              name: safeName,
+              mimeType: parsedM.mimeType,
+              data: parsedM.data,
+              fullUrl: parsedM.fullUrl,
+              fallbackImages: fallbackImgs,
+            });
+            continue;
+          }
+        }
+        if (typeof att.textContent === 'string' && att.textContent.trim()) {
+          parsedMediaItems.push({
+            kind: 'document',
+            name: safeName,
+            mimeType: typeof att.mimeType === 'string' ? att.mimeType : 'text/plain',
+            textContent: att.textContent.trim().slice(0, 12_000),
+            fallbackImages: fallbackImgs,
+          });
+        } else if (fallbackImgs.length > 0) {
+          parsedMediaItems.push({
+            kind: 'video',
+            name: safeName,
+            mimeType: 'video/mp4',
+            fallbackImages: fallbackImgs,
+          });
+        }
+      }
+    }
+
+    if (rawImageInput && parsedMediaItems.length === 0) {
       res.status(400).json({
-        error: 'La imagen adjunta no tiene un formato válido o supera el tamaño permitido (usa JPG, PNG o WEBP).',
+        error: 'El archivo adjunto no tiene un formato válido o supera el tamaño permitido (usa JPG, PNG, WEBP, MP4, WEBM, MP3, WAV o PDF).',
       });
       return;
     }
-    const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 1200) : '';
-    if (!cleanMessage && !parsedImage) {
-      res.status(400).json({ error: 'Escribe tu pregunta o adjunta una foto para la IA de ayuda.' });
+
+    const parsedEnvironmentImg =
+      typeof environmentImageDataUrl === 'string' && environmentImageDataUrl.trim()
+        ? parseFlexibleImageDataUrl(environmentImageDataUrl.trim())
+        : null;
+
+    const visibleScreenMediaParts: Array<{ mimeType: string; data: string; fullUrl: string }> = [];
+    if (Array.isArray(visibleMediaUrls) && visibleMediaUrls.length > 0 && parsedMediaItems.length === 0) {
+      for (const vUrl of visibleMediaUrls.slice(0, 2)) {
+        if (typeof vUrl !== 'string' || !vUrl.trim()) continue;
+        const loadedVisible = await loadImagePartForGemini(vUrl.trim());
+        if (loadedVisible.part) {
+          visibleScreenMediaParts.push({
+            mimeType: loadedVisible.part.inlineData.mimeType,
+            data: loadedVisible.part.inlineData.data,
+            fullUrl: `data:${loadedVisible.part.inlineData.mimeType};base64,${loadedVisible.part.inlineData.data}`,
+          });
+        }
+      }
+    }
+
+    const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 1600) : '';
+    const cleanEnvText =
+      typeof environmentContext === 'string' ? environmentContext.trim().slice(0, 2500) : '';
+    if (!cleanMessage && parsedMediaItems.length === 0 && !parsedEnvironmentImg) {
+      res.status(400).json({ error: 'Escribe tu pregunta o adjunta una foto, video, audio o documento para la IA de ayuda.' });
       return;
     }
     const effectiveMessage =
-      cleanMessage || 'Analiza detalladamente esta imagen y dime qué observas y si es apta para AlExpressVE.';
+      cleanMessage ||
+      (parsedMediaItems.length > 0
+        ? 'Analiza detalladamente los medios adjuntos (imagen, video, audio o documento) considerando el entorno actual.'
+        : 'Observa el entorno actual en pantalla y explica qué ves o en qué puedes ayudarme aquí.');
 
-    const orderedProviders = parsedImage ? getVisionProviderOrder() : getProviderOrder();
+    const hasUserMedia = parsedMediaItems.length > 0;
+    const hasNativeNonImageMedia = parsedMediaItems.some(
+      (m) => (m.kind === 'video' || m.kind === 'audio' || m.kind === 'document') && Boolean(m.data)
+    );
+    const hasAnyVisualOrMedia =
+      hasUserMedia || Boolean(parsedEnvironmentImg) || visibleScreenMediaParts.length > 0;
+
+    let orderedProviders = hasAnyVisualOrMedia ? getVisionProviderOrder() : getProviderOrder();
+    if (hasNativeNonImageMedia && getGeminiClient()) {
+      orderedProviders = ['gemini', ...orderedProviders.filter((p) => p !== 'gemini')];
+    }
     if (orderedProviders.length === 0) {
       res.status(503).json({
         error:
@@ -2964,34 +3191,46 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               ? 'AlExpressVE Comercios'
               : 'Acceso / Registro'
       }`,
-      `Dispositivo: ${context?.isAndroid ? 'Móvil / APK Android' : 'Web / Escritorio Windows'}`,
+      `Dispositivo: ${context?.isAndroid ? 'Móvil / APK Android' : 'Web / Escritorio'}`,
       context?.docType ? `Documento de la tienda: ${context.docType}` : '',
-      parsedImage ? 'VISIÓN ACTIVA: El usuario adjuntó una imagen real en este mensaje; obsérvala y descríbela directamente.' : '',
+      hasUserMedia
+        ? `MEDIOS ADJUNTOS (${parsedMediaItems.map((m) => `${m.kind}:${m.name}`).join(', ')}): Analízalos directa y visualmente.`
+        : '',
+      parsedEnvironmentImg || cleanEnvText
+        ? 'ENTORNO EN VIVO ACTIVO: Observas la pantalla actual del usuario.'
+        : '',
       isAdminUser ? 'ROL VERIFICADO: ADMINISTRADOR DEL SISTEMA.' : '',
     ]
       .filter(Boolean)
       .join(' | ');
 
+    const textDocsNotes = parsedMediaItems
+      .filter((m) => m.textContent)
+      .map((m) => `[ARCHIVO DE TEXTO "${m.name}"]:\n${m.textContent}`)
+      .join('\n\n');
+
     const prompt = `${safeHistory ? `Historial reciente:\n${safeHistory}\n\n` : ''}${
       groundedData ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA CONSULTAS DE CATÁLOGO/TIENDAS/PEDIDOS):\n${groundedData}\n\n` : ''
+    }${cleanEnvText ? `ENTORNO ACTUAL DE LA PANTALLA DEL USUARIO:\n${cleanEnvText}\n\n` : ''}${
+      textDocsNotes ? `${textDocsNotes}\n\n` : ''
     }Contexto del usuario: ${ctxLines}\n${
-      parsedImage
-        ? 'IMPORTANTE: Tienes una imagen adjunta en este turno. Examínala visualmente, lee cualquier texto visible en ella y responde directamente sobre su contenido.\n'
+      hasAnyVisualOrMedia
+        ? 'IMPORTANTE: Tienes medios adjuntos y/o captura visual del entorno actual. Examínalos directamente, lee texto visible, interpreta imágenes/videos/audios/PDFs y responde basándote en lo que observas.\n'
         : ''
     }Solicitud actual: ${effectiveMessage}`;
 
     const baseRules = isAdminUser
       ? `Eres la IA Maestra y Asistente Técnico de AlExpressVE hablando con un ADMINISTRADOR VERIFICADO.
 Responde en español claro y completo basándote únicamente en datos reales.
-Cuando se adjunte una imagen, analízala visualmente en detalle (objetos, capturas de pantalla, errores, texto legible, comprobantes o productos) y responde basándote en lo que ves.
+Tienes visión multimodal completa (imágenes, fotogramas/videos, audio, PDFs) y también ves el entorno actual de la consola administrativa en pantalla. Analiza lo que ves y responde con precisión.
 ${ADMIN_CODEBASE_KNOWLEDGE}`
       : `Eres el asistente oficial de AlExpressVE (comercio electrónico exclusivo de Venezuela).
-Responde siempre en español claro, preciso y amable (máximo 5 frases, o más si explicas una imagen compleja).
-REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
+Responde siempre en español claro, preciso y amable (máximo 6 frases, o más si explicas una imagen, video, audio o pantalla compleja).
+REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y ENTORNO:
 1. NUNCA inventes productos, precios, tiendas, ofertas, estados de pedidos ni tiempos ficticios. Para datos del catálogo/tiendas usa ÚNICAMENTE los DATOS REALES DE FIRESTORE incluidos en el contexto.
-2. REGLA DE VISIÓN DE IMÁGENES: Si el usuario adjunta una fotografía o captura de pantalla, TIENES CAPACIDAD DE VISIÓN MULTIMODAL. Observa directamente la imagen adjunta, describe lo que ves o lee el texto visible para responder la pregunta del usuario (no rechaces ver la imagen por la regla de Firestore).
+2. REGLA DE VISIÓN DE IMÁGENES: Tienes CAPACIDAD MULTIMODAL COMPLETA (imágenes, videos, audio, documentos PDF y captura visual del entorno en pantalla). Observa directamente los medios adjuntos y la pantalla actual, describe lo que ves o escuchas, lee textos visibles y responde directamente la pregunta del usuario (no rechaces analizar medios por la regla de Firestore).
 3. En AlExpressVE NO existen reservas ni apartados de productos, NO existe pago contra entrega, NO existe Stripe ni Cashea, ni compras sin cuenta ni acceso con Google. Todo comprador es 18+ y verificado.
-4. Si el usuario pregunta por envíos, pagos (Pago Móvil o Transferencia a cuentas AlExpressVE), comisiones (20% productos / 80% tienda, 0% en delivery) o seguimiento de pedidos, responde con precisión.
+4. Si el usuario pregunta qué hay en su pantalla o qué debe hacer donde está parado, usa la información del ENTORNO ACTUAL DE LA PANTALLA y su captura visual para guiarlo paso a paso.
 5. Si el usuario necesita atención de un administrador humano, puede usar "Hablar con soporte humano" o abrir un ticket desde el Centro de Ayuda.`;
 
     const providerErrors: string[] = [];
@@ -3001,10 +3240,34 @@ REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
           const geminiParts: Array<
             { inlineData: { mimeType: string; data: string } } | { text: string }
           > = [];
-          if (parsedImage) {
+          for (const item of parsedMediaItems) {
+            if (item.data) {
+              geminiParts.push({ text: `[MEDIO ADJUNTO DEL USUARIO - ${item.kind.toUpperCase()}: ${item.name}]` });
+              geminiParts.push({
+                inlineData: { mimeType: item.mimeType, data: item.data },
+              });
+            } else if (item.fallbackImages.length > 0) {
+              geminiParts.push({ text: `[FOTOGRAMAS DE VIDEO ADJUNTO: ${item.name}]` });
+              for (const frame of item.fallbackImages) {
+                geminiParts.push({
+                  inlineData: { mimeType: frame.mimeType, data: frame.data },
+                });
+              }
+            }
+          }
+          if (parsedEnvironmentImg) {
+            geminiParts.push({ text: '[CAPTURA VISUAL DEL ENTORNO ACTUAL EN PANTALLA DEL USUARIO]' });
             geminiParts.push({
-              inlineData: { mimeType: parsedImage.mimeType, data: parsedImage.data },
+              inlineData: { mimeType: parsedEnvironmentImg.mimeType, data: parsedEnvironmentImg.data },
             });
+          }
+          if (visibleScreenMediaParts.length > 0) {
+            geminiParts.push({ text: '[IMAGEN VISIBLE ACTUALMENTE EN LA PANTALLA]' });
+            for (const vp of visibleScreenMediaParts) {
+              geminiParts.push({
+                inlineData: { mimeType: vp.mimeType, data: vp.data },
+              });
+            }
           }
           geminiParts.push({ text: prompt });
 
@@ -3013,22 +3276,46 @@ REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
             config: {
               systemInstruction: baseRules,
             },
-            timeoutMs: parsedImage ? 28000 : 24000,
+            timeoutMs: hasAnyVisualOrMedia ? 36000 : 24000,
             label: 'GEMINI_HELP',
-            isMultimodal: Boolean(parsedImage),
+            isMultimodal: hasAnyVisualOrMedia,
           });
 
           const finalReply = extractGeminiResponseText(response);
           if (finalReply) {
             res.json({
               reply: finalReply,
-              mode: parsedImage ? 'vision' : isAdminUser ? 'admin' : 'text',
+              mode: hasAnyVisualOrMedia ? 'vision' : isAdminUser ? 'admin' : 'text',
               isAdminMode: isAdminUser,
             });
             return;
           }
           providerErrors.push('gemini: EMPTY_RESPONSE');
         } else if (provider === 'groq') {
+          const groqImages: string[] = [];
+          const audioTranscripts: string[] = [];
+
+          for (const item of parsedMediaItems) {
+            if (item.kind === 'image' && item.fullUrl && groqImages.length < 4) {
+              groqImages.push(item.fullUrl);
+            } else if (item.kind === 'video') {
+              for (const frame of item.fallbackImages) {
+                if (groqImages.length < 4) groqImages.push(frame.fullUrl);
+              }
+            } else if (item.kind === 'audio' && item.data) {
+              const transcript = await transcribeAudioWithGroq(item.mimeType, item.data);
+              if (transcript) {
+                audioTranscripts.push(`[AUDIO "${item.name}" TRANSCRITO]: ${transcript}`);
+              }
+            }
+          }
+          if (parsedEnvironmentImg && groqImages.length < 4) {
+            groqImages.push(parsedEnvironmentImg.fullUrl);
+          }
+          for (const vp of visibleScreenMediaParts) {
+            if (groqImages.length < 4) groqImages.push(vp.fullUrl);
+          }
+
           const groqMessages: GroqMessage[] = [{ role: 'system', content: baseRules }];
           if (Array.isArray(history)) {
             for (const h of history.slice(-6)) {
@@ -3049,13 +3336,15 @@ REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
             groundedData
               ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA CONSULTAS DE CATÁLOGO/TIENDAS/PEDIDOS):\n${groundedData}\n\n`
               : ''
-          }Contexto del usuario: ${ctxLines}\n${
-            parsedImage
-              ? 'IMPORTANTE: Observa directamente la imagen adjunta y responde sobre lo que ves.\n'
+          }${cleanEnvText ? `ENTORNO ACTUAL DE LA PANTALLA DEL USUARIO:\n${cleanEnvText}\n\n` : ''}${
+            textDocsNotes ? `${textDocsNotes}\n\n` : ''
+          }${audioTranscripts.length > 0 ? `${audioTranscripts.join('\n')}\n\n` : ''}Contexto del usuario: ${ctxLines}\n${
+            groqImages.length > 0
+              ? 'IMPORTANTE: Observa directamente las imágenes adjuntas y/o la vista del entorno actual y responde sobre lo que ves.\n'
               : ''
           }Solicitud actual: ${effectiveMessage}`;
 
-          if (parsedImage) {
+          if (groqImages.length > 0) {
             groqMessages.push({
               role: 'user',
               content: [
@@ -3063,10 +3352,10 @@ REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
                   type: 'text',
                   text: groqGroundedText,
                 },
-                {
-                  type: 'image_url',
-                  image_url: { url: parsedImage.fullUrl },
-                },
+                ...groqImages.map((imgUrl) => ({
+                  type: 'image_url' as const,
+                  image_url: { url: imgUrl },
+                })),
               ],
             });
           } else {
@@ -3077,19 +3366,20 @@ REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
           }
 
           const rawReply = await callGroqChat({
-            model: parsedImage
-              ? 'meta-llama/llama-4-scout-17b-16e-instruct'
-              : 'llama-3.3-70b-versatile',
+            model:
+              groqImages.length > 0
+                ? 'meta-llama/llama-4-scout-17b-16e-instruct'
+                : 'llama-3.3-70b-versatile',
             jsonMode: false,
             messages: groqMessages,
-            maxTokens: 800,
-            timeoutMs: parsedImage ? 18000 : 12000,
+            maxTokens: 900,
+            timeoutMs: groqImages.length > 0 ? 22000 : 12000,
           });
 
           if (rawReply) {
             res.json({
               reply: rawReply,
-              mode: parsedImage ? 'vision' : isAdminUser ? 'admin' : 'text',
+              mode: groqImages.length > 0 || audioTranscripts.length > 0 ? 'vision' : isAdminUser ? 'admin' : 'text',
               isAdminMode: isAdminUser,
             });
             return;
@@ -3134,8 +3424,43 @@ REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
       return {
         part: { inlineData: { mimeType: parsedData.mimeType, data: parsedData.data } },
         isSvgPlaceholder: false,
-        note: 'Imagen adjuntada directamente desde el dispositivo del vendedor.',
+        note: 'Imagen adjuntada directamente desde el dispositivo del usuario.',
       };
+    }
+
+    // Safely support local static assets in public/ (e.g. ./assets/... or /assets/...)
+    if (rawImageUrl.startsWith('./assets/') || rawImageUrl.startsWith('/assets/')) {
+      try {
+        const publicDir = path.resolve(__dirname, 'public');
+        const relPath = rawImageUrl.replace(/^\.?\//, '').split('?')[0];
+        const resolvedPath = path.resolve(publicDir, relPath);
+        if (resolvedPath.startsWith(publicDir + path.sep) && fs.existsSync(resolvedPath)) {
+          const stat = fs.statSync(resolvedPath);
+          if (stat.isFile() && stat.size > 0 && stat.size <= 4 * 1024 * 1024) {
+            const ext = path.extname(resolvedPath).toLowerCase();
+            const mimeMap: Record<string, string> = {
+              '.jpg': 'image/jpeg',
+              '.jpeg': 'image/jpeg',
+              '.png': 'image/png',
+              '.webp': 'image/webp',
+              '.gif': 'image/gif',
+              '.avif': 'image/avif',
+              '.bmp': 'image/bmp',
+            };
+            const mimeType = mimeMap[ext];
+            if (mimeType) {
+              const buf = fs.readFileSync(resolvedPath);
+              return {
+                part: { inlineData: { mimeType, data: buf.toString('base64') } },
+                isSvgPlaceholder: false,
+                note: 'Recurso gráfico local inspeccionado visualmente.',
+              };
+            }
+          }
+        }
+      } catch {
+        // fallback below
+      }
     }
 
     let externalUrl = rawImageUrl;
@@ -3159,9 +3484,9 @@ REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
       const upstream = await fetch(safeTarget.toString(), {
         headers: {
           'User-Agent': 'AlExpressVE-Moderation/1.0',
-          Accept: 'image/jpeg,image/png,image/webp,image/gif,*/*;q=0.8',
+          Accept: 'image/jpeg,image/png,image/webp,image/gif,image/avif,*/*;q=0.8',
         },
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(5500),
       });
       if (!upstream.ok) {
         return {
@@ -3178,7 +3503,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
           note: 'Imagen vectorial SVG.',
         };
       }
-      if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'].includes(rawCt)) {
+      if (!['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif', 'image/avif', 'image/bmp', 'image/heic', 'image/heif'].includes(rawCt)) {
         return {
           part: null,
           isSvgPlaceholder: false,
@@ -3186,7 +3511,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y VISIÓN:
         };
       }
       const buf = Buffer.from(await upstream.arrayBuffer());
-      if (buf.length === 0 || buf.length > 4 * 1024 * 1024) {
+      if (buf.length === 0 || buf.length > 4.5 * 1024 * 1024) {
         return {
           part: null,
           isSvgPlaceholder: false,

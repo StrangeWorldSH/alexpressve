@@ -61,6 +61,7 @@ import { isInsideVenezuela } from './venezuela';
 import type {
   AdminDeviceLockStatus,
   AdminUserRecord,
+  AiMediaAttachment,
   AiQuestionLog,
   AuditLogEntry,
   BuyerAccount,
@@ -363,7 +364,7 @@ function isPackagedAppOrigin(): boolean {
 function locationOriginSafe(): string {
   if (typeof window === 'undefined') return '';
   if (isPackagedAppOrigin()) {
-    const publicWeb = ((import.meta.env.VITE_PUBLIC_WEB_URL as string | undefined) || '').trim().replace(/\/+$/, '');
+    const publicWeb = ((import.meta.env?.VITE_PUBLIC_WEB_URL as string | undefined) || '').trim().replace(/\/+$/, '');
     return `${publicWeb || DEFAULT_PACKAGED_BACKEND_URL}/`;
   }
   return `${window.location.origin}${window.location.pathname}`;
@@ -413,7 +414,7 @@ function sanitizeApiBaseUrl(raw: string | undefined): string {
   return '';
 }
 
-const ENV_API_BASE_URL = sanitizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL as string | undefined);
+const ENV_API_BASE_URL = sanitizeApiBaseUrl(import.meta.env?.VITE_API_BASE_URL as string | undefined);
 
 function resolveRuntimeApiBaseUrl(): string {
   if (typeof window !== 'undefined') {
@@ -707,7 +708,7 @@ export async function getExchangeRate(forceFresh = false): Promise<ExchangeRateI
 }
 
 export async function getMapsConfig(): Promise<{ apiKey: string }> {
-  const envKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
+  const envKey = (import.meta.env?.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
   if (isStaticNoBackendHost() || isBackendCurrentlyOffline()) {
     return { apiKey: envKey === 'MY_GOOGLE_MAPS_API_KEY' ? '' : envKey };
   }
@@ -5589,6 +5590,10 @@ export async function askHelpAssistant(payload: {
     adminPanel?: boolean;
   };
   imageDataUrl?: string;
+  mediaAttachments?: AiMediaAttachment[];
+  environmentContext?: string;
+  environmentImageDataUrl?: string;
+  visibleMediaUrls?: string[];
 }): Promise<HelpAssistantResponse> {
   if (isStaticNoBackendHost()) {
     throw new Error('STATIC_NO_BACKEND_AI');

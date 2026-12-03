@@ -581,16 +581,29 @@ export interface GoogleImageOption {
   hasRealPhoto: boolean;
 }
 
+export interface AiMediaAttachment {
+  kind: 'image' | 'video' | 'audio' | 'document';
+  name: string;
+  mimeType: string;
+  dataUrl?: string;
+  previewUrl?: string;
+  fallbackFrames?: string[];
+  textContent?: string;
+}
+
 export interface HelpChatMessage {
   role: 'user' | 'model';
   text: string;
   imagePreview?: string;
+  mediaKind?: 'image' | 'video' | 'audio' | 'document';
+  mediaName?: string;
   createdAt: string;
 }
 
 export interface HelpAssistantResponse {
   reply: string;
   mode: 'text' | 'vision' | 'admin';
+  isAdminMode?: boolean;
 }
 
 export interface ProductModerationResult {

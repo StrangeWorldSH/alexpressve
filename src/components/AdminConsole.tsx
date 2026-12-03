@@ -98,9 +98,11 @@ import {
 } from '../lib/api';
 import { round2 } from '../lib/commission';
 import { detectDeviceContext } from '../lib/device';
+import { captureAppEnvironmentContext, processMediaFileForAi } from '../lib/environment';
 import type {
   AdminDeviceLockStatus,
   AdminUserRecord,
+  AiMediaAttachment,
   AiQuestionLog,
   AppModule,
   AuditLogEntry,
@@ -253,6 +255,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   ]);
   const [masterAiInput, setMasterAiInput] = useState('');
   const [masterAiImage, setMasterAiImage] = useState('');
+  const [masterAiMedia, setMasterAiMedia] = useState<AiMediaAttachment | null>(null);
   const [masterAiLoading, setMasterAiLoading] = useState(false);
 
   // Notifications sender
@@ -2237,28 +2240,43 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    if ((!masterAiInput.trim() && !masterAiImage) || masterAiLoading) return;
-                    const text = masterAiInput.trim() || 'Analiza esta imagen en detalle.';
+                    if ((!masterAiInput.trim() && !masterAiImage && !masterAiMedia) || masterAiLoading) return;
+                    const text =
+                      masterAiInput.trim() ||
+                      (masterAiMedia ? `Analiza este medio (${masterAiMedia.name}) en detalle.` : 'Analiza esta imagen en detalle.');
                     const imgSnapshot = masterAiImage;
+                    const mediaSnapshot = masterAiMedia;
                     const userMsg: HelpChatMessage = {
                       role: 'user',
                       text,
-                      imagePreview: imgSnapshot || undefined,
+                      imagePreview: mediaSnapshot?.previewUrl || imgSnapshot || undefined,
+                      mediaKind: mediaSnapshot?.kind,
+                      mediaName: mediaSnapshot?.name,
                       createdAt: new Date().toISOString(),
                     };
                     setMasterAiMsgs((p) => [...p, userMsg]);
                     setMasterAiInput('');
                     setMasterAiImage('');
+                    setMasterAiMedia(null);
                     setMasterAiLoading(true);
                     try {
                       const historyForApi = masterAiMsgs
                         .slice(-6)
                         .map((m) => ({ role: m.role, text: m.text, createdAt: m.createdAt }));
+                      const envSnap = captureAppEnvironmentContext({
+                        screen: 'admin',
+                        userRole: 'admin',
+                        includeVisualSnapshot: true,
+                      });
                       const res = await askHelpAssistant({
                         message: text,
                         history: historyForApi,
                         context: { screen: 'admin', userRole: 'admin', isAndroid: device.isAndroid, adminPanel: true },
-                        imageDataUrl: imgSnapshot || undefined,
+                        imageDataUrl: (mediaSnapshot?.kind === 'image' ? mediaSnapshot.dataUrl : imgSnapshot) || undefined,
+                        mediaAttachments: mediaSnapshot ? [mediaSnapshot] : undefined,
+                        environmentContext: envSnap.summary,
+                        environmentImageDataUrl: envSnap.visualSnapshotDataUrl,
+                        visibleMediaUrls: envSnap.visibleMediaUrls,
                       });
                       setMasterAiMsgs((p) => [
                         ...p,
@@ -2277,19 +2295,26 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   }}
                   className="p-3 bg-white border-t border-slate-200 space-y-2"
                 >
-                  {masterAiImage && (
+                  {(masterAiImage || masterAiMedia) && (
                     <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
                       <div className="flex items-center gap-2 min-w-0">
-                        <img
-                          src={masterAiImage}
-                          alt="Vista previa"
-                          className="w-8 h-8 rounded-lg object-cover border border-slate-200 bg-white shrink-0"
-                        />
-                        <span className="font-semibold text-slate-700 truncate">Imagen lista para análisis visual</span>
+                        {(masterAiMedia?.previewUrl || masterAiImage) && (
+                          <img
+                            src={masterAiMedia?.previewUrl || masterAiImage}
+                            alt="Vista previa"
+                            className="w-8 h-8 rounded-lg object-cover border border-slate-200 bg-white shrink-0"
+                          />
+                        )}
+                        <span className="font-semibold text-slate-700 truncate">
+                          {masterAiMedia ? `${masterAiMedia.name} (${masterAiMedia.kind}) listo` : 'Imagen lista para análisis visual'}
+                        </span>
                       </div>
                       <button
                         type="button"
-                        onClick={() => setMasterAiImage('')}
+                        onClick={() => {
+                          setMasterAiImage('');
+                          setMasterAiMedia(null);
+                        }}
                         className="text-red-600 font-bold cursor-pointer shrink-0"
                       >
                         Quitar
@@ -2298,21 +2323,22 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   )}
                   <div className="flex gap-2">
                     <label
-                      title="Adjuntar imagen para análisis"
+                      title="Adjuntar imagen, video, audio o PDF para análisis"
                       className="p-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer shrink-0 flex items-center justify-center"
                     >
                       <ImagePlus className="w-4 h-4 text-slate-700" />
                       <input
                         type="file"
-                        accept="image/*"
+                        accept="image/*,video/*,audio/*,.pdf,.txt,.csv"
                         onChange={async (e) => {
                           const file = e.target.files?.[0];
                           if (!file) return;
                           try {
-                            const url = await normalizeImageFileToDataUrl(file, 920, 145000);
-                            setMasterAiImage(url);
+                            const att = await processMediaFileForAi(file);
+                            setMasterAiMedia(att);
+                            setMasterAiImage(att.previewUrl || att.dataUrl || '');
                           } catch (err) {
-                            showToast('error', err instanceof Error ? err.message : 'No se pudo cargar imagen.');
+                            showToast('error', err instanceof Error ? err.message : 'No se pudo cargar medio.');
                           } finally {
                             e.target.value = '';
                           }
@@ -2324,7 +2350,22 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       type="text"
                       value={masterAiInput}
                       onChange={(e) => setMasterAiInput(e.target.value)}
-                      placeholder="Consulta sobre Firestore, reglas o backend..."
+                      onPaste={async (e) => {
+                        const file = Array.from(e.clipboardData?.items || [])
+                          .filter((it) => it.kind === 'file')
+                          .map((it) => it.getAsFile())
+                          .find((f): f is File => Boolean(f));
+                        if (!file) return;
+                        e.preventDefault();
+                        try {
+                          const att = await processMediaFileForAi(file);
+                          setMasterAiMedia(att);
+                          setMasterAiImage(att.previewUrl || att.dataUrl || '');
+                        } catch (err) {
+                          showToast('error', err instanceof Error ? err.message : 'No se pudo pegar medio.');
+                        }
+                      }}
+                      placeholder="Consulta sobre Firestore, entorno o adjunta foto/video/audio/PDF..."
                       className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-xl"
                     />
                     <button type="submit" disabled={masterAiLoading} className="px-4 py-2 aev-btn-primary text-xs">
