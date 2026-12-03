@@ -9,18 +9,20 @@ import { HelpAssistant } from './components/HelpAssistant';
 import { MerchantDashboard } from './components/MerchantDashboard';
 import { NotificationsPanel } from './components/NotificationsPanel';
 import { PasswordInput } from './components/PasswordInput';
+import { PasswordRecoveryPanel } from './components/PasswordRecoveryPanel';
 import { PublicStorefront } from './components/PublicStorefront';
 import {
   checkVenezuelaGeo,
+  completePasswordResetWithOobCode,
   detectUserContext,
   getExchangeRate,
   logoutFirebase,
   mapFirebaseError,
-  sendResetPassword,
   subscribeBuyerProfile,
   subscribeMerchantProfile,
   subscribeUserNotifications,
   updateBuyerNotificationPrefs,
+  verifyPasswordResetOobCode,
   type DetectedUserContext,
 } from './lib/api';
 import { detectDeviceContext } from './lib/device';
@@ -86,13 +88,46 @@ export default function App() {
   const [adminAuthLoading, setAdminAuthLoading] = useState(false);
   const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
   const [adminResetMsg, setAdminResetMsg] = useState<string | null>(null);
+  const [adminLoginAttempted, setAdminLoginAttempted] = useState(false);
+  const [adminRecoveryOpen, setAdminRecoveryOpen] = useState(false);
 
-  const device = detectDeviceContext();
+  // Firebase ?mode=resetPassword&oobCode=... redirect handler
+  const [urlResetCode, setUrlResetCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('mode') === 'resetPassword' && params.get('oobCode')
+      ? params.get('oobCode')
+      : null;
+  });
+  const [urlResetEmail, setUrlResetEmail] = useState<string | null>(null);
+  const [urlResetPassword, setUrlResetPassword] = useState('');
+  const [urlResetConfirm, setUrlResetConfirm] = useState('');
+  const [urlResetBusy, setUrlResetBusy] = useState(false);
+  const [urlResetError, setUrlResetError] = useState<string | null>(null);
+  const [urlResetDone, setUrlResetDone] = useState(false);
+
+  const device = useMemo(() => detectDeviceContext(), []);
+  const buyerPrefsRef = useRef(userCtx?.buyer?.notificationPrefs);
+  buyerPrefsRef.current = userCtx?.buyer?.notificationPrefs;
+  const lastRateFetchAtRef = useRef(0);
 
   const refreshRate = useCallback(async (forceFresh = false) => {
+    const now = Date.now();
+    if (forceFresh && now - lastRateFetchAtRef.current < 15000) return;
+    lastRateFetchAtRef.current = now;
     try {
       const info = await getExchangeRate(forceFresh);
-      setExchangeRate(info);
+      setExchangeRate((prev) => {
+        if (
+          prev &&
+          prev.rate === info.rate &&
+          prev.source === info.source &&
+          prev.mode === info.mode
+        ) {
+          return prev;
+        }
+        return info;
+      });
     } catch {
       // Keep prior rate or null
     }
@@ -104,11 +139,14 @@ export default function App() {
     params.set('modulo', mod);
     if (slug) params.set('tienda', slug);
     const nextUrl = `${window.location.pathname}?${params.toString()}`;
-    window.history.pushState({}, '', nextUrl);
+    window.history.replaceState({}, '', nextUrl);
   }, []);
 
   const handleSwitchModule = useCallback(
     (mod: AppModule) => {
+      if (mod !== 'admin') {
+        setAdminLoginAttempted(false);
+      }
       setActiveModule(mod);
       setPublicStoreSlug(null);
       syncUrl(mod, null);
@@ -131,8 +169,23 @@ export default function App() {
   }, [activeModule, syncUrl]);
 
   useEffect(() => {
+    if (!urlResetCode) return;
+    verifyPasswordResetOobCode(urlResetCode)
+      .then((email) => setUrlResetEmail(email))
+      .catch((err) =>
+        setUrlResetError(
+          err instanceof Error ? err.message : 'El enlace de recuperación venció o es inválido.'
+        )
+      );
+  }, [urlResetCode]);
+
+  useEffect(() => {
     const onPopState = () => {
-      setActiveModule(readDefaultModule());
+      const nextMod = readDefaultModule();
+      if (nextMod !== 'admin') {
+        setAdminLoginAttempted(false);
+      }
+      setActiveModule(nextMod);
       setPublicStoreSlug(readStoreSlugFromUrl());
     };
     window.addEventListener('popstate', onPopState);
@@ -147,7 +200,7 @@ export default function App() {
 
   // Real-time USD/VES exchange rate polling every 25s + visibility focus
   useEffect(() => {
-    void refreshRate(true);
+    void refreshRate(false);
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
         void refreshRate(true);
@@ -238,7 +291,7 @@ export default function App() {
             triggerBrowserPushNotification(
               item.title,
               item.body,
-              userCtx?.buyer?.notificationPrefs,
+              buyerPrefsRef.current,
               item.eventKey
             );
           }
@@ -246,7 +299,23 @@ export default function App() {
       }
     });
     return () => unsub();
-  }, [firebaseUser?.uid, userCtx?.buyer?.notificationPrefs]);
+  }, [firebaseUser?.uid]);
+
+  // Prevent signed-in non-admin users (especially on Android back/tab restore) from getting stranded on unauthorized admin screen
+  useEffect(() => {
+    if (
+      !checkingAuth &&
+      activeModule === 'admin' &&
+      firebaseUser &&
+      userCtx &&
+      !userCtx.isAdmin &&
+      !adminLoginAttempted
+    ) {
+      const targetMod: AppModule = userCtx.merchant && !userCtx.buyer ? 'comercios' : 'compradores';
+      setActiveModule(targetMod);
+      syncUrl(targetMod, null);
+    }
+  }, [checkingAuth, activeModule, firebaseUser, userCtx, adminLoginAttempted, syncUrl]);
 
   const unreadNotifications = useMemo(
     () => notifications.filter((n) => !n.read).length,
@@ -258,6 +327,7 @@ export default function App() {
     setFirebaseUser(null);
     setUserCtx(null);
     setNotifications([]);
+    setAdminLoginAttempted(false);
     seenNotificationIdsRef.current = null;
   };
 
@@ -265,6 +335,7 @@ export default function App() {
     e.preventDefault();
     setAdminAuthError(null);
     setAdminResetMsg(null);
+    setAdminLoginAttempted(true);
     setAdminAuthLoading(true);
     try {
       const cred = await signInWithEmailAndPassword(
@@ -284,26 +355,6 @@ export default function App() {
     } finally {
       setAdminAuthLoading(false);
     }
-  };
-
-  const handleAdminResetPassword = async () => {
-    if (!adminEmail.trim()) {
-      setAdminAuthError('Escribe tu correo administrativo para recuperar la clave.');
-      return;
-    }
-    setAdminAuthError(null);
-    try {
-      await sendResetPassword(adminEmail.trim().toLowerCase());
-      setAdminResetMsg('Te enviamos un enlace de recuperación a tu correo.');
-    } catch (err) {
-      setAdminAuthError(mapFirebaseError(err));
-    }
-  };
-
-  const handleRefreshContext = async () => {
-    if (!auth.currentUser) return;
-    const detected = await detectUserContext(auth.currentUser);
-    setUserCtx(detected);
   };
 
   // Public storefront preview when visiting ?tienda=slug before approved buyer entry
@@ -386,82 +437,100 @@ export default function App() {
                 <ShieldCheck className="w-6 h-6 text-slate-950" />
               </div>
 
-              <form onSubmit={handleAdminLogin} className="p-6 space-y-4">
-                {adminAuthError && (
-                  <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800 flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{adminAuthError}</span>
+                {adminRecoveryOpen ? (
+                  <div className="p-6">
+                    <PasswordRecoveryPanel
+                      initialEmail={adminEmail}
+                      accountLabel="Consola Administrativa AlExpressVE"
+                      onClose={() => setAdminRecoveryOpen(false)}
+                      onRecovered={(email) => {
+                        setAdminEmail(email);
+                        setAdminResetMsg('Contraseña actualizada. Inicia sesión con tu nueva clave.');
+                      }}
+                    />
                   </div>
+                ) : (
+                  <form onSubmit={handleAdminLogin} className="p-6 space-y-4">
+                    {adminAuthError && (
+                      <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800 flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{adminAuthError}</span>
+                      </div>
+                    )}
+                    {adminResetMsg && (
+                      <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
+                        {adminResetMsg}
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700">Correo administrativo</label>
+                      <input
+                        type="email"
+                        required
+                        value={adminEmail}
+                        onChange={(e) => setAdminEmail(e.target.value)}
+                        placeholder="carlosescalonash@gmail.com"
+                        className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700">Contraseña</label>
+                      <PasswordInput
+                        required
+                        autoComplete="current-password"
+                        value={adminPassword}
+                        onChange={(e) => setAdminPassword(e.target.value)}
+                        placeholder="••••••••"
+                        wrapperClassName="relative mt-1"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAdminAuthError(null);
+                          setAdminResetMsg(null);
+                          setAdminRecoveryOpen(true);
+                        }}
+                        className="font-semibold text-slate-600 hover:text-slate-950 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        Olvidé mi contraseña
+                      </button>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={adminAuthLoading}
+                      className="w-full py-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                    >
+                      <Lock className="w-4 h-4" />
+                      {adminAuthLoading ? 'Verificando acceso...' : 'Entrar a Consola Central'}
+                    </button>
+
+                    <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchModule('compradores')}
+                        className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-slate-950 cursor-pointer"
+                      >
+                        <UserCheck className="w-3.5 h-3.5 text-amber-600" />
+                        Ir a Compradores
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchModule('comercios')}
+                        className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-slate-950 cursor-pointer"
+                      >
+                        <Store className="w-3.5 h-3.5 text-amber-600" />
+                        Ir a Comercios
+                      </button>
+                    </div>
+                  </form>
                 )}
-                {adminResetMsg && (
-                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
-                    {adminResetMsg}
-                  </div>
-                )}
-
-                <div>
-                  <label className="block text-xs font-bold text-slate-700">Correo administrativo</label>
-                  <input
-                    type="email"
-                    required
-                    value={adminEmail}
-                    onChange={(e) => setAdminEmail(e.target.value)}
-                    placeholder="carlosescalonash@gmail.com"
-                    className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700">Contraseña</label>
-                  <PasswordInput
-                    required
-                    autoComplete="current-password"
-                    value={adminPassword}
-                    onChange={(e) => setAdminPassword(e.target.value)}
-                    placeholder="••••••••"
-                    wrapperClassName="relative mt-1"
-                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400"
-                  />
-                </div>
-
-                <div className="flex items-center justify-between text-xs">
-                  <button
-                    type="button"
-                    onClick={() => void handleAdminResetPassword()}
-                    className="font-semibold text-slate-600 hover:text-slate-950 inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <KeyRound className="w-3.5 h-3.5" />
-                    Olvidé mi contraseña
-                  </button>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={adminAuthLoading}
-                  className="w-full py-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
-                >
-                  <Lock className="w-4 h-4" />
-                  {adminAuthLoading ? 'Verificando acceso...' : 'Entrar a Consola Central'}
-                </button>
-
-                <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchModule('compradores')}
-                    className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-slate-950 cursor-pointer"
-                  >
-                    <UserCheck className="w-3.5 h-3.5 text-amber-600" />
-                    Ir a Compradores
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchModule('comercios')}
-                    className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-slate-950 cursor-pointer"
-                  >
-                    <Store className="w-3.5 h-3.5 text-amber-600" />
-                    Ir a Comercios
-                  </button>
-                </div>
-              </form>
             </div>
           </div>
         ) : !userCtx?.isAdmin ? (
@@ -619,7 +688,6 @@ export default function App() {
                       adminName: authenticatedBuyer.fullName,
                     }
               );
-              void handleRefreshContext();
             }}
             onSwitchToMerchant={() => handleSwitchModule('comercios')}
           />
@@ -640,6 +708,123 @@ export default function App() {
           canAccessAdmin={userCtx.isAdmin}
           onSwitchModule={handleSwitchModule}
         />
+      )}
+
+      {urlResetCode && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <span className="p-2 rounded-xl bg-amber-400 text-slate-950">
+                  <KeyRound className="w-4 h-4" />
+                </span>
+                <div>
+                  <h2 className="font-display text-base font-extrabold text-slate-950">
+                    Crear nueva contraseña
+                  </h2>
+                  {urlResetEmail && (
+                    <p className="text-xs text-slate-500">{urlResetEmail}</p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {urlResetError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-900">
+                {urlResetError}
+              </div>
+            )}
+
+            {urlResetDone ? (
+              <div className="space-y-3">
+                <p className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-900">
+                  ¡Contraseña actualizada! Ya puedes iniciar sesión con tu nueva clave.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUrlResetCode(null);
+                    syncUrl(activeModule, null);
+                  }}
+                  className="w-full py-2.5 rounded-xl bg-slate-950 text-amber-300 text-xs font-extrabold cursor-pointer"
+                >
+                  Continuar a AlExpressVE
+                </button>
+              </div>
+            ) : (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setUrlResetError(null);
+                  if (urlResetPassword.length < 8) {
+                    setUrlResetError('La contraseña debe tener al menos 8 caracteres.');
+                    return;
+                  }
+                  if (urlResetPassword !== urlResetConfirm) {
+                    setUrlResetError('Las contraseñas no coinciden.');
+                    return;
+                  }
+                  setUrlResetBusy(true);
+                  try {
+                    await completePasswordResetWithOobCode(urlResetCode, urlResetPassword);
+                    setUrlResetDone(true);
+                  } catch (err) {
+                    setUrlResetError(
+                      err instanceof Error ? err.message : 'No se pudo actualizar la contraseña.'
+                    );
+                  } finally {
+                    setUrlResetBusy(false);
+                  }
+                }}
+                className="space-y-3"
+              >
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Nueva contraseña</label>
+                  <PasswordInput
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={urlResetPassword}
+                    onChange={(e) => setUrlResetPassword(e.target.value)}
+                    placeholder="Mínimo 8 caracteres"
+                    className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Confirmar contraseña</label>
+                  <PasswordInput
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={urlResetConfirm}
+                    onChange={(e) => setUrlResetConfirm(e.target.value)}
+                    placeholder="Repite la contraseña"
+                    className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div className="flex gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUrlResetCode(null);
+                      syncUrl(activeModule, null);
+                    }}
+                    className="px-4 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={urlResetBusy}
+                    className="flex-1 py-2.5 rounded-xl bg-slate-950 text-amber-300 text-xs font-extrabold cursor-pointer disabled:opacity-60"
+                  >
+                    {urlResetBusy ? 'Guardando...' : 'Guardar nueva contraseña'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
       )}
 
       <NotificationsPanel

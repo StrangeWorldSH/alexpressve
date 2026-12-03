@@ -12,6 +12,8 @@ import {
   isValidSubOrderTransition,
   normalizeBuyerIdentifier,
   normalizePhoneVEInput,
+  normalizeSearchText,
+  scoreProductSearchMatch,
 } from '../src/lib/commission.ts';
 
 test('calculateSubOrderFinancials applies strictly 20% commission on products and 0% on delivery', () => {
@@ -283,5 +285,48 @@ test('Windows .exe Electron & Capacitor packaging scripts configure permissions 
   assert.equal(serverCode.includes("origin.startsWith('file://')"), true);
 });
 
+test('normalizeSearchText and scoreProductSearchMatch rank accent-insensitive product matches accurately', () => {
+  assert.equal(normalizeSearchText('  Harina P.A.N. Azúcar Móvil! '), 'harina p a n azucar movil');
 
+  const phone = {
+    name: 'Teléfono Samsung Galaxy A55',
+    description: 'Incluye cargador rápido y estuche transparente',
+    category: 'Tecnología',
+    subcategory: 'Teléfonos',
+    storeName: 'Tecno Caracas',
+  };
+  const caseOnly = {
+    name: 'Estuche Silicona Universal',
+    description: 'Compatible con teléfono Samsung Galaxy A55',
+    category: 'Accesorios',
+    subcategory: 'Forros',
+    storeName: 'Mundo Móvil',
+  };
+
+  const phoneScore = scoreProductSearchMatch(phone, 'telefono samsung');
+  const caseScore = scoreProductSearchMatch(caseOnly, 'telefono samsung');
+  assert.ok(phoneScore > caseScore, 'Title match must outrank description-only match');
+  assert.equal(scoreProductSearchMatch(phone, 'telefono xiaomi'), 0);
+  assert.ok(scoreProductSearchMatch(phone, '') > 0);
+});
+
+test('Secrets template is removed, strict email OTP + recovery flows are wired, and admin guard prevents spontaneous error screen', () => {
+  assert.equal(fs.existsSync('SECRETS_PLANTILLA.txt'), false);
+
+  const authPortalCode = fs.readFileSync('src/components/AuthPortal.tsx', 'utf8');
+  assert.equal(authPortalCode.includes('PasswordRecoveryPanel'), true);
+  assert.equal(authPortalCode.includes("purpose: 'register'"), true);
+
+  const buyerAuthCode = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
+  assert.equal(buyerAuthCode.includes('PasswordRecoveryPanel'), true);
+  assert.equal(buyerAuthCode.includes("purpose: 'register'"), true);
+
+  const recoveryCode = fs.readFileSync('src/components/PasswordRecoveryPanel.tsx', 'utf8');
+  assert.equal(recoveryCode.includes("purpose: 'recovery'"), true);
+  assert.equal(recoveryCode.includes('completePasswordResetWithOobCode'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('adminLoginAttempted'), true);
+  assert.equal(appCode.includes('replaceState'), true);
+});
 

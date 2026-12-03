@@ -25,6 +25,7 @@ import {
   subscribeCategories,
   updateProduct,
 } from '../lib/api';
+import { scoreProductSearchMatch } from '../lib/commission';
 import type {
   CategoryRecord,
   ExchangeRateInfo,
@@ -77,6 +78,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [selectedGoogleOption, setSelectedGoogleOption] = useState<GoogleImageOption | null>(null);
   const [searchedQuery, setSearchedQuery] = useState('');
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const [directFallbackImages, setDirectFallbackImages] = useState<Record<string, boolean>>({});
 
   const [saving, setSaving] = useState(false);
   const [formFeedback, setFormFeedback] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
@@ -148,6 +150,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
     setSearchingGoogle(true);
     setFormFeedback(null);
     setFailedImages({});
+    setDirectFallbackImages({});
     try {
       const res = await searchGoogleProductImages(clean);
       setGoogleOptions(res.options);
@@ -353,14 +356,12 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   };
 
   const filteredProducts = useMemo(() => {
-    const q = catalogSearch.trim().toLowerCase();
-    if (!q) return products;
-    return products.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q) ||
-        p.subcategory.toLowerCase().includes(q)
-    );
+    if (!catalogSearch.trim()) return products;
+    return products
+      .map((p) => ({ p, score: scoreProductSearchMatch(p, catalogSearch) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map((entry) => entry.p);
   }, [products, catalogSearch]);
 
   const resolveCatalogImgSrc = (url: string) => resolveProductImageSrc(url);
@@ -661,6 +662,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 {googleOptions.map((opt, idx) => {
                   const isSelected = selectedGoogleOption?.id === opt.id;
                   const imgFailed = failedImages[opt.id];
+                  const useDirectFallback = directFallbackImages[opt.id] && opt.originalImageUrl;
+                  const displayedSrc = useDirectFallback
+                    ? opt.originalImageUrl!
+                    : resolveCatalogImgSrc(opt.imageUrl);
                   return (
                     <div
                       key={opt.id}
@@ -687,15 +692,26 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                         <div className="relative aspect-[4/3] w-full rounded-lg overflow-hidden bg-slate-50 border border-slate-100 flex items-center justify-center">
                           {!imgFailed ? (
                             <img
-                              src={resolveCatalogImgSrc(opt.imageUrl)}
+                              src={displayedSrc}
                               alt={opt.title}
                               referrerPolicy="no-referrer"
-                              onError={() =>
+                              onError={() => {
+                                if (
+                                  !directFallbackImages[opt.id] &&
+                                  opt.originalImageUrl &&
+                                  opt.originalImageUrl !== displayedSrc
+                                ) {
+                                  setDirectFallbackImages((prev) => ({
+                                    ...prev,
+                                    [opt.id]: true,
+                                  }));
+                                  return;
+                                }
                                 setFailedImages((prev) => ({
                                   ...prev,
                                   [opt.id]: true,
-                                }))
-                              }
+                                }));
+                              }}
                               className="w-full h-full object-contain p-1.5"
                             />
                           ) : (
@@ -707,6 +723,11 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                           <span className="absolute top-1.5 left-1.5 text-[11px] font-mono font-bold bg-white/90 text-slate-800 px-1.5 py-0.5 rounded border border-slate-200">
                             #{idx + 1}
                           </span>
+                          {opt.hasRealPhoto && !imgFailed && (
+                            <span className="absolute bottom-1.5 left-1.5 text-[10px] font-bold bg-emerald-600/90 text-white px-1.5 py-0.5 rounded">
+                              Foto real
+                            </span>
+                          )}
                           {isSelected && (
                             <span className="absolute top-1.5 right-1.5 h-6 w-6 rounded-full bg-amber-400 text-slate-950 flex items-center justify-center shadow">
                               <Check className="w-3.5 h-3.5" />

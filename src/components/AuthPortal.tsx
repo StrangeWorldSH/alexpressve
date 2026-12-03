@@ -34,10 +34,10 @@ import {
   redeemSecretKeyLogin,
   registerMerchant,
   sendEmailOtp,
-  sendResetPassword,
   validateBeforeOtp,
   verifySeniat,
 } from '../lib/api';
+import { normalizeSearchText } from '../lib/commission';
 import { detectDeviceContext } from '../lib/device';
 import { isInsideVenezuela } from '../lib/venezuela';
 import type {
@@ -51,6 +51,7 @@ import type {
 } from '../types';
 import { TermsDocument, TermsModal } from './TermsModal';
 import { PasswordInput } from './PasswordInput';
+import { PasswordRecoveryPanel } from './PasswordRecoveryPanel';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 import { VerificationBadge } from './VerificationBadge';
 
@@ -126,6 +127,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
   // OTP state
   const [expectedOtp, setExpectedOtp] = useState('');
+  const [otpExpiresAt, setOtpExpiresAt] = useState(0);
+  const [otpResendCooldown, setOtpResendCooldown] = useState(0);
   const [otpInput, setOtpInput] = useState('');
   const [otpVerifiedSeniat, setOtpVerifiedSeniat] = useState<SeniatVerificationResult | null>(null);
   const [otpStatus, setOtpStatus] = useState<string | null>(null);
@@ -136,6 +139,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginSuccess, setLoginSuccess] = useState<string | null>(null);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
 
   // Secret Key + QR pairing
   const [showMobilePair, setShowMobilePair] = useState(false);
@@ -146,6 +150,12 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const qrScannerRef = useRef<Html5Qrcode | null>(null);
   const seniatReqIdRef = useRef(0);
   const regLogoUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (otpResendCooldown <= 0) return;
+    const t = window.setTimeout(() => setOtpResendCooldown((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [otpResendCooldown]);
 
   useEffect(() => {
     if (activeTab !== 'explore') return;
@@ -447,16 +457,21 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         storeName: storeName.trim(),
         email: pre.cleanEmail,
         description: description.trim(),
+        purpose: 'register',
       });
 
-      if (otpRes.sentViaEmailJs) {
-        setExpectedOtp(otpRes.otp);
-        setOtpInput('');
-        setOtpStatus(`Enviamos un código de 6 dígitos a ${pre.cleanEmail}. Revisa tu bandeja o spam.`);
-        setRegMode('otp');
-      } else {
-        await finalizeEmailRegistration(pre.seniat);
+      if (!otpRes.sentViaEmailJs || !otpRes.otp) {
+        throw new Error(
+          otpRes.errorMessage ||
+            'No pudimos enviar el código de verificación a tu correo. Verifica la dirección e inténtalo de nuevo.'
+        );
       }
+      setExpectedOtp(otpRes.otp);
+      setOtpExpiresAt(Date.now() + 10 * 60 * 1000);
+      setOtpResendCooldown(45);
+      setOtpInput('');
+      setOtpStatus(`Enviamos un código de 6 dígitos a ${pre.cleanEmail}. Revisa tu bandeja o spam.`);
+      setRegMode('otp');
     } catch (err) {
       const e2 = err as Error & { seniat?: SeniatVerificationResult };
       if (e2.seniat) setSeniatResult(e2.seniat);
@@ -470,6 +485,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     e.preventDefault();
     setRegError(null);
     const cleanOtp = otpInput.trim();
+    if (Date.now() > otpExpiresAt) {
+      setRegError('El código de verificación venció. Presiona "Reenviar código" para recibir uno nuevo.');
+      return;
+    }
     if (!/^\d{6}$/.test(cleanOtp) || cleanOtp !== expectedOtp) {
       setRegError('Código incorrecto. Verifica los 6 dígitos enviados a tu correo.');
       return;
@@ -487,20 +506,27 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   };
 
   const handleResendOtp = async () => {
+    if (otpResendCooldown > 0) return;
     setRegError(null);
     setRegLoading(true);
     try {
+      const cleanEmail = regEmail.trim().toLowerCase();
       const otpRes = await sendEmailOtp({
         storeName: storeName.trim(),
-        email: regEmail.trim().toLowerCase(),
+        email: cleanEmail,
         description: description.trim(),
+        purpose: 'register',
       });
-      if (otpRes.sentViaEmailJs) {
-        setExpectedOtp(otpRes.otp);
-        setOtpStatus(`Nuevo código enviado a ${regEmail.trim().toLowerCase()}.`);
-      } else {
-        await finalizeEmailRegistration(otpVerifiedSeniat);
+      if (!otpRes.sentViaEmailJs || !otpRes.otp) {
+        throw new Error(
+          otpRes.errorMessage ||
+            'No pudimos reenviar el código de verificación a tu correo en este momento.'
+        );
       }
+      setExpectedOtp(otpRes.otp);
+      setOtpExpiresAt(Date.now() + 10 * 60 * 1000);
+      setOtpResendCooldown(45);
+      setOtpStatus(`Nuevo código enviado a ${cleanEmail}.`);
     } catch (err) {
       setRegError(err instanceof Error ? err.message : 'No se pudo reenviar el código.');
     } finally {
@@ -586,29 +612,11 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }, 60);
   };
 
-  const handleResetPassword = async () => {
-    setLoginError(null);
-    setLoginSuccess(null);
-    if (!loginEmail.trim()) {
-      setLoginError('Escribe tu correo electrónico arriba y luego presiona "¿Olvidaste tu contraseña?".');
-      return;
-    }
-    try {
-      await sendResetPassword(loginEmail);
-      setLoginSuccess('Si el correo está registrado, recibirás un enlace para restablecer tu contraseña.');
-    } catch (err) {
-      setLoginError(err instanceof Error ? err.message : 'No se pudo enviar el correo.');
-    }
-  };
-
   const filteredStores = publicStores.filter((s) => {
-    const q = storeSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (
-      s.storeName.toLowerCase().includes(q) ||
-      s.description.toLowerCase().includes(q) ||
-      s.address.toLowerCase().includes(q)
-    );
+    const tokens = normalizeSearchText(storeSearch).split(' ').filter(Boolean);
+    if (tokens.length === 0) return true;
+    const hay = normalizeSearchText(`${s.storeName} ${s.description} ${s.address}`);
+    return tokens.every((t) => hay.includes(t));
   });
 
   return (
@@ -978,57 +986,75 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         </div>
                       )}
 
-                      <form onSubmit={handleLoginSubmit} className="space-y-4">
-                        <div>
-                          <label htmlFor="login-email" className="block text-xs font-bold text-slate-800">
-                            Correo del comercio
-                          </label>
-                          <input
-                            id="login-email"
-                            type="email"
-                            required
-                            autoComplete="email"
-                            value={loginEmail}
-                            onChange={(e) => setLoginEmail(e.target.value)}
-                            placeholder="tienda@correo.com"
-                            className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
-                          />
-                        </div>
-
-                        <div>
-                          <div className="flex items-center justify-between">
-                            <label htmlFor="login-pass" className="block text-xs font-bold text-slate-800">
-                              Contraseña
+                      {recoveryOpen ? (
+                        <PasswordRecoveryPanel
+                          initialEmail={loginEmail}
+                          accountLabel="AlExpressVE Comercios"
+                          onClose={() => setRecoveryOpen(false)}
+                          onRecovered={(recoveredEmail) => {
+                            setLoginEmail(recoveredEmail);
+                            setLoginSuccess(
+                              `Contraseña actualizada para ${recoveredEmail}. Inicia sesión con tu nueva clave.`
+                            );
+                          }}
+                        />
+                      ) : (
+                        <form onSubmit={handleLoginSubmit} className="space-y-4">
+                          <div>
+                            <label htmlFor="login-email" className="block text-xs font-bold text-slate-800">
+                              Correo del comercio
                             </label>
-                            <button
-                              type="button"
-                              onClick={handleResetPassword}
-                              className="text-xs font-semibold text-amber-800 hover:underline cursor-pointer"
-                            >
-                              ¿Olvidaste tu contraseña?
-                            </button>
+                            <input
+                              id="login-email"
+                              type="email"
+                              required
+                              autoComplete="email"
+                              value={loginEmail}
+                              onChange={(e) => setLoginEmail(e.target.value)}
+                              placeholder="tienda@correo.com"
+                              className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                            />
                           </div>
-                          <PasswordInput
-                            id="login-pass"
-                            required
-                            autoComplete="current-password"
-                            value={loginPassword}
-                            onChange={(e) => setLoginPassword(e.target.value)}
-                            placeholder="Tu contraseña"
-                            wrapperClassName="relative mt-1"
-                            className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
-                          />
-                        </div>
 
-                        <button
-                          type="submit"
-                          disabled={loginLoading}
-                          className="w-full py-3 px-4 aev-btn-primary text-sm flex items-center justify-center gap-2 disabled:opacity-60"
-                        >
-                          {loginLoading && <Loader2 className="w-4 h-4 animate-spin" />}
-                          Entrar al panel comercial
-                        </button>
-                      </form>
+                          <div>
+                            <div className="flex items-center justify-between">
+                              <label htmlFor="login-pass" className="block text-xs font-bold text-slate-800">
+                                Contraseña
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setLoginError(null);
+                                  setLoginSuccess(null);
+                                  setRecoveryOpen(true);
+                                }}
+                                className="text-xs font-semibold text-amber-800 hover:underline cursor-pointer"
+                              >
+                                ¿Olvidaste tu contraseña?
+                              </button>
+                            </div>
+                            <PasswordInput
+                              id="login-pass"
+                              required
+                              autoComplete="current-password"
+                              value={loginPassword}
+                              onChange={(e) => setLoginPassword(e.target.value)}
+                              placeholder="Tu contraseña"
+                              wrapperClassName="relative mt-1"
+                              className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                            />
+                          </div>
+
+                          <button
+                            type="submit"
+                            disabled={loginLoading}
+                            className="w-full py-3 px-4 aev-btn-primary text-sm flex items-center justify-center gap-2 disabled:opacity-60"
+                          >
+                            {loginLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+                            Entrar al panel comercial
+                          </button>
+                        </form>
+                      )}
 
                       <div className="pt-3 border-t border-slate-200 space-y-3">
                         <button
@@ -1142,11 +1168,13 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                           <div className="flex items-center justify-center gap-4 text-xs">
                             <button
                               type="button"
-                              disabled={regLoading}
+                              disabled={regLoading || otpResendCooldown > 0}
                               onClick={() => void handleResendOtp()}
-                              className="font-bold text-amber-800 hover:underline cursor-pointer"
+                              className="font-bold text-amber-800 hover:underline disabled:opacity-50 cursor-pointer"
                             >
-                              Reenviar código
+                              {otpResendCooldown > 0
+                                ? `Reenviar en ${otpResendCooldown}s`
+                                : 'Reenviar código'}
                             </button>
                             <button
                               type="button"

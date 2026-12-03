@@ -1,6 +1,7 @@
 import emailjs from '@emailjs/browser';
 import {
   EmailAuthProvider,
+  confirmPasswordReset,
   createUserWithEmailAndPassword,
   reauthenticateWithCredential,
   sendEmailVerification,
@@ -12,6 +13,7 @@ import {
   updatePassword,
   updateProfile as updateAuthProfile,
   verifyBeforeUpdateEmail,
+  verifyPasswordResetCode,
   type User,
 } from 'firebase/auth';
 import {
@@ -333,8 +335,11 @@ function toIsoDate(val: unknown): string {
   return new Date().toISOString();
 }
 
-const DEFAULT_PACKAGED_BACKEND_URL =
+const RAILWAY_BACKEND_URL = 'https://alexpressve-backend-production.up.railway.app';
+const CLOUD_RUN_BACKUP_BACKEND_URL =
   'https://ais-pre-hfgyojyha3khfc4u3iakik-122377302501.us-east1.run.app';
+const DEFAULT_PACKAGED_BACKEND_URL = RAILWAY_BACKEND_URL;
+const FALLBACK_BACKEND_CANDIDATES = [RAILWAY_BACKEND_URL, CLOUD_RUN_BACKUP_BACKEND_URL];
 
 function isPackagedAppOrigin(): boolean {
   if (typeof window === 'undefined') return false;
@@ -386,6 +391,8 @@ export function mapFirebaseError(error: unknown): string {
     'auth/network-request-failed': 'Sin conexión a internet. Verifica tu red.',
     'auth/operation-not-allowed': 'Activa Correo y Contraseña en Firebase Authentication.',
     'auth/requires-recent-login': 'Por seguridad, confirma tu contraseña actual.',
+    'auth/expired-action-code': 'El código o enlace de recuperación venció. Solicita uno nuevo.',
+    'auth/invalid-action-code': 'El código de recuperación es inválido o ya fue utilizado.',
     'permission-denied': 'Firestore rechazó la operación por reglas de seguridad (permission-denied).',
     'firestore/permission-denied': 'Firestore rechazó la operación por reglas de seguridad (permission-denied).',
   };
@@ -485,43 +492,58 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     }
   }
 
-  let resp: Response;
+  let resp: Response | null = null;
+  let fetchErr: unknown = null;
   try {
     resp = await fetch(resolveApiUrl(url), { ...options, headers });
-  } catch {
+  } catch (err) {
+    fetchErr = err;
+  }
+
+  let contentType = resp?.headers.get('content-type') || '';
+  const needsFallback =
+    url.startsWith('/api/') &&
+    !ENV_API_BASE_URL &&
+    (!resp ||
+      !contentType.includes('application/json') ||
+      resp.status === 404 ||
+      resp.status === 405 ||
+      resp.status >= 502);
+
+  // Auto-failover to Railway / Cloud Run backend if primary origin failed or served static HTML
+  if (needsFallback) {
+    const currentOrigin = discoveredBackendBaseUrl || API_BASE_URL;
+    for (const candidate of FALLBACK_BACKEND_CANDIDATES) {
+      if (candidate === currentOrigin) continue;
+      try {
+        const retryResp = await fetch(`${candidate}${url}`, {
+          ...options,
+          headers,
+        });
+        const retryCt = retryResp.headers.get('content-type') || '';
+        if (retryCt.includes('application/json') && retryResp.status !== 404 && retryResp.status !== 405) {
+          discoveredBackendBaseUrl = candidate;
+          resp = retryResp;
+          contentType = retryCt;
+          fetchErr = null;
+          break;
+        }
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+
+  if (!resp) {
     backendOfflineUntil = Date.now() + 45_000;
     const netErr = new Error(
-      'No se pudo conectar con el servidor backend configurado.'
+      fetchErr instanceof Error && fetchErr.message
+        ? 'No se pudo conectar con el servidor backend configurado.'
+        : 'No se pudo conectar con el servidor backend configurado.'
     ) as Error & { status?: number; isBackendOffline?: boolean };
     netErr.status = 503;
     netErr.isBackendOffline = true;
     throw netErr;
-  }
-
-  let contentType = resp.headers.get('content-type') || '';
-
-  // Auto-fallback to packaged backend if relative /api/* hit static hosting (HTML/404/405)
-  if (
-    url.startsWith('/api/') &&
-    !discoveredBackendBaseUrl &&
-    !API_BASE_URL &&
-    DEFAULT_PACKAGED_BACKEND_URL &&
-    (!contentType.includes('application/json') || resp.status === 404 || resp.status === 405)
-  ) {
-    try {
-      const retryResp = await fetch(`${DEFAULT_PACKAGED_BACKEND_URL}${url}`, {
-        ...options,
-        headers,
-      });
-      const retryCt = retryResp.headers.get('content-type') || '';
-      if (retryCt.includes('application/json') && retryResp.status !== 404 && retryResp.status !== 405) {
-        discoveredBackendBaseUrl = DEFAULT_PACKAGED_BACKEND_URL;
-        resp = retryResp;
-        contentType = retryCt;
-      }
-    } catch {
-      // Keep original response error below
-    }
   }
 
   if (!contentType.includes('application/json')) {
@@ -1119,19 +1141,31 @@ async function resolveMandatoryProfilePhoto(
 export async function sendEmailOtp(payload: {
   storeName: string;
   email: string;
-  description: string;
-}): Promise<{ otp: string; sentViaEmailJs: boolean }> {
+  description?: string;
+  purpose?: 'register' | 'recovery';
+}): Promise<{ otp: string; sentViaEmailJs: boolean; errorMessage?: string }> {
+  const cleanEmail = payload.email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { otp: '', sentViaEmailJs: false, errorMessage: 'Correo electrónico inválido.' };
+  }
   const otp = String(Math.floor(100000 + Math.random() * 900000));
+  const label = (payload.storeName || cleanEmail).trim();
+  const messageText =
+    payload.purpose === 'recovery'
+      ? `Código de recuperación de contraseña para ${label} en AlExpressVE: ${otp}. Si no solicitaste cambiar tu clave, ignora este mensaje.`
+      : payload.description?.trim() ||
+        `Código de verificación para crear tu cuenta en AlExpressVE (${label}): ${otp}. Válido por 10 minutos.`;
+
   try {
     await withTimeout(
       emailjs.send(
         EMAILJS_CONFIG.SERVICE_ID,
         EMAILJS_CONFIG.TEMPLATE_ID,
         {
-          user_name: payload.storeName,
-          user_email: payload.email,
+          user_name: label,
+          user_email: cleanEmail,
           codigo_otp: otp,
-          message: payload.description || payload.storeName,
+          message: messageText,
         },
         { publicKey: EMAILJS_CONFIG.PUBLIC_KEY }
       ),
@@ -1141,7 +1175,12 @@ export async function sendEmailOtp(payload: {
     return { otp, sentViaEmailJs: true };
   } catch (err) {
     console.warn('EmailJS no pudo enviar OTP:', err);
-    return { otp, sentViaEmailJs: false };
+    return {
+      otp,
+      sentViaEmailJs: false,
+      errorMessage:
+        err instanceof Error ? err.message : 'No se pudo enviar el código de verificación al correo.',
+    };
   }
 }
 
@@ -1763,6 +1802,9 @@ export async function registerBuyer(payload: {
     try {
       await setDoc(doc(db, COLLECTIONS.BUYERS, uid), buyerDoc);
       await updateAuthProfile(credUser, { displayName: cleanName }).catch(() => undefined);
+      if (createdNew) {
+        await sendEmailVerification(credUser).catch(() => undefined);
+      }
     } catch (writeErr) {
       if (createdNew) await credUser.delete().catch(() => undefined);
       if (isPermissionDenied(writeErr)) {
@@ -2373,6 +2415,10 @@ export async function registerMerchant(payload: {
       secretBundle.privateFields
     ).catch(() => undefined);
 
+    if (createdNewAuthUser && credUser) {
+      await sendEmailVerification(credUser).catch(() => undefined);
+    }
+
     await signOut(auth);
     return { email: cleanEmail, storeName: cleanStore, seniat, photoWarning };
   } catch (err) {
@@ -2424,8 +2470,56 @@ export async function redeemSecretKeyLogin(
 }
 
 export async function sendResetPassword(email: string): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Ingresa un correo electrónico válido.');
+  }
   try {
-    await sendPasswordResetEmail(auth, email.trim().toLowerCase());
+    await sendPasswordResetEmail(auth, cleanEmail);
+  } catch (err) {
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export function extractPasswordResetCode(rawInput: string): string {
+  const trimmed = (rawInput || '').trim();
+  if (!trimmed) return '';
+  try {
+    if (trimmed.includes('oobCode=')) {
+      const parsed = new URL(trimmed.startsWith('http') ? trimmed : `https://dummy.local/?${trimmed.split('?').pop() || ''}`);
+      const code = parsed.searchParams.get('oobCode');
+      if (code) return code.trim();
+    }
+  } catch {
+    const m = trimmed.match(/oobCode=([^&\s]+)/i);
+    if (m?.[1]) return decodeURIComponent(m[1]).trim();
+  }
+  return trimmed;
+}
+
+export async function verifyPasswordResetOobCode(rawCode: string): Promise<string> {
+  const code = extractPasswordResetCode(rawCode);
+  if (!code) throw new Error('Ingresa el código o enlace recibido en tu correo.');
+  try {
+    return await verifyPasswordResetCode(auth, code);
+  } catch (err) {
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function completePasswordResetWithOobCode(
+  rawCode: string,
+  newPassword: string
+): Promise<string> {
+  const code = extractPasswordResetCode(rawCode);
+  if (!code) throw new Error('Ingresa el código o enlace recibido en tu correo.');
+  if (newPassword.length < 8) {
+    throw new Error('La nueva contraseña debe tener al menos 8 caracteres.');
+  }
+  try {
+    const email = await verifyPasswordResetCode(auth, code);
+    await confirmPasswordReset(auth, code, newPassword);
+    return email;
   } catch (err) {
     throw new Error(mapFirebaseError(err));
   }
@@ -3052,24 +3146,36 @@ export async function searchGoogleProductImages(queryText: string): Promise<{
     const clean = queryText.trim();
     const collected: GoogleImageOption[] = [];
     try {
-      const mlResp = await fetch(
-        `https://api.mercadolibre.com/sites/MLV/search?q=${encodeURIComponent(clean)}&limit=7`
+      const wikiResp = await fetch(
+        `https://commons.wikimedia.org/w/api.php?action=query&origin=*&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
+          clean
+        )}&gsrlimit=7&prop=imageinfo&iiprop=url|mime&iiurlwidth=480&format=json`
       );
-      if (mlResp.ok) {
-        const mlJson = (await mlResp.json()) as {
-          results?: Array<{ id?: string; title?: string; thumbnail?: string; permalink?: string }>;
+      if (wikiResp.ok) {
+        const wJson = (await wikiResp.json()) as {
+          query?: {
+            pages?: Record<
+              string,
+              {
+                title?: string;
+                imageinfo?: Array<{ thumburl?: string; url?: string; descriptionurl?: string; mime?: string }>;
+              }
+            >;
+          };
         };
-        for (const item of mlJson.results || []) {
-          if (collected.length >= 7 || !item.thumbnail) continue;
-          const hdThumb = item.thumbnail.replace(/^http:/i, 'https:').replace(/-I\.jpg$/i, '-O.jpg');
+        for (const page of Object.values(wJson.query?.pages || {})) {
+          if (collected.length >= 7) break;
+          const info = page.imageinfo?.[0];
+          const img = info?.thumburl || info?.url;
+          if (!img || !info?.mime?.startsWith('image/') || info.mime.includes('svg')) continue;
           collected.push({
-            id: `mlv-${item.id || collected.length}`,
-            title: item.title || clean,
-            subtitle: 'Catálogo Venezuela',
-            imageUrl: hdThumb,
-            originalImageUrl: hdThumb,
-            sourceUrl: item.permalink || 'https://www.mercadolibre.com.ve',
-            sourceHost: 'mercadolibre.com.ve',
+            id: `wiki-${collected.length}`,
+            title: (page.title || clean).replace(/^File:/i, '').replace(/\.[^.]+$/, '').slice(0, 80),
+            subtitle: 'Wikimedia Commons',
+            imageUrl: img,
+            originalImageUrl: img,
+            sourceUrl: info.descriptionurl || 'https://commons.wikimedia.org',
+            sourceHost: 'commons.wikimedia.org',
             hasRealPhoto: true,
           });
         }

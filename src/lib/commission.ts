@@ -289,3 +289,56 @@ export function normalizeBuyerIdentifier(rawInput: string): {
   return phone ? { kind: 'phone', normalized: phone } : null;
 }
 
+export function normalizeSearchText(value: string): string {
+  return (value || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function scoreProductSearchMatch(
+  product: {
+    name?: string;
+    description?: string;
+    category?: string;
+    subcategory?: string;
+    storeName?: string;
+  },
+  rawQuery: string
+): number {
+  const cleanQuery = normalizeSearchText(rawQuery);
+  if (!cleanQuery) return 1;
+
+  const tokens = cleanQuery.split(' ').filter(Boolean);
+  if (tokens.length === 0) return 1;
+
+  const name = normalizeSearchText(product.name || '');
+  const subcategory = normalizeSearchText(product.subcategory || '');
+  const category = normalizeSearchText(product.category || '');
+  const storeName = normalizeSearchText(product.storeName || '');
+  const description = normalizeSearchText(product.description || '');
+  const combined = `${name} ${subcategory} ${category} ${storeName} ${description}`;
+
+  for (const token of tokens) {
+    if (!combined.includes(token)) {
+      return 0;
+    }
+  }
+
+  let score = 10;
+  if (name === cleanQuery) score += 200;
+  else if (name.startsWith(cleanQuery)) score += 120;
+  else if (name.includes(cleanQuery)) score += 80;
+
+  for (const token of tokens) {
+    if (name.includes(token)) score += 35;
+    if (subcategory.includes(token)) score += 18;
+    if (category.includes(token)) score += 14;
+    if (storeName.includes(token)) score += 12;
+    if (description.includes(token)) score += 5;
+  }
+  return score;
+}

@@ -64,7 +64,9 @@ import {
   canBuyerCancelDirectly,
   haversineDistanceKm,
   isStoreDeliveryAvailable,
+  normalizeSearchText,
   round2,
+  scoreProductSearchMatch,
 } from '../lib/commission';
 import type {
   AppModule,
@@ -139,7 +141,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [stores, setStores] = useState<PublicStoreDirectoryItem[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [loadingCatalog, setLoadingCatalog] = useState(true);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [storeProductQuery, setStoreProductQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('Todas');
   const [sortBy, setSortBy] = useState<'featured' | 'price_asc' | 'price_desc' | 'popular'>('featured');
 
@@ -238,7 +242,17 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     setEditPmHolder(buyer.refundPagoMovil.holderName);
     setCheckoutAddress((prev) => prev || buyer.address);
     setCheckoutLoc((prev) => prev || buyer.location);
-  }, [buyer]);
+  }, [
+    buyer.id,
+    buyer.phone,
+    buyer.address,
+    buyer.location.lat,
+    buyer.location.lng,
+    buyer.refundPagoMovil.bankName,
+    buyer.refundPagoMovil.phone,
+    buyer.refundPagoMovil.documentId,
+    buyer.refundPagoMovil.holderName,
+  ]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -247,6 +261,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
   const refreshCatalog = async () => {
     setLoadingCatalog(true);
+    setCatalogError(null);
     try {
       const [st, pr, pm] = await Promise.all([
         listActivePublicStores(),
@@ -256,6 +271,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setStores(st);
       setProducts(pr);
       setPaymentMethods(pm);
+    } catch (err) {
+      setCatalogError(
+        err instanceof Error ? err.message : 'No pudimos cargar el catálogo. Reintenta en unos segundos.'
+      );
     } finally {
       setLoadingCatalog(false);
     }
@@ -345,6 +364,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const openStoreDetail = async (slug: string) => {
     setLoadingStore(true);
     setActiveStore(null);
+    setStoreProductQuery('');
     setTab('stores');
     try {
       const loaded = await loadPublicStoreBySlug(slug);
@@ -449,31 +469,46 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const activeStoreIds = useMemo(() => new Set(stores.map((s) => s.merchantId)), [stores]);
 
   const visibleProducts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const filtered = products.filter((p) => {
-      if (activeStoreIds.size > 0 && !activeStoreIds.has(p.merchantId)) return false;
-      if (selectedCategory !== 'Todas' && p.category !== selectedCategory) return false;
-      if (
-        q &&
-        !p.name.toLowerCase().includes(q) &&
-        !p.description.toLowerCase().includes(q) &&
-        !p.storeName.toLowerCase().includes(q) &&
-        !p.category.toLowerCase().includes(q)
-      ) {
-        return false;
-      }
-      return true;
-    });
+    const cleanCategory = normalizeSearchText(selectedCategory);
+    const hasCategory = selectedCategory !== 'Todas' && cleanCategory.length > 0;
+    const hasQuery = normalizeSearchText(searchQuery).length > 0;
+
+    const scored = products
+      .filter((p) => {
+        if (activeStoreIds.size > 0 && !activeStoreIds.has(p.merchantId)) return false;
+        if (hasCategory && normalizeSearchText(p.category) !== cleanCategory) return false;
+        return true;
+      })
+      .map((p) => ({
+        product: p,
+        score: scoreProductSearchMatch(p, searchQuery),
+      }))
+      .filter((entry) => entry.score > 0);
+
     if (sortBy === 'price_asc') {
-      return [...filtered].sort((a, b) => effectiveUnitPriceUsd(a) - effectiveUnitPriceUsd(b));
+      return scored
+        .sort((a, b) => effectiveUnitPriceUsd(a.product) - effectiveUnitPriceUsd(b.product))
+        .map((e) => e.product);
     }
     if (sortBy === 'price_desc') {
-      return [...filtered].sort((a, b) => effectiveUnitPriceUsd(b) - effectiveUnitPriceUsd(a));
+      return scored
+        .sort((a, b) => effectiveUnitPriceUsd(b.product) - effectiveUnitPriceUsd(a.product))
+        .map((e) => e.product);
     }
     if (sortBy === 'popular') {
-      return [...filtered].sort((a, b) => (b.salesCount || 0) - (a.salesCount || 0));
+      return scored
+        .sort((a, b) => (b.product.salesCount || 0) - (a.product.salesCount || 0))
+        .map((e) => e.product);
     }
-    return filtered;
+    if (hasQuery) {
+      return scored
+        .sort(
+          (a, b) =>
+            b.score - a.score || (b.product.salesCount || 0) - (a.product.salesCount || 0)
+        )
+        .map((e) => e.product);
+    }
+    return scored.map((e) => e.product);
   }, [products, activeStoreIds, selectedCategory, searchQuery, sortBy]);
 
   const trendingProducts = useMemo(
@@ -493,21 +528,30 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   );
 
   const nearbyStores = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const cleanQ = normalizeSearchText(searchQuery);
+    const tokens = cleanQ.split(' ').filter(Boolean);
     return stores
-      .filter(
-        (s) =>
-          !q ||
-          s.storeName.toLowerCase().includes(q) ||
-          s.address.toLowerCase().includes(q) ||
-          s.description.toLowerCase().includes(q)
-      )
+      .filter((s) => {
+        if (tokens.length === 0) return true;
+        const hay = normalizeSearchText(`${s.storeName} ${s.address} ${s.description}`);
+        return tokens.every((t) => hay.includes(t));
+      })
       .map((s) => ({
         store: s,
         distanceKm: s.location ? haversineDistanceKm(buyer.location, s.location) : 999,
       }))
       .sort((a, b) => a.distanceKm - b.distanceKm);
   }, [stores, buyer.location, searchQuery]);
+
+  const activeStoreFilteredProducts = useMemo(() => {
+    if (!activeStore) return [];
+    if (!normalizeSearchText(storeProductQuery)) return activeStore.products;
+    return activeStore.products
+      .map((p) => ({ p, score: scoreProductSearchMatch(p, storeProductQuery) }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .map((x) => x.p);
+  }, [activeStore, storeProductQuery]);
 
   // Multi-store cart grouping & delivery calculation
   const groupedCart = useMemo(() => {
@@ -1346,119 +1390,29 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 <Loader2 className="w-7 h-7 animate-spin text-amber-500 mx-auto mb-2" />
                 <p className="text-xs font-semibold text-slate-600">Cargando catálogo de tiendas en Venezuela...</p>
               </div>
+            ) : catalogError ? (
+              <div className="aev-card p-8 text-center space-y-3 border-rose-200 bg-rose-50/40">
+                <AlertCircle className="w-7 h-7 text-rose-600 mx-auto" />
+                <p className="text-xs font-semibold text-rose-900">{catalogError}</p>
+                <button
+                  type="button"
+                  onClick={() => void refreshCatalog()}
+                  className="px-4 py-2 rounded-xl aev-btn-primary text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Reintentar carga de catálogo
+                </button>
+              </div>
             ) : (
               <>
-                {/* Tiendas Cercanas */}
-                <section className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
-                      <MapPin className="w-4 h-4 text-amber-600" />
-                      Tiendas cercanas a tu ubicación
-                    </h2>
-                    <button
-                      type="button"
-                      onClick={() => setTab('stores')}
-                      className="text-xs font-bold text-slate-700 hover:text-slate-950 underline cursor-pointer"
-                    >
-                      Ver todas ({stores.length})
-                    </button>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                    {nearbyStores.slice(0, 4).map(({ store, distanceKm }) => (
-                      <article
-                        key={store.slug}
-                        onClick={() => void openStoreDetail(store.slug)}
-                        className="aev-card p-4 hover:border-amber-400 transition-all cursor-pointer flex flex-col justify-between gap-3"
-                      >
-                        <div className="flex items-start gap-3">
-                          <img
-                            src={store.logoUrl || './assets/aistudio/favicon_36039323.jpeg'}
-                            alt={store.storeName}
-                            className="w-12 h-12 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
-                          />
-                          <div className="min-w-0 flex-1">
-                            <h3 className="font-display text-sm font-extrabold text-slate-950 truncate">
-                              {store.storeName}
-                            </h3>
-                            <VerificationBadge verified={store.verified} size="sm" />
-                          </div>
-                        </div>
-                        <p className="text-xs text-slate-600 line-clamp-2">{store.description}</p>
-                        <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-100">
-                          <span className="font-mono font-bold tabular-nums">
-                            {distanceKm < 900 ? `~${distanceKm} km` : 'Venezuela'}
-                            {' · '}
-                            {isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)
-                              ? 'Con delivery'
-                              : 'Sin delivery'}
-                          </span>
-                          <span className="inline-flex items-center gap-1 font-bold text-amber-700">
-                            <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-500" />
-                            {store.ratingAverage > 0 ? store.ratingAverage.toFixed(1) : 'Nuevo'}
-                          </span>
-                        </div>
-                      </article>
-                    ))}
-                  </div>
-                </section>
-
-                {/* Productos en Oferta */}
-                {offerProducts.length > 0 && (
+                {/* When searching/filtering, show matching products immediately below search & categories */}
+                {isFilteringCatalog && (
                   <section className="space-y-3">
-                    <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
-                      <Tag className="w-4 h-4 text-red-600" />
-                      Productos en oferta
-                    </h2>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-                      {offerProducts.map((p) => (
-                        <ProductCard
-                          key={p.id}
-                          product={p}
-                          rateNum={rateNum}
-                          storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
-                          onAdd={() => addToCart(p)}
-                          onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
-                        />
-                      ))}
-                    </div>
-                  </section>
-                )}
-
-                {/* Tendencias */}
-                <section className="space-y-3">
-                  <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
-                    <Flame className="w-4 h-4 text-amber-600" />
-                    Tendencias en AlExpressVE
-                  </h2>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-                    {trendingProducts.map((p) => (
-                      <ProductCard
-                        key={p.id}
-                        product={p}
-                        rateNum={rateNum}
-                        storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
-                        onAdd={() => addToCart(p)}
-                        onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
-                      />
-                    ))}
-                  </div>
-                </section>
-
-                {/* Recomendados / Resultados de búsqueda */}
-                <section className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-amber-600" />
-                      {isFilteringCatalog
-                        ? `Resultados del catálogo (${recommendedProducts.length})`
-                        : 'Productos recomendados'}
-                    </h2>
-                  </div>
-                  {recommendedProducts.length === 0 ? (
-                    <div className="aev-card p-8 text-center space-y-3">
-                      <p className="text-xs text-slate-600">
-                        No encontramos productos con los filtros actuales.
-                      </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
+                        <Search className="w-4 h-4 text-amber-600" />
+                        Resultados del catálogo ({recommendedProducts.length})
+                      </h2>
                       <button
                         type="button"
                         onClick={() => {
@@ -1466,26 +1420,180 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           setSelectedCategory('Todas');
                           setSortBy('featured');
                         }}
-                        className="px-4 py-2 rounded-xl aev-btn-primary text-xs cursor-pointer"
+                        className="text-xs font-bold text-slate-700 hover:text-slate-950 underline cursor-pointer"
                       >
-                        Restablecer búsqueda y filtros
+                        Limpiar filtros
                       </button>
                     </div>
-                  ) : (
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-                      {recommendedProducts.map((p) => (
-                        <ProductCard
-                          key={p.id}
-                          product={p}
-                          rateNum={rateNum}
-                          storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
-                          onAdd={() => addToCart(p)}
-                          onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
-                        />
+                    {recommendedProducts.length === 0 ? (
+                      <div className="aev-card p-8 text-center space-y-3">
+                        <p className="text-xs text-slate-600">
+                          No encontramos productos para {searchQuery.trim() ? `"${searchQuery.trim()}"` : 'los filtros actuales'}.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchQuery('');
+                            setSelectedCategory('Todas');
+                            setSortBy('featured');
+                          }}
+                          className="px-4 py-2 rounded-xl aev-btn-primary text-xs cursor-pointer"
+                        >
+                          Restablecer búsqueda y filtros
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                        {recommendedProducts.map((p) => (
+                          <ProductCard
+                            key={p.id}
+                            product={p}
+                            rateNum={rateNum}
+                            storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
+                            onAdd={() => addToCart(p)}
+                            onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {/* Tiendas Cercanas / Coincidentes */}
+                {nearbyStores.length > 0 && (
+                  <section className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
+                        <MapPin className="w-4 h-4 text-amber-600" />
+                        {searchQuery.trim()
+                          ? `Tiendas coincidentes (${nearbyStores.length})`
+                          : 'Tiendas cercanas a tu ubicación'}
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => setTab('stores')}
+                        className="text-xs font-bold text-slate-700 hover:text-slate-950 underline cursor-pointer"
+                      >
+                        Ver todas ({stores.length})
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                      {nearbyStores.slice(0, 4).map(({ store, distanceKm }) => (
+                        <article
+                          key={store.slug}
+                          onClick={() => void openStoreDetail(store.slug)}
+                          className="aev-card p-4 hover:border-amber-400 transition-all cursor-pointer flex flex-col justify-between gap-3"
+                        >
+                          <div className="flex items-start gap-3">
+                            <img
+                              src={store.logoUrl || './assets/aistudio/favicon_36039323.jpeg'}
+                              alt={store.storeName}
+                              className="w-12 h-12 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <h3 className="font-display text-sm font-extrabold text-slate-950 truncate">
+                                {store.storeName}
+                              </h3>
+                              <VerificationBadge verified={store.verified} size="sm" />
+                            </div>
+                          </div>
+                          <p className="text-xs text-slate-600 line-clamp-2">{store.description}</p>
+                          <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-100">
+                            <span className="font-mono font-bold tabular-nums">
+                              {distanceKm < 900 ? `~${distanceKm} km` : 'Venezuela'}
+                              {' · '}
+                              {isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)
+                                ? 'Con delivery'
+                                : 'Sin delivery'}
+                            </span>
+                            <span className="inline-flex items-center gap-1 font-bold text-amber-700">
+                              <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-500" />
+                              {store.ratingAverage > 0 ? store.ratingAverage.toFixed(1) : 'Nuevo'}
+                            </span>
+                          </div>
+                        </article>
                       ))}
                     </div>
-                  )}
-                </section>
+                  </section>
+                )}
+
+                {!isFilteringCatalog && (
+                  <>
+                    {/* Productos en Oferta */}
+                    {offerProducts.length > 0 && (
+                      <section className="space-y-3">
+                        <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
+                          <Tag className="w-4 h-4 text-red-600" />
+                          Productos en oferta
+                        </h2>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                          {offerProducts.map((p) => (
+                            <ProductCard
+                              key={p.id}
+                              product={p}
+                              rateNum={rateNum}
+                              storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
+                              onAdd={() => addToCart(p)}
+                              onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    )}
+
+                    {/* Tendencias */}
+                    {trendingProducts.length > 0 && (
+                      <section className="space-y-3">
+                        <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
+                          <Flame className="w-4 h-4 text-amber-600" />
+                          Tendencias en AlExpressVE
+                        </h2>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                          {trendingProducts.map((p) => (
+                            <ProductCard
+                              key={p.id}
+                              product={p}
+                              rateNum={rateNum}
+                              storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
+                              onAdd={() => addToCart(p)}
+                              onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    )}
+
+                    {/* Recomendados */}
+                    <section className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
+                          <Sparkles className="w-4 h-4 text-amber-600" />
+                          Productos recomendados
+                        </h2>
+                      </div>
+                      {recommendedProducts.length === 0 ? (
+                        <div className="aev-card p-8 text-center space-y-3">
+                          <p className="text-xs text-slate-600">
+                            Aún no hay productos activos disponibles en este momento.
+                          </p>
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                          {recommendedProducts.map((p) => (
+                            <ProductCard
+                              key={p.id}
+                              product={p}
+                              rateNum={rateNum}
+                              storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
+                              onAdd={() => addToCart(p)}
+                              onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
+                            />
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  </>
+                )}
               </>
             )}
           </>
@@ -1597,23 +1705,41 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
                 {/* Store Products */}
                 <section className="space-y-3">
-                  <h2 className="font-display text-lg font-extrabold text-slate-950">
-                    Catálogo de {activeStore.storeName} ({activeStore.products.length})
-                  </h2>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-                    {activeStore.products.map((p) => (
-                      <ProductCard
-                        key={p.id}
-                        product={p}
-                        rateNum={rateNum}
-                        storeDeliveryEnabled={isStoreDeliveryAvailable(
-                          activeStore.deliveryEnabled,
-                          activeStore.deliveryConfig
-                        )}
-                        onAdd={() => addToCart(p)}
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                    <h2 className="font-display text-lg font-extrabold text-slate-950">
+                      Catálogo de {activeStore.storeName} ({activeStoreFilteredProducts.length})
+                    </h2>
+                    <div className="relative w-full sm:w-72">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="search"
+                        value={storeProductQuery}
+                        onChange={(e) => setStoreProductQuery(e.target.value)}
+                        placeholder="Buscar en esta tienda..."
+                        className="w-full pl-9 pr-8 py-2 text-xs bg-white border border-slate-300 rounded-xl"
                       />
-                    ))}
+                    </div>
                   </div>
+                  {activeStoreFilteredProducts.length === 0 ? (
+                    <div className="aev-card p-6 text-center text-xs text-slate-600">
+                      No encontramos productos en esta tienda con ese filtro.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                      {activeStoreFilteredProducts.map((p) => (
+                        <ProductCard
+                          key={p.id}
+                          product={p}
+                          rateNum={rateNum}
+                          storeDeliveryEnabled={isStoreDeliveryAvailable(
+                            activeStore.deliveryEnabled,
+                            activeStore.deliveryConfig
+                          )}
+                          onAdd={() => addToCart(p)}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </section>
 
                 {/* Reviews & No-Delivery Store Rating Form */}

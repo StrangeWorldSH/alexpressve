@@ -11,7 +11,7 @@ param(
   [ValidateSet('compradores', 'comercios', 'admin')]
   [string]$Modulo = 'compradores',
 
-  [string]$ApiBaseUrl = 'https://ais-pre-hfgyojyha3khfc4u3iakik-122377302501.us-east1.run.app',
+  [string]$ApiBaseUrl = 'https://alexpressve-backend-production.up.railway.app',
 
   [ValidateSet('nsis', 'portable', 'both')]
   [string]$Target = 'both'

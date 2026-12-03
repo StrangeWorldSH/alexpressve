@@ -1000,17 +1000,38 @@ async function extractOgImageFromPage(pageUrl: string): Promise<{ imageUrl: stri
 async function verifyImageReachable(imageUrl: string): Promise<boolean> {
   try {
     await assertSafeExternalUrl(imageUrl);
+    const headers = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+    };
+    try {
+      const headResp = await fetch(imageUrl, {
+        method: 'HEAD',
+        redirect: 'follow',
+        headers,
+        signal: AbortSignal.timeout(2200),
+      });
+      if (headResp.ok) {
+        const ct = (headResp.headers.get('content-type') || '').toLowerCase();
+        if (ct.startsWith('image/') && !ct.includes('svg')) return true;
+      }
+    } catch {
+      // Fall back to lightweight ranged GET below
+    }
     const resp = await fetch(imageUrl, {
       method: 'GET',
+      redirect: 'follow',
       headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; AlExpressVE-ImageCheck/1.0)',
-        Accept: 'image/*,*/*;q=0.8',
+        ...headers,
+        Range: 'bytes=0-2048',
       },
-      signal: AbortSignal.timeout(3000),
+      signal: AbortSignal.timeout(2600),
     });
-    if (!resp.ok) return false;
-    const ct = resp.headers.get('content-type') || '';
-    return ct.startsWith('image/');
+    const ct = (resp.headers.get('content-type') || '').toLowerCase();
+    await resp.body?.cancel().catch(() => undefined);
+    if (!resp.ok && resp.status !== 206) return false;
+    return ct.startsWith('image/') && !ct.includes('svg');
   } catch {
     return false;
   }
@@ -3674,87 +3695,162 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
         }
       })();
 
-      const openCatalogPromise = (async () => {
+      const webImageSearchPromise = (async () => {
         const results: { title: string; subtitle: string; imageUrl: string; sourceUrl: string; sourceHost: string }[] = [];
+        const browserUa =
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+        const isJunkImage = (url: string) =>
+          /favicon|logo|sprite|placeholder|1x1|\.svg(\?|$)/i.test(url);
+
         await Promise.allSettled([
-          // 1. MercadoLibre Venezuela (covers electronics, clothes, tools, home, groceries, etc.)
+          // 1. DuckDuckGo Images (fast, real commercial product photography)
           (async () => {
-            const r = await fetch(
-              `https://api.mercadolibre.com/sites/MLV/search?q=${encodeURIComponent(cleanQuery)}&limit=10`,
+            const pageResp = await fetch(
+              `https://duckduckgo.com/?q=${encodeURIComponent(cleanQuery)}&iax=images&ia=images`,
               {
                 headers: {
-                  'User-Agent': 'AlExpressVE/1.0',
+                  'User-Agent': browserUa,
+                  'Accept-Language': 'es-VE,es;q=0.9,en;q=0.8',
+                },
+                signal: AbortSignal.timeout(3500),
+              }
+            );
+            if (!pageResp.ok) return;
+            const html = await pageResp.text();
+            const vqdMatch =
+              html.match(/vqd=['"]([^'"]+)['"]/) ||
+              html.match(/vqd=([0-9-]+)&/);
+            if (!vqdMatch?.[1]) return;
+            const apiResp = await fetch(
+              `https://duckduckgo.com/i.js?l=ve-es&o=json&q=${encodeURIComponent(
+                cleanQuery
+              )}&vqd=${encodeURIComponent(vqdMatch[1])}&f=,,,&p=1`,
+              {
+                headers: {
+                  'User-Agent': browserUa,
+                  Referer: 'https://duckduckgo.com/',
                   Accept: 'application/json',
                 },
-                signal: AbortSignal.timeout(4000),
+                signal: AbortSignal.timeout(3800),
+              }
+            );
+            if (!apiResp.ok) return;
+            const json = (await apiResp.json()) as {
+              results?: Array<{
+                title?: string;
+                image?: string;
+                thumbnail?: string;
+                url?: string;
+                width?: number;
+                height?: number;
+              }>;
+            };
+            for (const item of json.results || []) {
+              if (results.length >= 16) break;
+              const img = item.image || item.thumbnail || '';
+              if (!/^https?:\/\//i.test(img) || isJunkImage(img)) continue;
+              if (item.width && item.width < 120) continue;
+              const sourceUrl =
+                item.url && /^https?:\/\//i.test(item.url) ? item.url : 'https://duckduckgo.com';
+              let sourceHost = 'web';
+              try {
+                sourceHost = new URL(sourceUrl).hostname.replace(/^www\./, '');
+              } catch {
+                // ignore
+              }
+              results.push({
+                title: (item.title || cleanQuery).slice(0, 85),
+                subtitle: `Imagen comercial · ${sourceHost}`.slice(0, 55),
+                imageUrl: img,
+                sourceUrl,
+                sourceHost,
+              });
+            }
+          })(),
+          // 2. Bing Images fallback
+          (async () => {
+            const r = await fetch(
+              `https://www.bing.com/images/search?q=${encodeURIComponent(cleanQuery)}&first=1&FORM=HDRSC3`,
+              {
+                headers: {
+                  'User-Agent': browserUa,
+                  'Accept-Language': 'es-VE,es;q=0.9',
+                },
+                signal: AbortSignal.timeout(3800),
+              }
+            );
+            if (!r.ok) return;
+            const html = await r.text();
+            const matches = html.matchAll(/murl&quot;:&quot;(https?:\/\/[^&"]+)&quot;/g);
+            let count = 0;
+            for (const m of matches) {
+              if (count >= 10) break;
+              const rawImg = (m[1] || '').replace(/\\u002f/gi, '/');
+              if (!/^https?:\/\//i.test(rawImg) || isJunkImage(rawImg)) continue;
+              let sourceHost = 'bing.com';
+              try {
+                sourceHost = new URL(rawImg).hostname.replace(/^www\./, '');
+              } catch {
+                // ignore
+              }
+              results.push({
+                title: cleanQuery.slice(0, 85),
+                subtitle: `Catálogo web · ${sourceHost}`.slice(0, 55),
+                imageUrl: rawImg,
+                sourceUrl: `https://www.bing.com/images/search?q=${encodeURIComponent(cleanQuery)}`,
+                sourceHost,
+              });
+              count++;
+            }
+          })(),
+          // 3. Wikimedia Commons (high-availability CC product & ingredient photos)
+          (async () => {
+            const r = await fetch(
+              `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
+                cleanQuery
+              )}&gsrlimit=6&prop=imageinfo&iiprop=url|mime&iiurlwidth=480&format=json`,
+              {
+                headers: { 'User-Agent': 'AlExpressVE/1.0 (https://alexpressve.app)' },
+                signal: AbortSignal.timeout(3200),
               }
             );
             if (!r.ok) return;
             const d = (await r.json()) as {
-              results?: Array<{
-                title?: string;
-                thumbnail?: string;
-                permalink?: string;
-                price?: number;
-                currency_id?: string;
-              }>;
+              query?: {
+                pages?: Record<
+                  string,
+                  {
+                    title?: string;
+                    imageinfo?: Array<{ thumburl?: string; url?: string; descriptionurl?: string; mime?: string }>;
+                  }
+                >;
+              };
             };
-            for (const item of d.results || []) {
-              const rawThumb = item.thumbnail || '';
-              if (!/^https?:\/\//i.test(rawThumb)) continue;
-              const hdImg = rawThumb
-                .replace(/^http:\/\//i, 'https://')
-                .replace(/-I\.([a-z0-9]+)$/i, '-O.$1');
-              results.push({
-                title: (item.title || cleanQuery).slice(0, 80),
-                subtitle: item.price ? `MercadoLibre VE · ${item.currency_id || 'USD'} ${item.price}` : 'MercadoLibre VE',
-                imageUrl: hdImg,
-                sourceUrl:
-                  item.permalink && /^https?:\/\//i.test(item.permalink)
-                    ? item.permalink
-                    : 'https://www.mercadolibre.com.ve',
-                sourceHost: 'mercadolibre.com.ve',
-              });
-            }
-          })(),
-          // 2. OpenFoodFacts
-          (async () => {
-            const r = await fetch(
-              `https://world.openfoodfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(
-                cleanQuery
-              )}&search_simple=1&action=process&json=1&page_size=7`,
-              { signal: AbortSignal.timeout(3500) }
-            );
-            if (!r.ok) return;
-            const d = (await r.json()) as {
-              products?: Array<{
-                product_name?: string;
-                brands?: string;
-                image_front_url?: string;
-                image_url?: string;
-                url?: string;
-              }>;
-            };
-            for (const p of d.products || []) {
-              const img = p.image_front_url || p.image_url;
-              if (img && /^https?:\/\//i.test(img)) {
+            const pages = Object.values(d.query?.pages || {});
+            for (const page of pages) {
+              const info = page.imageinfo?.[0];
+              const img = info?.thumburl || info?.url;
+              if (img && info?.mime?.startsWith('image/') && !info.mime.includes('svg')) {
                 results.push({
-                  title: (p.product_name || cleanQuery).slice(0, 80),
-                  subtitle: (p.brands || 'OpenFoodFacts').slice(0, 50),
+                  title: (page.title || cleanQuery).replace(/^File:/i, '').replace(/\.[^.]+$/, '').slice(0, 80),
+                  subtitle: 'Wikimedia Commons',
                   imageUrl: img,
-                  sourceUrl: p.url && /^https?:\/\//i.test(p.url) ? p.url : 'https://world.openfoodfacts.org',
-                  sourceHost: 'world.openfoodfacts.org',
+                  sourceUrl:
+                    info.descriptionurl && /^https?:\/\//i.test(info.descriptionurl)
+                      ? info.descriptionurl
+                      : 'https://commons.wikimedia.org',
+                  sourceHost: 'commons.wikimedia.org',
                 });
               }
             }
           })(),
-          // 3. OpenBeautyFacts (cosmetics, hygiene, personal care)
+          // 4. OpenBeautyFacts (non-blocking)
           (async () => {
             const r = await fetch(
               `https://world.openbeautyfacts.org/cgi/search.pl?search_terms=${encodeURIComponent(
                 cleanQuery
-              )}&search_simple=1&action=process&json=1&page_size=5`,
-              { signal: AbortSignal.timeout(3500) }
+              )}&search_simple=1&action=process&json=1&page_size=4`,
+              { signal: AbortSignal.timeout(3000) }
             );
             if (!r.ok) return;
             const d = (await r.json()) as {
@@ -3779,49 +3875,11 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
               }
             }
           })(),
-          // 4. Wikimedia Commons
-          (async () => {
-            const r = await fetch(
-              `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
-                cleanQuery
-              )}&gsrlimit=6&prop=imageinfo&iiprop=url|mime&iiurlwidth=480&format=json`,
-              {
-                headers: { 'User-Agent': 'AlExpressVE/1.0 (https://alexpressve.app)' },
-                signal: AbortSignal.timeout(3500),
-              }
-            );
-            if (!r.ok) return;
-            const d = (await r.json()) as {
-              query?: {
-                pages?: Record<
-                  string,
-                  {
-                    title?: string;
-                    imageinfo?: Array<{ thumburl?: string; url?: string; descriptionurl?: string; mime?: string }>;
-                  }
-                >;
-              };
-            };
-            const pages = Object.values(d.query?.pages || {});
-            for (const page of pages) {
-              const info = page.imageinfo?.[0];
-              const img = info?.thumburl || info?.url;
-              if (img && info?.mime?.startsWith('image/') && !info.mime.includes('svg')) {
-                results.push({
-                  title: (page.title || cleanQuery).replace(/^File:/i, '').replace(/\.[^.]+$/, '').slice(0, 80),
-                  subtitle: 'Wikimedia Commons',
-                  imageUrl: img,
-                  sourceUrl: info.descriptionurl && /^https?:\/\//i.test(info.descriptionurl) ? info.descriptionurl : 'https://commons.wikimedia.org',
-                  sourceHost: 'commons.wikimedia.org',
-                });
-              }
-            }
-          })(),
         ]);
         return results;
       })();
 
-      const [geminiData, catalogImages] = await Promise.all([geminiPromise, openCatalogPromise]);
+      const [geminiData, catalogImages] = await Promise.all([geminiPromise, webImageSearchPromise]);
 
       const scrapedFromGoogle = await Promise.all(
         (geminiData.candidates || []).slice(0, 8).map(async (c) => {
@@ -3862,7 +3920,7 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
       }
 
       const verifiedCatalog = await Promise.all(
-        catalogImages.slice(0, 14).map(async (item) => {
+        catalogImages.slice(0, 18).map(async (item) => {
           const ok = await verifyImageReachable(item.imageUrl);
           return ok ? item : null;
         })
@@ -3934,19 +3992,21 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
     try {
       const target = await assertSafeExternalUrl(rawUrl);
       const upstream = await fetch(target.toString(), {
+        redirect: 'follow',
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
           Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+          Referer: `${target.origin}/`,
         },
-        signal: AbortSignal.timeout(5000),
+        signal: AbortSignal.timeout(5500),
       });
       if (!upstream.ok) {
         res.status(404).send('Imagen no disponible');
         return;
       }
       const ct = upstream.headers.get('content-type') || 'image/jpeg';
-      if (!ct.startsWith('image/')) {
+      if (!ct.toLowerCase().startsWith('image/')) {
         res.status(415).send('Contenido no es imagen');
         return;
       }

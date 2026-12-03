@@ -13,6 +13,7 @@ import {
   Lock,
   LogOut,
   Mail,
+  MailCheck,
   MoreVertical,
   Phone,
   RefreshCw,
@@ -34,11 +35,12 @@ import {
   logoutFirebase,
   normalizeImageFileToDataUrl,
   registerBuyer,
-  sendResetPassword,
+  sendEmailOtp,
   submitBuyerKycVerification,
   subscribeBuyerKycSessions,
+  verifySeniat,
 } from '../lib/api';
-import { calculateAgeYears, isAdult18Plus, normalizeBuyerIdentifier } from '../lib/commission';
+import { calculateAgeYears, isAdult18Plus, normalizeBuyerIdentifier, normalizePhoneVEInput } from '../lib/commission';
 import {
   captureLitVideoFrame,
   listVideoCameras,
@@ -54,6 +56,7 @@ import type {
   StoreLocation,
 } from '../types';
 import { PasswordInput } from './PasswordInput';
+import { PasswordRecoveryPanel } from './PasswordRecoveryPanel';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 
 interface BuyerAuthAndKycProps {
@@ -116,6 +119,14 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
   const [regPass, setRegPass] = useState('');
   const [biometricConsent, setBiometricConsent] = useState(false);
 
+  // Email OTP for buyer registration & recovery panel
+  const [regPhase, setRegPhase] = useState<'form' | 'otp'>('form');
+  const [expectedOtp, setExpectedOtp] = useState('');
+  const [otpExpiresAt, setOtpExpiresAt] = useState(0);
+  const [otpInput, setOtpInput] = useState('');
+  const [otpResendCooldown, setOtpResendCooldown] = useState(0);
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+
   // KYC Video Call State
   const [providerStatus, setProviderStatus] = useState<{
     configured: boolean;
@@ -167,6 +178,12 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
       authErrorRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }, [errorMsg]);
+
+  useEffect(() => {
+    if (otpResendCooldown <= 0) return;
+    const t = window.setTimeout(() => setOtpResendCooldown((v) => Math.max(0, v - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [otpResendCooldown]);
 
   useEffect(() => {
     return () => {
@@ -250,21 +267,24 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     }
   };
 
-  const handleForgotPassword = async () => {
-    if (!loginEmail.trim()) {
-      setErrorMsg('Escribe tu correo arriba para enviarte el enlace de recuperación.');
-      return;
+  const dispatchBuyerRegistrationOtp = async () => {
+    const cleanEmail = regEmail.trim().toLowerCase();
+    const res = await sendEmailOtp({
+      storeName: fullName.trim() || cleanEmail,
+      email: cleanEmail,
+      purpose: 'register',
+    });
+    if (!res.sentViaEmailJs || !res.otp) {
+      throw new Error(
+        res.errorMessage ||
+          'No pudimos enviar el código de verificación a tu correo. Revisa tu dirección e intenta nuevamente.'
+      );
     }
-    setBusy(true);
-    setErrorMsg(null);
-    try {
-      await sendResetPassword(loginEmail);
-      setInfoMsg(`Enviamos un correo de recuperación a ${loginEmail.trim().toLowerCase()}.`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'No se pudo enviar el correo.');
-    } finally {
-      setBusy(false);
-    }
+    setExpectedOtp(res.otp);
+    setOtpExpiresAt(Date.now() + 10 * 60 * 1000);
+    setOtpResendCooldown(45);
+    setOtpInput('');
+    setInfoMsg(`Enviamos un código de 6 dígitos a ${cleanEmail}. Ingrésalo para activar tu cuenta.`);
   };
 
   const handleRegister = async (e: React.FormEvent) => {
@@ -272,16 +292,74 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     setErrorMsg(null);
     setInfoMsg(null);
 
+    if (fullName.trim().length < 3) {
+      setErrorMsg('Ingresa tu nombre completo.');
+      return;
+    }
     if (!birthDate || !isAdult18Plus(birthDate)) {
       setErrorMsg('Debes indicar tu fecha de nacimiento y ser mayor de 18 años para registrarte.');
+      return;
+    }
+    if (!normalizePhoneVEInput(phone)) {
+      setErrorMsg('Teléfono venezolano inválido. Ej: 04121234567.');
+      return;
+    }
+    if (address.trim().length < 5) {
+      setErrorMsg('Ingresa tu dirección de residencia en Venezuela.');
       return;
     }
     if (!location) {
       setErrorMsg('Selecciona tu ubicación GPS en Venezuela usando "Ubicarme" o eligiendo tu ciudad en el mapa.');
       return;
     }
+    if (
+      !pmBank.trim() ||
+      !normalizePhoneVEInput(pmPhone) ||
+      pmDoc.trim().length < 5 ||
+      pmHolder.trim().length < 3
+    ) {
+      setErrorMsg('Completa los datos privados de Pago Móvil para posibles reembolsos.');
+      return;
+    }
+    const cleanEmail = regEmail.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setErrorMsg('Ingresa un correo electrónico válido.');
+      return;
+    }
+    if (regPass.length < 8) {
+      setErrorMsg('La contraseña debe tener al menos 8 caracteres.');
+      return;
+    }
     if (!biometricConsent) {
       setErrorMsg('Debes marcar la casilla de consentimiento biométrico para continuar con la verificación.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const seniatCedula = await verifySeniat('CEDULA', cedula);
+      if (!seniatCedula.valid) {
+        throw new Error(seniatCedula.message);
+      }
+      await dispatchBuyerRegistrationOtp();
+      setRegPhase('otp');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo enviar el código al correo.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyBuyerOtpAndRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    const cleanOtp = otpInput.trim();
+    if (Date.now() > otpExpiresAt) {
+      setErrorMsg('El código venció. Presiona "Reenviar código" para recibir uno nuevo.');
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanOtp) || cleanOtp !== expectedOtp) {
+      setErrorMsg('Código incorrecto. Verifica los 6 dígitos enviados a tu correo.');
       return;
     }
 
@@ -1149,74 +1227,171 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                   )}
 
                   {mode === 'login' ? (
-                    <form onSubmit={handleLogin} className="space-y-4">
-                      <div>
-                        <label
-                          htmlFor="buyer-login-email"
-                          className="block text-xs font-bold text-slate-700"
+                    recoveryOpen ? (
+                      <PasswordRecoveryPanel
+                        initialEmail={loginEmail}
+                        accountLabel="AlExpressVE Compradores"
+                        onClose={() => setRecoveryOpen(false)}
+                        onRecovered={(recoveredEmail) => {
+                          setLoginEmail(recoveredEmail);
+                          setInfoMsg(
+                            `Contraseña actualizada para ${recoveredEmail}. Inicia sesión con tu nueva clave.`
+                          );
+                        }}
+                      />
+                    ) : (
+                      <form onSubmit={handleLogin} className="space-y-4">
+                        <div>
+                          <label
+                            htmlFor="buyer-login-email"
+                            className="block text-xs font-bold text-slate-700"
+                          >
+                            Correo electrónico
+                          </label>
+                          <input
+                            id="buyer-login-email"
+                            type="email"
+                            required
+                            value={loginEmail}
+                            onChange={(e) => setLoginEmail(e.target.value)}
+                            placeholder="tucorreo@ejemplo.com"
+                            className={inputCls}
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="buyer-login-pass"
+                            className="block text-xs font-bold text-slate-700"
+                          >
+                            Contraseña
+                          </label>
+                          <PasswordInput
+                            id="buyer-login-pass"
+                            required
+                            autoComplete="current-password"
+                            value={loginPass}
+                            onChange={(e) => setLoginPass(e.target.value)}
+                            placeholder="Tu contraseña"
+                            className={inputCls}
+                          />
+                        </div>
+
+                        <div className="flex items-center justify-between">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setErrorMsg(null);
+                              setInfoMsg(null);
+                              setRecoveryOpen(true);
+                            }}
+                            className="text-xs font-bold text-slate-600 hover:text-slate-950 underline cursor-pointer"
+                          >
+                            ¿Olvidaste tu contraseña?
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setErrorMsg(null);
+                              setRegPhase('form');
+                              setMode('register');
+                            }}
+                            className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
+                          >
+                            ¿No tienes cuenta? Regístrate →
+                          </button>
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={busy}
+                          className="w-full py-3 rounded-xl aev-btn-primary text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
                         >
-                          Correo electrónico
-                        </label>
-                        <input
-                          id="buyer-login-email"
-                          type="email"
-                          required
-                          value={loginEmail}
-                          onChange={(e) => setLoginEmail(e.target.value)}
-                          placeholder="tucorreo@ejemplo.com"
-                          className={inputCls}
-                        />
-                      </div>
-                      <div>
-                        <label
-                          htmlFor="buyer-login-pass"
-                          className="block text-xs font-bold text-slate-700"
-                        >
-                          Contraseña
-                        </label>
-                        <PasswordInput
-                          id="buyer-login-pass"
-                          required
-                          autoComplete="current-password"
-                          value={loginPass}
-                          onChange={(e) => setLoginPass(e.target.value)}
-                          placeholder="Tu contraseña"
-                          className={inputCls}
-                        />
+                          {busy ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <KeyRound className="w-4 h-4" />
+                          )}
+                          {busy ? 'Validando acceso...' : 'Entrar a AlExpressVE Compradores'}
+                        </button>
+                      </form>
+                    )
+                  ) : regPhase === 'otp' ? (
+                    <form onSubmit={handleVerifyBuyerOtpAndRegister} className="space-y-4">
+                      <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-start gap-3">
+                        <MailCheck className="w-5 h-5 text-amber-800 shrink-0 mt-0.5" />
+                        <div>
+                          <h3 className="font-bold text-sm text-slate-950">
+                            Verifica tu correo electrónico
+                          </h3>
+                          <p className="text-xs text-slate-700 mt-0.5">
+                            Enviamos un código de 6 dígitos a{' '}
+                            <strong>{regEmail.trim().toLowerCase()}</strong> para confirmar que el correo te pertenece antes de crear tu cuenta.
+                          </p>
+                        </div>
                       </div>
 
-                      <div className="flex items-center justify-between">
-                        <button
-                          type="button"
-                          onClick={() => void handleForgotPassword()}
-                          className="text-xs font-bold text-slate-600 hover:text-slate-950 underline cursor-pointer"
-                        >
-                          ¿Olvidaste tu contraseña?
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setErrorMsg(null);
-                            setMode('register');
-                          }}
-                          className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
-                        >
-                          ¿No tienes cuenta? Regístrate →
-                        </button>
+                      <div>
+                        <label htmlFor="buyer-reg-otp" className="block text-xs font-bold text-slate-800">
+                          Código de verificación (6 dígitos)
+                        </label>
+                        <input
+                          id="buyer-reg-otp"
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          required
+                          value={otpInput}
+                          onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
+                          placeholder="000000"
+                          className="mt-1 w-full px-4 py-3 text-center font-mono text-xl tracking-[0.4em] bg-white border border-slate-300 rounded-xl"
+                        />
                       </div>
 
                       <button
                         type="submit"
                         disabled={busy}
-                        className="w-full py-3 rounded-xl aev-btn-primary text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                        className="w-full py-3 rounded-xl aev-btn-dark text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
                       >
                         {busy ? (
                           <Loader2 className="w-4 h-4 animate-spin" />
                         ) : (
-                          <KeyRound className="w-4 h-4" />
+                          <UserCheck className="w-4 h-4 text-amber-400" />
                         )}
-                        {busy ? 'Validando acceso...' : 'Entrar a AlExpressVE Compradores'}
+                        {busy ? 'Creando cuenta...' : 'Verificar código y continuar a KYC facial'}
                       </button>
+
+                      <div className="flex items-center justify-center gap-4 text-xs">
+                        <button
+                          type="button"
+                          disabled={busy || otpResendCooldown > 0}
+                          onClick={() => {
+                            setErrorMsg(null);
+                            setBusy(true);
+                            void dispatchBuyerRegistrationOtp()
+                              .catch((err) =>
+                                setErrorMsg(
+                                  err instanceof Error ? err.message : 'No se pudo reenviar el código.'
+                                )
+                              )
+                              .finally(() => setBusy(false));
+                          }}
+                          className="font-bold text-amber-800 hover:underline disabled:opacity-50 cursor-pointer"
+                        >
+                          {otpResendCooldown > 0
+                            ? `Reenviar en ${otpResendCooldown}s`
+                            : 'Reenviar código'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRegPhase('form');
+                            setErrorMsg(null);
+                          }}
+                          className="text-slate-600 hover:text-slate-950 underline cursor-pointer"
+                        >
+                          Editar mis datos
+                        </button>
+                      </div>
                     </form>
                   ) : (
                     <form onSubmit={handleRegister} className="space-y-5">
