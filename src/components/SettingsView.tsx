@@ -34,6 +34,7 @@ import type {
   MerchantAccount,
   StoreScheduleDay,
 } from '../types';
+import { PasswordInput } from './PasswordInput';
 
 interface SettingsViewProps {
   merchant: MerchantAccount;
@@ -558,13 +559,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                       <label htmlFor="set-email-pass" className="block text-sm font-semibold text-slate-800">
                         Contraseña actual
                       </label>
-                      <input
+                      <PasswordInput
                         id="set-email-pass"
-                        type="password"
                         required
+                        autoComplete="current-password"
                         value={emailPassword}
                         onChange={(e) => setEmailPassword(e.target.value)}
-                        className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                        wrapperClassName="relative mt-1.5"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                       />
                     </div>
                   </div>
@@ -591,41 +593,44 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                       <label htmlFor="set-cur-pass" className="block text-sm font-semibold text-slate-800">
                         Contraseña actual
                       </label>
-                      <input
+                      <PasswordInput
                         id="set-cur-pass"
-                        type="password"
                         required
+                        autoComplete="current-password"
                         value={curPass}
                         onChange={(e) => setCurPass(e.target.value)}
-                        className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                        wrapperClassName="relative mt-1.5"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                       />
                     </div>
                     <div>
                       <label htmlFor="set-new-pass" className="block text-sm font-semibold text-slate-800">
                         Nueva contraseña
                       </label>
-                      <input
+                      <PasswordInput
                         id="set-new-pass"
-                        type="password"
                         minLength={8}
                         required
+                        autoComplete="new-password"
                         value={newPass}
                         onChange={(e) => setNewPass(e.target.value)}
-                        className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                        wrapperClassName="relative mt-1.5"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                       />
                     </div>
                     <div>
                       <label htmlFor="set-conf-pass" className="block text-sm font-semibold text-slate-800">
                         Confirmar nueva
                       </label>
-                      <input
+                      <PasswordInput
                         id="set-conf-pass"
-                        type="password"
                         minLength={8}
                         required
+                        autoComplete="new-password"
                         value={confirmPass}
                         onChange={(e) => setConfirmPass(e.target.value)}
-                        className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                        wrapperClassName="relative mt-1.5"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                       />
                     </div>
                   </div>
@@ -1061,10 +1066,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                 <label htmlFor="sec-pass" className="block text-sm font-semibold text-slate-800">
                   Confirma tu contraseña actual para mostrarla
                 </label>
-                <input
+                <PasswordInput
                   id="sec-pass"
-                  type="password"
                   required
+                  autoComplete="current-password"
                   value={secretPassword}
                   onChange={(e) => setSecretPassword(e.target.value)}
                   placeholder="Tu contraseña"
@@ -1199,13 +1204,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                       <label htmlFor="del-pass" className="block text-sm font-semibold text-slate-800">
                         Contraseña actual
                       </label>
-                      <input
+                      <PasswordInput
                         id="del-pass"
-                        type="password"
                         required
+                        autoComplete="current-password"
                         value={delPass}
                         onChange={(e) => setDelPass(e.target.value)}
-                        className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                        wrapperClassName="relative mt-1.5"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                       />
                     </div>
                     {delMsg && (

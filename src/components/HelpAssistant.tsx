@@ -22,9 +22,9 @@ import {
   askHelpAssistant,
   closeSupportChat,
   createSupportTicket,
+  getAiStatus,
   getProducts,
   getSupportWaitEstimate,
-  isStaticNoBackendHost,
   logAiQuestionToFirestore,
   moderateProductContent,
   normalizeImageFileToDataUrl,
@@ -197,9 +197,16 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     return subscribeTicketReplies(selectedTicket.id, setTicketReplies);
   }, [selectedTicket?.id]);
 
+  const [aiOnline, setAiOnline] = useState<boolean | null>(null);
+
   useEffect(() => {
     if (open && isAuthenticated) {
       void getSupportWaitEstimate().then((r) => setWaitEstimateNote(r.note));
+    }
+    if (open) {
+      void getAiStatus(false)
+        .then((s) => setAiOnline(s.configured))
+        .catch(() => setAiOnline(false));
     }
   }, [open, isAuthenticated]);
 
@@ -361,11 +368,11 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       }
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : '';
-      const isStatic = rawMsg === 'STATIC_NO_BACKEND_AI' || isStaticNoBackendHost();
+      const isStatic = rawMsg === 'STATIC_NO_BACKEND_AI';
       const guideNote = isStatic ? getStaticOfficialGuideNote(effectiveQuestion) : null;
       const friendlyText = isStatic
-        ? `${guideNote ? `${guideNote}\n\n` : ''}El chat con IA en línea requiere un servidor backend activo (no disponible en este alojamiento estático). Si necesitas ayuda directa, pulsa "Soporte humano" o abre un ticket arriba.`
-        : `${rawMsg || 'La IA no está disponible en este momento.'} Si necesitas ayuda inmediata, puedes pulsar "Hablar con soporte humano" o abrir un ticket arriba.`;
+        ? `${guideNote ? `${guideNote}\n\n` : ''}El servidor de IA no respondió desde este alojamiento. Verifica tu conexión a internet o pulsa "Soporte humano" / abre un ticket arriba.`
+        : `${rawMsg || 'La IA tuvo un inconveniente temporal.'} Intenta enviar tu consulta nuevamente o pulsa "Hablar con soporte humano".`;
       setMessages((prev) => [
         ...prev,
         {
@@ -375,6 +382,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
           createdAt: new Date().toISOString(),
         },
       ]);
+      setChatError(isStatic ? 'Servidor backend de IA no alcanzable en este momento.' : null);
     } finally {
       setLoading(false);
     }
@@ -495,7 +503,9 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                     ? activeSupportChat?.status === 'admin_connected'
                       ? `Conectado con ${activeSupportChat.assignedAdminName || 'Administrador'}`
                       : `Esperando agente (~${activeSupportChat?.estimatedWaitMinutes || 10} min)`
-                    : waitEstimateNote || 'IA de ayuda, soporte humano y tickets'}
+                    : aiOnline === false
+                      ? 'Soporte humano y tickets disponibles'
+                      : waitEstimateNote || 'IA en línea (Gemini + Groq), soporte humano y tickets'}
                 </p>
               </div>
             </div>

@@ -2215,6 +2215,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             : 'bg-white border border-slate-200 text-slate-900'
                         }`}
                       >
+                        {m.imagePreview && (
+                          <img src={m.imagePreview} alt="Imagen adjunta" className="mb-2 max-h-40 rounded-lg bg-white" />
+                        )}
                         {m.text}
                       </div>
                     </div>
@@ -2224,28 +2227,30 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    if (!masterAiInput.trim() || masterAiLoading) return;
-                    const text = masterAiInput.trim();
+                    if ((!masterAiInput.trim() && !masterAiImage) || masterAiLoading) return;
+                    const text = masterAiInput.trim() || 'Analiza esta imagen en detalle.';
+                    const imgSnapshot = masterAiImage;
                     const userMsg: HelpChatMessage = {
                       role: 'user',
                       text,
+                      imagePreview: imgSnapshot || undefined,
                       createdAt: new Date().toISOString(),
                     };
                     setMasterAiMsgs((p) => [...p, userMsg]);
                     setMasterAiInput('');
+                    setMasterAiImage('');
                     setMasterAiLoading(true);
                     try {
                       const res = await askHelpAssistant({
                         message: text,
                         history: masterAiMsgs.slice(-6),
                         context: { screen: 'admin', userRole: 'admin', isAndroid: device.isAndroid, adminPanel: true },
-                        imageDataUrl: masterAiImage || undefined,
+                        imageDataUrl: imgSnapshot || undefined,
                       });
                       setMasterAiMsgs((p) => [
                         ...p,
                         { role: 'model', text: res.reply, createdAt: new Date().toISOString() },
                       ]);
-                      setMasterAiImage('');
                     } catch (err) {
                       const msg = err instanceof Error ? err.message : 'Error al consultar la IA técnica.';
                       setMasterAiMsgs((p) => [
@@ -2257,18 +2262,55 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       setMasterAiLoading(false);
                     }
                   }}
-                  className="p-3 bg-white border-t border-slate-200 flex gap-2"
+                  className="p-3 bg-white border-t border-slate-200 space-y-2"
                 >
-                  <input
-                    type="text"
-                    value={masterAiInput}
-                    onChange={(e) => setMasterAiInput(e.target.value)}
-                    placeholder="Consulta sobre Firestore, reglas o backend..."
-                    className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-xl"
-                  />
-                  <button type="submit" className="px-4 py-2 aev-btn-primary text-xs">
-                    Consultar
-                  </button>
+                  {masterAiImage && (
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
+                      <span className="font-semibold text-slate-700 truncate">Imagen lista para análisis</span>
+                      <button
+                        type="button"
+                        onClick={() => setMasterAiImage('')}
+                        className="text-red-600 font-bold cursor-pointer"
+                      >
+                        Quitar
+                      </button>
+                    </div>
+                  )}
+                  <div className="flex gap-2">
+                    <label
+                      title="Adjuntar imagen para análisis"
+                      className="p-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer shrink-0 flex items-center justify-center"
+                    >
+                      <ImagePlus className="w-4 h-4 text-slate-700" />
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          try {
+                            const url = await normalizeImageFileToDataUrl(file, 920, 145000);
+                            setMasterAiImage(url);
+                          } catch (err) {
+                            showToast('error', err instanceof Error ? err.message : 'No se pudo cargar imagen.');
+                          } finally {
+                            e.target.value = '';
+                          }
+                        }}
+                        className="sr-only"
+                      />
+                    </label>
+                    <input
+                      type="text"
+                      value={masterAiInput}
+                      onChange={(e) => setMasterAiInput(e.target.value)}
+                      placeholder="Consulta sobre Firestore, reglas o backend..."
+                      className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                    />
+                    <button type="submit" disabled={masterAiLoading} className="px-4 py-2 aev-btn-primary text-xs">
+                      Consultar
+                    </button>
+                  </div>
                 </form>
               </section>
             </div>

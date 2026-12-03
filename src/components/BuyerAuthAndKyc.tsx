@@ -39,12 +39,21 @@ import {
   subscribeBuyerKycSessions,
 } from '../lib/api';
 import { calculateAgeYears, isAdult18Plus, normalizeBuyerIdentifier } from '../lib/commission';
+import {
+  captureLitVideoFrame,
+  listVideoCameras,
+  mapCameraErrorToSpanish,
+  openCameraStream,
+  waitForVideoFrameReady,
+  type VideoCameraDevice,
+} from '../lib/camera';
 import type {
   BuyerAccount,
   BuyerKycSession,
   IdentityVerificationResult,
   StoreLocation,
 } from '../types';
+import { PasswordInput } from './PasswordInput';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 
 interface BuyerAuthAndKycProps {
@@ -123,15 +132,21 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
   const [kycResult, setKycResult] = useState<IdentityVerificationResult | null>(null);
   const [kycError, setKycError] = useState<string | null>(null);
   const [submittingKyc, setSubmittingKyc] = useState(false);
+  const [cameras, setCameras] = useState<VideoCameraDevice[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState('');
+  const [warmingUpCamera, setWarmingUpCamera] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const timersRef = useRef<number[]>([]);
   const framesAccRef = useRef<string[]>([]);
+  const darkFramesCountRef = useRef(0);
+  const callRunIdRef = useRef(0);
   const authErrorRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     void getKycProviderStatus().then(setProviderStatus);
+    void listVideoCameras().then(setCameras);
   }, []);
 
   useEffect(() => {
@@ -305,36 +320,18 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
       streamRef.current = null;
     }
     if (videoRef.current) videoRef.current.srcObject = null;
+    setWarmingUpCamera(false);
   };
 
   const captureFrame = () => {
-    const v = videoRef.current;
-    if (!v || v.videoWidth === 0) return;
-    const canvas = document.createElement('canvas');
-    const scale = Math.min(1, 480 / v.videoWidth);
-    canvas.width = Math.max(1, Math.round(v.videoWidth * scale));
-    canvas.height = Math.max(1, Math.round(v.videoHeight * scale));
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
-    framesAccRef.current.push(canvas.toDataURL('image/jpeg', 0.72));
-  };
-
-  const openFrontCameraWithFallback = async (): Promise<MediaStream> => {
-    const candidates: MediaStreamConstraints[] = [
-      { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
-      { video: { facingMode: 'user' }, audio: false },
-      { video: true, audio: false },
-    ];
-    let lastErr: unknown = null;
-    for (const c of candidates) {
-      try {
-        return await navigator.mediaDevices.getUserMedia(c);
-      } catch (err) {
-        lastErr = err;
-      }
+    const res = captureLitVideoFrame(videoRef.current, 480);
+    if (res.ok && res.dataUrl) {
+      framesAccRef.current.push(res.dataUrl);
+      return;
     }
-    throw lastErr instanceof Error ? lastErr : new Error('CAMERA_UNAVAILABLE');
+    if (res.tooDark) {
+      darkFramesCountRef.current += 1;
+    }
   };
 
   const startKycVideoCall = async () => {
@@ -344,23 +341,39 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
       setKycError('Tu navegador no permite acceso a la cámara frontal en este contexto.');
       return;
     }
+    const runId = ++callRunIdRef.current;
     stopTracks();
     framesAccRef.current = [];
+    darkFramesCountRef.current = 0;
     setFaceFrames([]);
     setCallState('requesting');
+    setWarmingUpCamera(true);
 
     try {
-      const stream = await openFrontCameraWithFallback();
+      const stream = await openCameraStream(selectedCameraId || undefined);
+      if (runId !== callRunIdRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
       streamRef.current = stream;
+      void listVideoCameras().then(setCameras);
       setCallState('recording');
       setStepIdx(0);
       setCountdown(8);
 
-      timersRef.current.push(window.setTimeout(() => captureFrame(), 1800));
-      timersRef.current.push(window.setTimeout(() => setStepIdx(1), 2600));
-      timersRef.current.push(window.setTimeout(() => captureFrame(), 4400));
-      timersRef.current.push(window.setTimeout(() => setStepIdx(2), 5200));
-      timersRef.current.push(window.setTimeout(() => captureFrame(), 7000));
+      await new Promise((r) => window.setTimeout(r, 60));
+      if (runId !== callRunIdRef.current) return;
+      if (videoRef.current) {
+        await waitForVideoFrameReady(videoRef.current, 4000);
+      }
+      if (runId !== callRunIdRef.current || !streamRef.current) return;
+      setWarmingUpCamera(false);
+
+      timersRef.current.push(window.setTimeout(() => captureFrame(), 1600));
+      timersRef.current.push(window.setTimeout(() => setStepIdx(1), 2500));
+      timersRef.current.push(window.setTimeout(() => captureFrame(), 4300));
+      timersRef.current.push(window.setTimeout(() => setStepIdx(2), 5100));
+      timersRef.current.push(window.setTimeout(() => captureFrame(), 6900));
 
       for (let s = 1; s <= 7; s++) {
         timersRef.current.push(window.setTimeout(() => setCountdown(Math.max(0, 8 - s)), s * 1000));
@@ -376,19 +389,25 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
           if (captured.length < 2) {
             setFaceFrames([]);
             setCallState('idle');
-            setKycError(
-              'La cámara frontal no devolvió imagen visible en este dispositivo. Verifica los permisos de cámara o usa Chrome.'
-            );
+            if (darkFramesCountRef.current > 0) {
+              setKycError(
+                'Tu cámara devolvió cuadros completamente oscuros o cubiertos. Destapa el lente, mejora la iluminación o elige otra cámara.'
+              );
+            } else {
+              setKycError(
+                'La cámara frontal no devolvió imagen visible en este dispositivo. Verifica los permisos o selecciona otra cámara.'
+              );
+            }
             return;
           }
           setFaceFrames(captured);
           setCallState('done');
         }, 7800)
       );
-    } catch {
+    } catch (err) {
       stopTracks();
       setCallState('idle');
-      setKycError('Permiso de cámara denegado o cámara ocupada. Autoriza la cámara en el navegador o en los permisos de la app Android.');
+      setKycError(mapCameraErrorToSpanish(err));
     }
   };
 
@@ -573,14 +592,39 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
             </ol>
 
             {callState === 'idle' && (
-              <button
-                type="button"
-                onClick={startKycVideoCall}
-                className="w-full py-3 rounded-xl aev-btn-primary text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Camera className="w-4 h-4" />
-                Iniciar videollamada facial (~8s)
-              </button>
+              <div className="space-y-2.5">
+                {cameras.length > 1 && (
+                  <div>
+                    <label
+                      htmlFor="buyer-camera-select"
+                      className="block text-[11px] font-bold text-slate-700 mb-1"
+                    >
+                      Cámara a utilizar
+                    </label>
+                    <select
+                      id="buyer-camera-select"
+                      value={selectedCameraId}
+                      onChange={(e) => setSelectedCameraId(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    >
+                      <option value="">Cámara frontal automática</option>
+                      {cameras.map((cam) => (
+                        <option key={cam.deviceId} value={cam.deviceId}>
+                          {cam.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={startKycVideoCall}
+                  className="w-full py-3 rounded-xl aev-btn-primary text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Camera className="w-4 h-4" />
+                  Iniciar videollamada facial (~8s)
+                </button>
+              </div>
             )}
 
             {callState === 'requesting' && (
@@ -594,7 +638,7 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
               <div className="relative rounded-xl overflow-hidden bg-black aspect-video">
                 <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover scale-x-[-1]" />
                 <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg bg-amber-400 text-slate-950 text-xs font-extrabold tabular-nums">
-                  VIDEOCALL IA · {countdown}s
+                  {warmingUpCamera ? 'AJUSTANDO CÁMARA...' : `VIDEOCALL IA · ${countdown}s`}
                 </div>
                 <div className="absolute bottom-2.5 inset-x-2.5 p-2.5 rounded-xl bg-slate-950/90 text-white text-center">
                   <p className="text-[11px] text-amber-300 font-bold">Paso {stepIdx + 1} de 3</p>
@@ -634,9 +678,34 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
         )}
 
         {kycResult && (
-          <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1">
+          <div
+            className={`p-4 rounded-xl border text-xs space-y-2 ${
+              kycResult.verified || kycResult.requiresHumanReview
+                ? 'bg-amber-50 border-amber-300 text-amber-950'
+                : 'bg-red-50 border-red-200 text-red-900'
+            }`}
+          >
             <p className="font-bold">{kycResult.summary}</p>
             <p>{kycResult.reason}</p>
+            {kycResult.checklist && (
+              <div className="flex flex-wrap gap-3 pt-1 font-semibold">
+                <span className={kycResult.checklist.cedulaMatch ? 'text-emerald-700' : 'text-red-700'}>
+                  Cédula: {kycResult.checklist.cedulaMatch ? 'Legible' : 'Repetir foto'}
+                </span>
+                <span>·</span>
+                <span className={kycResult.checklist.livenessMatch ? 'text-emerald-700' : 'text-red-700'}>
+                  Movimientos en vivo: {kycResult.checklist.livenessMatch ? 'Aprobados' : 'Repetir videollamada'}
+                </span>
+                {kycResult.checklist.faceMatch !== undefined && (
+                  <>
+                    <span>·</span>
+                    <span className={kycResult.checklist.faceMatch ? 'text-emerald-700' : 'text-red-700'}>
+                      Coincidencia rostro-cédula: {kycResult.checklist.faceMatch ? 'Aprobada' : 'No coincide'}
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -1105,10 +1174,10 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                         >
                           Contraseña
                         </label>
-                        <input
+                        <PasswordInput
                           id="buyer-login-pass"
-                          type="password"
                           required
+                          autoComplete="current-password"
                           value={loginPass}
                           onChange={(e) => setLoginPass(e.target.value)}
                           placeholder="Tu contraseña"
@@ -1305,10 +1374,11 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                           <label className="block text-xs font-bold text-slate-700">
                             Contraseña (mín. 8 caracteres) *
                           </label>
-                          <input
-                            type="password"
+                          <PasswordInput
+                            id="buyer-reg-pass"
                             required
                             minLength={8}
+                            autoComplete="new-password"
                             value={regPass}
                             onChange={(e) => setRegPass(e.target.value)}
                             placeholder="Mínimo 8 caracteres"

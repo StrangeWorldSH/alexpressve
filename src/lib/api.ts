@@ -70,6 +70,7 @@ import type {
   ExchangeRateInfo,
   GeoAddressAnalysis,
   GeoCheckResult,
+  GeoSearchResult,
   GoogleImageOption,
   HelpAssistantResponse,
   HelpChatMessage,
@@ -333,7 +334,7 @@ function toIsoDate(val: unknown): string {
 }
 
 const DEFAULT_PACKAGED_BACKEND_URL =
-  'https://ais-pre-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app';
+  'https://ais-pre-hfgyojyha3khfc4u3iakik-122377302501.us-east1.run.app';
 
 function isPackagedAppOrigin(): boolean {
   if (typeof window === 'undefined') return false;
@@ -394,15 +395,42 @@ export function mapFirebaseError(error: unknown): string {
 const ENV_API_BASE_URL = (
   (import.meta.env.VITE_API_BASE_URL as string | undefined) || ''
 ).replace(/\/+$/, '');
-const API_BASE_URL = ENV_API_BASE_URL;
+
+function resolveRuntimeApiBaseUrl(): string {
+  if (ENV_API_BASE_URL) return ENV_API_BASE_URL;
+  if (typeof window !== 'undefined') {
+    const win = window as unknown as {
+      __ALEXPRESS_API_BASE_URL__?: string;
+      __ALEXPRESS_DESKTOP__?: { apiBaseUrl?: string };
+    };
+    const injected = (win.__ALEXPRESS_API_BASE_URL__ || win.__ALEXPRESS_DESKTOP__?.apiBaseUrl || '')
+      .trim()
+      .replace(/\/+$/, '');
+    if (injected) return injected;
+    const host = window.location.hostname;
+    if (
+      isPackagedAppOrigin() ||
+      host.endsWith('github.io') ||
+      host.endsWith('web.app') ||
+      host.endsWith('firebaseapp.com')
+    ) {
+      return DEFAULT_PACKAGED_BACKEND_URL;
+    }
+  }
+  return '';
+}
+
+const API_BASE_URL = resolveRuntimeApiBaseUrl();
+let discoveredBackendBaseUrl = '';
 
 export function resolveApiUrl(path: string): string {
   if (!path.startsWith('/')) return path;
-  return API_BASE_URL ? `${API_BASE_URL}${path}` : path;
+  const activeBase = discoveredBackendBaseUrl || API_BASE_URL;
+  return activeBase ? `${activeBase}${path}` : path;
 }
 
 export function isStaticNoBackendHost(): boolean {
-  if (API_BASE_URL) return false;
+  if (discoveredBackendBaseUrl || API_BASE_URL) return false;
   if (typeof window === 'undefined') return false;
   return window.location.hostname.endsWith('github.io') || isPackagedAppOrigin();
 }
@@ -451,11 +479,47 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
       // Public endpoints don't require a Firebase ID token
     }
   }
-  const resp = await fetch(resolveApiUrl(url), { ...options, headers });
-  const contentType = resp.headers.get('content-type') || '';
-  const data = (
-    contentType.includes('application/json') ? await resp.json().catch(() => ({})) : {}
-  ) as T & {
+
+  let resp = await fetch(resolveApiUrl(url), { ...options, headers });
+  let contentType = resp.headers.get('content-type') || '';
+
+  // Auto-fallback to packaged backend if relative /api/* hit static hosting (HTML/404/405)
+  if (
+    url.startsWith('/api/') &&
+    !discoveredBackendBaseUrl &&
+    !API_BASE_URL &&
+    DEFAULT_PACKAGED_BACKEND_URL &&
+    (!contentType.includes('application/json') || resp.status === 404 || resp.status === 405)
+  ) {
+    try {
+      const retryResp = await fetch(`${DEFAULT_PACKAGED_BACKEND_URL}${url}`, {
+        ...options,
+        headers,
+      });
+      const retryCt = retryResp.headers.get('content-type') || '';
+      if (retryCt.includes('application/json') && retryResp.status !== 404 && retryResp.status !== 405) {
+        discoveredBackendBaseUrl = DEFAULT_PACKAGED_BACKEND_URL;
+        resp = retryResp;
+        contentType = retryCt;
+      }
+    } catch {
+      // Keep original response error below
+    }
+  }
+
+  if (!contentType.includes('application/json')) {
+    const fallbackMessage =
+      resp.status === 405 || resp.status === 404 || resp.ok
+        ? 'El servidor actual no tiene habilitado este endpoint de backend.'
+        : `Error de comunicación con el servidor (${resp.status}).`;
+    const err = new Error(fallbackMessage) as Error & {
+      seniat?: SeniatVerificationResult;
+      status?: number;
+    };
+    err.status = resp.ok ? 404 : resp.status;
+    throw err;
+  }
+  const data = (await resp.json().catch(() => ({}))) as T & {
     error?: string;
     seniat?: SeniatVerificationResult;
   };
@@ -594,6 +658,123 @@ export async function checkVenezuelaGeo(coords?: { lat: number; lng: number }): 
     inVenezuelaByCoords: inside,
     message: 'Operación exclusiva para Venezuela habilitada.',
   };
+}
+
+export async function searchVenezuelaLocation(
+  query: string,
+  bias?: { lat: number; lng: number } | null
+): Promise<GeoSearchResult[]> {
+  const clean = query.trim();
+  if (clean.length < 2) return [];
+
+  if (!isStaticNoBackendHost()) {
+    try {
+      const res = await apiFetch<{ results?: GeoSearchResult[] }>('/api/geo/search', {
+        method: 'POST',
+        body: JSON.stringify({
+          query: clean,
+          ...(bias && isInsideVenezuela(bias.lat, bias.lng)
+            ? { lat: bias.lat, lng: bias.lng }
+            : {}),
+        }),
+      });
+      if (Array.isArray(res.results) && res.results.length > 0) {
+        return res.results;
+      }
+    } catch {
+      // Fall back to direct browser geo endpoints below
+    }
+  }
+
+  const results: GeoSearchResult[] = [];
+  const push = (item: GeoSearchResult) => {
+    if (!isInsideVenezuela(item.lat, item.lng)) return;
+    if (!results.some((r) => Math.abs(r.lat - item.lat) < 0.0008 && Math.abs(r.lng - item.lng) < 0.0008)) {
+      results.push(item);
+    }
+  };
+
+  await Promise.allSettled([
+    (async () => {
+      try {
+        const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=ve&limit=6&addressdetails=1&q=${encodeURIComponent(
+          clean
+        )}`;
+        const resp = await fetch(url, { headers: { 'Accept-Language': 'es' } });
+        if (!resp.ok) return;
+        const rows = (await resp.json()) as Array<{
+          place_id?: number;
+          lat?: string;
+          lon?: string;
+          display_name?: string;
+          address?: Record<string, string>;
+        }>;
+        for (const r of rows) {
+          const lat = Number(r.lat);
+          const lng = Number(r.lon);
+          const a = r.address || {};
+          const road = a.road || a.pedestrian || a.amenity || '';
+          const sector = a.suburb || a.neighbourhood || a.quarter || a.residential || '';
+          const city = a.city || a.town || a.municipality || a.county || '';
+          const state = a.state || '';
+          const label = [road, sector, city, state].filter(Boolean).join(', ') || (r.display_name || '').slice(0, 150);
+          push({
+            id: `osm_${r.place_id || lat.toFixed(5)}`,
+            label,
+            streetAddress: label,
+            sector: sector || city || 'Centro',
+            city: city || 'Venezuela',
+            state: state || 'Venezuela',
+            lat,
+            lng,
+            source: 'osm_nominatim',
+          });
+        }
+      } catch {
+        // ignore
+      }
+    })(),
+    (async () => {
+      try {
+        const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(
+          `${clean}, Venezuela`
+        )}&limit=5&lang=es&lat=10.4806&lon=-66.9036&bbox=-73.5,0.6,-59.5,12.5`;
+        const resp = await fetch(photonUrl);
+        if (!resp.ok) return;
+        const json = (await resp.json()) as {
+          features?: Array<{
+            geometry?: { coordinates?: [number, number] };
+            properties?: { osm_id?: number; name?: string; street?: string; district?: string; city?: string; state?: string; countrycode?: string };
+          }>;
+        };
+        for (const f of json.features || []) {
+          const coords = f.geometry?.coordinates;
+          if (!coords || coords.length < 2) continue;
+          const p = f.properties || {};
+          if (p.countrycode && p.countrycode.toUpperCase() !== 'VE') continue;
+          const lat = Number(coords[1]);
+          const lng = Number(coords[0]);
+          const label = [p.street || p.name, p.district, p.city, p.state].filter(Boolean).join(', ');
+          if (!label) continue;
+          push({
+            id: `photon_${p.osm_id || lat.toFixed(5)}`,
+            label,
+            streetAddress: label,
+            sector: p.district || p.city || 'Centro',
+            city: p.city || 'Venezuela',
+            state: p.state || 'Venezuela',
+            lat,
+            lng,
+            source: 'photon_ve',
+          });
+        }
+      } catch {
+        // ignore
+      }
+    })(),
+  ]);
+
+  return results.slice(0, 8);
 }
 
 export async function analyzeLocationAddress(lat: number, lng: number): Promise<GeoAddressAnalysis> {
@@ -4916,6 +5097,38 @@ export async function adminUnsuspendMerchant(
 // ======================================================
 // HELP AI, SUPPORT LIVE CHATS & STRUCTURED TICKETS
 // ======================================================
+
+export async function getAiStatus(probe = false): Promise<{
+  configured: boolean;
+  geminiConfigured: boolean;
+  geminiReady?: boolean;
+  groqConfigured: boolean;
+  groqKeyCount: number;
+  groqHealthyCount?: number;
+}> {
+  if (isStaticNoBackendHost()) {
+    return {
+      configured: false,
+      geminiConfigured: false,
+      geminiReady: false,
+      groqConfigured: false,
+      groqKeyCount: 0,
+      groqHealthyCount: 0,
+    };
+  }
+  try {
+    return await apiFetch(`/api/ai-status${probe ? '?probe=1' : ''}`, { cache: 'no-store' });
+  } catch {
+    return {
+      configured: false,
+      geminiConfigured: false,
+      geminiReady: false,
+      groqConfigured: false,
+      groqKeyCount: 0,
+      groqHealthyCount: 0,
+    };
+  }
+}
 
 export async function askHelpAssistant(payload: {
   message: string;

@@ -8,6 +8,7 @@ import { BuyerMarketplace } from './components/BuyerMarketplace';
 import { HelpAssistant } from './components/HelpAssistant';
 import { MerchantDashboard } from './components/MerchantDashboard';
 import { NotificationsPanel } from './components/NotificationsPanel';
+import { PasswordInput } from './components/PasswordInput';
 import { PublicStorefront } from './components/PublicStorefront';
 import {
   checkVenezuelaGeo,
@@ -39,10 +40,13 @@ function readDefaultModule(): AppModule {
     if (mod === 'compradores' || mod === 'comercios' || mod === 'admin') {
       return mod;
     }
-    const winDefault = (window as unknown as { __ALEXPRESS_DEFAULT_MODULE__?: string })
-      .__ALEXPRESS_DEFAULT_MODULE__;
-    if (winDefault === 'compradores' || winDefault === 'comercios' || winDefault === 'admin') {
-      return winDefault;
+    const winDefault = (window as unknown as {
+      __ALEXPRESS_DEFAULT_MODULE__?: string;
+      __ALEXPRESS_DESKTOP__?: { module?: string };
+    });
+    const declaredMod = winDefault.__ALEXPRESS_DEFAULT_MODULE__ || winDefault.__ALEXPRESS_DESKTOP__?.module;
+    if (declaredMod === 'compradores' || declaredMod === 'comercios' || declaredMod === 'admin') {
+      return declaredMod;
     }
   }
   const envDefault = import.meta.env.VITE_DEFAULT_MODULE;
@@ -408,13 +412,14 @@ export default function App() {
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-700">Contraseña</label>
-                  <input
-                    type="password"
+                  <PasswordInput
                     required
+                    autoComplete="current-password"
                     value={adminPassword}
                     onChange={(e) => setAdminPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400"
+                    wrapperClassName="relative mt-1"
+                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400"
                   />
                 </div>
 

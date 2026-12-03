@@ -17,6 +17,7 @@ import {
 
 import { auth, db } from '../lib/firebase';
 import { resolveApiUrl } from '../lib/api';
+import { PasswordInput } from './PasswordInput';
 
 // ==========================================
 // TIPOS Y CONFIGURACIÓN
@@ -409,9 +410,8 @@ export const PaymentSettingsPanel: React.FC = () => {
               : 'Clave de administración'}
           </label>
 
-          <input
+          <PasswordInput
             id="payment-admin-key"
-            type="password"
             autoComplete={setupMode ? 'new-password' : 'off'}
             value={key}
             onChange={(event) => setKey(event.target.value)}
@@ -432,9 +432,8 @@ export const PaymentSettingsPanel: React.FC = () => {
               >
                 Confirmar nueva clave
               </label>
-              <input
+              <PasswordInput
                 id="payment-admin-key-confirm"
-                type="password"
                 autoComplete="new-password"
                 value={confirmKey}
                 onChange={(event) => setConfirmKey(event.target.value)}

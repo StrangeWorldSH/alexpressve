@@ -166,8 +166,6 @@ const GROQ_TEXT_PREFERRED = [
   'meta-llama/llama-4-maverick-17b-128e-instruct',
   'qwen/qwen3-32b',
   'llama-3.1-8b-instant',
-  'gemma2-9b-it',
-  'mixtral-8x7b-32768',
 ];
 
 const GROQ_VISION_PREFERRED = [
@@ -180,7 +178,7 @@ const groqDeadModelsByKey = new Map<string, Set<string>>();
 
 function isChatCapableGroqModel(id: string): boolean {
   const lower = id.toLowerCase();
-  return !/(whisper|tts|orpheus|guard|safeguard|embed|rerank)/i.test(lower);
+  return !/(whisper|tts|orpheus|guard|safeguard|embed|rerank|playai)/i.test(lower);
 }
 
 function isVisionCapableGroqModel(id: string): boolean {
@@ -202,7 +200,7 @@ async function getGroqModelsForKey(
         Authorization: `Bearer ${key}`,
         'User-Agent': 'AlExpressVE/1.0',
       },
-      signal: AbortSignal.timeout(Math.min(3500, timeoutMs)),
+      signal: AbortSignal.timeout(Math.min(3200, timeoutMs)),
     });
     if (resp.status === 401 || resp.status === 403) {
       groqAuthFailedUntil.set(key, Date.now() + 30 * 60_000);
@@ -227,6 +225,16 @@ async function getGroqModelsForKey(
   } catch {
     return { ok: true, models: [] };
   }
+}
+
+async function prewarmGroqKeys(keys: string[], timeoutMs: number) {
+  const now = Date.now();
+  const uncached = keys.filter((k) => {
+    const cached = groqModelsCache.get(k);
+    return !cached || cached.expiresAt <= now || cached.models.length === 0;
+  });
+  if (uncached.length <= 1) return;
+  await Promise.allSettled(uncached.slice(0, 8).map((k) => getGroqModelsForKey(k, Math.min(3000, timeoutMs))));
 }
 
 function buildGroqCandidateModels(
@@ -284,14 +292,17 @@ async function callGroqChat(params: {
   const isVision = params.messages.some(
     (m) => Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url')
   );
-  const timeoutMs = params.timeoutMs ?? 9000;
+  const timeoutMs = params.timeoutMs ?? 10000;
   let lastErr: unknown = null;
 
-  const deadlineAt = Date.now() + Math.max(timeoutMs + 4500, 12000);
+  await prewarmGroqKeys(keys, timeoutMs);
+
+  const deadlineAt = Date.now() + Math.max(timeoutMs + 6000, 14000);
   const collectedErrors: string[] = [];
 
   for (const key of keys) {
     if (Date.now() >= deadlineAt) break;
+    if ((groqAuthFailedUntil.get(key) || 0) > Date.now()) continue;
     const modelCheck = await getGroqModelsForKey(key, timeoutMs);
     if (!modelCheck.ok) {
       collectedErrors.push(`key_status_${modelCheck.status || 'err'}`);
@@ -789,16 +800,15 @@ async function verifyDocumentWithSeniat(
       };
     }
 
-    const seniatGemini = getGeminiClient();
-    if (seniatGemini) {
+    if (getGeminiClient()) {
       try {
-        const searchResp = await seniatGemini.models.generateContent({
-          model: 'gemini-4-hydrogen',
+        const searchResp = await generateGeminiWithFallback({
           contents: `Busca registros públicos oficiales en Venezuela para el RIF "${normalized}" (o "${letter}${bodyDigits}${digitChar}"). Si encuentras exactamente la razón social asociada a ese RIF en documentos públicos, responde SOLO JSON {"found": true, "taxpayerName": "NOMBRE EXACTO"} y si no aparece con certeza responde {"found": false, "taxpayerName": null}.`,
           config: {
             tools: [{ googleSearch: {} }],
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           },
+          timeoutMs: 6500,
+          label: 'SENIAT_GEMINI',
         });
         const text = (searchResp.text || '').trim();
         const jsonMatch = text.match(/\{[\s\S]*\}/);
@@ -818,8 +828,8 @@ async function verifyDocumentWithSeniat(
             };
           }
         }
-      } catch {
-        // Fallback smoothly
+      } catch (err) {
+        markGeminiError(err);
       }
     }
 
@@ -1166,6 +1176,7 @@ const EXTRA_ALLOWED_ORIGINS = new Set(
 
 function isAllowedCorsOrigin(origin: string): boolean {
   if (!origin) return false;
+  if (origin === 'null' || origin.startsWith('file://')) return true;
   if (EXTRA_ALLOWED_ORIGINS.has(origin)) return true;
   if (/^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.run\.app$/i.test(origin)) return true;
   if (/^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin)) return true;
@@ -1236,7 +1247,7 @@ async function createApp() {
       const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
       const allowed = origin ? isAllowedCorsOrigin(origin) : false;
       if (allowed) {
-        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Access-Control-Allow-Origin', origin === 'null' ? '*' : origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
@@ -1394,22 +1405,55 @@ async function createApp() {
     res.json(info);
   });
 
+  const getServerGoogleMapsApiKey = () => {
+    const raw = (process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
+    return raw && raw !== 'MY_GOOGLE_MAPS_API_KEY' ? raw : '';
+  };
+
   app.get('/api/maps-config', (_req, res) => {
-    const rawKey =
-      process.env.VITE_GOOGLE_MAPS_API_KEY || process.env.GOOGLE_MAPS_API_KEY || '';
-    const apiKey = rawKey === 'MY_GOOGLE_MAPS_API_KEY' ? '' : rawKey;
+    const apiKey = getServerGoogleMapsApiKey();
     res.json({ apiKey });
   });
 
-  app.get('/api/ai-status', (_req, res) => {
+  app.get('/api/ai-status', async (req, res) => {
     const geminiConfigured = Boolean(getGeminiClient());
     const groqKeys = getConfiguredGroqKeys();
+    const shouldProbe = req.query.probe === '1';
+
+    let groqHealthyCount = groqKeys.length;
+    let geminiReady = geminiConfigured && Date.now() >= geminiCooldownUntil;
+    if (shouldProbe) {
+      if (groqKeys.length > 0) {
+        const probeResults = await Promise.allSettled(
+          groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3200))
+        );
+        groqHealthyCount = probeResults.filter(
+          (r) => r.status === 'fulfilled' && r.value.ok && r.value.models.length > 0
+        ).length;
+      }
+      if (geminiConfigured) {
+        try {
+          const gTest = await generateGeminiWithFallback({
+            contents: 'Responde OK',
+            timeoutMs: 4500,
+            label: 'PROBE',
+          });
+          geminiReady = Boolean((gTest.text || '').trim());
+        } catch {
+          geminiReady = false;
+        }
+      }
+    }
+
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       configured: geminiConfigured || groqKeys.length > 0,
       geminiConfigured,
+      geminiReady,
       groqConfigured: groqKeys.length > 0,
       groqKeyCount: groqKeys.length,
+      groqHealthyCount,
+      groqModelsPreferred: GROQ_TEXT_PREFERRED.slice(0, 4),
     });
   });
 
@@ -1463,6 +1507,314 @@ async function createApp() {
     });
   });
 
+  interface GeoSearchResultItem {
+    id: string;
+    label: string;
+    streetAddress: string;
+    sector: string;
+    city: string;
+    state: string;
+    lat: number;
+    lng: number;
+    source: string;
+  }
+
+  app.post('/api/geo/search', async (req, res) => {
+    const body = req.body as { query?: unknown; lat?: unknown; lng?: unknown };
+    const query = typeof body.query === 'string' ? body.query.trim().slice(0, 140) : '';
+    if (query.length < 2) {
+      res.status(400).json({ error: 'Escribe al menos 2 caracteres de la dirección, sector o ciudad en Venezuela.' });
+      return;
+    }
+
+    const biasLat = Number(body.lat);
+    const biasLng = Number(body.lng);
+    const hasBias = isInsideVenezuela(biasLat, biasLng);
+    const mapsKey = getServerGoogleMapsApiKey();
+    const candidates: GeoSearchResultItem[] = [];
+
+    const pushCandidate = (item: GeoSearchResultItem) => {
+      if (!isInsideVenezuela(item.lat, item.lng)) return;
+      const duplicate = candidates.some(
+        (existing) =>
+          Math.abs(existing.lat - item.lat) < 0.0007 &&
+          Math.abs(existing.lng - item.lng) < 0.0007 &&
+          existing.streetAddress.toLowerCase() === item.streetAddress.toLowerCase()
+      );
+      if (!duplicate) {
+        candidates.push(item);
+      }
+    };
+
+    const gmpTasks: Array<Promise<void>> = [];
+
+    if (mapsKey) {
+      gmpTasks.push(
+        (async () => {
+          try {
+            const url = `https://geocode.googleapis.com/v4/geocode/address/${encodeURIComponent(
+              query
+            )}?languageCode=es&regionCode=ve`;
+            const resp = await fetch(url, {
+              headers: {
+                'X-Goog-Api-Key': mapsKey,
+                'X-Goog-Maps-Solution-ID': 'gmp_git_agentskills_v1',
+                'User-Agent': 'AlExpressVE/1.0',
+              },
+              signal: AbortSignal.timeout(4000),
+            });
+            if (!resp.ok) return;
+            const json = (await resp.json()) as {
+              results?: Array<{
+                placeId?: string;
+                formattedAddress?: string;
+                location?: { latitude?: number; longitude?: number };
+                addressComponents?: Array<{ longText?: string; types?: string[] }>;
+              }>;
+            };
+            for (const r of json.results || []) {
+              const lat = Number(r.location?.latitude);
+              const lng = Number(r.location?.longitude);
+              if (!isInsideVenezuela(lat, lng)) continue;
+              const comps = r.addressComponents || [];
+              const findComp = (t: string) =>
+                comps.find((c) => c.types?.includes(t))?.longText || '';
+              const route = findComp('route');
+              const sector =
+                findComp('sublocality') || findComp('neighborhood') || findComp('sublocality_level_1') || '';
+              const city = findComp('locality') || findComp('administrative_area_level_2') || '';
+              const state = findComp('administrative_area_level_1') || '';
+              const formatted = (r.formattedAddress || '').trim();
+              pushCandidate({
+                id: r.placeId || `ggeo_${lat.toFixed(5)}_${lng.toFixed(5)}`,
+                label: formatted || [route, sector, city, state].filter(Boolean).join(', '),
+                streetAddress: formatted || [route, sector, city, state].filter(Boolean).join(', '),
+                sector: sector || city || 'Zona Urbana',
+                city: city || 'Venezuela',
+                state: state || 'Venezuela',
+                lat,
+                lng,
+                source: 'google_geocode_v4',
+              });
+            }
+          } catch {
+            // Fallback seamlessly
+          }
+        })()
+      );
+
+      gmpTasks.push(
+        (async () => {
+          try {
+            const acResp = await fetch('https://places.googleapis.com/v1/places:autocomplete', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Goog-Api-Key': mapsKey,
+                'X-Goog-Maps-Solution-ID': 'gmp_git_agentskills_v1',
+                'X-Goog-FieldMask':
+                  'suggestions.placePrediction.placeId,suggestions.placePrediction.text.text',
+                'User-Agent': 'AlExpressVE/1.0',
+              },
+              body: JSON.stringify({
+                input: query,
+                includedRegionCodes: ['ve'],
+                languageCode: 'es',
+                ...(hasBias
+                  ? {
+                      locationBias: {
+                        circle: {
+                          center: { latitude: biasLat, longitude: biasLng },
+                          radius: 50000.0,
+                        },
+                      },
+                    }
+                  : {}),
+              }),
+              signal: AbortSignal.timeout(4000),
+            });
+            if (!acResp.ok) return;
+            const acJson = (await acResp.json()) as {
+              suggestions?: Array<{
+                placePrediction?: {
+                  placeId?: string;
+                  text?: { text?: string };
+                };
+              }>;
+            };
+            const predictions = (acJson.suggestions || [])
+              .map((s) => s.placePrediction)
+              .filter((p): p is { placeId: string; text?: { text?: string } } => Boolean(p?.placeId))
+              .slice(0, 4);
+
+            await Promise.allSettled(
+              predictions.map(async (p) => {
+                const detResp = await fetch(
+                  `https://places.googleapis.com/v1/places/${encodeURIComponent(p.placeId)}?languageCode=es`,
+                  {
+                    headers: {
+                      'X-Goog-Api-Key': mapsKey,
+                      'X-Goog-Maps-Solution-ID': 'gmp_git_agentskills_v1',
+                      'X-Goog-FieldMask': 'id,displayName,formattedAddress,location,addressComponents',
+                    },
+                    signal: AbortSignal.timeout(3500),
+                  }
+                );
+                if (!detResp.ok) return;
+                const det = (await detResp.json()) as {
+                  id?: string;
+                  displayName?: { text?: string };
+                  formattedAddress?: string;
+                  location?: { latitude?: number; longitude?: number };
+                  addressComponents?: Array<{ longText?: string; types?: string[] }>;
+                };
+                const lat = Number(det.location?.latitude);
+                const lng = Number(det.location?.longitude);
+                if (!isInsideVenezuela(lat, lng)) return;
+                const comps = det.addressComponents || [];
+                const findComp = (t: string) =>
+                  comps.find((c) => c.types?.includes(t))?.longText || '';
+                const sector = findComp('sublocality') || findComp('neighborhood') || '';
+                const city = findComp('locality') || findComp('administrative_area_level_2') || '';
+                const state = findComp('administrative_area_level_1') || '';
+                const label = det.formattedAddress || p.text?.text || det.displayName?.text || query;
+                pushCandidate({
+                  id: det.id || p.placeId,
+                  label,
+                  streetAddress: label,
+                  sector: sector || det.displayName?.text || city || 'Zona Urbana',
+                  city: city || 'Venezuela',
+                  state: state || 'Venezuela',
+                  lat,
+                  lng,
+                  source: 'google_places_v1',
+                });
+              })
+            );
+          } catch {
+            // Fallback seamlessly
+          }
+        })()
+      );
+    }
+
+    const osmTask = (async () => {
+      try {
+        const viewbox = hasBias
+          ? `&viewbox=${(biasLng - 0.5).toFixed(4)},${(biasLat + 0.5).toFixed(4)},${(biasLng + 0.5).toFixed(4)},${(biasLat - 0.5).toFixed(4)}`
+          : '';
+        const osmUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=ve&limit=6&addressdetails=1&q=${encodeURIComponent(
+          query
+        )}${viewbox}`;
+        const resp = await fetch(osmUrl, {
+          headers: {
+            'User-Agent': 'AlExpressVE/1.0 (venezuela-store-locator)',
+            'Accept-Language': 'es',
+          },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!resp.ok) return;
+        const rows = (await resp.json()) as Array<{
+          place_id?: number;
+          lat?: string;
+          lon?: string;
+          display_name?: string;
+          address?: Record<string, string>;
+        }>;
+        for (const r of rows) {
+          const lat = Number(r.lat);
+          const lng = Number(r.lon);
+          if (!isInsideVenezuela(lat, lng)) continue;
+          const a = r.address || {};
+          const road = a.road || a.pedestrian || a.amenity || '';
+          const sector = a.suburb || a.neighbourhood || a.quarter || a.residential || '';
+          const city = a.city || a.town || a.municipality || a.county || '';
+          const state = a.state || '';
+          const clean =
+            [road, sector, city, state].filter(Boolean).join(', ') ||
+            (r.display_name || '').slice(0, 160);
+          pushCandidate({
+            id: `osm_${r.place_id || lat.toFixed(5)}_${lng.toFixed(5)}`,
+            label: clean,
+            streetAddress: clean,
+            sector: sector || city || 'Centro',
+            city: city || 'Venezuela',
+            state: state || 'Venezuela',
+            lat,
+            lng,
+            source: 'osm_nominatim',
+          });
+        }
+      } catch {
+        // Fallback to Photon
+      }
+    })();
+
+    const photonTask = (async () => {
+      try {
+        const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(
+          `${query}, Venezuela`
+        )}&limit=6&lang=es&lat=${hasBias ? biasLat : 10.4806}&lon=${hasBias ? biasLng : -66.9036}&bbox=-73.5,0.6,-59.5,12.5`;
+        const resp = await fetch(photonUrl, {
+          headers: { 'User-Agent': 'AlExpressVE/1.0' },
+          signal: AbortSignal.timeout(3500),
+        });
+        if (!resp.ok) return;
+        const json = (await resp.json()) as {
+          features?: Array<{
+            geometry?: { coordinates?: [number, number] };
+            properties?: {
+              osm_id?: number;
+              name?: string;
+              street?: string;
+              district?: string;
+              city?: string;
+              county?: string;
+              state?: string;
+              countrycode?: string;
+            };
+          }>;
+        };
+        for (const f of json.features || []) {
+          const coords = f.geometry?.coordinates;
+          if (!coords || coords.length < 2) continue;
+          const lng = Number(coords[0]);
+          const lat = Number(coords[1]);
+          const p = f.properties || {};
+          if (p.countrycode && p.countrycode.toUpperCase() !== 'VE') continue;
+          if (!isInsideVenezuela(lat, lng)) continue;
+          const road = p.street || p.name || '';
+          const sector = p.district || '';
+          const city = p.city || p.county || '';
+          const state = p.state || '';
+          const clean = [road, sector, city, state].filter(Boolean).join(', ');
+          if (!clean) continue;
+          pushCandidate({
+            id: `photon_${p.osm_id || lat.toFixed(5)}_${lng.toFixed(5)}`,
+            label: clean,
+            streetAddress: clean,
+            sector: sector || city || 'Centro',
+            city: city || 'Venezuela',
+            state: state || 'Venezuela',
+            lat,
+            lng,
+            source: 'photon_ve',
+          });
+        }
+      } catch {
+        // Ignore
+      }
+    })();
+
+    await Promise.allSettled([...gmpTasks, osmTask, photonTask]);
+
+    res.json({
+      query,
+      results: candidates.slice(0, 8),
+      googleEnabled: Boolean(mapsKey),
+    });
+  });
+
   app.post('/api/geo/analyze-address', async (req, res) => {
     const body = req.body as { lat?: unknown; lng?: unknown };
     const lat = Number(body.lat);
@@ -1475,47 +1827,92 @@ async function createApp() {
       return;
     }
 
+    let googleFormatted = '';
     let osmRoad = '';
     let osmSuburb = '';
     let osmCity = '';
     let osmState = '';
     let osmDisplay = '';
 
-    try {
-      const osmUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
-        lat
-      )}&lon=${encodeURIComponent(lng)}&zoom=18&addressdetails=1`;
-      const osmResp = await fetch(osmUrl, {
-        headers: {
-          'User-Agent': 'AlExpressVE/1.0 (venezuela-store-locator)',
-          'Accept-Language': 'es',
-        },
-        signal: AbortSignal.timeout(3000),
-      });
-      if (osmResp.ok) {
-        const osmJson = (await osmResp.json()) as {
-          display_name?: string;
-          address?: Record<string, string>;
-        };
-        const a = osmJson.address || {};
-        osmRoad = a.road || a.pedestrian || a.footway || a.street || '';
-        osmSuburb =
-          a.suburb || a.neighbourhood || a.quarter || a.residential || a.village || '';
-        osmCity = a.city || a.town || a.municipality || a.county || '';
-        osmState = a.state || '';
-        osmDisplay = osmJson.display_name || '';
-      }
-    } catch {
-      // Nominatim unreachable; Gemini will infer from Venezuelan coordinates
-    }
+    const mapsKey = getServerGoogleMapsApiKey();
+
+    await Promise.allSettled([
+      (async () => {
+        if (!mapsKey) return;
+        try {
+          const resp = await fetch(
+            `https://geocode.googleapis.com/v4/geocode/location/${lat},${lng}?languageCode=es&regionCode=ve`,
+            {
+              headers: {
+                'X-Goog-Api-Key': mapsKey,
+                'X-Goog-Maps-Solution-ID': 'gmp_git_agentskills_v1',
+                'User-Agent': 'AlExpressVE/1.0',
+              },
+              signal: AbortSignal.timeout(3500),
+            }
+          );
+          if (!resp.ok) return;
+          const json = (await resp.json()) as {
+            results?: Array<{
+              formattedAddress?: string;
+              addressComponents?: Array<{ longText?: string; types?: string[] }>;
+            }>;
+          };
+          const first = json.results?.[0];
+          if (first) {
+            googleFormatted = (first.formattedAddress || '').trim();
+            const comps = first.addressComponents || [];
+            const findComp = (t: string) =>
+              comps.find((c) => c.types?.includes(t))?.longText || '';
+            osmRoad = osmRoad || findComp('route');
+            osmSuburb = osmSuburb || findComp('sublocality') || findComp('neighborhood');
+            osmCity = osmCity || findComp('locality') || findComp('administrative_area_level_2');
+            osmState = osmState || findComp('administrative_area_level_1');
+          }
+        } catch {
+          // Fall back smoothly
+        }
+      })(),
+      (async () => {
+        try {
+          const osmUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+            lat
+          )}&lon=${encodeURIComponent(lng)}&zoom=18&addressdetails=1`;
+          const osmResp = await fetch(osmUrl, {
+            headers: {
+              'User-Agent': 'AlExpressVE/1.0 (venezuela-store-locator)',
+              'Accept-Language': 'es',
+            },
+            signal: AbortSignal.timeout(3200),
+          });
+          if (osmResp.ok) {
+            const osmJson = (await osmResp.json()) as {
+              display_name?: string;
+              address?: Record<string, string>;
+            };
+            const a = osmJson.address || {};
+            osmRoad = a.road || a.pedestrian || a.footway || a.street || osmRoad;
+            osmSuburb =
+              a.suburb || a.neighbourhood || a.quarter || a.residential || a.village || osmSuburb;
+            osmCity = a.city || a.town || a.municipality || a.county || osmCity;
+            osmState = a.state || osmState;
+            osmDisplay = osmJson.display_name || '';
+          }
+        } catch {
+          // Nominatim unreachable
+        }
+      })(),
+    ]);
 
     const buildOsmFallback = () => {
       const parts = [osmRoad, osmSuburb, osmCity, osmState].filter(Boolean);
       const streetAddress =
-        parts.length > 0
-          ? parts.join(', ').slice(0, 240)
-          : `Zona comercial Venezuela (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
-      const lower = osmRoad.toLowerCase();
+        googleFormatted && googleFormatted.length >= 6
+          ? googleFormatted.slice(0, 240)
+          : parts.length > 0
+            ? parts.join(', ').slice(0, 240)
+            : `Zona comercial Venezuela (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
+      const lower = (osmRoad || streetAddress).toLowerCase();
       const streetType = lower.includes('carrera')
         ? 'Carrera'
         : lower.includes('av') || lower.includes('avenida')
@@ -1532,9 +1929,11 @@ async function createApp() {
         sector: osmSuburb || osmCity || 'Centro',
         city: osmCity || 'Venezuela',
         state: osmState || 'Venezuela',
-        source: (parts.length > 0 ? 'osm_fallback' : 've_coords_fallback') as
-          | 'osm_fallback'
-          | 've_coords_fallback',
+        source: (googleFormatted
+          ? 'google_geocode_v4'
+          : parts.length > 0
+            ? 'osm_fallback'
+            : 've_coords_fallback') as 'google_geocode_v4' | 'osm_fallback' | 've_coords_fallback',
       };
     };
 
@@ -1546,8 +1945,9 @@ async function createApp() {
 
     const addressPrompt = `Analiza estas coordenadas dentro de Venezuela y devuelve la dirección comercial limpia para mostrar a clientes en formato venezolano (priorizando Calle, Carrera, Avenida, Transversal o Sector).
 Coordenadas exactas: lat=${lat}, lng=${lng}
-Datos OpenStreetMap:
-- road: ${osmRoad || 'No disponible'}
+Datos geográficos reales:
+- Google Geocoding: ${googleFormatted || 'No disponible'}
+- road/vía: ${osmRoad || 'No disponible'}
 - suburb/sector: ${osmSuburb || 'No disponible'}
 - city/municipality: ${osmCity || 'No disponible'}
 - state: ${osmState || 'No disponible'}
@@ -1572,38 +1972,33 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       try {
         let parsed: ParsedGeo | null = null;
 
-        const geoGemini = getGeminiClient();
-        if (provider === 'gemini' && geoGemini) {
-          const response = await withAiTimeout(
-            geoGemini.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: addressPrompt,
-              config: {
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    streetAddress: { type: Type.STRING },
-                    streetType: { type: Type.STRING },
-                    streetName: { type: Type.STRING },
-                    sector: { type: Type.STRING },
-                    city: { type: Type.STRING },
-                    state: { type: Type.STRING },
-                  },
-                  required: ['streetAddress', 'streetType', 'streetName', 'sector', 'city', 'state'],
+        if (provider === 'gemini' && getGeminiClient()) {
+          const response = await generateGeminiWithFallback({
+            contents: addressPrompt,
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  streetAddress: { type: Type.STRING },
+                  streetType: { type: Type.STRING },
+                  streetName: { type: Type.STRING },
+                  sector: { type: Type.STRING },
+                  city: { type: Type.STRING },
+                  state: { type: Type.STRING },
                 },
+                required: ['streetAddress', 'streetType', 'streetName', 'sector', 'city', 'state'],
               },
-            }),
-            7000,
-            'GEMINI_GEO'
-          );
+            },
+            timeoutMs: 7500,
+            label: 'GEMINI_GEO',
+          });
           parsed = parseJsonFromAiText<ParsedGeo>(response.text || '');
         } else if (provider === 'groq') {
           const text = await callGroqChat({
             model: 'llama-3.3-70b-versatile',
             jsonMode: true,
-            timeoutMs: 6500,
+            timeoutMs: 7000,
             messages: [
               {
                 role: 'system',
@@ -1631,11 +2026,9 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
         }
       } catch (err) {
         if (provider === 'gemini') markGeminiError(err);
-        // Rotate to next AI provider or fast-skip to OSM fallback
       }
     }
 
-    // Fast-skip if all AIs fail so registration never gets blocked
     res.json(buildOsmFallback());
   });
 
@@ -2389,7 +2782,7 @@ Devuelve ÚNICAMENTE un objeto JSON válido con las claves exactas: {"approved":
       return;
     }
 
-    const promptText = `Eres el sistema oficial de verificación KYC y prueba de vida (liveness) de AlExpressVE en Venezuela.
+    const promptText = `Eres el sistema oficial de verificación KYC, comparación biométrica facial y prueba de vida (liveness) de AlExpressVE en Venezuela.
 El usuario quiere verificar su cuenta comercial.
 Datos declarados:
 - Vendedor: "${sellerName || 'No indicado'}"
@@ -2407,14 +2800,15 @@ ${parsedRif ? '- Imagen 2: Foto del comprobante RIF del SENIAT.\n' : ''}- Siguie
 Reglas estrictas de verificación:
 1. "cedulaOk": true SOLO si la Imagen 1 muestra claramente una Cédula de Identidad real y legible (no memes, paisajes, pantallas negras ni documentos ajenos).
 2. "rifOk": ${parsedRif ? 'true SOLO si la Imagen 2 muestra un comprobante RIF real del SENIAT venezolano legible.' : 'true (no obligatorio para cuenta registrada solo con Cédula).'}
-3. "faceVideoOk": true SOLO si en las capturas de la videollamada aparece claramente el rostro real y vivo de una persona (misma persona entre cuadros, sin máscaras ni fotos falsas/dibujos).
+3. "faceVideoOk": true SOLO si en las capturas de la videollamada aparece claramente el rostro real y vivo de una persona bien iluminada (sin pantalla negra, dibujos ni máscaras).
 4. "instructionsFollowed": true SOLO si las capturas secuenciales muestran variaciones coherentes de pose/expresión propias de una videollamada real siguiendo las instrucciones indicadas.
-5. "verified": true ÚNICAMENTE si cedulaOk && rifOk && faceVideoOk && instructionsFollowed son todos true.
-6. "summary": resumen breve en español (máximo 160 caracteres) SIN revelar números sensibles completos.
-7. "reason": explicación clara en español para el comerciante de qué aprobó o qué falló y debe repetir.
+5. "faceMatchesDocument": true si el rostro en las capturas faciales es compatible/coincide con la foto de la Cédula (o si la foto de la cédula es antigua/pequeña pero corresponde claramente a la misma persona; marca false si es evidentemente otra persona o un rostro tapado).
+6. "verified": true ÚNICAMENTE si cedulaOk && rifOk && faceVideoOk && instructionsFollowed && faceMatchesDocument son todos true.
+7. "summary": resumen breve en español (máximo 160 caracteres) SIN revelar números sensibles completos.
+8. "reason": explicación clara en español para el comerciante de qué aprobó o qué falló y debe repetir.
 
 Responde ÚNICAMENTE JSON válido con esta estructura:
-{"verified": boolean, "cedulaOk": boolean, "rifOk": boolean, "faceVideoOk": boolean, "instructionsFollowed": boolean, "summary": string, "reason": string}`;
+{"verified": boolean, "cedulaOk": boolean, "rifOk": boolean, "faceVideoOk": boolean, "instructionsFollowed": boolean, "faceMatchesDocument": boolean, "summary": string, "reason": string}`;
 
     type VerifyAiJson = {
       verified?: boolean;
@@ -2422,6 +2816,7 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
       rifOk?: boolean;
       faceVideoOk?: boolean;
       instructionsFollowed?: boolean;
+      faceMatchesDocument?: boolean;
       summary?: string;
       reason?: string;
     };
@@ -2485,6 +2880,7 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
                   rifOk: { type: Type.BOOLEAN },
                   faceVideoOk: { type: Type.BOOLEAN },
                   instructionsFollowed: { type: Type.BOOLEAN },
+                  faceMatchesDocument: { type: Type.BOOLEAN },
                   summary: { type: Type.STRING },
                   reason: { type: Type.STRING },
                 },
@@ -2494,6 +2890,7 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
                   'rifOk',
                   'faceVideoOk',
                   'instructionsFollowed',
+                  'faceMatchesDocument',
                   'summary',
                   'reason',
                 ],
@@ -2510,7 +2907,10 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
           const rifOk = docType === 'RIF' ? Boolean(parsed.rifOk) : Boolean(parsed.rifOk ?? true);
           const faceVideoOk = Boolean(parsed.faceVideoOk);
           const instructionsFollowed = Boolean(parsed.instructionsFollowed);
-          const verified = Boolean(parsed.verified && cedulaOk && rifOk && faceVideoOk && instructionsFollowed);
+          const faceMatchesDocument = Boolean(parsed.faceMatchesDocument ?? parsed.verified);
+          const verified = Boolean(
+            parsed.verified && cedulaOk && rifOk && faceVideoOk && instructionsFollowed && faceMatchesDocument
+          );
 
           res.json({
             verified,
@@ -2519,16 +2919,18 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
             rifOk,
             faceVideoOk,
             instructionsFollowed,
+            faceMatchesDocument,
             summary: (parsed.summary || (verified ? 'Identidad y documentos verificados por IA.' : 'Verificación incompleta.')).trim().slice(0, 220),
             reason:
               (parsed.reason || '').trim() ||
               (verified
-                ? 'Cédula, documentos y prueba de vida facial en videollamada aprobados correctamente.'
-                : 'No se pudo validar claramente alguno de los documentos o las instrucciones faciales de la videollamada.'),
+                ? 'Cédula, documentos, coincidencia facial y prueba de vida aprobados correctamente.'
+                : 'No se pudo validar claramente alguno de los documentos o los movimientos faciales de la videollamada.'),
             checklist: {
               cedulaMatch: cedulaOk,
               rifMatch: rifOk,
               livenessMatch: faceVideoOk && instructionsFollowed,
+              faceMatch: faceMatchesDocument,
             },
           });
           return;
@@ -2542,7 +2944,6 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
     }
 
     console.error('Error en /api/merchant/verify-identity:', providerErrors.join(' | '));
-    // CRITICAL: Verification MUST NOT skip when AIs fail — always reject and tell the merchant to try later
     res.status(503).json({
       verified: false,
       aiUnavailable: true,
@@ -2683,33 +3084,42 @@ Responde ÚNICAMENTE JSON válido con esta estructura:
       }
     }
 
-    // 2. Honest AI-assisted pre-check + human admin review (never simulates external biometric certification)
+    // 2. Real AI multimodal evaluation + human admin review (never passes blank/invalid photos silently)
     const instructions = Array.isArray(body.instructions)
       ? body.instructions.map((s) => String(s).trim().slice(0, 120)).filter(Boolean).slice(0, 5)
       : ['Mirar al frente', 'Parpadear', 'Girar levemente la cabeza'];
 
-    const promptText = `Eres un asistente de pre-evaluación documental y prueba de vida para revisión humana de AlExpressVE.
-Evalúa las imágenes capturadas de un comprador (${String(body.fullName || 'Usuario')}, Cédula ${String(body.cedula || '')}):
-- Imagen 1: Cédula de identidad venezolana.
-- Siguientes ${faceFrames.length} imágenes: Capturas secuenciales del rostro durante la videollamada siguiendo: ${instructions.join(' -> ')}.
+    const promptText = `Eres un auditor biométrico estricto de KYC y prueba de vida (liveness) para AlExpressVE en Venezuela.
+Evalúa las imágenes capturadas del comprador (${String(body.fullName || 'Usuario')}, Cédula ${String(body.cedula || '')}):
+- Imagen 1: Fotografía de la Cédula de identidad venezolana.
+- Siguientes ${faceFrames.length} imágenes: Capturas secuenciales del rostro durante la videollamada guiada siguiendo:
+${instructions.map((ins, i) => `  ${i + 1}. ${ins}`).join('\n')}
+
+Criterios estrictos (marca false si cualquiera falla):
+1. "cedulaLegible": true SOLO si la Imagen 1 muestra claramente una Cédula de identidad real, nítida y sin reflejos que tapen rostro o datos (NO pantallas negras, dibujos, objetos ni fotos borrosas).
+2. "faceDetected": true SOLO si TODAS las capturas faciales muestran claramente un rostro humano real y bien iluminado (sin cámara tapada, pantalla negra ni fotos impresas/pantallas).
+3. "livenessConsistent": true SOLO si las capturas secuenciales muestran variaciones reales de pose/expresión/ángulo acordes a una persona viva siguiendo las instrucciones.
+4. "faceMatchesDocument": true si el rostro en la videollamada coincide razonablemente con la fotografía de la Cédula presentada (marca false si es claramente otra persona).
 
 Devuelve ÚNICAMENTE JSON válido:
 {"cedulaLegible": boolean, "faceDetected": boolean, "livenessConsistent": boolean, "faceMatchesDocument": boolean, "summary": string, "reason": string}`;
 
-    let precheck = {
-      cedulaLegible: true,
-      faceDetected: true,
-      livenessConsistent: true,
-      faceMatchesDocument: true,
-      summary: 'Capturas válidas enviadas a cola de revisión administrativa.',
-      reason:
-        'Las capturas fueron pre-evaluadas y enviadas a revisión humana del equipo de AlExpressVE (no hay proveedor biométrico externo configurado en el servidor).',
+    type BuyerPrecheckJson = {
+      cedulaLegible: boolean;
+      faceDetected: boolean;
+      livenessConsistent: boolean;
+      faceMatchesDocument: boolean;
+      summary: string;
+      reason: string;
     };
 
+    let precheck: BuyerPrecheckJson | null = null;
     const providers = getProviderOrder();
+    const providerErrors: string[] = [];
+
     for (const provider of providers) {
       try {
-        let parsed: Partial<typeof precheck> | null = null;
+        let parsed: Partial<BuyerPrecheckJson> | null = null;
         if (provider === 'gemini' && getGeminiClient()) {
           const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [
             { inlineData: { mimeType: parsedCedula.mimeType, data: parsedCedula.data } },
@@ -2718,11 +3128,32 @@ Devuelve ÚNICAMENTE JSON válido:
           ];
           const r = await generateGeminiWithFallback({
             contents: { parts },
-            config: { responseMimeType: 'application/json' },
-            timeoutMs: 14000,
+            config: {
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  cedulaLegible: { type: Type.BOOLEAN },
+                  faceDetected: { type: Type.BOOLEAN },
+                  livenessConsistent: { type: Type.BOOLEAN },
+                  faceMatchesDocument: { type: Type.BOOLEAN },
+                  summary: { type: Type.STRING },
+                  reason: { type: Type.STRING },
+                },
+                required: [
+                  'cedulaLegible',
+                  'faceDetected',
+                  'livenessConsistent',
+                  'faceMatchesDocument',
+                  'summary',
+                  'reason',
+                ],
+              },
+            },
+            timeoutMs: 16000,
             label: 'BUYER_KYC_PRECHECK',
           });
-          parsed = parseJsonFromAiText<Partial<typeof precheck>>(r.text || '');
+          parsed = parseJsonFromAiText<Partial<BuyerPrecheckJson>>(r.text || '');
         } else if (provider === 'groq') {
           const content: GroqContentPart[] = [
             { type: 'text', text: promptText },
@@ -2735,28 +3166,41 @@ Devuelve ÚNICAMENTE JSON válido:
           const raw = await callGroqChat({
             model: 'meta-llama/llama-4-scout-17b-16e-instruct',
             jsonMode: true,
-            timeoutMs: 12000,
+            timeoutMs: 13000,
             messages: [
-              { role: 'system', content: 'Responde únicamente JSON válido en español.' },
+              { role: 'system', content: 'Eres auditor estricto de KYC facial. Responde únicamente JSON válido en español.' },
               { role: 'user', content },
             ],
           });
-          parsed = parseJsonFromAiText<Partial<typeof precheck>>(raw);
+          parsed = parseJsonFromAiText<Partial<BuyerPrecheckJson>>(raw);
         }
         if (parsed && typeof parsed.cedulaLegible === 'boolean') {
           precheck = {
             cedulaLegible: Boolean(parsed.cedulaLegible),
-            faceDetected: Boolean(parsed.faceDetected ?? true),
-            livenessConsistent: Boolean(parsed.livenessConsistent ?? true),
-            faceMatchesDocument: Boolean(parsed.faceMatchesDocument ?? true),
-            summary: String(parsed.summary || precheck.summary).slice(0, 220),
-            reason: String(parsed.reason || precheck.reason).slice(0, 360),
+            faceDetected: Boolean(parsed.faceDetected),
+            livenessConsistent: Boolean(parsed.livenessConsistent),
+            faceMatchesDocument: Boolean(parsed.faceMatchesDocument),
+            summary: String(parsed.summary || '').trim().slice(0, 220),
+            reason: String(parsed.reason || '').trim().slice(0, 360),
           };
           break;
         }
       } catch (err) {
         if (provider === 'gemini') markGeminiError(err);
+        providerErrors.push(`${provider}: ${sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err))}`);
       }
+    }
+
+    if (!precheck) {
+      console.error('Error en /api/kyc/verify-buyer:', providerErrors.join(' | '));
+      res.status(503).json({
+        verified: false,
+        requiresHumanReview: false,
+        aiUnavailable: true,
+        error:
+          'El análisis facial con IA no pudo completarse en este instante (proveedores saturados). Inténtalo nuevamente en unos segundos con buena iluminación.',
+      });
+      return;
     }
 
     const passedQuality =
@@ -2765,9 +3209,16 @@ Devuelve ÚNICAMENTE JSON válido:
       precheck.livenessConsistent &&
       precheck.faceMatchesDocument;
 
+    const failReasons: string[] = [];
+    if (!precheck.cedulaLegible) failReasons.push('cédula ilegible o poco nítida');
+    if (!precheck.faceDetected) failReasons.push('rostro no visible con claridad');
+    if (!precheck.livenessConsistent) failReasons.push('no se apreciaron los movimientos solicitados');
+    if (!precheck.faceMatchesDocument) failReasons.push('el rostro capturado no coincide con la cédula');
+
     res.json({
       verified: false,
       requiresHumanReview: passedQuality,
+      aiEvaluated: true,
       provider: 'assisted_precheck_human_review',
       cedulaOk: precheck.cedulaLegible,
       rifOk: true,
@@ -2775,11 +3226,13 @@ Devuelve ÚNICAMENTE JSON válido:
       instructionsFollowed: precheck.livenessConsistent,
       faceMatchesDocument: precheck.faceMatchesDocument,
       summary: passedQuality
-        ? `Pre-chequeo aprobado · En espera de aprobación humana (${precheck.summary})`
-        : `Captura insuficiente: ${precheck.reason}`,
+        ? `Verificación facial IA aprobada · En cola de revisión humana (${precheck.summary || 'Biometría consistente'})`
+        : `Captura rechazada (${failReasons.join(', ')})`,
       reason: passedQuality
-        ? 'Tu cédula y capturas faciales superaron la pre-evaluación. Como no hay proveedor KYC externo conectado, un administrador aprobará tu verificación en breve.'
-        : precheck.reason,
+        ? precheck.reason ||
+          'Tu cédula, coincidencia facial y movimientos de prueba de vida superaron la validación con IA. Un administrador aprobará tu cuenta en breve.'
+        : precheck.reason ||
+          `Repite la verificación corrigiendo: ${failReasons.join(', ')}.`,
       checklist: {
         cedulaMatch: precheck.cedulaLegible,
         rifMatch: true,
@@ -3144,24 +3597,20 @@ Devuelve ÚNICAMENTE JSON válido:
           return { candidates: [] as { title: string; subtitle: string; url: string }[], parsedList: groqList };
         };
 
-        const searchGemini = getGeminiClient();
-        if (!searchGemini || Date.now() < geminiCooldownUntil) {
+        if (!getGeminiClient() || Date.now() < geminiCooldownUntil) {
           return await suggestWithGroq();
         }
         try {
-          const response = await withAiTimeout(
-            searchGemini.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: `Busca en Google el producto exacto: "${cleanQuery}".
+          const response = await generateGeminiWithFallback({
+            contents: `Busca en Google el producto exacto: "${cleanQuery}".
 Devuelve exactamente 7 opciones o presentaciones reales de este producto encontradas en tiendas o catálogos web en Google.
 Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial exacto", "subtitle": "Marca o presentación", "url": "https://..."}].`,
-              config: {
-                tools: [{ googleSearch: {} }],
-              },
-            }),
-            5500,
-            'GEMINI_SEARCH'
-          );
+            config: {
+              tools: [{ googleSearch: {} }],
+            },
+            timeoutMs: 6500,
+            label: 'GEMINI_SEARCH',
+          });
 
           const text = response.text || '';
           const list: { title: string; subtitle: string; url: string }[] = [];

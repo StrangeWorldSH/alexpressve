@@ -10,7 +10,7 @@ param(
   [ValidateSet('compradores', 'comercios', 'admin')]
   [string]$Modulo = 'compradores',
 
-  [string]$ApiBaseUrl = 'https://ais-pre-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app',
+  [string]$ApiBaseUrl = 'https://ais-pre-hfgyojyha3khfc4u3iakik-122377302501.us-east1.run.app',
 
   [ValidateSet('debug', 'release')]
   [string]$BuildType = 'debug'
@@ -32,9 +32,9 @@ if (-not (Test-Path "node_modules")) {
   npm install
 }
 
-if (-not (Test-Path "node_modules/@capacitor/android")) {
-  Write-Host "Instalando Capacitor Core, CLI y Android..." -ForegroundColor Cyan
-  npm install @capacitor/core @capacitor/cli @capacitor/android
+if (-not (Test-Path "node_modules/@capacitor/android") -or -not (Test-Path "node_modules/@capacitor/geolocation") -or -not (Test-Path "node_modules/@capacitor/camera")) {
+  Write-Host "Instalando Capacitor Core, CLI, Android y plugins de Ubicacion/Camara..." -ForegroundColor Cyan
+  npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/geolocation @capacitor/camera
 }
 
 $env:VITE_DEFAULT_MODULE = $Modulo

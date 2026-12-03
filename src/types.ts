@@ -519,7 +519,19 @@ export interface GeoAddressAnalysis {
   sector: string;
   city: string;
   state: string;
-  source: 'gemini_osm' | 'osm_fallback' | 've_coords_fallback';
+  source: 'gemini_osm' | 'google_geocode_v4' | 'osm_fallback' | 've_coords_fallback';
+}
+
+export interface GeoSearchResult {
+  id: string;
+  label: string;
+  streetAddress: string;
+  sector: string;
+  city: string;
+  state: string;
+  lat: number;
+  lng: number;
+  source: string;
 }
 
 export interface GoogleImageOption {

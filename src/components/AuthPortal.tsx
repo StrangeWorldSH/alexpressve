@@ -6,8 +6,6 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
-  Eye,
-  EyeOff,
   FileText,
   Globe2,
   ImagePlus,
@@ -52,6 +50,7 @@ import type {
   StoreLocation,
 } from '../types';
 import { TermsDocument, TermsModal } from './TermsModal';
+import { PasswordInput } from './PasswordInput';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 import { VerificationBadge } from './VerificationBadge';
 
@@ -134,7 +133,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   // Login state
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
-  const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginSuccess, setLoginSuccess] = useState<string | null>(null);
@@ -1010,24 +1008,16 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                               ¿Olvidaste tu contraseña?
                             </button>
                           </div>
-                          <div className="relative mt-1">
-                            <input
-                              id="login-pass"
-                              type={showLoginPassword ? 'text' : 'password'}
-                              required
-                              autoComplete="current-password"
-                              value={loginPassword}
-                              onChange={(e) => setLoginPassword(e.target.value)}
-                              className="w-full px-3.5 py-2.5 pr-10 text-sm border border-slate-300 rounded-xl"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setShowLoginPassword((v) => !v)}
-                              className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
-                            >
-                              {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                            </button>
-                          </div>
+                          <PasswordInput
+                            id="login-pass"
+                            required
+                            autoComplete="current-password"
+                            value={loginPassword}
+                            onChange={(e) => setLoginPassword(e.target.value)}
+                            placeholder="Tu contraseña"
+                            wrapperClassName="relative mt-1"
+                            className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                          />
                         </div>
 
                         <button
@@ -1512,28 +1502,32 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                   <label htmlFor="reg-pass" className="block text-xs font-bold text-slate-800">
                                     Contraseña (mín. 8 caracteres)
                                   </label>
-                                  <input
+                                  <PasswordInput
                                     id="reg-pass"
-                                    type="password"
                                     required
                                     minLength={8}
+                                    autoComplete="new-password"
                                     value={regPassword}
                                     onChange={(e) => setRegPassword(e.target.value)}
-                                    className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                                    placeholder="Mínimo 8 caracteres"
+                                    wrapperClassName="relative mt-1"
+                                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                                   />
                                 </div>
                                 <div>
                                   <label htmlFor="reg-pass2" className="block text-xs font-bold text-slate-800">
                                     Confirmar contraseña
                                   </label>
-                                  <input
+                                  <PasswordInput
                                     id="reg-pass2"
-                                    type="password"
                                     required
                                     minLength={8}
+                                    autoComplete="new-password"
                                     value={regConfirmPassword}
                                     onChange={(e) => setRegConfirmPassword(e.target.value)}
-                                    className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                                    placeholder="Repite tu contraseña"
+                                    wrapperClassName="relative mt-1"
+                                    className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                                   />
                                 </div>
                               </div>

@@ -142,6 +142,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('Todas');
+  const [sortBy, setSortBy] = useState<'featured' | 'price_asc' | 'price_desc' | 'popular'>('featured');
 
   const focusProductSearch = () => {
     setTab('home');
@@ -186,6 +187,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodsConfig | null>(null);
   const [checkoutAddress, setCheckoutAddress] = useState(buyer.address);
   const [checkoutLoc, setCheckoutLoc] = useState<StoreLocation>(buyer.location);
+  const [showCheckoutMap, setShowCheckoutMap] = useState(false);
   const [payMethod, setPayMethod] = useState<'pago_movil' | 'transferencia'>('pago_movil');
   const [payBankOrigin, setPayBankOrigin] = useState('');
   const [payReference, setPayReference] = useState('');
@@ -244,6 +246,22 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     window.setTimeout(() => setToast(null), 4000);
   };
 
+  const refreshCatalog = async () => {
+    setLoadingCatalog(true);
+    try {
+      const [st, pr, pm] = await Promise.all([
+        listActivePublicStores(),
+        listAllActiveProducts(),
+        loadPublicPaymentMethods(),
+      ]);
+      setStores(st);
+      setProducts(pr);
+      setPaymentMethods(pm);
+    } finally {
+      setLoadingCatalog(false);
+    }
+  };
+
   useEffect(() => {
     const onSubError = (err: unknown) => {
       setSubError(err instanceof Error ? err.message : 'Error sincronizando tus pedidos en tiempo real.');
@@ -259,14 +277,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     );
     const unsubRefunds = subscribeBuyerRefunds(buyer.id, setRefunds, onSubError);
 
-    setLoadingCatalog(true);
-    Promise.all([listActivePublicStores(), listAllActiveProducts(), loadPublicPaymentMethods()])
-      .then(([st, pr, pm]) => {
-        setStores(st);
-        setProducts(pr);
-        setPaymentMethods(pm);
-      })
-      .finally(() => setLoadingCatalog(false));
+    void refreshCatalog();
 
     return () => {
       unsubCat();
@@ -274,6 +285,47 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       unsubRefunds();
     };
   }, [buyer.id]);
+
+  // Reconcile persisted cart against live product stock, availability & prices
+  useEffect(() => {
+    if (products.length === 0) return;
+    const productMap = new Map(products.map((p) => [p.id, p]));
+    setCart((prev) => {
+      if (prev.length === 0) return prev;
+      let changed = false;
+      const next: CartItem[] = [];
+      for (const item of prev) {
+        const live = productMap.get(item.productId);
+        if (!live) {
+          next.push(item);
+          continue;
+        }
+        if (!live.available || live.stock <= 0) {
+          changed = true;
+          continue;
+        }
+        const livePrice = effectiveUnitPriceUsd(live);
+        const clampedQty = Math.min(item.quantity, live.stock);
+        if (
+          clampedQty !== item.quantity ||
+          live.stock !== item.maxStock ||
+          (livePrice > 0 && Math.abs(livePrice - item.unitPriceUsd) > 0.005)
+        ) {
+          changed = true;
+          next.push({
+            ...item,
+            quantity: clampedQty,
+            maxStock: live.stock,
+            unitPriceUsd: livePrice > 0 ? livePrice : item.unitPriceUsd,
+            imageUrl: live.imageUrl || item.imageUrl,
+          });
+        } else {
+          next.push(item);
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [products]);
 
   useEffect(() => {
     if (initialStoreSlug) {
@@ -399,7 +451,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
   const visibleProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return products.filter((p) => {
+    const filtered = products.filter((p) => {
       if (activeStoreIds.size > 0 && !activeStoreIds.has(p.merchantId)) return false;
       if (selectedCategory !== 'Todas' && p.category !== selectedCategory) return false;
       if (
@@ -413,7 +465,17 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       }
       return true;
     });
-  }, [products, activeStoreIds, selectedCategory, searchQuery]);
+    if (sortBy === 'price_asc') {
+      return [...filtered].sort((a, b) => effectiveUnitPriceUsd(a) - effectiveUnitPriceUsd(b));
+    }
+    if (sortBy === 'price_desc') {
+      return [...filtered].sort((a, b) => effectiveUnitPriceUsd(b) - effectiveUnitPriceUsd(a));
+    }
+    if (sortBy === 'popular') {
+      return [...filtered].sort((a, b) => (b.salesCount || 0) - (a.salesCount || 0));
+    }
+    return filtered;
+  }, [products, activeStoreIds, selectedCategory, searchQuery, sortBy]);
 
   const trendingProducts = useMemo(
     () => [...visibleProducts].sort((a, b) => (b.salesCount || 0) - (a.salesCount || 0)).slice(0, 8),
@@ -425,7 +487,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     [visibleProducts]
   );
 
-  const recommendedProducts = useMemo(() => visibleProducts.slice(0, 12), [visibleProducts]);
+  const isFilteringCatalog = Boolean(searchQuery.trim() || selectedCategory !== 'Todas' || sortBy !== 'featured');
+  const recommendedProducts = useMemo(
+    () => (isFilteringCatalog ? visibleProducts : visibleProducts.slice(0, 16)),
+    [visibleProducts, isFilteringCatalog]
+  );
 
   const nearbyStores = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -641,6 +707,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         },
       });
       onBuyerUpdated(updated);
+      setCheckoutAddress(updated.address);
+      setCheckoutLoc(updated.location);
       showToast('Perfil y Pago Móvil de reembolsos actualizados.');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'No se pudo actualizar tu perfil.');
@@ -1129,41 +1197,68 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     </p>
                   </div>
                 </div>
-                {(searchQuery.trim() || selectedCategory !== 'Todas') && (
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      setSelectedCategory('Todas');
-                    }}
-                    className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
+                    onClick={() => void refreshCatalog()}
+                    disabled={loadingCatalog}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-700 cursor-pointer disabled:opacity-60"
                   >
-                    Limpiar filtros ({visibleProducts.length} resultados)
+                    <RefreshCw className={`w-3.5 h-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
+                    Actualizar catálogo
                   </button>
-                )}
+                  {(searchQuery.trim() || selectedCategory !== 'Todas' || sortBy !== 'featured') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setSelectedCategory('Todas');
+                        setSortBy('featured');
+                      }}
+                      className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
+                    >
+                      Limpiar filtros ({visibleProducts.length} resultados)
+                    </button>
+                  )}
+                </div>
               </div>
 
-              <div className="relative">
-                <Search className="w-5 h-5 text-amber-600 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  id="buyer-search-input"
-                  ref={searchInputRef}
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="¿Qué estás buscando hoy? Ej. harina, teléfono, zapatos, oferta..."
-                  className="w-full pl-12 pr-12 py-3.5 rounded-2xl bg-slate-50 border-2 border-slate-200 text-sm text-slate-950 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-amber-500 focus:ring-4 focus:ring-amber-400/20"
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    aria-label="Borrar búsqueda"
-                    onClick={() => setSearchQuery('')}
-                    className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-200/70 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <div className="relative flex-1">
+                  <Search className="w-5 h-5 text-amber-600 absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    id="buyer-search-input"
+                    ref={searchInputRef}
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="¿Qué estás buscando hoy? Ej. harina, teléfono, zapatos, oferta..."
+                    className="w-full pl-12 pr-12 py-3.5 rounded-2xl bg-slate-50 border-2 border-slate-200 text-sm text-slate-950 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-amber-500 focus:ring-4 focus:ring-amber-400/20"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      aria-label="Borrar búsqueda"
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-3.5 top-1/2 -translate-y-1/2 p-1.5 rounded-lg text-slate-400 hover:text-slate-800 hover:bg-slate-200/70 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+                <select
+                  aria-label="Ordenar productos"
+                  value={sortBy}
+                  onChange={(e) =>
+                    setSortBy(e.target.value as 'featured' | 'price_asc' | 'price_desc' | 'popular')
+                  }
+                  className="px-3.5 py-3 rounded-2xl bg-slate-50 border-2 border-slate-200 text-xs font-bold text-slate-900 focus:bg-white focus:outline-none focus:border-amber-500 cursor-pointer"
+                >
+                  <option value="featured">Orden: Destacados</option>
+                  <option value="price_asc">Precio: Menor a mayor</option>
+                  <option value="price_desc">Precio: Mayor a menor</option>
+                  <option value="popular">Más vendidos</option>
+                </select>
               </div>
             </section>
 
@@ -1350,15 +1445,32 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   </div>
                 </section>
 
-                {/* Recomendados */}
+                {/* Recomendados / Resultados de búsqueda */}
                 <section className="space-y-3">
-                  <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-amber-600" />
-                    Productos recomendados
-                  </h2>
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-amber-600" />
+                      {isFilteringCatalog
+                        ? `Resultados del catálogo (${recommendedProducts.length})`
+                        : 'Productos recomendados'}
+                    </h2>
+                  </div>
                   {recommendedProducts.length === 0 ? (
-                    <div className="aev-card p-8 text-center text-xs text-slate-500">
-                      No encontramos productos con los filtros actuales.
+                    <div className="aev-card p-8 text-center space-y-3">
+                      <p className="text-xs text-slate-600">
+                        No encontramos productos con los filtros actuales.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearchQuery('');
+                          setSelectedCategory('Todas');
+                          setSortBy('featured');
+                        }}
+                        className="px-4 py-2 rounded-xl aev-btn-primary text-xs cursor-pointer"
+                      >
+                        Restablecer búsqueda y filtros
+                      </button>
                     </div>
                   ) : (
                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
@@ -1855,7 +1967,17 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
                 <form onSubmit={handleCheckoutSubmit} className="space-y-3.5">
                   <div>
-                    <label className="block text-xs font-bold text-slate-700">Dirección exacta de entrega *</label>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="block text-xs font-bold text-slate-700">Dirección exacta de entrega *</label>
+                      <button
+                        type="button"
+                        onClick={() => setShowCheckoutMap((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-800 hover:underline cursor-pointer"
+                      >
+                        <MapPin className="w-3.5 h-3.5" />
+                        {showCheckoutMap ? 'Ocultar minimapa' : 'Elegir ubicación en minimapa'}
+                      </button>
+                    </div>
                     <input
                       type="text"
                       required
@@ -1863,6 +1985,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                       onChange={(e) => setCheckoutAddress(e.target.value)}
                       className="mt-1 w-full px-3 py-2 text-xs border border-slate-300 rounded-xl"
                     />
+                    {showCheckoutMap && (
+                      <div className="mt-2">
+                        <VenezuelaMapPicker
+                          value={checkoutLoc}
+                          onChange={(loc) => loc && setCheckoutLoc(loc)}
+                          onAddressAnalyzed={(analysis) => {
+                            if (analysis.streetAddress) setCheckoutAddress(analysis.streetAddress);
+                          }}
+                          title="Ubicación de entrega en Venezuela"
+                        />
+                      </div>
+                    )}
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <button

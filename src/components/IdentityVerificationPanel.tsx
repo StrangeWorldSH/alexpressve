@@ -14,6 +14,14 @@ import {
   Video,
 } from 'lucide-react';
 import { normalizeImageFileToDataUrl, verifyMerchantIdentityWithAi } from '../lib/api';
+import {
+  captureLitVideoFrame,
+  listVideoCameras,
+  mapCameraErrorToSpanish,
+  openCameraStream,
+  waitForVideoFrameReady,
+  type VideoCameraDevice,
+} from '../lib/camera';
 import type { IdentityVerificationResult, MerchantAccount } from '../types';
 
 interface IdentityVerificationPanelProps {
@@ -61,6 +69,9 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [aiResult, setAiResult] = useState<IdentityVerificationResult | null>(null);
+  const [cameras, setCameras] = useState<VideoCameraDevice[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState('');
+  const [warmingUpCamera, setWarmingUpCamera] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -69,6 +80,8 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
   const timersRef = useRef<number[]>([]);
   const videoUrlRef = useRef<string | null>(null);
   const framesAccRef = useRef<string[]>([]);
+  const darkFramesCountRef = useRef(0);
+  const callRunIdRef = useRef(0);
 
   const clearAllTimers = () => {
     timersRef.current.forEach((t) => window.clearTimeout(t));
@@ -84,6 +97,10 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
       videoRef.current.srcObject = null;
     }
   };
+
+  useEffect(() => {
+    void listVideoCameras().then(setCameras);
+  }, []);
 
   useEffect(() => {
     if (callState === 'recording' && videoRef.current && streamRef.current) {
@@ -138,18 +155,14 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
   };
 
   const captureFrameFromVideo = () => {
-    const video = videoRef.current;
-    if (!video || video.videoWidth === 0 || video.videoHeight === 0) return;
-    const canvas = document.createElement('canvas');
-    const maxW = 540;
-    const scale = Math.min(1, maxW / video.videoWidth);
-    canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-    canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-    const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
-    framesAccRef.current.push(dataUrl);
+    const res = captureLitVideoFrame(videoRef.current, 540);
+    if (res.ok && res.dataUrl) {
+      framesAccRef.current.push(res.dataUrl);
+      return;
+    }
+    if (res.tooDark) {
+      darkFramesCountRef.current += 1;
+    }
   };
 
   const finishVideoCall = (startedAt: number) => {
@@ -169,33 +182,23 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
     }
     const captured = [...framesAccRef.current];
     stopCameraTracks();
+    setWarmingUpCamera(false);
     if (captured.length < 2) {
       setFaceFrames([]);
       setCallState('idle');
-      setCameraError(
-        'La cámara frontal no capturó cuadros válidos en este dispositivo. Verifica los permisos de cámara e inténtalo de nuevo.'
-      );
+      if (darkFramesCountRef.current > 0) {
+        setCameraError(
+          'Tu cámara devolvió una imagen completamente oscura o cubierta. Destapa el lente, mejora la iluminación o selecciona otra cámara.'
+        );
+      } else {
+        setCameraError(
+          'La cámara frontal no capturó cuadros válidos en este dispositivo. Verifica los permisos o cambia de cámara e inténtalo de nuevo.'
+        );
+      }
       return;
     }
     setFaceFrames(captured);
     setCallState('done');
-  };
-
-  const openFrontCameraWithFallback = async (): Promise<MediaStream> => {
-    const candidates: MediaStreamConstraints[] = [
-      { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
-      { video: { facingMode: 'user' }, audio: false },
-      { video: true, audio: false },
-    ];
-    let lastErr: unknown = null;
-    for (const c of candidates) {
-      try {
-        return await navigator.mediaDevices.getUserMedia(c);
-      } catch (err) {
-        lastErr = err;
-      }
-    }
-    throw lastErr instanceof Error ? lastErr : new Error('CAMERA_UNAVAILABLE');
   };
 
   const startGuidedVideoCall = async () => {
@@ -214,20 +217,37 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
       URL.revokeObjectURL(videoUrlRef.current);
       videoUrlRef.current = null;
     }
+    const runId = ++callRunIdRef.current;
     setRecordedVideoUrl(null);
     setFaceFrames([]);
     framesAccRef.current = [];
+    darkFramesCountRef.current = 0;
     chunksRef.current = [];
     clearAllTimers();
     stopCameraTracks();
 
     setCallState('requesting');
+    setWarmingUpCamera(true);
     try {
-      const stream = await openFrontCameraWithFallback();
+      const stream = await openCameraStream(selectedCameraId || undefined);
+      if (runId !== callRunIdRef.current) {
+        stream.getTracks().forEach((tr) => tr.stop());
+        return;
+      }
       streamRef.current = stream;
+      void listVideoCameras().then(setCameras);
       setCallState('recording');
       setActiveStepIdx(0);
       setCountdownSec(8);
+
+      // Espera a que el elemento <video> monte y emita cuadros reales antes de iniciar los retos
+      await new Promise((r) => window.setTimeout(r, 60));
+      if (runId !== callRunIdRef.current) return;
+      if (videoRef.current) {
+        await waitForVideoFrameReady(videoRef.current, 4000);
+      }
+      if (runId !== callRunIdRef.current || !streamRef.current) return;
+      setWarmingUpCamera(false);
 
       if (typeof MediaRecorder !== 'undefined') {
         try {
@@ -253,34 +273,11 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
       }
 
       const startedAt = Date.now();
-      // Step 0 frame capture at 1.8s
-      timersRef.current.push(
-        window.setTimeout(() => {
-          captureFrameFromVideo();
-        }, 1800)
-      );
-      // Step 1 at 2.6s, capture at 4.4s
-      timersRef.current.push(
-        window.setTimeout(() => {
-          setActiveStepIdx(1);
-        }, 2600)
-      );
-      timersRef.current.push(
-        window.setTimeout(() => {
-          captureFrameFromVideo();
-        }, 4400)
-      );
-      // Step 2 at 5.2s, capture at 7.0s
-      timersRef.current.push(
-        window.setTimeout(() => {
-          setActiveStepIdx(2);
-        }, 5200)
-      );
-      timersRef.current.push(
-        window.setTimeout(() => {
-          captureFrameFromVideo();
-        }, 7000)
-      );
+      timersRef.current.push(window.setTimeout(() => captureFrameFromVideo(), 1600));
+      timersRef.current.push(window.setTimeout(() => setActiveStepIdx(1), 2500));
+      timersRef.current.push(window.setTimeout(() => captureFrameFromVideo(), 4300));
+      timersRef.current.push(window.setTimeout(() => setActiveStepIdx(2), 5100));
+      timersRef.current.push(window.setTimeout(() => captureFrameFromVideo(), 6900));
 
       for (let s = 1; s <= 7; s++) {
         timersRef.current.push(
@@ -297,22 +294,16 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
       );
     } catch (err) {
       stopCameraTracks();
+      setWarmingUpCamera(false);
       setCallState('idle');
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.toLowerCase().includes('permission') || msg.toLowerCase().includes('denied') || msg.toLowerCase().includes('notallowed')) {
-        setCameraError(
-          'Permiso de cámara denegado. Permite el uso de la cámara frontal en tu navegador para completar la videollamada de verificación.'
-        );
-      } else {
-        setCameraError(
-          'No se pudo iniciar la cámara frontal. Verifica que no esté ocupada por otra aplicación e inténtalo de nuevo.'
-        );
-      }
+      setCameraError(mapCameraErrorToSpanish(err));
     }
   };
 
   const handleManualStop = () => {
+    callRunIdRef.current += 1;
     clearAllTimers();
+    setWarmingUpCamera(false);
     if (framesAccRef.current.length < 2) {
       captureFrameFromVideo();
     }
@@ -564,6 +555,29 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
                 Ubícate en un lugar iluminado, sin lentes oscuros ni tapabocas, y sigue cada instrucción en pantalla.
               </p>
             </div>
+            {cameras.length > 1 && (
+              <div className="max-w-xs mx-auto text-left">
+                <label
+                  htmlFor="merchant-camera-select"
+                  className="block text-[11px] font-semibold text-slate-300 mb-1"
+                >
+                  Seleccionar cámara
+                </label>
+                <select
+                  id="merchant-camera-select"
+                  value={selectedCameraId}
+                  onChange={(e) => setSelectedCameraId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+                >
+                  <option value="">Cámara frontal automática</option>
+                  {cameras.map((cam) => (
+                    <option key={cam.deviceId} value={cam.deviceId}>
+                      {cam.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
             <button
               type="button"
               onClick={startGuidedVideoCall}
@@ -594,7 +608,7 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
               />
               <div className="absolute top-3 left-3 px-2.5 py-1 rounded-lg bg-rose-600 text-white text-xs font-bold flex items-center gap-1.5">
                 <span className="w-2 h-2 rounded-full bg-white animate-pulse" />
-                EN VIVO · {countdownSec}s
+                {warmingUpCamera ? 'AJUSTANDO CÁMARA...' : `EN VIVO · ${countdownSec}s`}
               </div>
               <div className="absolute bottom-3 inset-x-3 p-3 rounded-xl bg-slate-950/85 border border-slate-700 text-center">
                 <p className="text-[11px] font-mono text-amber-300">
@@ -692,6 +706,14 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
                 <span className={aiResult.checklist.livenessMatch ? 'text-emerald-700' : 'text-red-700'}>
                   Videollamada facial: {aiResult.checklist.livenessMatch ? 'Aprobada' : 'Repetir videollamada'}
                 </span>
+                {aiResult.checklist.faceMatch !== undefined && (
+                  <>
+                    <span>·</span>
+                    <span className={aiResult.checklist.faceMatch ? 'text-emerald-700' : 'text-red-700'}>
+                      Coincidencia rostro-cédula: {aiResult.checklist.faceMatch ? 'Aprobada' : 'No coincide'}
+                    </span>
+                  </>
+                )}
               </div>
             )}
           </div>

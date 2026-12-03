@@ -83,9 +83,9 @@ Script automatizado listo para Windows PowerShell (instala Capacitor, compila Vi
 
 O de forma manual paso a paso:
 ```powershell
-npm install @capacitor/core @capacitor/cli @capacitor/android
+npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/geolocation @capacitor/camera
 $env:VITE_DEFAULT_MODULE="compradores"
-$env:VITE_API_BASE_URL="https://ais-pre-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app"
+$env:VITE_API_BASE_URL="https://ais-pre-hfgyojyha3khfc4u3iakik-122377302501.us-east1.run.app"
 npm run build
 npx cap add android
 npx cap sync android
@@ -97,19 +97,31 @@ npx cap sync android
 
 ## Generar Ejecutable Windows (.exe con Electron)
 
+Script automatizado listo para Windows PowerShell (instala Electron Builder, genera el icono PNG 256x256, compila Vite con la API activa y empaqueta `.exe` NSIS + portable en `release-exe/`):
+
+```powershell
+# Compilar .exe para Compradores (por defecto), Comercios o Administración
+.\scripts\build-windows-exe.ps1 -Modulo compradores
+.\scripts\build-windows-exe.ps1 -Modulo comercios
+.\scripts\build-windows-exe.ps1 -Modulo admin
+```
+
+O de forma manual paso a paso:
 ```powershell
 # 1. Instalar Electron y Electron Builder (una sola vez)
 npm install -D electron electron-builder
 
-# 2. Compilar aplicación web
+# 2. Compilar aplicación web conectada al backend
+$env:VITE_DEFAULT_MODULE="compradores"
+$env:VITE_API_BASE_URL="https://ais-pre-hfgyojyha3khfc4u3iakik-122377302501.us-east1.run.app"
 npm run build
 
 # 3. Probar ventana de escritorio localmente
 $env:ALEXPRESS_MODULE="compradores"
 npm run electron:start
 
-# 4. Empaquetar instalador .exe (NSIS)
-npx electron-builder --win nsis
+# 4. Empaquetar instalador .exe (NSIS + Portable)
+npx electron-builder --win nsis portable
 ```
 
 ---

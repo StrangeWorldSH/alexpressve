@@ -257,7 +257,24 @@ test('Static host client guards prevent 404/405 API errors and parse dolarvzla c
   assert.equal(apiCode.includes('API_HTTP_${resp.status}'), false);
   assert.equal(apiCode.includes('d.current?.usd'), true);
   assert.equal(apiCode.includes('STATIC_NO_BACKEND_AI'), true);
+  assert.equal(apiCode.includes('resolveRuntimeApiBaseUrl'), true);
   assert.ok(fs.existsSync('src/components/VenezuelaFallbackMinimap.tsx'));
+});
+
+test('Windows .exe Electron & Capacitor packaging scripts configure permissions and backend connectivity', () => {
+  assert.ok(fs.existsSync('scripts/build-windows-exe.ps1'));
+  const winPs = fs.readFileSync('scripts/build-windows-exe.ps1', 'utf8');
+  assert.equal(winPs.includes('electron-builder'), true);
+  assert.equal(winPs.includes('VITE_API_BASE_URL'), true);
+
+  const mainCjs = fs.readFileSync('electron/main.cjs', 'utf8');
+  assert.equal(mainCjs.includes('setPermissionRequestHandler'), true);
+  assert.equal(mainCjs.includes("'geolocation'"), true);
+  assert.equal(mainCjs.includes("'media'"), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes("origin === 'null'"), true);
+  assert.equal(serverCode.includes("origin.startsWith('file://')"), true);
 });
 
 

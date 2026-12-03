@@ -1,7 +1,10 @@
 {
-  "name": "react-example",
+  "name": "alexpressve",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "AlExpressVE — Ecosistema comercial venezolano (Compradores, Comercios y Administración)",
+  "author": "AlExpressVE",
+  "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
@@ -13,7 +16,32 @@
     "test": "tsx --test tests/domain.test.ts",
     "cap:sync": "npm run build && npx cap sync android",
     "apk:ps": "powershell -ExecutionPolicy Bypass -File scripts/build-android-apk.ps1",
-    "electron:start": "electron electron/main.cjs"
+    "exe:ps": "powershell -ExecutionPolicy Bypass -File scripts/build-windows-exe.ps1",
+    "electron:start": "electron electron/main.cjs",
+    "electron:build": "powershell -ExecutionPolicy Bypass -File scripts/build-windows-exe.ps1"
+  },
+  "build": {
+    "appId": "com.alexpressve.app",
+    "productName": "AlExpressVE",
+    "directories": {
+      "output": "release-exe"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "electron/icon.png"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
   },
   "dependencies": {
     "@emailjs/browser": "^5.0.3",

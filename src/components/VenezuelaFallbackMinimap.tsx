@@ -89,8 +89,17 @@ export const VenezuelaFallbackMinimap: React.FC<VenezuelaFallbackMinimapProps> =
       map.invalidateSize();
     }, 120);
 
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        map.invalidateSize();
+      });
+      resizeObserver.observe(el);
+    }
+
     return () => {
       window.clearTimeout(timer);
+      resizeObserver?.disconnect();
       markerRef.current = null;
       map.remove();
       mapRef.current = null;
