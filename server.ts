@@ -491,8 +491,8 @@ async function generateGeminiWithFallback(params: {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err || '');
-      const isTransient = /503|UNAVAILABLE|high demand|429|RESOURCE_EXHAUSTED|TIMEOUT|500/i.test(msg);
-      if (!isTransient) throw err;
+      const isAuthInvalid = /API_KEY_INVALID|INVALID_ARGUMENT.*API key|401|403/i.test(msg);
+      if (isAuthInvalid) throw err;
       geminiH4CooldownUntil = Date.now() + 90_000;
     }
   }

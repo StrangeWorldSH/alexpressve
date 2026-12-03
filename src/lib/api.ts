@@ -422,6 +422,11 @@ function resolveRuntimeApiBaseUrl(): string {
 
 const API_BASE_URL = resolveRuntimeApiBaseUrl();
 let discoveredBackendBaseUrl = '';
+let backendOfflineUntil = 0;
+
+function isBackendCurrentlyOffline(): boolean {
+  return Date.now() < backendOfflineUntil;
+}
 
 export function resolveApiUrl(path: string): string {
   if (!path.startsWith('/')) return path;
@@ -480,7 +485,19 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     }
   }
 
-  let resp = await fetch(resolveApiUrl(url), { ...options, headers });
+  let resp: Response;
+  try {
+    resp = await fetch(resolveApiUrl(url), { ...options, headers });
+  } catch {
+    backendOfflineUntil = Date.now() + 45_000;
+    const netErr = new Error(
+      'No se pudo conectar con el servidor backend configurado.'
+    ) as Error & { status?: number; isBackendOffline?: boolean };
+    netErr.status = 503;
+    netErr.isBackendOffline = true;
+    throw netErr;
+  }
+
   let contentType = resp.headers.get('content-type') || '';
 
   // Auto-fallback to packaged backend if relative /api/* hit static hosting (HTML/404/405)
@@ -508,6 +525,9 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   }
 
   if (!contentType.includes('application/json')) {
+    if (resp.status === 404 || resp.status === 405 || resp.ok) {
+      backendOfflineUntil = Date.now() + 45_000;
+    }
     const fallbackMessage =
       resp.status === 405 || resp.status === 404 || resp.ok
         ? 'El servidor actual no tiene habilitado este endpoint de backend.'
@@ -515,10 +535,13 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     const err = new Error(fallbackMessage) as Error & {
       seniat?: SeniatVerificationResult;
       status?: number;
+      isBackendOffline?: boolean;
     };
     err.status = resp.ok ? 404 : resp.status;
+    err.isBackendOffline = resp.status === 404 || resp.status === 405 || resp.ok;
     throw err;
   }
+  backendOfflineUntil = 0;
   const data = (await resp.json().catch(() => ({}))) as T & {
     error?: string;
     seniat?: SeniatVerificationResult;
@@ -562,7 +585,7 @@ export async function getExchangeRate(forceFresh = false): Promise<ExchangeRateI
   }
 
   const run = async (): Promise<ExchangeRateInfo> => {
-    if (!isStaticNoBackendHost()) {
+    if (!isStaticNoBackendHost() && !isBackendCurrentlyOffline()) {
       try {
         const serverRate = await apiFetch<ExchangeRateInfo>(
           `/api/exchange-rate${forceFresh ? '?fresh=1' : ''}`,
@@ -622,7 +645,7 @@ export async function getExchangeRate(forceFresh = false): Promise<ExchangeRateI
 
 export async function getMapsConfig(): Promise<{ apiKey: string }> {
   const envKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
-  if (isStaticNoBackendHost()) {
+  if (isStaticNoBackendHost() || isBackendCurrentlyOffline()) {
     return { apiKey: envKey === 'MY_GOOGLE_MAPS_API_KEY' ? '' : envKey };
   }
   try {
@@ -636,7 +659,7 @@ export async function checkVenezuelaGeo(coords?: { lat: number; lng: number }): 
   const qs = coords
     ? `?lat=${encodeURIComponent(coords.lat)}&lng=${encodeURIComponent(coords.lng)}`
     : '';
-  if (!isStaticNoBackendHost()) {
+  if (!isStaticNoBackendHost() && !isBackendCurrentlyOffline()) {
     try {
       return await apiFetch<GeoCheckResult>(`/api/geo/check-venezuela${qs}`);
     } catch {
@@ -5106,7 +5129,7 @@ export async function getAiStatus(probe = false): Promise<{
   groqKeyCount: number;
   groqHealthyCount?: number;
 }> {
-  if (isStaticNoBackendHost()) {
+  if (isStaticNoBackendHost() || (!probe && isBackendCurrentlyOffline())) {
     return {
       configured: false,
       geminiConfigured: false,
@@ -5151,8 +5174,8 @@ export async function askHelpAssistant(payload: {
       body: JSON.stringify(payload),
     });
   } catch (err) {
-    const status = (err as { status?: number })?.status;
-    if (status === 405 || status === 404) {
+    const e = err as { status?: number; isBackendOffline?: boolean };
+    if (e?.isBackendOffline || e?.status === 405 || e?.status === 404 || e?.status === 503) {
       throw new Error('STATIC_NO_BACKEND_AI');
     }
     throw err;
@@ -5165,7 +5188,7 @@ export async function getSupportWaitEstimate(): Promise<{
   estimatedWaitMinutes: number;
   note: string;
 }> {
-  if (isStaticNoBackendHost()) {
+  if (isStaticNoBackendHost() || isBackendCurrentlyOffline()) {
     return {
       onlineAdminsCount: 0,
       queueCount: 0,
