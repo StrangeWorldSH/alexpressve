@@ -22,7 +22,6 @@ import {
 } from '../lib/api';
 import { isStoreDeliveryAvailable } from '../lib/commission';
 import type { ExchangeRateInfo, Product, PublicStorePreview, VerifiedReview } from '../types';
-import { AdSenseBanner } from './AdSenseBanner';
 import { VerificationBadge } from './VerificationBadge';
 
 interface PublicStorefrontProps {
@@ -493,7 +492,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
             </section>
           </div>
         )}
-        <AdSenseBanner className="mt-6" />
       </main>
     </div>
   );

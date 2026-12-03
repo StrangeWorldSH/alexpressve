@@ -224,22 +224,28 @@ test('isStoreDeliveryAvailable strictly disables purchasing when delivery is off
   assert.equal(isStoreDeliveryAvailable(true, { mode: 'flat', flatFeeUsd: 2.5, zones: [] }), true);
 });
 
-test('Google AdSense integration uses legitimate ads.txt, meta tag, async script, and visible silent banner', () => {
-  const adsTxt = fs.readFileSync('public/ads.txt', 'utf8').trim();
-  assert.equal(adsTxt, 'google.com, pub-5156908210602705, DIRECT, f08c47fec0942fa0');
+test('Application is completely ad-free (zero AdSense/ads.txt/banner references)', () => {
+  assert.equal(fs.existsSync('public/ads.txt'), false);
+  assert.equal(fs.existsSync('src/components/AdSenseBanner.tsx'), false);
 
   const html = fs.readFileSync('index.html', 'utf8');
-  assert.equal(
-    html.includes('<meta name="google-adsense-account" content="ca-pub-5156908210602705" />'),
-    true
-  );
-  assert.equal(
-    html.includes('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-5156908210602705'),
-    true
-  );
+  assert.equal(/adsbygoogle|google-adsense-account|ca-pub-/i.test(html), false);
 
-  const bannerCode = fs.readFileSync('src/components/AdSenseBanner.tsx', 'utf8');
-  assert.equal(/<canvas|opacity-0|visibility:\s*hidden/i.test(bannerCode), false);
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(/\/ads\.txt|adsbygoogle|ca-pub-/i.test(serverCode), false);
+});
+
+test('GitHub workflows forward required frontend/backend secrets and Dockerfile configures production server', () => {
+  const pagesWf = fs.readFileSync('.github/workflows/deploy.yml', 'utf8');
+  assert.equal(pagesWf.includes('VITE_API_BASE_URL'), true);
+  assert.equal(pagesWf.includes('VITE_GOOGLE_MAPS_API_KEY'), true);
+  assert.equal(pagesWf.includes('VITE_WEB_PUSH_VAPID_PUBLIC_KEY'), true);
+
+  const backendWf = fs.readFileSync('.github/workflows/deploy-backend.yml', 'utf8');
+  assert.equal(backendWf.includes('GEMINI_API_KEY'), true);
+  assert.equal(backendWf.includes('GROQ_API_KEYS'), true);
+  assert.equal(backendWf.includes('GOOGLE_MAPS_API_KEY'), true);
+  assert.ok(fs.existsSync('Dockerfile'));
 });
 
 test('VenezuelaMapPicker gates Ubicarme on live permission + availability and renders Activar Ubicación dialog when off', () => {

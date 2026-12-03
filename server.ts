@@ -26,7 +26,7 @@ dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
 const FIREBASE_PROJECT_ID = 'marketplaceomnicanal';
 const FIRESTORE_DATABASE_ID = 'ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702';
 let FIREBASE_WEB_API_KEY = '';
@@ -1178,8 +1178,10 @@ function isAllowedCorsOrigin(origin: string): boolean {
   if (!origin) return false;
   if (origin === 'null' || origin.startsWith('file://')) return true;
   if (EXTRA_ALLOWED_ORIGINS.has(origin)) return true;
-  if (/^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.run\.app$/i.test(origin)) return true;
   if (/^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.(web\.app|firebaseapp\.com)$/i.test(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.(?:[a-z0-9-]+\.)?run\.app$/i.test(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.(onrender\.com|up\.railway\.app|vercel\.app|netlify\.app)$/i.test(origin)) return true;
   if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/i.test(origin)) return true;
   if (/^https:\/\/localhost(:\d{1,5})?$/i.test(origin)) return true;
   if (origin === 'capacitor://localhost' || origin === 'ionic://localhost') return true;
@@ -1413,6 +1415,15 @@ async function createApp() {
   app.get('/api/maps-config', (_req, res) => {
     const apiKey = getServerGoogleMapsApiKey();
     res.json({ apiKey });
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      service: 'alexpressve-backend',
+      timestamp: new Date().toISOString(),
+    });
   });
 
   app.get('/api/ai-status', async (req, res) => {
@@ -3976,12 +3987,6 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
     </svg>`;
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
     res.send(svg);
-  });
-
-  app.get('/ads.txt', (_req, res) => {
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.send('google.com, pub-5156908210602705, DIRECT, f08c47fec0942fa0\n');
   });
 
   const distDir = path.resolve(__dirname, 'dist');

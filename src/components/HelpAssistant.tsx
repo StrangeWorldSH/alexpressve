@@ -371,7 +371,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       const isStatic = rawMsg === 'STATIC_NO_BACKEND_AI';
       const guideNote = isStatic ? getStaticOfficialGuideNote(effectiveQuestion) : null;
       const friendlyText = isStatic
-        ? `${guideNote ? `${guideNote}\n\n` : ''}El servidor de IA no respondió desde este alojamiento. Verifica tu conexión a internet o pulsa "Soporte humano" / abre un ticket arriba.`
+        ? `${guideNote ? `${guideNote}\n\n` : ''}El servidor backend de IA configurado aún no responde (404 o fuera de línea). Verifica que el servicio esté publicado o que VITE_API_BASE_URL apunte a tu backend activo en GitHub Secrets; mientras tanto puedes usar "Soporte humano" o abrir un ticket arriba.`
         : `${rawMsg || 'La IA tuvo un inconveniente temporal.'} Intenta enviar tu consulta nuevamente o pulsa "Hablar con soporte humano".`;
       setMessages((prev) => [
         ...prev,
@@ -382,7 +382,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
           createdAt: new Date().toISOString(),
         },
       ]);
-      setChatError(isStatic ? 'Servidor backend de IA no alcanzable en este momento.' : null);
+      setChatError(isStatic ? 'Backend de IA no alcanzable (verifica VITE_API_BASE_URL o servidor activo).' : null);
     } finally {
       setLoading(false);
     }

@@ -1,0 +1,88 @@
+name: Deploy AlExpressVE Backend (Cloud Run)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['main', 'master']
+    paths:
+      - 'server.ts'
+      - 'Dockerfile'
+      - 'package.json'
+      - 'src/lib/commission.ts'
+      - 'src/lib/venezuela.ts'
+      - 'src/types.ts'
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  GCP_PROJECT_ID: marketplaceomnicanal
+  CLOUD_RUN_SERVICE: alexpressve-backend
+  CLOUD_RUN_REGION: us-east1
+
+jobs:
+  deploy-backend:
+    if: ${{ secrets.GCP_SA_KEY != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Setup Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Prepare Cloud Run env file safely
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
+          GOOGLE_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
+          ADMIN_PAYMENT_ACCESS_KEY: ${{ secrets.ADMIN_PAYMENT_ACCESS_KEY }}
+          AL_CAMBIO_API_URL: ${{ secrets.AL_CAMBIO_API_URL }}
+          AL_CAMBIO_API_TOKEN: ${{ secrets.AL_CAMBIO_API_TOKEN }}
+          KYC_PROVIDER_NAME: ${{ secrets.KYC_PROVIDER_NAME }}
+          KYC_PROVIDER_API_URL: ${{ secrets.KYC_PROVIDER_API_URL }}
+          KYC_PROVIDER_API_KEY: ${{ secrets.KYC_PROVIDER_API_KEY }}
+          KYC_WEBHOOK_SECRET: ${{ secrets.KYC_WEBHOOK_SECRET }}
+          ALLOWED_ORIGINS: ${{ secrets.ALLOWED_ORIGINS }}
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+          VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
+          VITE_WEB_PUSH_VAPID_PUBLIC_KEY: ${{ secrets.VITE_WEB_PUSH_VAPID_PUBLIC_KEY }}
+        run: |
+          node -e "
+            const fs = require('fs');
+            const keys = [
+              'GEMINI_API_KEY','GROQ_API_KEYS','GOOGLE_MAPS_API_KEY',
+              'ADMIN_PAYMENT_ACCESS_KEY','AL_CAMBIO_API_URL','AL_CAMBIO_API_TOKEN',
+              'KYC_PROVIDER_NAME','KYC_PROVIDER_API_URL','KYC_PROVIDER_API_KEY',
+              'KYC_WEBHOOK_SECRET','ALLOWED_ORIGINS','VITE_API_BASE_URL',
+              'VITE_GOOGLE_MAPS_API_KEY','VITE_WEB_PUSH_VAPID_PUBLIC_KEY'
+            ];
+            const lines = ['NODE_ENV: \"production\"'];
+            for (const k of keys) {
+              const v = (process.env[k] || '').trim();
+              if (v) lines.push(k + ': ' + JSON.stringify(v));
+            }
+            fs.writeFileSync('/tmp/cloudrun-env.yaml', lines.join('\n') + '\n');
+          "
+
+      - name: Deploy Express + AI Backend to Cloud Run
+        run: |
+          gcloud run deploy "$CLOUD_RUN_SERVICE" \
+            --source . \
+            --project "$GCP_PROJECT_ID" \
+            --region "$CLOUD_RUN_REGION" \
+            --allow-unauthenticated \
+            --port 8080 \
+            --env-vars-file /tmp/cloudrun-env.yaml
+          rm -f /tmp/cloudrun-env.yaml

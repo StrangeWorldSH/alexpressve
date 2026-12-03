@@ -82,7 +82,6 @@ import type {
   SubOrderStatus,
   VerifiedReview,
 } from '../types';
-import { AdSenseBanner } from './AdSenseBanner';
 import { loadPublicPaymentMethods, type PaymentMethodsConfig } from './PaymentSettingsPanel';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 import { VerificationBadge } from './VerificationBadge';
@@ -2508,7 +2507,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
             </form>
           </div>
         )}
-        <AdSenseBanner />
       </main>
 
       {/* Mobile Bottom Nav (<= 15% height) */}

@@ -27,9 +27,20 @@ Crea un archivo `.env` en la raíz (basado en `.env.example`) sin subir secretos
 | `VITE_GOOGLE_MAPS_API_KEY` | Selector de mapa Google Maps en Venezuela | Recomendada |
 | `GOOGLE_MAPS_API_KEY` | Validación geocercas/direcciones del servidor | Opcional |
 | `KYC_PROVIDER_NAME`, `KYC_PROVIDER_API_URL`, `KYC_PROVIDER_API_KEY`, `KYC_WEBHOOK_SECRET` | Proveedor externo especializado de KYC facial y documental | Opcional (sin esto opera en modo `assisted_precheck_human_review`) |
-| `AL_CAMBIO_API_URL`, `AL_CAMBIO_API_KEY` | API de tasa oficial externa (sin esto consulta automáticamente la referencia BCV oficial en vivo) | Opcional |
+| `AL_CAMBIO_API_URL`, `AL_CAMBIO_API_TOKEN` | API de tasa oficial externa (sin esto consulta automáticamente la referencia BCV oficial en vivo) | Opcional |
 | `ADMIN_PAYMENT_ACCESS_KEY` | Llave para actualizar cuentas receptoras administrativas | Recomendada |
+| `VITE_API_BASE_URL` | URL pública del backend Express/IA para GitHub Pages, `.exe` y `.apk` | Recomendada |
 | `VITE_WEB_PUSH_VAPID_PUBLIC_KEY` | Notificaciones Web Push en segundo plano | Opcional (las alertas locales del navegador funcionan sin VAPID) |
+
+### Despliegue en GitHub (GitHub Pages + Backend Express/IA)
+
+GitHub Pages solo aloja archivos estáticos (`dist/`). Para que el chat IA, verificación facial KYC, búsqueda SENIAT y API geográfica funcionen desde `https://<tu-usuario>.github.io/alexpressve/`:
+
+1. Despliega el servidor backend (`server.ts` + `Dockerfile`) en Google Cloud Run (workflow `.github/workflows/deploy-backend.yml` o `gcloud run deploy`), Render o Railway con tus secretos del servidor: `GEMINI_API_KEY`, `GROQ_API_KEYS`, `GOOGLE_MAPS_API_KEY` y `ADMIN_PAYMENT_ACCESS_KEY` (y opcionalmente `GCP_SA_KEY` para despliegue automático desde GitHub Actions).
+2. En **GitHub → Settings → Secrets and variables → Actions**, configura:
+   - `VITE_API_BASE_URL`: la URL pública `https://...` de tu backend desplegado (o de tu app publicada en AI Studio).
+   - `VITE_GOOGLE_MAPS_API_KEY`: tu clave pública restringida de Google Maps.
+   - `VITE_WEB_PUSH_VAPID_PUBLIC_KEY` (opcional).
 
 ---
 
