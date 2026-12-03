@@ -312,29 +312,38 @@ export function scoreProductSearchMatch(
   const cleanQuery = normalizeSearchText(rawQuery);
   if (!cleanQuery) return 1;
 
+  const collapseDots = (v: string) => normalizeSearchText((v || '').replace(/\./g, ''));
+  const compactQuery = collapseDots(rawQuery);
   const tokens = cleanQuery.split(' ').filter(Boolean);
   if (tokens.length === 0) return 1;
 
   const name = normalizeSearchText(product.name || '');
+  const nameCollapsed = collapseDots(product.name || '');
   const subcategory = normalizeSearchText(product.subcategory || '');
   const category = normalizeSearchText(product.category || '');
   const storeName = normalizeSearchText(product.storeName || '');
   const description = normalizeSearchText(product.description || '');
   const combined = `${name} ${subcategory} ${category} ${storeName} ${description}`;
+  const combinedCollapsed = `${nameCollapsed} ${collapseDots(product.subcategory || '')} ${collapseDots(product.category || '')} ${collapseDots(product.storeName || '')} ${collapseDots(product.description || '')}`;
+  const combinedCompact = combined.replace(/\s+/g, '');
 
   for (const token of tokens) {
-    if (!combined.includes(token)) {
+    const matched =
+      combined.includes(token) ||
+      combinedCollapsed.includes(token) ||
+      (token.length >= 3 && combinedCompact.includes(token));
+    if (!matched) {
       return 0;
     }
   }
 
   let score = 10;
-  if (name === cleanQuery) score += 200;
-  else if (name.startsWith(cleanQuery)) score += 120;
-  else if (name.includes(cleanQuery)) score += 80;
+  if (name === cleanQuery || nameCollapsed === compactQuery) score += 200;
+  else if (name.startsWith(cleanQuery) || nameCollapsed.startsWith(compactQuery)) score += 120;
+  else if (name.includes(cleanQuery) || nameCollapsed.includes(compactQuery)) score += 80;
 
   for (const token of tokens) {
-    if (name.includes(token)) score += 35;
+    if (name.includes(token) || nameCollapsed.includes(token)) score += 35;
     if (subcategory.includes(token)) score += 18;
     if (category.includes(token)) score += 14;
     if (storeName.includes(token)) score += 12;

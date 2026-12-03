@@ -2952,7 +2952,9 @@ function mapCategoryDoc(id: string, d: Record<string, unknown>): CategoryRecord 
 
 export async function listCategories(): Promise<CategoryRecord[]> {
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.CATEGORIES));
+    const snap = await getDocs(
+      query(collection(db, COLLECTIONS.CATEGORIES), where('activa', '==', true))
+    );
     if (snap.empty) return DEFAULT_CATEGORIES;
     return snap.docs
       .map((d) => mapCategoryDoc(d.id, d.data() as Record<string, unknown>))
@@ -2963,9 +2965,15 @@ export async function listCategories(): Promise<CategoryRecord[]> {
   }
 }
 
-export function subscribeCategories(cb: (categories: CategoryRecord[]) => void): () => void {
+export function subscribeCategories(
+  cb: (categories: CategoryRecord[]) => void,
+  includeInactive = false
+): () => void {
+  const q = includeInactive
+    ? collection(db, COLLECTIONS.CATEGORIES)
+    : query(collection(db, COLLECTIONS.CATEGORIES), where('activa', '==', true));
   return onSnapshot(
-    collection(db, COLLECTIONS.CATEGORIES),
+    q,
     (snap) => {
       if (snap.empty) {
         cb(DEFAULT_CATEGORIES);
@@ -3059,13 +3067,50 @@ export async function getProducts(uid: string): Promise<{ products: Product[] }>
   }
 }
 
-export async function listAllActiveProducts(): Promise<Product[]> {
+export async function listAllActiveProducts(merchantIds?: string[]): Promise<Product[]> {
   try {
-    const snap = await getDocs(collection(db, COLLECTIONS.PRODUCTS));
-    return snap.docs
-      .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>))
-      .filter((p) => !p.moderatedBlocked && p.available)
-      .sort((a, b) => (b.salesCount || 0) - (a.salesCount || 0));
+    let targetIds = Array.isArray(merchantIds)
+      ? Array.from(new Set(merchantIds.map((id) => id.trim()).filter(Boolean)))
+      : [];
+    if (targetIds.length === 0) {
+      const activeStores = await listActivePublicStores();
+      targetIds = Array.from(new Set(activeStores.map((s) => s.merchantId).filter(Boolean)));
+    }
+    if (targetIds.length === 0) return [];
+
+    const chunks: string[][] = [];
+    for (let i = 0; i < targetIds.length; i += 30) {
+      chunks.push(targetIds.slice(i, i + 30));
+    }
+
+    const collected: Product[] = [];
+    const seenIds = new Set<string>();
+
+    const chunkResults = await Promise.all(
+      chunks.map(async (chunk) => {
+        try {
+          const snap = await getDocs(
+            query(collection(db, COLLECTIONS.PRODUCTS), where('vendedor_uid', 'in', chunk))
+          );
+          return snap.docs.map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>));
+        } catch {
+          const perStore = await Promise.all(chunk.map((uid) => getProducts(uid)));
+          return perStore.flatMap((r) => r.products);
+        }
+      })
+    );
+
+    for (const group of chunkResults) {
+      for (const p of group) {
+        if (seenIds.has(p.id)) continue;
+        seenIds.add(p.id);
+        if (!p.moderatedBlocked && p.available) {
+          collected.push(p);
+        }
+      }
+    }
+
+    return collected.sort((a, b) => (b.salesCount || 0) - (a.salesCount || 0));
   } catch {
     return [];
   }
@@ -3075,20 +3120,71 @@ export function subscribeAllProductsForAdmin(
   cb: (products: Product[]) => void,
   onError?: (err: unknown) => void
 ): () => void {
-  return onSnapshot(
-    collection(db, COLLECTIONS.PRODUCTS),
-    (snap) => {
-      cb(
-        snap.docs
-          .map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>))
-          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      );
+  let active = true;
+  let chunkUnsubs: Array<() => void> = [];
+  const chunkProducts = new Map<number, Product[]>();
+
+  const emitMerged = () => {
+    if (!active) return;
+    const seen = new Set<string>();
+    const merged: Product[] = [];
+    for (const list of chunkProducts.values()) {
+      for (const p of list) {
+        if (!seen.has(p.id)) {
+          seen.add(p.id);
+          merged.push(p);
+        }
+      }
+    }
+    cb(merged.sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+  };
+
+  const clearProductSubs = () => {
+    for (const unsub of chunkUnsubs) unsub();
+    chunkUnsubs = [];
+    chunkProducts.clear();
+  };
+
+  const unsubMerchants = onSnapshot(
+    collection(db, COLLECTIONS.MERCHANTS),
+    (merchantSnap) => {
+      clearProductSubs();
+      const uids = Array.from(new Set(merchantSnap.docs.map((d) => d.id).filter(Boolean)));
+      if (uids.length === 0) {
+        cb([]);
+        return;
+      }
+      for (let i = 0; i < uids.length; i += 30) {
+        const chunkIdx = i;
+        const chunk = uids.slice(i, i + 30);
+        const unsubChunk = onSnapshot(
+          query(collection(db, COLLECTIONS.PRODUCTS), where('vendedor_uid', 'in', chunk)),
+          (prodSnap) => {
+            chunkProducts.set(
+              chunkIdx,
+              prodSnap.docs.map((d) => mapProductDoc(d.id, d.data() as Record<string, unknown>))
+            );
+            emitMerged();
+          },
+          (err) => {
+            console.warn('Error cargando catálogo global:', err);
+            onError?.(err);
+          }
+        );
+        chunkUnsubs.push(unsubChunk);
+      }
     },
     (err) => {
-      console.warn('Error cargando catálogo global:', err);
+      console.warn('Error cargando comercios para catálogo global:', err);
       onError?.(err);
     }
   );
+
+  return () => {
+    active = false;
+    clearProductSubs();
+    unsubMerchants();
+  };
 }
 
 export async function adminSetProductBlocked(productId: string, blocked: boolean): Promise<void> {

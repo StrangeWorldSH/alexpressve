@@ -332,3 +332,26 @@ test('Secrets template is removed, strict email OTP + recovery flows are wired, 
   assert.equal(appCode.includes('replaceState'), true);
 });
 
+test('Firestore catalog/category queries comply with firestore.rules list restrictions and match Harina P.A.N', () => {
+  const harinaItem = {
+    name: 'Harina P.A.N',
+    description: 'Harina de maíz precocida blanca 1kg',
+    category: 'Alimentos y Despensa',
+    subcategory: 'Harinas',
+    storeName: 'La Libertad',
+  };
+  assert.ok(scoreProductSearchMatch(harinaItem, 'Harina') > 0);
+  assert.ok(scoreProductSearchMatch(harinaItem, 'harina pan') > 0);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes("where('vendedor_uid', 'in',"), true);
+  assert.equal(apiCode.includes("where('activa', '==', true)"), true);
+  assert.equal(apiCode.includes('await getDocs(collection(db, COLLECTIONS.PRODUCTS))'), false);
+  assert.equal(apiCode.includes('await getDocs(collection(db, COLLECTIONS.CATEGORIES))'), false);
+
+  const mapPickerCode = fs.readFileSync('src/components/VenezuelaMapPicker.tsx', 'utf8');
+  assert.equal(mapPickerCode.includes('if (apiKey || isStaticNoBackendHost())'), false);
+  assert.equal(mapPickerCode.includes("setMapMode('google')"), true);
+});
+
+

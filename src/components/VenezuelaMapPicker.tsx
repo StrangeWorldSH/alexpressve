@@ -25,7 +25,6 @@ import {
 import {
   analyzeLocationAddress,
   getMapsConfig,
-  isStaticNoBackendHost,
   searchVenezuelaLocation,
 } from '../lib/api';
 import {
@@ -129,11 +128,23 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
   title = 'Ubicación en Venezuela',
 }) => {
   const [apiKey, setApiKey] = useState<string>(() => {
-    const envKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
-    return envKey === 'MY_GOOGLE_MAPS_API_KEY' ? '' : envKey;
+    const rawKey = ((import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '')
+      .trim()
+      .replace(/^["']+|["']+$/g, '');
+    if (
+      !rawKey ||
+      rawKey === 'MY_GOOGLE_MAPS_API_KEY' ||
+      rawKey === 'GOOGLE_MAPS_API_KEY' ||
+      rawKey.includes('aqui_tu_clave') ||
+      rawKey.includes('tu_clave')
+    ) {
+      return '';
+    }
+    return rawKey;
   });
   const [mapFailed, setMapFailed] = useState(false);
   const [mapMode, setMapMode] = useState<'minimap' | 'google'>('minimap');
+  const userChoseMinimapRef = useRef(false);
   const [locating, setLocating] = useState(false);
   const [analyzingStreet, setAnalyzingStreet] = useState(false);
   const [detectedStreet, setDetectedStreet] = useState<GeoAddressAnalysis | null>(null);
@@ -171,7 +182,7 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
   }, []);
 
   useEffect(() => {
-    if (apiKey || isStaticNoBackendHost()) {
+    if (apiKey) {
       return;
     }
     let mounted = true;
@@ -186,6 +197,12 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
       mounted = false;
     };
   }, [apiKey]);
+
+  useEffect(() => {
+    if (apiKey && !mapFailed && !userChoseMinimapRef.current) {
+      setMapMode('google');
+    }
+  }, [apiKey, mapFailed]);
 
   // Detect live geolocation permission + device availability.
   // "Ubicarme" is ONLY exposed when permission is granted AND the device actually provides location.
@@ -517,7 +534,13 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
           {apiKey && !mapFailed && (
             <button
               type="button"
-              onClick={() => setMapMode((prev) => (prev === 'minimap' ? 'google' : 'minimap'))}
+              onClick={() =>
+                setMapMode((prev) => {
+                  const next = prev === 'minimap' ? 'google' : 'minimap';
+                  userChoseMinimapRef.current = next === 'minimap';
+                  return next;
+                })
+              }
               className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold transition-colors whitespace-nowrap cursor-pointer"
             >
               <MapIcon className="w-3.5 h-3.5 text-amber-600" />

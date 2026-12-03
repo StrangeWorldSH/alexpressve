@@ -296,7 +296,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       subscribeAllProductsForAdmin(setProducts, onSubError),
       subscribeCategories((items) => {
         if (items.length > 0) setCategories(items);
-      }),
+      }, true),
       subscribeAllMasterPurchasesForAdmin(setMasterPurchases, onSubError),
       subscribeAllSubOrdersForAdmin(setSubOrders, onSubError),
       subscribeAllPayoutsForAdmin(setPayouts, onSubError),

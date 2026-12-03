@@ -263,11 +263,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     setLoadingCatalog(true);
     setCatalogError(null);
     try {
-      const [st, pr, pm] = await Promise.all([
+      const [st, pm] = await Promise.all([
         listActivePublicStores(),
-        listAllActiveProducts(),
         loadPublicPaymentMethods(),
       ]);
+      const pr = await listAllActiveProducts(st.map((s) => s.merchantId));
       setStores(st);
       setProducts(pr);
       setPaymentMethods(pm);
@@ -2881,16 +2881,24 @@ const ProductCard: React.FC<{
   const unitUsd = effectiveUnitPriceUsd(product);
   const regularUsd = product.priceUsd || product.price;
   const unitVes = rateNum > 0 ? round2(unitUsd * rateNum) : product.priceVes || 0;
+  const [tryDirectImg, setTryDirectImg] = useState(false);
+  const resolvedImg = resolveProductImageSrc(product.imageUrl);
+  const imgSrc =
+    tryDirectImg && /^https?:\/\//i.test(product.imageUrl) ? product.imageUrl : resolvedImg;
 
   return (
     <article className="aev-card overflow-hidden flex flex-col justify-between group hover:border-amber-400 transition-colors">
       <div>
         <div className="relative aspect-[4/3] bg-slate-100 overflow-hidden">
           <img
-            src={resolveProductImageSrc(product.imageUrl)}
+            src={imgSrc}
             alt={product.name}
             referrerPolicy="no-referrer"
             onError={(e) => {
+              if (!tryDirectImg && /^https?:\/\//i.test(product.imageUrl) && resolvedImg !== product.imageUrl) {
+                setTryDirectImg(true);
+                return;
+              }
               e.currentTarget.onerror = null;
               e.currentTarget.src = './assets/aistudio/favicon_36039323.jpeg';
             }}
