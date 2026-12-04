@@ -7,12 +7,6 @@ export interface FloatingBoxRect {
   height: number;
 }
 
-export interface SafePositionResult {
-  left: number;
-  top: number;
-  overlapScore: number;
-}
-
 const SENSITIVE_INPUT_TYPES = new Set(['password', 'hidden']);
 
 function isElementVisible(el: Element): boolean {
@@ -23,16 +17,6 @@ function isElementVisible(el: Element): boolean {
   }
   const rect = el.getBoundingClientRect();
   return rect.width > 1 && rect.height > 1;
-}
-
-function rectOverlapArea(
-  a: { left: number; top: number; right: number; bottom: number },
-  b: { left: number; top: number; right: number; bottom: number }
-): number {
-  const xOverlap = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
-  if (xOverlap <= 0) return 0;
-  const yOverlap = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
-  return xOverlap * yOverlap;
 }
 
 export function clampButtonPosition(
@@ -52,179 +36,6 @@ export function clampButtonPosition(
   };
 }
 
-export function findSafeFloatingPosition(params: {
-  currentLeft: number;
-  currentTop: number;
-  btnWidth: number;
-  btnHeight: number;
-  viewportWidth: number;
-  viewportHeight: number;
-  hasTopHeader: boolean;
-  obstacles: Array<{ left: number; top: number; right: number; bottom: number; weight: number }>;
-}): SafePositionResult {
-  const {
-    currentLeft,
-    currentTop,
-    btnWidth,
-    btnHeight,
-    viewportWidth,
-    viewportHeight,
-    hasTopHeader,
-    obstacles,
-  } = params;
-
-  const margin = 10;
-  const safeTop = hasTopHeader ? 70 : 12;
-  const safeBottom = Math.max(safeTop + btnHeight + 8, viewportHeight - btnHeight - 14);
-  const safeBottomAboveNav = Math.max(safeTop + btnHeight + 8, viewportHeight - btnHeight - 78);
-  const rightX = Math.max(margin, viewportWidth - btnWidth - 14);
-  const leftX = margin;
-  const centerRightX = Math.max(margin, Math.round(viewportWidth * 0.68 - btnWidth / 2));
-  const centerLeftX = Math.max(margin, Math.round(viewportWidth * 0.28 - btnWidth / 2));
-  const midY1 = Math.round(viewportHeight * 0.28);
-  const midY2 = Math.round(viewportHeight * 0.5);
-  const midY3 = Math.round(viewportHeight * 0.72);
-
-  const rawCandidates: Array<{ left: number; top: number; bias: number }> = [
-    { left: rightX, top: safeTop, bias: 0 },
-    { left: rightX, top: safeBottom, bias: 1 },
-    { left: rightX, top: safeBottomAboveNav, bias: 2 },
-    { left: leftX, top: safeBottom, bias: 3 },
-    { left: leftX, top: safeBottomAboveNav, bias: 4 },
-    { left: leftX, top: safeTop, bias: 5 },
-    { left: rightX, top: midY1, bias: 6 },
-    { left: rightX, top: midY2, bias: 7 },
-    { left: rightX, top: midY3, bias: 8 },
-    { left: leftX, top: midY1, bias: 9 },
-    { left: leftX, top: midY2, bias: 10 },
-    { left: leftX, top: midY3, bias: 11 },
-    { left: centerRightX, top: safeBottom, bias: 12 },
-    { left: centerLeftX, top: safeBottom, bias: 13 },
-    { left: centerRightX, top: safeTop, bias: 14 },
-    { left: centerLeftX, top: safeTop, bias: 15 },
-  ];
-
-  const scoreRect = (left: number, top: number): number => {
-    const pad = 4;
-    const cand = {
-      left: left - pad,
-      top: top - pad,
-      right: left + btnWidth + pad,
-      bottom: top + btnHeight + pad,
-    };
-    let score = 0;
-    for (const obs of obstacles) {
-      const area = rectOverlapArea(cand, obs);
-      if (area > 0) {
-        score += area * obs.weight;
-      }
-    }
-    return score;
-  };
-
-  const clampedCurrent = clampButtonPosition(
-    currentLeft,
-    currentTop,
-    btnWidth,
-    btnHeight,
-    viewportWidth,
-    viewportHeight,
-    margin
-  );
-  const currentScore = scoreRect(clampedCurrent.left, clampedCurrent.top);
-  if (currentScore === 0) {
-    return {
-      left: clampedCurrent.left,
-      top: clampedCurrent.top,
-      overlapScore: 0,
-    };
-  }
-
-  let best = {
-    left: clampedCurrent.left,
-    top: clampedCurrent.top,
-    overlapScore: currentScore,
-    bias: 999,
-  };
-
-  for (const cand of rawCandidates) {
-    const pos = clampButtonPosition(
-      cand.left,
-      cand.top,
-      btnWidth,
-      btnHeight,
-      viewportWidth,
-      viewportHeight,
-      margin
-    );
-    const sc = scoreRect(pos.left, pos.top);
-    if (
-      sc < best.overlapScore ||
-      (sc === best.overlapScore && cand.bias < best.bias)
-    ) {
-      best = {
-        left: pos.left,
-        top: pos.top,
-        overlapScore: sc,
-        bias: cand.bias,
-      };
-    }
-    if (sc === 0 && cand.bias <= 2) {
-      break;
-    }
-  }
-
-  return {
-    left: best.left,
-    top: best.top,
-    overlapScore: best.overlapScore,
-  };
-}
-
-export function collectViewportObstacles(): Array<{
-  left: number;
-  top: number;
-  right: number;
-  bottom: number;
-  weight: number;
-}> {
-  if (typeof document === 'undefined' || typeof window === 'undefined') return [];
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const selectors =
-    'button, a[href], input, select, textarea, [role="button"], [role="tab"], header, nav, [role="dialog"]';
-  const nodes = Array.from(document.querySelectorAll(selectors));
-  const obstacles: Array<{
-    left: number;
-    top: number;
-    right: number;
-    bottom: number;
-    weight: number;
-  }> = [];
-
-  for (const el of nodes) {
-    if (el.closest('[data-help-assistant-root="true"]')) continue;
-    if (!isElementVisible(el)) continue;
-    const rect = el.getBoundingClientRect();
-    if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= vw || rect.top >= vh) continue;
-    // Ignore huge outer containers (like full-screen dialog backdrop); we care about the interactive controls inside
-    const coversAlmostScreen = rect.width > vw * 0.85 && rect.height > vh * 0.7;
-    if (coversAlmostScreen) continue;
-
-    const tag = el.tagName.toLowerCase();
-    const isHeaderOrNav = tag === 'header' || tag === 'nav';
-    const weight = isHeaderOrNav ? 8 : 14;
-    obstacles.push({
-      left: rect.left,
-      top: rect.top,
-      right: rect.right,
-      bottom: rect.bottom,
-      weight,
-    });
-  }
-  return obstacles;
-}
-
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -232,97 +43,6 @@ function readFileAsDataUrl(file: File): Promise<string> {
     reader.onerror = () => reject(new Error('No se pudo leer el archivo seleccionado.'));
     reader.readAsDataURL(file);
   });
-}
-
-async function resizeImageFileForAi(
-  file: File,
-  maxDim = 1440,
-  maxLength = 750_000
-): Promise<string> {
-  if (file.size > 16 * 1024 * 1024) {
-    throw new Error('La imagen no puede superar los 16 MB.');
-  }
-
-  let bitmap: ImageBitmap | null = null;
-  let img: HTMLImageElement | null = null;
-  let srcWidth = 0;
-  let srcHeight = 0;
-
-  if (typeof createImageBitmap === 'function') {
-    try {
-      bitmap = await createImageBitmap(file);
-      srcWidth = bitmap.width;
-      srcHeight = bitmap.height;
-    } catch {
-      bitmap = null;
-    }
-  }
-
-  if (!bitmap) {
-    const loadImageFromSource = (src: string): Promise<HTMLImageElement> =>
-      new Promise((resolve, reject) => {
-        const imageEl = new Image();
-        imageEl.onload = () => resolve(imageEl);
-        imageEl.onerror = () => reject(new Error('No se pudo decodificar la imagen seleccionada.'));
-        imageEl.src = src;
-      });
-
-    let objectUrl: string | null = null;
-    try {
-      objectUrl = URL.createObjectURL(file);
-      img = await loadImageFromSource(objectUrl);
-    } catch {
-      const rawDataUrl = await readFileAsDataUrl(file);
-      img = await loadImageFromSource(rawDataUrl);
-    } finally {
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    }
-    srcWidth = img.width || 640;
-    srcHeight = img.height || 480;
-  }
-
-  const drawSource = (ctx: CanvasRenderingContext2D, w: number, h: number) => {
-    if (bitmap) ctx.drawImage(bitmap, 0, 0, w, h);
-    else if (img) ctx.drawImage(img, 0, 0, w, h);
-  };
-
-  try {
-    let targetMax = maxDim;
-    const qualities = [0.86, 0.74, 0.6, 0.46];
-    for (let pass = 0; pass < 3; pass++) {
-      const scale = Math.min(1, targetMax / Math.max(srcWidth || 1, srcHeight || 1));
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.max(1, Math.round((srcWidth || 640) * scale));
-      canvas.height = Math.max(1, Math.round((srcHeight || 480) * scale));
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('No se pudo inicializar el procesador gráfico.');
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      drawSource(ctx, canvas.width, canvas.height);
-      for (const q of qualities) {
-        const dataUrl = canvas.toDataURL('image/jpeg', q);
-        if (dataUrl.length <= maxLength) return dataUrl;
-      }
-      targetMax = Math.max(420, Math.round(targetMax * 0.72));
-    }
-
-    const finalCanvas = document.createElement('canvas');
-    finalCanvas.width = 480;
-    finalCanvas.height = Math.max(
-      240,
-      Math.round((480 * (srcHeight || 360)) / Math.max(1, srcWidth || 640))
-    );
-    const finalCtx = finalCanvas.getContext('2d');
-    if (!finalCtx) throw new Error('No se pudo comprimir la foto.');
-    finalCtx.fillStyle = '#FFFFFF';
-    finalCtx.fillRect(0, 0, finalCanvas.width, finalCanvas.height);
-    drawSource(finalCtx, finalCanvas.width, finalCanvas.height);
-    return finalCanvas.toDataURL('image/jpeg', 0.48);
-  } finally {
-    if (bitmap && typeof bitmap.close === 'function') {
-      bitmap.close();
-    }
-  }
 }
 
 async function extractVideoKeyframes(file: File): Promise<string[]> {
@@ -406,14 +126,9 @@ export async function processMediaFileForAi(file: File): Promise<AiMediaAttachme
     mime === 'text/plain' || mime === 'text/csv' || /\.(txt|csv|log|json)$/i.test(name);
 
   if (isImage) {
-    const dataUrl = await resizeImageFileForAi(file, 1440, 750_000);
-    return {
-      kind: 'image',
-      name,
-      mimeType: 'image/jpeg',
-      dataUrl,
-      previewUrl: dataUrl,
-    };
+    throw new Error(
+      'No se admiten archivos de imagen en el asistente IA. Puedes adjuntar audios (MP3/WAV/OGG/M4A), videos o documentos (PDF/TXT/CSV).'
+    );
   }
 
   if (isVideo) {
@@ -479,7 +194,7 @@ export async function processMediaFileForAi(file: File): Promise<AiMediaAttachme
   }
 
   throw new Error(
-    'Formato no soportado. Adjunta imagen (JPG/PNG/WEBP/AVIF), video (MP4/WEBM/MOV), audio (MP3/WAV/OGG/M4A) o documento (PDF/TXT/CSV).'
+    'Formato no soportado. Adjunta audio (MP3/WAV/OGG/M4A), video (MP4/WEBM/MOV) o documento (PDF/TXT/CSV).'
   );
 }
 

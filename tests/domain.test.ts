@@ -408,21 +408,15 @@ test('Admin first-device and IP lock is enforced in Firestore rules, server API,
   assert.equal(appCode.includes("adminDeviceLock.status === 'blocked'"), true);
 });
 
-test('HelpAssistant supports auto-teleport collision avoidance, press-and-drag, full media, and environment capture', async () => {
-  const { findSafeFloatingPosition } = await import('../src/lib/environment.ts');
-  const pos = findSafeFloatingPosition({
-    currentLeft: 1020,
-    currentTop: 70,
-    btnWidth: 166,
-    btnHeight: 36,
-    viewportWidth: 1200,
-    viewportHeight: 800,
-    hasTopHeader: true,
-    obstacles: [{ left: 1000, top: 60, right: 1190, bottom: 120, weight: 14 }],
-  });
-  // Must relocate away from the overlapping top-right obstacle
-  assert.notEqual(pos.top, 70);
-  assert.equal(pos.overlapScore, 0);
+test('HelpAssistant supports user drag-and-drop, audio/video/doc media without AI image upload, and environment capture', async () => {
+  const { clampButtonPosition } = await import('../src/lib/environment.ts');
+  const clamped = clampButtonPosition(1500, 900, 166, 36, 1200, 800, 10);
+  assert.equal(clamped.left, 1024);
+  assert.equal(clamped.top, 754);
+
+  const envCode = fs.readFileSync('src/lib/environment.ts', 'utf8');
+  assert.equal(envCode.includes('findSafeFloatingPosition'), false);
+  assert.equal(envCode.includes('No se admiten archivos de imagen en el asistente IA'), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('parseFlexibleMediaDataUrl'), true);
@@ -431,9 +425,46 @@ test('HelpAssistant supports auto-teleport collision avoidance, press-and-drag, 
 
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes('handleButtonPointerDown'), true);
-  assert.equal(helpCode.includes('runAutoTeleportCheck'), true);
+  assert.equal(helpCode.includes('runAutoTeleportCheck'), false);
   assert.equal(helpCode.includes('captureAppEnvironmentContext'), true);
-  assert.equal(helpCode.includes('image/*,video/*,audio/*,.pdf,.txt,.csv'), true);
+  assert.equal(helpCode.includes("accept={aiDisconnected ? 'image/*,.pdf' : 'audio/*,video/*,.pdf,.txt,.csv'}"), true);
 });
+
+test('RIF verifications and account creations route to Admin Console with strict Firestore rules', () => {
+  const firebaseCode = fs.readFileSync('src/lib/firebase.ts', 'utf8');
+  assert.equal(firebaseCode.includes("ACCOUNT_REQUESTS: 'solicitudes_cuentas'"), true);
+  assert.equal(firebaseCode.includes("MERCHANT_VERIFICATIONS: 'verificaciones_rif_comercios'"), true);
+
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
+    entities: Record<string, unknown>;
+    firestore: Record<string, unknown>;
+  };
+  assert.ok(blueprint.entities.AccountCreationRequest);
+  assert.ok(blueprint.entities.MerchantVerificationRequest);
+  assert.ok(blueprint.firestore['/solicitudes_cuentas/{requestId}']);
+  assert.ok(blueprint.firestore['/verificaciones_rif_comercios/{verificationId}']);
+
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rulesCode.includes('match /solicitudes_cuentas/{requestId}'), true);
+  assert.equal(rulesCode.includes('match /verificaciones_rif_comercios/{verificationId}'), true);
+  assert.equal(rulesCode.includes('isValidAccountRequest(incoming())'), true);
+  assert.equal(rulesCode.includes('isValidMerchantVerification(incoming())'), true);
+  assert.equal(rulesCode.includes('incoming().verificado == existing().verificado'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('COLLECTIONS.ACCOUNT_REQUESTS'), true);
+  assert.equal(apiCode.includes('COLLECTIONS.MERCHANT_VERIFICATIONS'), true);
+  assert.equal(apiCode.includes('subscribeAccountRequestsForAdmin'), true);
+  assert.equal(apiCode.includes('subscribeMerchantVerificationsForAdmin'), true);
+  assert.equal(apiCode.includes('adminReviewAccountRequest'), true);
+  assert.equal(apiCode.includes('adminReviewMerchantVerification'), true);
+
+  const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
+  assert.equal(adminCode.includes('Solicitudes de creación de cuentas'), true);
+  assert.equal(adminCode.includes('Verificaciones por RIF y de comercios'), true);
+  assert.equal(adminCode.includes('adminReviewAccountRequest'), true);
+  assert.equal(adminCode.includes('adminReviewMerchantVerification'), true);
+});
+
 
 

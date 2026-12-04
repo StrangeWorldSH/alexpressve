@@ -387,7 +387,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setLoginPassword('');
     setLoginError(null);
     setLoginSuccess(
-      `Tienda "${res.storeName}" registrada en Venezuela (${res.seniat.message}). Inicia sesión para acceder a tu panel comercial.`
+      `Tienda "${res.storeName}" registrada en Venezuela (${res.seniat.message}). Tu solicitud de creación de cuenta fue enviada a la Consola de Administración; ya puedes iniciar sesión.`
     );
     setActiveTab('login');
   };

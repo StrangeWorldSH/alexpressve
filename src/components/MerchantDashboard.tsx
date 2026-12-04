@@ -560,6 +560,39 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                 </div>
               </div>
             )}
+            {merchant.accountApprovalStatus === 'pending_review' && (
+              <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 flex items-start gap-2.5 text-xs text-sky-950">
+                <ShieldCheck className="w-4 h-4 text-sky-700 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Solicitud de creación de cuenta enviada a Consola de Administración</p>
+                  <p className="mt-0.5">
+                    Un administrador está revisando los datos de apertura de tu comercio ({merchant.docType}: {merchant.docNumber}).
+                  </p>
+                </div>
+              </div>
+            )}
+            {merchant.accountApprovalStatus === 'rejected' && (
+              <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-950">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Creación de cuenta rechazada por Administración</p>
+                  <p className="mt-0.5">
+                    {merchant.accountRejectionReason || 'Contacta a soporte en Ayuda para regularizar el registro.'}
+                  </p>
+                </div>
+              </div>
+            )}
+            {!merchant.verified && merchant.verificationStatus === 'pending_review' && (
+              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-start gap-2.5 text-xs text-amber-950">
+                <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Verificación por RIF / identidad en revisión administrativa</p>
+                  <p className="mt-0.5">
+                    {merchant.verificationSummary || 'Tu verificación fue enviada a la Consola de Administración.'}
+                  </p>
+                </div>
+              </div>
+            )}
 
             {/* INICIO */}
             {view === 'inicio' && (

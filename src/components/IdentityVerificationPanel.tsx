@@ -68,6 +68,7 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
 
   const [verifying, setVerifying] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [submittedNotice, setSubmittedNotice] = useState<string | null>(null);
   const [aiResult, setAiResult] = useState<IdentityVerificationResult | null>(null);
   const [cameras, setCameras] = useState<VideoCameraDevice[]>([]);
   const [selectedCameraId, setSelectedCameraId] = useState('');
@@ -325,6 +326,7 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
 
   const handleSubmitVerification = async () => {
     setVerifyError(null);
+    setSubmittedNotice(null);
     setAiResult(null);
 
     if (!cedulaDataUrl) {
@@ -342,7 +344,7 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
 
     setVerifying(true);
     try {
-      const { result, merchant: updatedMerchant } = await verifyMerchantIdentityWithAi({
+      const { result, merchant: updatedMerchant, submittedToAdmin } = await verifyMerchantIdentityWithAi({
         merchant,
         cedulaImage: cedulaDataUrl,
         rifImage: rifDataUrl || undefined,
@@ -352,14 +354,19 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
       });
 
       setAiResult(result);
-      if (result.verified && updatedMerchant) {
+      if (updatedMerchant) {
         onMerchantUpdated(updatedMerchant);
+      }
+      if (submittedToAdmin) {
+        setSubmittedNotice(
+          `Tu verificación (${merchant.docType}: ${merchant.docNumber}) fue enviada a la Consola de Administración. Se activará la insignia verificada apenas un administrador la apruebe.`
+        );
       }
     } catch (err) {
       setVerifyError(
         err instanceof Error
           ? err.message
-          : 'Las IAs de verificación no están disponibles en este momento. Por favor, inténtalo más tarde.'
+          : 'No se pudo enviar la verificación en este momento. Por favor, inténtalo más tarde.'
       );
     } finally {
       setVerifying(false);
@@ -373,10 +380,10 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
           <ShieldAlert className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
           <div>
             <h2 className="font-display text-lg font-bold text-slate-950">
-              Verifica tu cuenta con la IA de AlExpressVE
+              Verifica tu cuenta y RIF en la Consola de Administración
             </h2>
             <p className="text-sm text-slate-700 mt-0.5">
-              Todas las cuentas nuevas inician sin verificar. Completa estos documentos y la videollamada guiada para activar tu insignia de comercio verificado ante los clientes; una vez aprobada, este apartado desaparecerá.
+              Todas las cuentas nuevas inician sin verificar. Completa estos documentos y la videollamada guiada para enviar tu expediente de RIF/Cédula a revisión administrativa.
             </p>
           </div>
         </div>
@@ -384,6 +391,33 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
           {merchant.docType} · {merchant.docNumber}
         </span>
       </section>
+
+      {merchant.verificationStatus === 'pending_review' && (
+        <div className="rounded-2xl bg-sky-50 border border-sky-200 p-4 flex items-start gap-3 text-xs text-sky-950">
+          <ShieldCheck className="w-5 h-5 text-sky-700 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold text-sm">Verificación enviada a la Consola de Administración</p>
+            <p className="mt-0.5">
+              {merchant.verificationSummary ||
+                'Tus recaudos de RIF / Cédula y biometría están en cola de revisión administrativa.'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {merchant.verificationStatus === 'rejected' && (
+        <div className="rounded-2xl bg-red-50 border border-red-200 p-4 flex items-start gap-3 text-xs text-red-950">
+          <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-bold text-sm">Verificación anterior rechazada por Administración</p>
+            <p className="mt-0.5">
+              {merchant.verificationRejectionReason ||
+                merchant.verificationSummary ||
+                'Corrige las fotografías solicitadas y vuelve a enviar tu verificación.'}
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Paso 1: Documentos */}
       <section className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
@@ -686,31 +720,38 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
           </div>
         )}
 
-        {aiResult && !aiResult.verified && (
+        {submittedNotice && (
+          <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-sm text-emerald-950 flex items-start gap-2.5">
+            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+            <span>{submittedNotice}</span>
+          </div>
+        )}
+
+        {aiResult && !submittedNotice && !aiResult.verified && (
           <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-sm text-amber-950 space-y-2">
             <div className="flex items-start gap-2 font-bold">
               <AlertCircle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-              <span>La IA no pudo aprobar esta verificación todavía</span>
+              <span>Pre-chequeo de recaudos</span>
             </div>
             <p className="text-xs text-amber-900 pl-6">{aiResult.reason}</p>
             {aiResult.checklist && (
               <div className="pl-6 flex flex-wrap gap-3 text-xs font-semibold">
                 <span className={aiResult.checklist.cedulaMatch ? 'text-emerald-700' : 'text-red-700'}>
-                  Cédula: {aiResult.checklist.cedulaMatch ? 'Aprobada' : 'Repetir foto'}
+                  Cédula: {aiResult.checklist.cedulaMatch ? 'Legible' : 'Revisar'}
                 </span>
                 <span>·</span>
                 <span className={aiResult.checklist.rifMatch ? 'text-emerald-700' : 'text-red-700'}>
-                  RIF: {aiResult.checklist.rifMatch ? 'Aprobado' : 'Repetir foto'}
+                  RIF: {aiResult.checklist.rifMatch ? 'Legible' : 'Revisar'}
                 </span>
                 <span>·</span>
                 <span className={aiResult.checklist.livenessMatch ? 'text-emerald-700' : 'text-red-700'}>
-                  Videollamada facial: {aiResult.checklist.livenessMatch ? 'Aprobada' : 'Repetir videollamada'}
+                  Videollamada facial: {aiResult.checklist.livenessMatch ? 'Completada' : 'Revisar'}
                 </span>
                 {aiResult.checklist.faceMatch !== undefined && (
                   <>
                     <span>·</span>
                     <span className={aiResult.checklist.faceMatch ? 'text-emerald-700' : 'text-red-700'}>
-                      Coincidencia rostro-cédula: {aiResult.checklist.faceMatch ? 'Aprobada' : 'No coincide'}
+                      Coincidencia rostro-cédula: {aiResult.checklist.faceMatch ? 'Correcta' : 'Por confirmar'}
                     </span>
                   </>
                 )}
@@ -721,7 +762,7 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <p className="text-xs text-slate-600 max-w-xl">
-            Si las IAs están saturadas o sin servicio temporalmente, el sistema rechazará el intento y deberás volver a intentarlo más tarde (la verificación nunca se omite).
+            Tu comprobante RIF, Cédula y video facial se enviarán directamente a la Consola de Administración para aprobación oficial.
           </p>
           <button
             type="button"
@@ -732,12 +773,12 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
             {verifying ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Verificando con IA...
+                Enviando a Consola Admin...
               </>
             ) : (
               <>
                 <ShieldCheck className="w-4 h-4" />
-                Enviar y verificar cuenta
+                Enviar verificación a Consola Admin
               </>
             )}
           </button>

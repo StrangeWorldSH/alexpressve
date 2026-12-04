@@ -16,7 +16,6 @@ import {
   FolderTree,
   Headset,
   IdCard,
-  ImagePlus,
   Landmark,
   LayoutDashboard,
   Loader2,
@@ -53,7 +52,9 @@ import {
   adminProcessRefund,
   adminRemoveAdminRole,
   adminResolveCancellationRequest,
+  adminReviewAccountRequest,
   adminReviewBuyerKyc,
+  adminReviewMerchantVerification,
   adminRevokeVerification,
   adminSaveAdminRole,
   adminSaveExchangeRateConfig,
@@ -71,12 +72,12 @@ import {
   claimSupportChatAsAdmin,
   closeSupportChat,
   loadExchangeRateConfig,
-  normalizeImageFileToDataUrl,
   pingAdminOnline,
   replyToAiQuestionAsAdmin,
   sendNotification,
   sendSupportMessage,
   slugify,
+  subscribeAccountRequestsForAdmin,
   subscribeAccountingRecords,
   subscribeAdminsForAdmin,
   subscribeAiQuestionsForAdmin,
@@ -92,6 +93,7 @@ import {
   subscribeAllTicketsForAdmin,
   subscribeAuditLogs,
   subscribeCategories,
+  subscribeMerchantVerificationsForAdmin,
   subscribePrimaryAdminDeviceLock,
   subscribeSupportMessages,
   subscribeTicketReplies,
@@ -100,6 +102,7 @@ import { round2 } from '../lib/commission';
 import { detectDeviceContext } from '../lib/device';
 import { captureAppEnvironmentContext, processMediaFileForAi } from '../lib/environment';
 import type {
+  AccountCreationRequest,
   AdminDeviceLockStatus,
   AdminUserRecord,
   AiMediaAttachment,
@@ -114,6 +117,7 @@ import type {
   LegalAccountingRecord,
   MasterPurchase,
   MerchantAccount,
+  MerchantVerificationRequest,
   NotificationEventKey,
   PrimaryAdminDeviceRecord,
   Product,
@@ -180,6 +184,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   // Live Firestore subscriptions
   const [buyers, setBuyers] = useState<BuyerAccount[]>([]);
   const [merchants, setMerchants] = useState<MerchantAccount[]>([]);
+  const [accountRequests, setAccountRequests] = useState<AccountCreationRequest[]>([]);
+  const [merchantVerifications, setMerchantVerifications] = useState<MerchantVerificationRequest[]>([]);
   const [kycSessions, setKycSessions] = useState<BuyerKycSession[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<CategoryRecord[]>(DEFAULT_CATEGORIES);
@@ -197,6 +203,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
 
   // Section filters & forms
   const [searchTerm, setSearchTerm] = useState('');
+  const [verifFilter, setVerifFilter] = useState<'all' | 'cuentas' | 'rif' | 'kyc'>('all');
+  const [accountRejectNotes, setAccountRejectNotes] = useState<Record<string, string>>({});
+  const [rifRejectNotes, setRifRejectNotes] = useState<Record<string, string>>({});
   const [kycRejectNotes, setKycRejectNotes] = useState<Record<string, string>>({});
   const [paymentRejectNotes, setPaymentRejectNotes] = useState<Record<string, string>>({});
   const [cancelNotes, setCancelNotes] = useState<Record<string, string>>({});
@@ -249,7 +258,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [masterAiMsgs, setMasterAiMsgs] = useState<HelpChatMessage[]>([
     {
       role: 'model',
-      text: 'IA Técnica Administrativa activa. Puedes consultar arquitectura, Firebase Rules, métricas o analizar imágenes sin restricciones.',
+      text: 'IA Técnica Administrativa activa. Puedes consultar arquitectura, Firebase Rules, métricas, entorno actual o adjuntar audios, videos y documentos PDF/TXT/CSV.',
       createdAt: new Date().toISOString(),
     },
   ]);
@@ -301,6 +310,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     const unsubs = [
       subscribeAllBuyersForAdmin(setBuyers, onSubError),
       subscribeAllMerchantsForAdmin(setMerchants, onSubError),
+      subscribeAccountRequestsForAdmin(setAccountRequests, onSubError),
+      subscribeMerchantVerificationsForAdmin(setMerchantVerifications, onSubError),
       subscribeAllKycSessionsForAdmin(setKycSessions, onSubError),
       subscribeAllProductsForAdmin(setProducts, onSubError),
       subscribeCategories((items) => {
@@ -346,10 +357,20 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   }, [chatMessages]);
 
   // Derived KPI counts
+  const pendingAccountRequestsCount = useMemo(
+    () => accountRequests.filter((r) => r.status === 'pending_review').length,
+    [accountRequests]
+  );
+  const pendingMerchantVerificationsCount = useMemo(
+    () => merchantVerifications.filter((r) => r.status === 'pending_review').length,
+    [merchantVerifications]
+  );
   const pendingKycCount = useMemo(
     () => kycSessions.filter((s) => s.status === 'pending_review').length,
     [kycSessions]
   );
+  const pendingVerificationsTotal =
+    pendingAccountRequestsCount + pendingMerchantVerificationsCount + pendingKycCount;
   const pendingPaymentsCount = useMemo(
     () => masterPurchases.filter((p) => p.paymentStatus === 'submitted').length,
     [masterPurchases]
@@ -557,7 +578,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'dashboard', label: '1. Dashboard', icon: <LayoutDashboard className="w-4 h-4 shrink-0" /> },
     { id: 'compradores', label: '2. Compradores', icon: <Users className="w-4 h-4 shrink-0" />, badge: buyers.length },
     { id: 'comercios', label: '3. Comercios', icon: <Store className="w-4 h-4 shrink-0" />, badge: merchants.length },
-    { id: 'verificaciones', label: '4. Verificaciones', icon: <IdCard className="w-4 h-4 shrink-0" />, badge: pendingKycCount },
+    { id: 'verificaciones', label: '4. Verificaciones', icon: <IdCard className="w-4 h-4 shrink-0" />, badge: pendingVerificationsTotal },
     { id: 'productos', label: '5. Productos', icon: <ShoppingBag className="w-4 h-4 shrink-0" /> },
     { id: 'categorias', label: '6. Categorías', icon: <FolderTree className="w-4 h-4 shrink-0" /> },
     { id: 'pedidos', label: '7. Pedidos', icon: <Package className="w-4 h-4 shrink-0" /> },
@@ -790,11 +811,17 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 tabular-nums">
                 <button
                   type="button"
-                  onClick={() => setSection('verificaciones')}
+                  onClick={() => {
+                    setVerifFilter('all');
+                    setSection('verificaciones');
+                  }}
                   className="aev-card p-5 text-left hover:border-amber-400 transition-colors cursor-pointer"
                 >
-                  <p className="text-xs font-bold text-slate-500">KYC Compradores pendientes</p>
-                  <p className="text-3xl font-extrabold text-amber-700 mt-1">{pendingKycCount}</p>
+                  <p className="text-xs font-bold text-slate-500">Cuentas / RIF / KYC pendientes</p>
+                  <p className="text-3xl font-extrabold text-amber-700 mt-1">{pendingVerificationsTotal}</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {pendingAccountRequestsCount} cuentas · {pendingMerchantVerificationsCount} RIF · {pendingKycCount} KYC
+                  </p>
                 </button>
                 <button
                   type="button"
@@ -1079,22 +1106,403 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
             </section>
           )}
 
-          {/* 4. VERIFICACIONES (KYC COMPRADORES + TIENDAS) */}
+          {/* 4. VERIFICACIONES (CUENTAS NUEVAS + RIF COMERCIOS + KYC COMPRADORES) */}
           {section === 'verificaciones' && (
             <section className="space-y-5">
-              <div className="aev-card p-6 space-y-4">
-                <div>
-                  <h2 className="font-display text-lg font-extrabold text-slate-950">
-                    Revisión biométrica y documental de compradores (KYC)
-                  </h2>
-                  <p className="text-xs text-slate-500">
-                    Inspecciona la fotografía de cédula y la captura facial en vivo antes de aprobar el acceso al marketplace.
-                  </p>
-                </div>
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    { id: 'all', label: `Todo (${pendingVerificationsTotal} pendientes)` },
+                    { id: 'cuentas', label: `Creación de cuentas (${pendingAccountRequestsCount})` },
+                    { id: 'rif', label: `Verificaciones por RIF (${pendingMerchantVerificationsCount})` },
+                    { id: 'kyc', label: `KYC Compradores (${pendingKycCount})` },
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setVerifFilter(t.id)}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                      verifFilter === t.id
+                        ? 'bg-slate-950 text-amber-300 border-slate-950'
+                        : 'bg-white text-slate-700 border-slate-200 hover:border-amber-400'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
 
-                {kycSessions.length === 0 ? (
-                  <p className="text-xs text-slate-500 py-8 text-center">No hay sesiones KYC enviadas aún.</p>
-                ) : (
+              {/* 4A. SOLICITUDES DE CREACIÓN DE CUENTAS (COMERCIOS Y COMPRADORES) */}
+              {(verifFilter === 'all' || verifFilter === 'cuentas') && (
+                <div className="aev-card p-6 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="font-display text-lg font-extrabold text-slate-950">
+                        Solicitudes de creación de cuentas ({accountRequests.length})
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        Cada registro de comprador o comercio llega automáticamente aquí para aprobación o rechazo administrativo.
+                      </p>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-950 text-xs font-extrabold tabular-nums">
+                      {pendingAccountRequestsCount} pendientes
+                    </span>
+                  </div>
+
+                  {accountRequests.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-6 text-center">
+                      No hay solicitudes de creación de cuentas registradas aún.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      {accountRequests.map((req) => (
+                        <div
+                          key={req.id}
+                          className="p-4 rounded-2xl border border-slate-200 bg-slate-50 space-y-2.5 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`px-2 py-0.5 rounded-lg font-extrabold uppercase ${
+                                  req.accountType === 'comercio'
+                                    ? 'bg-amber-200 text-amber-950'
+                                    : 'bg-sky-100 text-sky-900'
+                                }`}
+                              >
+                                {req.accountType === 'comercio' ? 'Comercio' : 'Comprador'}
+                              </span>
+                              <span className="font-extrabold text-sm text-slate-950">
+                                {req.storeName ? `${req.storeName} (${req.fullName})` : req.fullName}
+                              </span>
+                              <span className="font-mono text-slate-700">
+                                {req.docType}: {req.docNumber}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-lg font-bold ${
+                                  req.status === 'approved'
+                                    ? 'bg-emerald-100 text-emerald-900'
+                                    : req.status === 'rejected'
+                                      ? 'bg-red-100 text-red-900'
+                                      : 'bg-amber-100 text-amber-950'
+                                }`}
+                              >
+                                {req.status}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[11px] text-slate-500">
+                              {new Date(req.createdAt).toLocaleString('es-VE')}
+                            </span>
+                          </div>
+
+                          <p className="text-slate-700">
+                            {req.email} · {req.phone || 'Sin teléfono'}
+                            {req.address ? ` · Dir: ${req.address}` : ''}
+                          </p>
+                          {(req.seniatStatus || req.seniatTaxpayerName) && (
+                            <p className="text-slate-600 font-mono text-[11px]">
+                              SENIAT: {req.seniatStatus || 'N/A'}
+                              {req.seniatTaxpayerName ? ` · Razón Social: ${req.seniatTaxpayerName}` : ''}
+                            </p>
+                          )}
+                          {req.rejectionReason && (
+                            <p className="text-red-700 font-semibold">Motivo rechazo: {req.rejectionReason}</p>
+                          )}
+
+                          {req.status === 'pending_review' && (
+                            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
+                              <input
+                                type="text"
+                                value={accountRejectNotes[req.id] || ''}
+                                onChange={(e) =>
+                                  setAccountRejectNotes((p) => ({ ...p, [req.id]: e.target.value }))
+                                }
+                                placeholder="Motivo de rechazo (obligatorio si rechazas)"
+                                className="flex-1 min-w-[200px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+                              />
+                              <button
+                                type="button"
+                                disabled={busyId === req.id}
+                                onClick={async () => {
+                                  setBusyId(req.id);
+                                  try {
+                                    await adminReviewAccountRequest(req, 'approved', '', adminActor);
+                                    showToast('success', `Cuenta aprobada para ${req.storeName || req.fullName}.`);
+                                  } catch (err) {
+                                    showToast(
+                                      'error',
+                                      err instanceof Error ? err.message : 'No se pudo aprobar la cuenta.'
+                                    );
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Aprobar cuenta
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === req.id}
+                                onClick={async () => {
+                                  const note = (accountRejectNotes[req.id] || '').trim();
+                                  if (note.length < 4) {
+                                    showToast('error', 'Indica el motivo del rechazo antes de rechazar la cuenta.');
+                                    return;
+                                  }
+                                  setBusyId(req.id);
+                                  try {
+                                    await adminReviewAccountRequest(req, 'rejected', note, adminActor);
+                                    showToast('success', `Cuenta rechazada para ${req.storeName || req.fullName}.`);
+                                  } catch (err) {
+                                    showToast(
+                                      'error',
+                                      err instanceof Error ? err.message : 'No se pudo rechazar la cuenta.'
+                                    );
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Rechazar
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 4B. VERIFICACIONES POR RIF Y DE COMERCIOS */}
+              {(verifFilter === 'all' || verifFilter === 'rif') && (
+                <div className="aev-card p-6 space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="font-display text-lg font-extrabold text-slate-950">
+                        Verificaciones por RIF y de comercios ({merchantVerifications.length})
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        Expedientes de RIF, Cédula, actualización a RIF desde Ajustes y capturas faciales de tiendas.
+                      </p>
+                    </div>
+                    <span className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-950 text-xs font-extrabold tabular-nums">
+                      {pendingMerchantVerificationsCount} pendientes
+                    </span>
+                  </div>
+
+                  {merchantVerifications.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-6 text-center">
+                      No hay verificaciones de RIF o comercios enviadas aún.
+                    </p>
+                  ) : (
+                    <div className="space-y-4">
+                      {merchantVerifications.map((ver) => (
+                        <div
+                          key={ver.id}
+                          className="p-4 rounded-2xl border border-slate-200 bg-slate-50 space-y-3 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-extrabold text-sm text-slate-950">{ver.storeName}</span>
+                                <span className="font-mono font-bold px-2 py-0.5 rounded-lg bg-slate-200 text-slate-900">
+                                  {ver.docType}: {ver.docNumber}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-lg bg-sky-100 text-sky-900 font-bold">
+                                  {ver.requestType === 'actualizacion_a_rif'
+                                    ? 'Actualización a RIF'
+                                    : ver.requestType === 'verificacion_rif_identidad'
+                                      ? 'Verificación RIF + Identidad'
+                                      : 'Verificación Cédula + Identidad'}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-lg font-bold ${
+                                    ver.status === 'approved'
+                                      ? 'bg-emerald-100 text-emerald-900'
+                                      : ver.status === 'rejected'
+                                        ? 'bg-red-100 text-red-900'
+                                        : 'bg-amber-100 text-amber-950'
+                                  }`}
+                                >
+                                  {ver.status}
+                                </span>
+                              </div>
+                              <p className="text-slate-600">
+                                Propietario: <strong>{ver.sellerName}</strong> · SENIAT: {ver.seniatStatus}
+                                {ver.seniatTaxpayerName ? ` (${ver.seniatTaxpayerName})` : ''}
+                              </p>
+                            </div>
+                            <span className="font-mono text-[11px] text-slate-500">
+                              {new Date(ver.createdAt).toLocaleString('es-VE')}
+                            </span>
+                          </div>
+
+                          <p className="text-slate-700 bg-white p-2.5 rounded-xl border border-slate-200">
+                            {ver.aiPrecheckSummary}
+                          </p>
+                          {ver.rejectionReason && (
+                            <p className="text-red-700 font-semibold">Motivo rechazo: {ver.rejectionReason}</p>
+                          )}
+
+                          {(ver.rifImageUrl || ver.cedulaImageUrl || ver.faceFrames.length > 0) && (
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                              {ver.rifImageUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPreviewMedia({
+                                      url: ver.rifImageUrl!,
+                                      title: `Comprobante RIF · ${ver.storeName} (${ver.docNumber})`,
+                                    })
+                                  }
+                                  className="block text-left cursor-pointer group"
+                                >
+                                  <img
+                                    src={ver.rifImageUrl}
+                                    alt="Comprobante RIF"
+                                    className="w-full h-28 object-cover rounded-xl border border-amber-300 bg-white group-hover:border-amber-500"
+                                  />
+                                  <span className="text-[11px] font-bold text-amber-800 group-hover:underline">
+                                    Ver RIF ampliado
+                                  </span>
+                                </button>
+                              )}
+                              {ver.cedulaImageUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setPreviewMedia({
+                                      url: ver.cedulaImageUrl!,
+                                      title: `Cédula propietario · ${ver.sellerName}`,
+                                    })
+                                  }
+                                  className="block text-left cursor-pointer group"
+                                >
+                                  <img
+                                    src={ver.cedulaImageUrl}
+                                    alt="Cédula comercio"
+                                    className="w-full h-28 object-cover rounded-xl border border-slate-300 bg-white group-hover:border-amber-500"
+                                  />
+                                  <span className="text-[11px] font-bold text-slate-700 group-hover:underline">
+                                    Ver cédula ampliada
+                                  </span>
+                                </button>
+                              )}
+                              {ver.faceFrames.map((url, idx) => (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  onClick={() =>
+                                    setPreviewMedia({
+                                      url,
+                                      title: `Captura facial #${idx + 1} · ${ver.storeName}`,
+                                    })
+                                  }
+                                  className="block text-left cursor-pointer group"
+                                >
+                                  <img
+                                    src={url}
+                                    alt={`Rostro ${idx + 1}`}
+                                    className="w-full h-28 object-cover rounded-xl border border-slate-300 bg-white group-hover:border-amber-500"
+                                  />
+                                  <span className="text-[11px] text-slate-600 group-hover:underline">
+                                    Captura rostro #{idx + 1}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {ver.status === 'pending_review' && (
+                            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
+                              <input
+                                type="text"
+                                value={rifRejectNotes[ver.id] || ''}
+                                onChange={(e) =>
+                                  setRifRejectNotes((p) => ({ ...p, [ver.id]: e.target.value }))
+                                }
+                                placeholder="Motivo de rechazo (si rechazas RIF / identidad)"
+                                className="flex-1 min-w-[200px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+                              />
+                              <button
+                                type="button"
+                                disabled={busyId === ver.id}
+                                onClick={async () => {
+                                  setBusyId(ver.id);
+                                  try {
+                                    await adminReviewMerchantVerification(ver, 'approved', '', adminActor);
+                                    showToast(
+                                      'success',
+                                      `RIF / verificación aprobada para ${ver.storeName}.`
+                                    );
+                                  } catch (err) {
+                                    showToast(
+                                      'error',
+                                      err instanceof Error ? err.message : 'No se pudo aprobar la verificación.'
+                                    );
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Aprobar RIF y Verificar
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === ver.id}
+                                onClick={async () => {
+                                  const note = (rifRejectNotes[ver.id] || '').trim();
+                                  if (note.length < 4) {
+                                    showToast('error', 'Indica el motivo del rechazo para el comercio.');
+                                    return;
+                                  }
+                                  setBusyId(ver.id);
+                                  try {
+                                    await adminReviewMerchantVerification(ver, 'rejected', note, adminActor);
+                                    showToast(
+                                      'success',
+                                      `Verificación rechazada para ${ver.storeName}.`
+                                    );
+                                  } catch (err) {
+                                    showToast(
+                                      'error',
+                                      err instanceof Error ? err.message : 'No se pudo rechazar la verificación.'
+                                    );
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Rechazar
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(verifFilter === 'all' || verifFilter === 'kyc') && (
+                <div className="aev-card p-6 space-y-4">
+                  <div>
+                    <h2 className="font-display text-lg font-extrabold text-slate-950">
+                      Revisión biométrica y documental de compradores (KYC)
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Inspecciona la fotografía de cédula y la captura facial en vivo antes de aprobar el acceso al marketplace.
+                    </p>
+                  </div>
+
+                  {kycSessions.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-8 text-center">No hay sesiones KYC enviadas aún.</p>
+                  ) : (
                   <div className="space-y-4">
                     {kycSessions.map((ses) => (
                       <div key={ses.id} className="p-4 rounded-2xl border border-slate-200 bg-slate-50 space-y-3 text-xs">
@@ -1230,6 +1638,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   </div>
                 )}
               </div>
+              )}
             </section>
           )}
 
@@ -2243,13 +2652,13 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     if ((!masterAiInput.trim() && !masterAiImage && !masterAiMedia) || masterAiLoading) return;
                     const text =
                       masterAiInput.trim() ||
-                      (masterAiMedia ? `Analiza este medio (${masterAiMedia.name}) en detalle.` : 'Analiza esta imagen en detalle.');
+                      (masterAiMedia ? `Analiza este medio (${masterAiMedia.name}) en detalle.` : 'Analiza la pantalla actual.');
                     const imgSnapshot = masterAiImage;
                     const mediaSnapshot = masterAiMedia;
                     const userMsg: HelpChatMessage = {
                       role: 'user',
                       text,
-                      imagePreview: mediaSnapshot?.previewUrl || imgSnapshot || undefined,
+                      imagePreview: mediaSnapshot?.previewUrl || undefined,
                       mediaKind: mediaSnapshot?.kind,
                       mediaName: mediaSnapshot?.name,
                       createdAt: new Date().toISOString(),
@@ -2272,7 +2681,6 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         message: text,
                         history: historyForApi,
                         context: { screen: 'admin', userRole: 'admin', isAndroid: device.isAndroid, adminPanel: true },
-                        imageDataUrl: (mediaSnapshot?.kind === 'image' ? mediaSnapshot.dataUrl : imgSnapshot) || undefined,
                         mediaAttachments: mediaSnapshot ? [mediaSnapshot] : undefined,
                         environmentContext: envSnap.summary,
                         environmentImageDataUrl: envSnap.visualSnapshotDataUrl,
@@ -2298,15 +2706,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   {(masterAiImage || masterAiMedia) && (
                     <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
                       <div className="flex items-center gap-2 min-w-0">
-                        {(masterAiMedia?.previewUrl || masterAiImage) && (
+                        {masterAiMedia?.previewUrl && (
                           <img
-                            src={masterAiMedia?.previewUrl || masterAiImage}
+                            src={masterAiMedia.previewUrl}
                             alt="Vista previa"
                             className="w-8 h-8 rounded-lg object-cover border border-slate-200 bg-white shrink-0"
                           />
                         )}
                         <span className="font-semibold text-slate-700 truncate">
-                          {masterAiMedia ? `${masterAiMedia.name} (${masterAiMedia.kind}) listo` : 'Imagen lista para análisis visual'}
+                          {masterAiMedia ? `${masterAiMedia.name} (${masterAiMedia.kind}) listo` : 'Medio listo para análisis'}
                         </span>
                       </div>
                       <button
@@ -2323,20 +2731,20 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   )}
                   <div className="flex gap-2">
                     <label
-                      title="Adjuntar imagen, video, audio o PDF para análisis"
+                      title="Adjuntar audio, video o documento (PDF/TXT/CSV) para análisis"
                       className="p-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer shrink-0 flex items-center justify-center"
                     >
-                      <ImagePlus className="w-4 h-4 text-slate-700" />
+                      <Paperclip className="w-4 h-4 text-slate-700" />
                       <input
                         type="file"
-                        accept="image/*,video/*,audio/*,.pdf,.txt,.csv"
+                        accept="audio/*,video/*,.pdf,.txt,.csv"
                         onChange={async (e) => {
                           const file = e.target.files?.[0];
                           if (!file) return;
                           try {
                             const att = await processMediaFileForAi(file);
                             setMasterAiMedia(att);
-                            setMasterAiImage(att.previewUrl || att.dataUrl || '');
+                            setMasterAiImage(att.previewUrl || '');
                           } catch (err) {
                             showToast('error', err instanceof Error ? err.message : 'No se pudo cargar medio.');
                           } finally {
@@ -2360,12 +2768,12 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         try {
                           const att = await processMediaFileForAi(file);
                           setMasterAiMedia(att);
-                          setMasterAiImage(att.previewUrl || att.dataUrl || '');
+                          setMasterAiImage(att.previewUrl || '');
                         } catch (err) {
                           showToast('error', err instanceof Error ? err.message : 'No se pudo pegar medio.');
                         }
                       }}
-                      placeholder="Consulta sobre Firestore, entorno o adjunta foto/video/audio/PDF..."
+                      placeholder="Consulta sobre Firestore, entorno o adjunta audio/video/PDF..."
                       className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-xl"
                     />
                     <button type="submit" disabled={masterAiLoading} className="px-4 py-2 aev-btn-primary text-xs">

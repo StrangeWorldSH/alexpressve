@@ -560,6 +560,30 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
           </button>
         </div>
 
+        {buyer.accountApprovalStatus === 'pending_review' && (
+          <div className="p-4 rounded-xl border border-sky-200 bg-sky-50 text-xs text-sky-950 flex items-start gap-2.5">
+            <Clock className="w-4 h-4 text-sky-700 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Solicitud de creación de cuenta enviada a la Consola de Administración</p>
+              <p className="mt-0.5">
+                Tu registro de comprador ya fue enviado al panel administrativo. Completa también tu verificación KYC abajo para habilitar las compras.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {buyer.accountApprovalStatus === 'rejected' && (
+          <div className="p-4 rounded-xl border border-red-200 bg-red-50 text-xs text-red-950 flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold">Creación de cuenta rechazada por Administración</p>
+              <p className="mt-0.5">
+                {buyer.accountRejectionReason || 'Tu solicitud fue rechazada por el equipo de administración.'}
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* Honest KYC Provider Notice */}
         <div className="p-4 rounded-xl border border-slate-200 bg-white text-xs text-slate-700 flex items-start gap-2.5">
           <ShieldAlert className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />

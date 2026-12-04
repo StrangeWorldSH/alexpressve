@@ -12,6 +12,8 @@ export const COLLECTIONS = {
   BUYER_IDENTIFIERS: 'identificadores_compradores',
   BIOMETRICS: 'biometria_verificaciones',
   MERCHANTS: 'comercios_alexpress',
+  ACCOUNT_REQUESTS: 'solicitudes_cuentas',
+  MERCHANT_VERIFICATIONS: 'verificaciones_rif_comercios',
   PUBLIC_STORES: 'tiendas_publicas',
   CATEGORIES: 'categorias_alexpress',
   PRODUCTS: 'productos_alexpress',

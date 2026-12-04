@@ -4,6 +4,8 @@ export type DocType = 'RIF' | 'CEDULA';
 export type UserRole = 'comprador' | 'vendedor' | 'admin' | 'super_admin';
 
 export type BuyerKycStatus = 'unverified' | 'pending_review' | 'approved' | 'rejected';
+export type AccountApprovalStatus = 'pending_review' | 'approved' | 'rejected';
+export type MerchantVerificationStatus = 'unverified' | 'pending_review' | 'approved' | 'rejected';
 
 export interface StoreLocation {
   lat: number;
@@ -100,6 +102,8 @@ export interface BuyerAccount {
   biometricRetentionUntil?: string;
   suspended: boolean;
   suspensionReason?: string;
+  accountApprovalStatus?: AccountApprovalStatus;
+  accountRejectionReason?: string;
   notificationPrefs: NotificationPreferences;
   createdAt: string;
   updatedAt: string;
@@ -163,11 +167,15 @@ export interface MerchantAccount {
   logoUrl: string;
   verified: boolean;
   verifiedAt?: string;
+  verificationStatus?: MerchantVerificationStatus;
   verificationSummary?: string;
+  verificationRejectionReason?: string;
   suspended: boolean;
   suspensionReason?: string;
   suspendedUntil?: string;
   accountStatus: 'activa' | 'suspendida' | 'eliminacion_solicitada';
+  accountApprovalStatus?: AccountApprovalStatus;
+  accountRejectionReason?: string;
   isAdmin: boolean;
   adminRole?: 'admin' | 'super_admin';
   deletionRequested: boolean;
@@ -175,6 +183,60 @@ export interface MerchantAccount {
   ratingAverage: number;
   ratingCount: number;
   devices: DeviceRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AccountCreationRequest {
+  id: string;
+  uid: string;
+  accountType: 'comprador' | 'comercio';
+  fullName: string;
+  storeName?: string;
+  email: string;
+  phone: string;
+  docType: DocType;
+  docNumber: string;
+  seniatStatus?: string;
+  seniatTaxpayerName?: string;
+  address?: string;
+  status: AccountApprovalStatus;
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  rejectionReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MerchantVerificationRequest {
+  id: string;
+  merchantUid: string;
+  sellerName: string;
+  storeName: string;
+  slug: string;
+  requestType: 'verificacion_rif_identidad' | 'verificacion_identidad' | 'actualizacion_a_rif';
+  docType: DocType;
+  docNumber: string;
+  seniatStatus: string;
+  seniatTaxpayerName?: string;
+  status: 'pending_review' | 'approved' | 'rejected';
+  provider: string;
+  aiPrecheckApproved: boolean;
+  aiPrecheckSummary: string;
+  checklist?: {
+    cedulaOk: boolean;
+    rifOk: boolean;
+    faceVideoOk: boolean;
+    instructionsFollowed: boolean;
+    faceMatchesDocument?: boolean;
+  };
+  cedulaImageUrl?: string;
+  rifImageUrl?: string;
+  faceFrames: string[];
+  instructions: string[];
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  rejectionReason?: string;
   createdAt: string;
   updatedAt: string;
 }

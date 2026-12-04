@@ -3,7 +3,6 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
-  Compass,
   Eye,
   EyeOff,
   FileText,
@@ -42,8 +41,6 @@ import {
 import {
   captureAppEnvironmentContext,
   clampButtonPosition,
-  collectViewportObstacles,
-  findSafeFloatingPosition,
   processMediaFileForAi,
 } from '../lib/environment';
 import type {
@@ -84,7 +81,6 @@ const SELLER_PROMPTS = [
 ];
 
 const STORAGE_POS_KEY = 'aev_help_btn_pos_v1';
-const STORAGE_MODE_KEY = 'aev_help_btn_mode_v1';
 
 function getStaticOfficialGuideNote(question: string): string | null {
   const q = question.toLowerCase();
@@ -109,15 +105,6 @@ function getStaticOfficialGuideNote(question: string): string | null {
   return null;
 }
 
-function readInitialButtonMode(): 'auto' | 'manual' {
-  if (typeof window === 'undefined') return 'auto';
-  try {
-    return localStorage.getItem(STORAGE_MODE_KEY) === 'manual' ? 'manual' : 'auto';
-  } catch {
-    return 'auto';
-  }
-}
-
 function readInitialButtonPos(hasTopHeader: boolean): { left: number; top: number } {
   const defaultTop = hasTopHeader ? 70 : 12;
   if (typeof window === 'undefined') {
@@ -127,13 +114,11 @@ function readInitialButtonPos(hasTopHeader: boolean): { left: number; top: numbe
   const vh = window.innerHeight;
   const defaultPos = { left: Math.max(10, vw - 178), top: defaultTop };
   try {
-    if (localStorage.getItem(STORAGE_MODE_KEY) === 'manual') {
-      const raw = localStorage.getItem(STORAGE_POS_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as { left?: unknown; top?: unknown };
-        if (typeof parsed.left === 'number' && typeof parsed.top === 'number') {
-          return clampButtonPosition(parsed.left, parsed.top, 166, 36, vw, vh, 10);
-        }
+    const raw = localStorage.getItem(STORAGE_POS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { left?: unknown; top?: unknown };
+      if (typeof parsed.left === 'number' && typeof parsed.top === 'number') {
+        return clampButtonPosition(parsed.left, parsed.top, 166, 36, vw, vh, 10);
       }
     }
   } catch {
@@ -172,13 +157,11 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   const [chatError, setChatError] = useState<string | null>(null);
   const [waitEstimateNote, setWaitEstimateNote] = useState('');
 
-  // Floating button smart teleport + press-and-drag state
-  const [positionMode, setPositionMode] = useState<'auto' | 'manual'>(() => readInitialButtonMode());
+  // Floating button user drag-and-drop state (stays fixed until dragged by user)
   const [btnPos, setBtnPos] = useState<{ left: number; top: number }>(() =>
     readInitialButtonPos(hasTopStickyHeader)
   );
   const [isDragging, setIsDragging] = useState(false);
-  const [teleportPulse, setTeleportPulse] = useState(false);
 
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const btnPosRef = useRef(btnPos);
@@ -192,14 +175,12 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     originLeft: number;
     originTop: number;
     didDrag: boolean;
-    holdReady: boolean;
-    holdTimer: number | null;
   } | null>(null);
 
   const [messages, setMessages] = useState<Array<HelpChatMessage & { isSystem?: boolean }>>([
     {
       role: 'model',
-      text: '¡Hola! Soy el asistente Gemini de AlExpressVE. Veo tu entorno actual y puedo analizar fotos, videos, audios o PDFs que adjuntes.',
+      text: '¡Hola! Soy el asistente Gemini de AlExpressVE. Veo tu entorno actual y puedo analizar audios, videos o documentos (PDF/TXT/CSV) que adjuntes.',
       createdAt: new Date().toISOString(),
     },
   ]);
@@ -246,90 +227,20 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     };
   }, []);
 
-  const runAutoTeleportCheck = useCallback(() => {
-    if (open || positionMode !== 'auto' || isDragging || typeof window === 'undefined') return;
-    const { width, height } = getBtnDimensions();
-    const obstacles = collectViewportObstacles();
-    const current = btnPosRef.current;
-    const best = findSafeFloatingPosition({
-      currentLeft: current.left,
-      currentTop: current.top,
-      btnWidth: width,
-      btnHeight: height,
-      viewportWidth: window.innerWidth,
-      viewportHeight: window.innerHeight,
-      hasTopHeader: hasTopStickyHeader,
-      obstacles,
-    });
-    if (Math.abs(best.left - current.left) > 2 || Math.abs(best.top - current.top) > 2) {
-      setBtnPos({ left: best.left, top: best.top });
-      setTeleportPulse(true);
-      window.setTimeout(() => setTeleportPulse(false), 260);
-    }
-  }, [open, positionMode, isDragging, hasTopStickyHeader, getBtnDimensions]);
-
-  // Keep button safely inside viewport when resizing in any mode
+  // Keep button safely inside viewport when window resizes
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onResize = () => {
       const { width, height } = getBtnDimensions();
-      if (positionMode === 'manual') {
-        setBtnPos((prev) =>
-          clampButtonPosition(prev.left, prev.top, width, height, window.innerWidth, window.innerHeight, 10)
-        );
-      } else {
-        runAutoTeleportCheck();
-      }
+      setBtnPos((prev) =>
+        clampButtonPosition(prev.left, prev.top, width, height, window.innerWidth, window.innerHeight, 10)
+      );
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
-  }, [positionMode, getBtnDimensions, runAutoTeleportCheck]);
+  }, [getBtnDimensions]);
 
-  // Auto-teleport scheduler: watches scrolls, layout/DOM mutations, screen switches
-  useEffect(() => {
-    if (open || positionMode !== 'auto' || isDragging || typeof window === 'undefined') return;
-
-    const initialTimer = window.setTimeout(runAutoTeleportCheck, 140);
-    let debounceTimer: number | null = null;
-    const scheduleCheck = (delay = 160) => {
-      if (debounceTimer) window.clearTimeout(debounceTimer);
-      debounceTimer = window.setTimeout(() => {
-        runAutoTeleportCheck();
-      }, delay);
-    };
-
-    const onScroll = () => scheduleCheck(140);
-    window.addEventListener('scroll', onScroll, { passive: true, capture: true });
-
-    let observer: MutationObserver | null = null;
-    if (typeof MutationObserver !== 'undefined') {
-      observer = new MutationObserver((mutations) => {
-        const relevant = mutations.some((m) => {
-          const targetEl = m.target instanceof Element ? m.target : null;
-          return !targetEl?.closest('[data-help-assistant-root="true"]');
-        });
-        if (relevant) scheduleCheck(220);
-      });
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
-      });
-    }
-
-    const intervalId = window.setInterval(runAutoTeleportCheck, 1700);
-
-    return () => {
-      window.clearTimeout(initialTimer);
-      if (debounceTimer) window.clearTimeout(debounceTimer);
-      window.removeEventListener('scroll', onScroll, true);
-      observer?.disconnect();
-      window.clearInterval(intervalId);
-    };
-  }, [open, positionMode, isDragging, screen, merchant?.id, buyer?.id, runAutoTeleportCheck]);
-
-  // Global pointer listeners while pressing/dragging button
+  // Global pointer listeners while user drags button
   useEffect(() => {
     if (typeof window === 'undefined') return;
 
@@ -340,7 +251,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       const dy = e.clientY - ds.startY;
       const dist = Math.hypot(dx, dy);
 
-      if (!ds.didDrag && (dist > 6 || (ds.holdReady && dist > 2))) {
+      if (!ds.didDrag && dist > 4) {
         ds.didDrag = true;
         setIsDragging(true);
       }
@@ -363,7 +274,6 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     const finishDrag = (e: PointerEvent) => {
       const ds = dragStateRef.current;
       if (!ds || !ds.active || e.pointerId !== ds.pointerId) return;
-      if (ds.holdTimer) window.clearTimeout(ds.holdTimer);
       const moved = ds.didDrag;
       dragStateRef.current = null;
       setIsDragging(false);
@@ -373,9 +283,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         window.setTimeout(() => {
           suppressNextClickRef.current = false;
         }, 250);
-        setPositionMode('manual');
         try {
-          localStorage.setItem(STORAGE_MODE_KEY, 'manual');
           localStorage.setItem(STORAGE_POS_KEY, JSON.stringify(btnPosRef.current));
         } catch {
           // ignore storage write error
@@ -395,13 +303,6 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
 
   const handleButtonPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
-    const holdTimer = window.setTimeout(() => {
-      if (dragStateRef.current && dragStateRef.current.pointerId === e.pointerId) {
-        dragStateRef.current.holdReady = true;
-        setIsDragging(true);
-      }
-    }, 150);
-
     dragStateRef.current = {
       active: true,
       pointerId: e.pointerId,
@@ -410,20 +311,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       originLeft: btnPosRef.current.left,
       originTop: btnPosRef.current.top,
       didDrag: false,
-      holdReady: false,
-      holdTimer,
     };
-  };
-
-  const handleResetAutoPosition = () => {
-    setPositionMode('auto');
-    try {
-      localStorage.removeItem(STORAGE_MODE_KEY);
-      localStorage.removeItem(STORAGE_POS_KEY);
-    } catch {
-      // ignore
-    }
-    window.setTimeout(runAutoTeleportCheck, 80);
   };
 
   useEffect(() => {
@@ -696,14 +584,10 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         includeVisualSnapshot: watchEnvironment,
       });
 
-      const primaryImage =
-        firstAtt?.kind === 'image' ? firstAtt.dataUrl : attachedImg || undefined;
-
       const res = await askHelpAssistant({
         message: effectiveQuestion,
         history: historyForApi,
         context: { screen, userRole: activeUserRole, docType, isAndroid },
-        imageDataUrl: primaryImage,
         mediaAttachments: attachedList.length > 0 ? attachedList : undefined,
         environmentContext: envSnapshot.summary,
         environmentImageDataUrl: watchEnvironment ? envSnapshot.visualSnapshotDataUrl : undefined,
@@ -878,7 +762,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
             if (suppressNextClickRef.current) return;
             setOpen(true);
           }}
-          title="Mantén presionado y arrastra para mover, o pulsa para abrir"
+          title="Arrastra para mover o pulsa para abrir"
           aria-label="Abrir Asistente Gemini ¿Necesitas ayuda?"
           style={{
             transition: isDragging
@@ -888,9 +772,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
           className={`touch-none select-none inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-900 text-white text-xs font-bold shadow-lg border ${
             isDragging
               ? 'border-amber-400 scale-105 cursor-grabbing ring-2 ring-amber-400/50'
-              : teleportPulse
-                ? 'border-sky-400 scale-105 cursor-grab'
-                : 'border-amber-400/40 cursor-grab hover:-translate-y-0.5'
+              : 'border-amber-400/40 cursor-grab hover:-translate-y-0.5'
           }`}
         >
           <span className="w-5 h-5 rounded-md bg-slate-900 border border-slate-700/80 flex items-center justify-center shrink-0">
@@ -943,22 +825,11 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                       : `Esperando agente (~${activeSupportChat?.estimatedWaitMinutes || 10} min)`
                     : aiOnline === false
                       ? 'Soporte humano y tickets disponibles'
-                      : waitEstimateNote || 'Ve tu entorno + fotos, videos, audio y PDF'}
+                      : waitEstimateNote || 'Ve tu entorno + audios, videos y PDF'}
                 </p>
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">
-              {positionMode === 'manual' && (
-                <button
-                  type="button"
-                  onClick={handleResetAutoPosition}
-                  title="Reactivar teletransporte automático para no tapar botones"
-                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[10px] font-bold text-amber-300 inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Compass className="w-3 h-3" />
-                  Auto
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => setOpen(false)}
@@ -1053,7 +924,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                       </button>
                     ) : (
                       <span className="text-[10px] text-slate-600 truncate">
-                        Foto, video, audio, PDF o Ctrl+V
+                        Audio, video o PDF
                       </span>
                     )}
                   </>
@@ -1228,14 +1099,14 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 )}
                 <div className="flex items-center gap-1.5">
                   <label
-                    title="Adjuntar foto, video, audio o PDF"
+                    title={aiDisconnected ? 'Adjuntar imagen o PDF' : 'Adjuntar audio, video o documento (PDF/TXT/CSV)'}
                     className="p-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer shrink-0"
                   >
                     <Paperclip className="w-4 h-4 text-slate-700" />
                     <input
                       type="file"
                       multiple={!aiDisconnected}
-                      accept={aiDisconnected ? 'image/*,.pdf' : 'image/*,video/*,audio/*,.pdf,.txt,.csv'}
+                      accept={aiDisconnected ? 'image/*,.pdf' : 'audio/*,video/*,.pdf,.txt,.csv'}
                       onChange={handleAttachChatFile}
                       className="sr-only"
                     />
@@ -1248,7 +1119,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                     placeholder={
                       aiDisconnected
                         ? 'Escribe al administrador...'
-                        : 'Pregunta o adjunta foto, video, audio o PDF...'
+                        : 'Pregunta o adjunta audio, video o PDF...'
                     }
                     className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-300 rounded-xl"
                   />

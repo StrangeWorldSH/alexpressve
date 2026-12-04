@@ -134,6 +134,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
   const [delMsg, setDelMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const [newRifInput, setNewRifInput] = useState('');
+  const [newRifProofUrl, setNewRifProofUrl] = useState('');
   const [upgradingRif, setUpgradingRif] = useState(false);
   const [rifUpgradeMsg, setRifUpgradeMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -378,17 +379,38 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
     }
   };
 
+  const handleRifProofFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) {
+      setNewRifProofUrl('');
+      return;
+    }
+    try {
+      const normalized = await normalizeImageFileToDataUrl(file, 980, 150000);
+      setNewRifProofUrl(normalized);
+      setRifUpgradeMsg(null);
+    } catch (err) {
+      setRifUpgradeMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo procesar la foto del RIF.',
+      });
+    } finally {
+      e.target.value = '';
+    }
+  };
+
   const handleUpgradeToRif = async (e: React.FormEvent) => {
     e.preventDefault();
     setUpgradingRif(true);
     setRifUpgradeMsg(null);
     try {
-      const res = await upgradeMerchantToRif(merchant, newRifInput);
+      const res = await upgradeMerchantToRif(merchant, newRifInput, newRifProofUrl || undefined);
       onMerchantUpdated(res.merchant);
       setNewRifInput('');
+      setNewRifProofUrl('');
       setRifUpgradeMsg({
         type: 'success',
-        text: `Cuenta actualizada a RIF (${res.seniat.normalized}). Ya puedes subir fotografías propias de tus productos.`,
+        text: `Cuenta actualizada a RIF (${res.seniat.normalized}) y enviada a la Consola de Administración para aprobación de verificación.`,
       });
     } catch (err) {
       setRifUpgradeMsg({
@@ -671,6 +693,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                         className="mt-1.5 w-full px-3.5 py-2.5 text-sm font-mono uppercase border border-slate-300 rounded-xl"
                       />
                     </div>
+                    <div>
+                      <label htmlFor="set-upgrade-rif-file" className="block text-xs font-semibold text-slate-700">
+                        Foto del comprobante RIF (opcional, se enviará a Consola Admin)
+                      </label>
+                      <input
+                        id="set-upgrade-rif-file"
+                        type="file"
+                        accept="image/*"
+                        onChange={handleRifProofFile}
+                        className="mt-1 block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:font-semibold file:bg-amber-100 file:text-amber-950 hover:file:bg-amber-200"
+                      />
+                    </div>
                     {rifUpgradeMsg && (
                       <div
                         className={`p-3 rounded-xl border text-sm flex items-center gap-2 ${
@@ -688,7 +722,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                       className="px-4 py-2.5 aev-btn-primary text-sm inline-flex items-center gap-2 disabled:opacity-60"
                     >
                       {upgradingRif && <Loader2 className="w-4 h-4 animate-spin" />}
-                      {upgradingRif ? 'Validando RIF en SENIAT...' : 'Validar y actualizar a RIF'}
+                      {upgradingRif ? 'Validando y enviando a Admin...' : 'Actualizar RIF y enviar a Administración'}
                     </button>
                   </form>
                 </div>

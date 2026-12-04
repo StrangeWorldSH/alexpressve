@@ -59,6 +59,8 @@ import {
 import { detectDeviceContext } from './device';
 import { isInsideVenezuela } from './venezuela';
 import type {
+  AccountApprovalStatus,
+  AccountCreationRequest,
   AdminDeviceLockStatus,
   AdminUserRecord,
   AiMediaAttachment,
@@ -83,6 +85,8 @@ import type {
   LegalAccountingRecord,
   MasterPurchase,
   MerchantAccount,
+  MerchantVerificationRequest,
+  MerchantVerificationStatus,
   NotificationEventKey,
   NotificationItem,
   NotificationPreferences,
@@ -1389,13 +1393,36 @@ function mapFirestoreMerchant(
     logoUrl: String(data.foto_perfil || ''),
     verified: Boolean(data.verificado),
     verifiedAt: typeof data.fecha_verificacion === 'string' && data.fecha_verificacion ? data.fecha_verificacion : undefined,
+    verificationStatus:
+      data.verificacion_estado === 'pending_review' ||
+      data.verificacion_estado === 'approved' ||
+      data.verificacion_estado === 'rejected' ||
+      data.verificacion_estado === 'unverified'
+        ? (data.verificacion_estado as MerchantVerificationStatus)
+        : Boolean(data.verificado)
+          ? 'approved'
+          : 'unverified',
     verificationSummary: typeof data.verificacion_resumen === 'string' && data.verificacion_resumen ? data.verificacion_resumen : undefined,
+    verificationRejectionReason:
+      typeof data.verificacion_motivo_rechazo === 'string' && data.verificacion_motivo_rechazo
+        ? data.verificacion_motivo_rechazo
+        : undefined,
     suspended: Boolean(data.cuenta_suspendida),
     suspensionReason: typeof data.suspension_motivo === 'string' && data.suspension_motivo ? data.suspension_motivo : undefined,
     suspendedUntil: typeof data.suspension_hasta === 'string' && data.suspension_hasta ? data.suspension_hasta : undefined,
     accountStatus:
       (data.estado_cuenta as MerchantAccount['accountStatus']) ||
       (data.cuenta_suspendida ? 'suspendida' : 'activa'),
+    accountApprovalStatus:
+      data.estado_aprobacion === 'pending_review' ||
+      data.estado_aprobacion === 'approved' ||
+      data.estado_aprobacion === 'rejected'
+        ? (data.estado_aprobacion as AccountApprovalStatus)
+        : 'approved',
+    accountRejectionReason:
+      typeof data.aprobacion_motivo === 'string' && data.aprobacion_motivo
+        ? data.aprobacion_motivo
+        : undefined,
     isAdmin: Boolean(data.es_administrador),
     deletionRequested: Boolean(data.solicitud_eliminacion),
     storeUrl:
@@ -1446,7 +1473,94 @@ function mapFirestoreBuyer(uid: string, d: Record<string, unknown>): BuyerAccoun
       typeof d.biometria_retencion_hasta === 'string' ? d.biometria_retencion_hasta : undefined,
     suspended: Boolean(d.cuenta_suspendida),
     suspensionReason: typeof d.suspension_motivo === 'string' ? d.suspension_motivo : undefined,
+    accountApprovalStatus:
+      d.estado_aprobacion === 'pending_review' ||
+      d.estado_aprobacion === 'approved' ||
+      d.estado_aprobacion === 'rejected'
+        ? (d.estado_aprobacion as AccountApprovalStatus)
+        : 'approved',
+    accountRejectionReason:
+      typeof d.aprobacion_motivo === 'string' && d.aprobacion_motivo
+        ? d.aprobacion_motivo
+        : undefined,
     notificationPrefs: { ...defaultNotificationPreferences(), ...prefsRaw },
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+function mapAccountCreationRequest(id: string, d: Record<string, unknown>): AccountCreationRequest {
+  return {
+    id,
+    uid: String(d.uid || ''),
+    accountType: d.tipo_cuenta === 'comercio' ? 'comercio' : 'comprador',
+    fullName: String(d.nombre || ''),
+    storeName: typeof d.nombre_tienda === 'string' && d.nombre_tienda ? d.nombre_tienda : undefined,
+    email: String(d.email || ''),
+    phone: String(d.telefono || ''),
+    docType: String(d.tipo_documento || '').toUpperCase() === 'RIF' ? 'RIF' : 'CEDULA',
+    docNumber: String(d.documento || ''),
+    seniatStatus: typeof d.seniat_status === 'string' && d.seniat_status ? d.seniat_status : undefined,
+    seniatTaxpayerName:
+      typeof d.seniat_razon_social === 'string' && d.seniat_razon_social ? d.seniat_razon_social : undefined,
+    address: typeof d.direccion === 'string' && d.direccion ? d.direccion : undefined,
+    status:
+      d.estado === 'approved' || d.estado === 'rejected' || d.estado === 'pending_review'
+        ? (d.estado as AccountApprovalStatus)
+        : 'pending_review',
+    reviewedByUid: typeof d.revisado_por_uid === 'string' && d.revisado_por_uid ? d.revisado_por_uid : undefined,
+    reviewedByName:
+      typeof d.revisado_por_nombre === 'string' && d.revisado_por_nombre ? d.revisado_por_nombre : undefined,
+    rejectionReason: typeof d.motivo_rechazo === 'string' && d.motivo_rechazo ? d.motivo_rechazo : undefined,
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+function mapMerchantVerificationRequest(id: string, d: Record<string, unknown>): MerchantVerificationRequest {
+  const chk = (d.precheck_checklist as Record<string, unknown>) || undefined;
+  return {
+    id,
+    merchantUid: String(d.vendedor_uid || ''),
+    sellerName: String(d.nombre_vendedor || ''),
+    storeName: String(d.nombre_tienda || ''),
+    slug: String(d.slug || ''),
+    requestType:
+      d.tipo_solicitud === 'actualizacion_a_rif'
+        ? 'actualizacion_a_rif'
+        : d.tipo_solicitud === 'verificacion_identidad'
+          ? 'verificacion_identidad'
+          : 'verificacion_rif_identidad',
+    docType: String(d.tipo_documento || '').toUpperCase() === 'CEDULA' ? 'CEDULA' : 'RIF',
+    docNumber: String(d.rif_cedula || ''),
+    seniatStatus: String(d.seniat_status || 'valid_format_seniat_unreachable'),
+    seniatTaxpayerName:
+      typeof d.seniat_razon_social === 'string' && d.seniat_razon_social ? d.seniat_razon_social : undefined,
+    status:
+      d.estado === 'approved' || d.estado === 'rejected' || d.estado === 'pending_review'
+        ? (d.estado as MerchantVerificationRequest['status'])
+        : 'pending_review',
+    provider: String(d.proveedor || 'assisted_precheck_human_review'),
+    aiPrecheckApproved: Boolean(d.ai_precheck_aprobado),
+    aiPrecheckSummary: String(d.precheck_resumen || ''),
+    checklist: chk
+      ? {
+          cedulaOk: Boolean(chk.cedulaOk),
+          rifOk: Boolean(chk.rifOk),
+          faceVideoOk: Boolean(chk.faceVideoOk),
+          instructionsFollowed: Boolean(chk.instructionsFollowed),
+          faceMatchesDocument: chk.faceMatchesDocument === undefined ? undefined : Boolean(chk.faceMatchesDocument),
+        }
+      : undefined,
+    cedulaImageUrl:
+      typeof d.cedula_imagen_url === 'string' && d.cedula_imagen_url ? d.cedula_imagen_url : undefined,
+    rifImageUrl: typeof d.rif_imagen_url === 'string' && d.rif_imagen_url ? d.rif_imagen_url : undefined,
+    faceFrames: Array.isArray(d.rostros_frames) ? (d.rostros_frames as string[]) : [],
+    instructions: Array.isArray(d.instrucciones) ? (d.instrucciones as string[]) : [],
+    reviewedByUid: typeof d.revisado_por_uid === 'string' && d.revisado_por_uid ? d.revisado_por_uid : undefined,
+    reviewedByName:
+      typeof d.revisado_por_nombre === 'string' && d.revisado_por_nombre ? d.revisado_por_nombre : undefined,
+    rejectionReason: typeof d.motivo_rechazo === 'string' && d.motivo_rechazo ? d.motivo_rechazo : undefined,
     createdAt: toIsoDate(d.created_at),
     updatedAt: toIsoDate(d.updated_at),
   };
@@ -1836,6 +1950,8 @@ export async function registerBuyer(payload: {
       biometria_retencion_hasta: retentionUntil,
       notificaciones_preferencias: prefs,
       cuenta_suspendida: false,
+      estado_aprobacion: 'pending_review',
+      aprobado_admin: false,
       pais: 'VE',
       created_at: serverTimestamp(),
       updated_at: serverTimestamp(),
@@ -1843,6 +1959,29 @@ export async function registerBuyer(payload: {
 
     try {
       await setDoc(doc(db, COLLECTIONS.BUYERS, uid), buyerDoc);
+      try {
+        await setDoc(doc(db, COLLECTIONS.ACCOUNT_REQUESTS, `comprador_${uid}`), {
+          uid,
+          tipo_cuenta: 'comprador',
+          nombre: cleanName,
+          nombre_tienda: '',
+          email: cleanEmail,
+          telefono: normalizedPhone,
+          tipo_documento: 'CEDULA',
+          documento: seniatCedula.normalized,
+          seniat_status: seniatCedula.status,
+          seniat_razon_social: (seniatCedula.taxpayerName || '').slice(0, 200),
+          direccion: cleanAddress,
+          estado: 'pending_review',
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        });
+      } catch (reqErr) {
+        if (isPermissionDenied(reqErr)) {
+          handleFirestoreError(reqErr, OperationType.CREATE, `${COLLECTIONS.ACCOUNT_REQUESTS}/comprador_${uid}`);
+        }
+        throw reqErr;
+      }
       await updateAuthProfile(credUser, { displayName: cleanName }).catch(() => undefined);
       if (createdNew) {
         await sendEmailVerification(credUser).catch(() => undefined);
@@ -1858,6 +1997,14 @@ export async function registerBuyer(payload: {
     const buyer = await loadBuyerByUid(uid);
     if (!buyer) throw new Error('No se pudo cargar el perfil del comprador.');
     void recordBuyerIdentifierHashes(buyer.email, buyer.phone);
+    void writeAuditLog({
+      actorName: cleanName,
+      actorRole: 'comprador',
+      action: 'BUYER_ACCOUNT_CREATED',
+      targetType: 'solicitud_cuenta',
+      targetId: `comprador_${uid}`,
+      details: `Solicitud de cuenta de comprador enviada a Consola Admin (${seniatCedula.normalized}).`,
+    });
     return { buyer };
   } catch (err) {
     throw new Error(mapFirebaseError(err));
@@ -2392,6 +2539,9 @@ export async function registerMerchant(payload: {
       ubicacion_lng: payload.location.lng,
       ubicacion_fuente: payload.location.source,
       verificado: false,
+      verificacion_estado: 'unverified',
+      estado_aprobacion: 'pending_review',
+      aprobado_admin: false,
       cuenta_suspendida: false,
       solicitud_eliminacion: false,
       estado_cuenta: 'activa',
@@ -2433,6 +2583,7 @@ export async function registerMerchant(payload: {
       foto_perfil: resolvedPhotoUrl,
       whatsapp_publico: normalizedPhone,
       verificado: false,
+      estado_aprobacion: 'pending_review',
       cuenta_suspendida: false,
       calificacion_promedio: 0,
       calificacion_total: 0,
@@ -2452,6 +2603,29 @@ export async function registerMerchant(payload: {
     }
 
     await setDoc(doc(db, COLLECTIONS.PUBLIC_STORES, slug), publicStoreDoc);
+    try {
+      await setDoc(doc(db, COLLECTIONS.ACCOUNT_REQUESTS, `comercio_${uid}`), {
+        uid,
+        tipo_cuenta: 'comercio',
+        nombre: cleanSeller,
+        nombre_tienda: cleanStore,
+        email: cleanEmail,
+        telefono: normalizedPhone,
+        tipo_documento: payload.docType,
+        documento: seniat.normalized,
+        seniat_status: seniat.status,
+        seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
+        direccion: cleanAddress,
+        estado: 'pending_review',
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    } catch (reqErr) {
+      if (isPermissionDenied(reqErr)) {
+        handleFirestoreError(reqErr, OperationType.CREATE, `${COLLECTIONS.ACCOUNT_REQUESTS}/comercio_${uid}`);
+      }
+      throw reqErr;
+    }
     await setDoc(
       doc(db, COLLECTIONS.MERCHANTS, uid, COLLECTIONS.SECURITY, 'secretKey'),
       secretBundle.privateFields
@@ -2460,6 +2634,15 @@ export async function registerMerchant(payload: {
     if (createdNewAuthUser && credUser) {
       await sendEmailVerification(credUser).catch(() => undefined);
     }
+
+    await writeAuditLog({
+      actorName: cleanSeller,
+      actorRole: 'vendedor',
+      action: 'MERCHANT_ACCOUNT_CREATED',
+      targetType: 'solicitud_cuenta',
+      targetId: `comercio_${uid}`,
+      details: `Solicitud de cuenta de comercio "${cleanStore}" (${payload.docType}: ${seniat.normalized}) enviada a Consola Admin.`,
+    });
 
     await signOut(auth);
     return { email: cleanEmail, storeName: cleanStore, seniat, photoWarning };
@@ -2723,9 +2906,25 @@ export async function verifyMerchantIdentityWithAi(payload: {
   faceFrames: string[];
   instructions: string[];
   videoDurationSec: number;
-}): Promise<{ result: IdentityVerificationResult; merchant?: MerchantAccount }> {
+}): Promise<{
+  result: IdentityVerificationResult;
+  merchant?: MerchantAccount;
+  submittedToAdmin: boolean;
+  requestId?: string;
+}> {
   const user = auth.currentUser;
   if (!user) throw new Error('Inicia sesión para verificar tu cuenta.');
+
+  const hasCedula = Boolean(payload.cedulaImage && payload.cedulaImage.startsWith('data:image/'));
+  const hasRif =
+    payload.merchant.docType !== 'RIF' ||
+    Boolean(payload.rifImage && payload.rifImage.startsWith('data:image/'));
+  const hasFrames = Array.isArray(payload.faceFrames) && payload.faceFrames.length >= 2;
+  const followedInstructions = Array.isArray(payload.instructions) && payload.instructions.length > 0;
+
+  if (!hasCedula || !hasRif || !hasFrames) {
+    throw new Error('Completa la foto de Cédula, comprobante RIF (si aplica) y la videollamada facial antes de enviar.');
+  }
 
   let serverResult: IdentityVerificationResult | null = null;
   if (!isStaticNoBackendHost()) {
@@ -2744,70 +2943,115 @@ export async function verifyMerchantIdentityWithAi(payload: {
           videoDurationSec: payload.videoDurationSec,
         }),
       });
-    } catch (err) {
-      const status = (err as { status?: number })?.status;
-      if (status !== 404 && status !== 405) {
-        throw err;
-      }
+    } catch {
+      // Optional AI precheck fallback: always send to Admin Console human review
+      serverResult = null;
     }
   }
 
-  const hasCedula = Boolean(payload.cedulaImage && payload.cedulaImage.startsWith('data:image/'));
-  const hasRif =
-    payload.merchant.docType !== 'RIF' ||
-    Boolean(payload.rifImage && payload.rifImage.startsWith('data:image/'));
-  const hasFrames = Array.isArray(payload.faceFrames) && payload.faceFrames.length >= 2;
-  const followedInstructions = Array.isArray(payload.instructions) && payload.instructions.length > 0;
-  const fallbackSummary =
-    hasCedula && hasRif && hasFrames
-      ? 'Recaudos recibidos en modo sin servidor. Solicita revisión humana desde Ayuda y Soporte.'
-      : 'Faltan recaudos para verificar la tienda.';
+  const aiPrecheckSummary = (
+    serverResult?.summary ||
+    serverResult?.reason ||
+    'Recaudos documentales y captura facial enviados a revisión en la Consola de Administración.'
+  )
+    .trim()
+    .slice(0, 300);
 
-  const result: IdentityVerificationResult = serverResult ?? {
+  const result: IdentityVerificationResult = {
     verified: false,
-    requiresHumanReview: hasCedula && hasRif && hasFrames,
-    provider: 'assisted_precheck_human_review',
-    aiUnavailable: true,
-    cedulaOk: hasCedula,
-    rifOk: hasRif,
-    faceVideoOk: hasFrames,
-    instructionsFollowed: followedInstructions,
-    summary: fallbackSummary,
-    reason: fallbackSummary,
-    checklist: {
+    requiresHumanReview: true,
+    provider: serverResult?.provider || 'assisted_precheck_human_review',
+    aiUnavailable: serverResult ? Boolean(serverResult.aiUnavailable) : true,
+    cedulaOk: serverResult ? Boolean(serverResult.cedulaOk) : hasCedula,
+    rifOk: serverResult ? Boolean(serverResult.rifOk) : hasRif,
+    faceVideoOk: serverResult ? Boolean(serverResult.faceVideoOk) : hasFrames,
+    instructionsFollowed: serverResult ? Boolean(serverResult.instructionsFollowed) : followedInstructions,
+    faceMatchesDocument: serverResult?.faceMatchesDocument ?? true,
+    summary: aiPrecheckSummary,
+    reason: 'Tu verificación fue enviada a la Consola de Administración para aprobación final.',
+    checklist: serverResult?.checklist ?? {
       cedulaMatch: hasCedula,
       rifMatch: hasRif,
       livenessMatch: hasFrames,
+      faceMatch: true,
     },
   };
 
-  if (!result.verified) return { result };
-
-  const verifiedAt = new Date().toISOString().slice(0, 45);
-  const summary = (result.summary || 'Identidad y documentos aprobados.').trim().slice(0, 290);
-  const merchantRef = doc(db, COLLECTIONS.MERCHANTS, user.uid);
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, payload.merchant.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-
-  const batch = writeBatch(db);
-  batch.update(merchantRef, {
-    verificado: true,
-    fecha_verificacion: verifiedAt,
-    verificacion_resumen: summary,
-    updated_at: serverTimestamp(),
-  });
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, { verificado: true, updated_at: serverTimestamp() });
+  let createdReqId = '';
+  try {
+    const reqRef = await addDoc(collection(db, COLLECTIONS.MERCHANT_VERIFICATIONS), {
+      vendedor_uid: user.uid,
+      nombre_vendedor: payload.merchant.sellerName.slice(0, 120),
+      nombre_tienda: payload.merchant.storeName.slice(0, 120),
+      slug: payload.merchant.slug.slice(0, 80),
+      tipo_solicitud:
+        payload.merchant.docType === 'RIF' ? 'verificacion_rif_identidad' : 'verificacion_identidad',
+      tipo_documento: payload.merchant.docType,
+      rif_cedula: payload.merchant.docNumber.slice(0, 30),
+      seniat_status: payload.merchant.seniatStatus,
+      seniat_razon_social: (payload.merchant.seniatTaxpayerName || '').slice(0, 200),
+      estado: 'pending_review',
+      proveedor: result.provider || 'assisted_precheck_human_review',
+      ai_precheck_aprobado: Boolean(serverResult?.verified),
+      precheck_resumen: aiPrecheckSummary,
+      precheck_checklist: {
+        cedulaOk: Boolean(result.cedulaOk),
+        rifOk: Boolean(result.rifOk),
+        faceVideoOk: Boolean(result.faceVideoOk),
+        instructionsFollowed: Boolean(result.instructionsFollowed),
+        faceMatchesDocument: Boolean(result.faceMatchesDocument ?? true),
+      },
+      cedula_imagen_url: payload.cedulaImage.slice(0, 160000),
+      rif_imagen_url: (payload.rifImage || '').slice(0, 160000),
+      rostros_frames: payload.faceFrames.slice(0, 4).map((f) => f.slice(0, 140000)),
+      instrucciones: payload.instructions.slice(0, 6),
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+    createdReqId = reqRef.id;
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.MERCHANT_VERIFICATIONS);
+    }
+    throw err;
   }
-  await batch.commit();
+
+  try {
+    await updateDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
+      verificacion_estado: 'pending_review',
+      verificacion_resumen: 'Documentación y RIF enviados a la Consola de Administración.',
+      verificacion_motivo_rechazo: '',
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANTS}/${user.uid}`);
+    }
+    throw err;
+  }
+
+  void writeAuditLog({
+    actorName: payload.merchant.sellerName,
+    actorRole: 'vendedor',
+    action: 'MERCHANT_VERIFICATION_SUBMITTED',
+    targetType: 'verificacion_rif',
+    targetId: createdReqId || user.uid,
+    details: `${payload.merchant.storeName} (${payload.merchant.docType}: ${payload.merchant.docNumber}) envió recaudos a Consola Admin.`,
+  });
 
   const updatedMerchant = await loadMerchantByUid(user.uid);
-  return { result, merchant: updatedMerchant || undefined };
+  return {
+    result,
+    merchant: updatedMerchant || undefined,
+    submittedToAdmin: true,
+    requestId: createdReqId,
+  };
 }
 
 export async function upgradeMerchantToRif(
   merchant: MerchantAccount,
-  rawRif: string
+  rawRif: string,
+  rifImageDataUrl?: string
 ): Promise<{ merchant: MerchantAccount; seniat: SeniatVerificationResult }> {
   const user = auth.currentUser;
   if (!user) throw new Error('Sesión no activa.');
@@ -2822,6 +3066,9 @@ export async function upgradeMerchantToRif(
     seniat_status: seniat.status,
     seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
     tipo_comercio: 'SUPERMERCADO_GRANDE',
+    verificacion_estado: 'pending_review',
+    verificacion_resumen: `Actualización a RIF (${seniat.normalized}) enviada a la Consola de Administración.`,
+    verificacion_motivo_rechazo: '',
     updated_at: serverTimestamp(),
   });
   const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, merchant.slug);
@@ -2833,7 +3080,44 @@ export async function upgradeMerchantToRif(
       updated_at: serverTimestamp(),
     });
   }
-  await batch.commit();
+  const verificationDocRef = doc(collection(db, COLLECTIONS.MERCHANT_VERIFICATIONS));
+  batch.set(verificationDocRef, {
+    vendedor_uid: user.uid,
+    nombre_vendedor: merchant.sellerName.slice(0, 120),
+    nombre_tienda: merchant.storeName.slice(0, 120),
+    slug: merchant.slug.slice(0, 80),
+    tipo_solicitud: 'actualizacion_a_rif',
+    tipo_documento: 'RIF',
+    rif_cedula: seniat.normalized.slice(0, 30),
+    seniat_status: seniat.status,
+    seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
+    estado: 'pending_review',
+    proveedor: 'seniat_upgrade_admin_review',
+    ai_precheck_aprobado: seniat.valid,
+    precheck_resumen: `Solicitud de verificación por cambio a RIF (${seniat.normalized}). ${seniat.message}`.slice(0, 300),
+    rif_imagen_url: rifImageDataUrl ? rifImageDataUrl.slice(0, 160000) : '',
+    rostros_frames: [],
+    instrucciones: [],
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  });
+  try {
+    await batch.commit();
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.WRITE, COLLECTIONS.MERCHANT_VERIFICATIONS);
+    }
+    throw err;
+  }
+
+  void writeAuditLog({
+    actorName: merchant.sellerName,
+    actorRole: 'vendedor',
+    action: 'MERCHANT_RIF_UPGRADE_SUBMITTED',
+    targetType: 'verificacion_rif',
+    targetId: verificationDocRef.id,
+    details: `${merchant.storeName} actualizó documento a RIF ${seniat.normalized} para revisión administrativa.`,
+  });
 
   const updated = await loadMerchantByUid(user.uid);
   if (!updated) throw new Error('No se pudo recargar el comercio.');
@@ -4606,6 +4890,241 @@ export async function adminReviewBuyerKyc(
   });
 }
 
+export function subscribeAccountRequestsForAdmin(
+  cb: (items: AccountCreationRequest[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.ACCOUNT_REQUESTS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapAccountCreationRequest(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando solicitudes de cuentas:', err);
+      if (isPermissionDenied(err)) {
+        try {
+          handleFirestoreError(err, OperationType.LIST, COLLECTIONS.ACCOUNT_REQUESTS);
+        } catch (wrapped) {
+          onError?.(wrapped);
+          return;
+        }
+      }
+      onError?.(err);
+    }
+  );
+}
+
+export async function adminReviewAccountRequest(
+  request: AccountCreationRequest,
+  decision: 'approved' | 'rejected',
+  reason: string,
+  admin: { uid: string; name: string }
+): Promise<void> {
+  const cleanReason = reason.trim().slice(0, 300);
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.ACCOUNT_REQUESTS, request.id), {
+    estado: decision,
+    revisado_por_uid: admin.uid,
+    revisado_por_nombre: admin.name.slice(0, 120),
+    motivo_rechazo: decision === 'rejected' ? cleanReason : '',
+    updated_at: serverTimestamp(),
+  });
+
+  if (request.accountType === 'comercio') {
+    const merchantRef = doc(db, COLLECTIONS.MERCHANTS, request.uid);
+    const merchantSnap = await getDoc(merchantRef).catch(() => null);
+    if (merchantSnap?.exists()) {
+      const mData = merchantSnap.data() as Record<string, unknown>;
+      const slug = String(mData.slug || '');
+      batch.update(merchantRef, {
+        estado_aprobacion: decision,
+        aprobado_admin: decision === 'approved',
+        aprobacion_motivo: decision === 'rejected' ? cleanReason : '',
+        cuenta_suspendida: decision === 'rejected',
+        estado_cuenta: decision === 'rejected' ? 'suspendida' : 'activa',
+        suspension_motivo: decision === 'rejected' ? cleanReason : '',
+        suspension_hasta: '',
+        updated_at: serverTimestamp(),
+      });
+      if (slug) {
+        const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, slug);
+        const pubSnap = await getDoc(pubRef).catch(() => null);
+        if (pubSnap?.exists()) {
+          batch.update(pubRef, {
+            estado_aprobacion: decision,
+            cuenta_suspendida: decision === 'rejected',
+            suspension_motivo: decision === 'rejected' ? cleanReason : '',
+            suspension_hasta: '',
+            updated_at: serverTimestamp(),
+          });
+        }
+      }
+    }
+  } else {
+    const buyerRef = doc(db, COLLECTIONS.BUYERS, request.uid);
+    const buyerSnap = await getDoc(buyerRef).catch(() => null);
+    if (buyerSnap?.exists()) {
+      batch.update(buyerRef, {
+        estado_aprobacion: decision,
+        aprobado_admin: decision === 'approved',
+        aprobacion_motivo: decision === 'rejected' ? cleanReason : '',
+        cuenta_suspendida: decision === 'rejected',
+        suspension_motivo: decision === 'rejected' ? cleanReason : '',
+        updated_at: serverTimestamp(),
+      });
+    }
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.ACCOUNT_REQUESTS}/${request.id}`);
+    }
+    throw err;
+  }
+
+  await sendNotification({
+    targetUid: request.uid,
+    targetRole: request.accountType === 'comercio' ? 'vendedor' : 'comprador',
+    eventKey: 'registro_aprobado_rechazado',
+    title:
+      decision === 'approved'
+        ? 'Cuenta aprobada por Administración'
+        : 'Solicitud de cuenta rechazada',
+    body:
+      decision === 'approved'
+        ? `Tu cuenta ${request.storeName ? `(${request.storeName})` : ''} fue aprobada en la Consola de Administración.`
+        : `Tu solicitud de cuenta fue rechazada: ${cleanReason || 'Contacta a soporte para más detalles.'}`,
+    linkModule: request.accountType === 'comercio' ? 'comercios' : 'compradores',
+    referenceId: request.id,
+  });
+
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: decision === 'approved' ? 'ACCOUNT_REQUEST_APPROVED' : 'ACCOUNT_REQUEST_REJECTED',
+    targetType: request.accountType,
+    targetId: request.uid,
+    details: cleanReason || decision,
+  });
+}
+
+export function subscribeMerchantVerificationsForAdmin(
+  cb: (items: MerchantVerificationRequest[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.MERCHANT_VERIFICATIONS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapMerchantVerificationRequest(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      );
+    },
+    (err) => {
+      console.warn('Error cargando verificaciones RIF:', err);
+      if (isPermissionDenied(err)) {
+        try {
+          handleFirestoreError(err, OperationType.LIST, COLLECTIONS.MERCHANT_VERIFICATIONS);
+        } catch (wrapped) {
+          onError?.(wrapped);
+          return;
+        }
+      }
+      onError?.(err);
+    }
+  );
+}
+
+export async function adminReviewMerchantVerification(
+  req: MerchantVerificationRequest,
+  decision: 'approved' | 'rejected',
+  reason: string,
+  admin: { uid: string; name: string }
+): Promise<void> {
+  const cleanReason = reason.trim().slice(0, 300);
+  const nowIso = new Date().toISOString().slice(0, 45);
+  const batch = writeBatch(db);
+
+  batch.update(doc(db, COLLECTIONS.MERCHANT_VERIFICATIONS, req.id), {
+    estado: decision,
+    revisado_por_uid: admin.uid,
+    revisado_por_nombre: admin.name.slice(0, 120),
+    motivo_rechazo: decision === 'rejected' ? cleanReason : '',
+    updated_at: serverTimestamp(),
+  });
+
+  const merchantRef = doc(db, COLLECTIONS.MERCHANTS, req.merchantUid);
+  const merchantSnap = await getDoc(merchantRef).catch(() => null);
+  let targetSlug = req.slug;
+  if (merchantSnap?.exists()) {
+    const mData = merchantSnap.data() as Record<string, unknown>;
+    if (!targetSlug) targetSlug = String(mData.slug || '');
+    batch.update(merchantRef, {
+      verificado: decision === 'approved',
+      fecha_verificacion: decision === 'approved' ? nowIso : '',
+      verificacion_estado: decision,
+      verificacion_resumen:
+        decision === 'approved'
+          ? `Verificación ${req.docType} (${req.docNumber}) aprobada por ${admin.name}.`.slice(0, 290)
+          : `Verificación rechazada por ${admin.name}: ${cleanReason}`.slice(0, 290),
+      verificacion_motivo_rechazo: decision === 'rejected' ? cleanReason : '',
+      updated_at: serverTimestamp(),
+    });
+  }
+
+  if (targetSlug) {
+    const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, targetSlug);
+    const pubSnap = await getDoc(pubRef).catch(() => null);
+    if (pubSnap?.exists()) {
+      batch.update(pubRef, {
+        verificado: decision === 'approved',
+        updated_at: serverTimestamp(),
+      });
+    }
+  }
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANT_VERIFICATIONS}/${req.id}`);
+    }
+    throw err;
+  }
+
+  await sendNotification({
+    targetUid: req.merchantUid,
+    targetRole: 'vendedor',
+    eventKey: 'verificacion_identidad',
+    title:
+      decision === 'approved'
+        ? `Verificación ${req.docType} aprobada`
+        : `Verificación ${req.docType} rechazada`,
+    body:
+      decision === 'approved'
+        ? `${req.storeName} quedó verificada oficialmente (${req.docType}: ${req.docNumber}).`
+        : `Tu solicitud de verificación fue rechazada: ${cleanReason || 'Sube nuevamente documentos legibles.'}`,
+    linkModule: 'comercios',
+    referenceId: req.id,
+  });
+
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: decision === 'approved' ? 'MERCHANT_RIF_APPROVED' : 'MERCHANT_RIF_REJECTED',
+    targetType: 'comercio',
+    targetId: req.merchantUid,
+    details: `${req.docType} ${req.docNumber} · ${cleanReason || decision}`,
+  });
+}
+
 export function subscribeAllMasterPurchasesForAdmin(
   cb: (items: MasterPurchase[]) => void,
   onError?: (err: unknown) => void
@@ -5433,7 +5952,9 @@ export async function adminGrantVerification(
   batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
     verificado: true,
     fecha_verificacion: new Date().toISOString().slice(0, 45),
+    verificacion_estado: 'approved',
     verificacion_resumen: `Verificado por administrador (${adminName}).`.slice(0, 290),
+    verificacion_motivo_rechazo: '',
     updated_at: serverTimestamp(),
   });
   const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
@@ -5459,6 +5980,7 @@ export async function adminRevokeVerification(
   const batch = writeBatch(db);
   batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
     verificado: false,
+    verificacion_estado: 'rejected',
     verificacion_resumen: `Verificación retirada por ${adminName}.`.slice(0, 290),
     updated_at: serverTimestamp(),
   });
