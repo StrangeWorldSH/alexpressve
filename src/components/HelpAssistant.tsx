@@ -587,7 +587,13 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       const res = await askHelpAssistant({
         message: effectiveQuestion,
         history: historyForApi,
-        context: { screen, userRole: activeUserRole, docType, isAndroid },
+        context: {
+          screen,
+          userRole: activeUserRole,
+          docType,
+          isAndroid,
+          adminPanel: screen === 'admin' ? true : undefined,
+        },
         mediaAttachments: attachedList.length > 0 ? attachedList : undefined,
         environmentContext: envSnapshot.summary,
         environmentImageDataUrl: watchEnvironment ? envSnapshot.visualSnapshotDataUrl : undefined,
@@ -616,9 +622,10 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       const rawMsg = err instanceof Error ? err.message : '';
       const isStatic = rawMsg === 'STATIC_NO_BACKEND_AI';
       const guideNote = isStatic ? getStaticOfficialGuideNote(effectiveQuestion) : null;
+      const cleanRaw = rawMsg.replace(/\.?\s*Intenta enviar tu pregunta de nuevo\.?$/i, '').trim();
       const friendlyText = isStatic
         ? `${guideNote ? `${guideNote}\n\n` : ''}El servidor backend de IA configurado aún no responde (404 o fuera de línea). Verifica que el servicio esté publicado o que VITE_API_BASE_URL apunte a tu backend activo en GitHub Secrets; mientras tanto puedes usar "Soporte humano" o abrir un ticket arriba.`
-        : `${rawMsg || 'La IA tuvo un inconveniente temporal.'} Intenta enviar tu consulta nuevamente o pulsa "Hablar con soporte humano".`;
+        : `${cleanRaw || 'La IA tuvo un inconveniente temporal.'} Intenta enviar tu consulta nuevamente o pulsa "Hablar con soporte humano".`;
       setMessages((prev) => [
         ...prev,
         {

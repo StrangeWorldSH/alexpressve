@@ -85,9 +85,19 @@ function parseFlexibleMediaDataUrl(rawUrl: string): {
     mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
   } else if (/^video\/(mp4|webm|quicktime|mpeg|3gpp|x-m4v|x-matroska)$/i.test(rawMime)) {
     kind = 'video';
-  } else if (/^audio\/(mpeg|mp3|wav|x-wav|wave|ogg|webm|mp4|aac|flac|x-m4a|opus)$/i.test(rawMime)) {
+    mimeType = rawMime === 'video/x-m4v' ? 'video/mp4' : rawMime;
+  } else if (/^audio\/(mpeg|mp3|wav|x-wav|wave|ogg|webm|mp4|aac|flac|x-m4a|m4a|opus)$/i.test(rawMime)) {
     kind = 'audio';
-    mimeType = rawMime === 'audio/mp3' ? 'audio/mpeg' : rawMime === 'audio/x-m4a' ? 'audio/mp4' : rawMime;
+    mimeType =
+      rawMime === 'audio/mp3'
+        ? 'audio/mpeg'
+        : rawMime === 'audio/x-m4a' || rawMime === 'audio/m4a'
+          ? 'audio/mp4'
+          : rawMime === 'audio/x-wav' || rawMime === 'audio/wave'
+            ? 'audio/wav'
+            : rawMime === 'audio/opus'
+              ? 'audio/ogg'
+              : rawMime;
   } else if (rawMime === 'application/pdf') {
     kind = 'document';
   }
@@ -461,20 +471,27 @@ async function callGroqChat(params: {
   throw lastErr instanceof Error ? lastErr : new Error('GROQ_ALL_KEYS_FAILED');
 }
 
+function isAiVisionSafeImageMime(mimeType: string): boolean {
+  return /^image\/(jpeg|png|webp|gif)$/i.test((mimeType || '').trim());
+}
+
 async function transcribeAudioWithGroq(mimeType: string, base64Data: string): Promise<string | null> {
-  const keys = getRotatedGroqKeys();
+  const keys = getReadyGroqKeys(true);
   if (keys.length === 0) return null;
   const ext = mimeType.includes('wav')
     ? 'wav'
-    : mimeType.includes('ogg')
+    : mimeType.includes('ogg') || mimeType.includes('opus')
       ? 'ogg'
       : mimeType.includes('mp4') || mimeType.includes('m4a')
         ? 'm4a'
         : mimeType.includes('webm')
           ? 'webm'
-          : 'mp3';
+          : mimeType.includes('flac')
+            ? 'flac'
+            : 'mp3';
   const buffer = Buffer.from(base64Data, 'base64');
-  for (const key of keys.slice(0, 3)) {
+  for (const key of keys.slice(0, 6)) {
+    if ((groqAuthFailedUntil.get(key) || 0) > Date.now()) continue;
     try {
       const form = new FormData();
       form.append('file', new Blob([buffer], { type: mimeType }), `audio.${ext}`);
@@ -487,8 +504,17 @@ async function transcribeAudioWithGroq(mimeType: string, base64Data: string): Pr
           'User-Agent': 'AlExpressVE/1.0',
         },
         body: form,
-        signal: AbortSignal.timeout(12000),
+        signal: AbortSignal.timeout(14000),
       });
+      if (resp.status === 401 || resp.status === 403) {
+        groqAuthFailedUntil.set(key, Date.now() + 30 * 60_000);
+        groqCooldownUntil.set(key, Date.now() + 30 * 60_000);
+        continue;
+      }
+      if (resp.status === 429) {
+        groqCooldownUntil.set(key, Date.now() + 60_000);
+        continue;
+      }
       if (!resp.ok) continue;
       const json = (await resp.json()) as { text?: string };
       if (json.text && json.text.trim()) {
@@ -2220,6 +2246,7 @@ async function createApp() {
 
     let groqHealthyCount = groqKeys.length;
     let geminiReady = geminiConfigured && Date.now() >= geminiCooldownUntil;
+    let geminiError: string | undefined;
     if (shouldProbe) {
       if (groqKeys.length > 0) {
         const probeResults = await Promise.allSettled(
@@ -2233,12 +2260,13 @@ async function createApp() {
         try {
           const gTest = await generateGeminiWithFallback({
             contents: 'Responde OK',
-            timeoutMs: 4500,
+            timeoutMs: 6500,
             label: 'PROBE',
           });
-          geminiReady = Boolean((gTest.text || '').trim());
-        } catch {
+          geminiReady = Boolean(extractGeminiResponseText(gTest));
+        } catch (err) {
           geminiReady = false;
+          geminiError = sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err));
         }
       }
     }
@@ -2248,6 +2276,7 @@ async function createApp() {
       configured: geminiConfigured || groqKeys.length > 0,
       geminiConfigured,
       geminiReady,
+      ...(geminiError ? { geminiError } : {}),
       groqConfigured: groqKeys.length > 0,
       groqKeyCount: groqKeys.length,
       groqHealthyCount,
@@ -3124,7 +3153,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       for (const vUrl of visibleMediaUrls.slice(0, 2)) {
         if (typeof vUrl !== 'string' || !vUrl.trim()) continue;
         const loadedVisible = await loadImagePartForGemini(vUrl.trim());
-        if (loadedVisible.part) {
+        if (loadedVisible.part && isAiVisionSafeImageMime(loadedVisible.part.inlineData.mimeType)) {
           visibleScreenMediaParts.push({
             mimeType: loadedVisible.part.inlineData.mimeType,
             data: loadedVisible.part.inlineData.data,
@@ -3136,15 +3165,15 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
 
     const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 1600) : '';
     const cleanEnvText =
-      typeof environmentContext === 'string' ? environmentContext.trim().slice(0, 2500) : '';
+      typeof environmentContext === 'string' ? environmentContext.trim().slice(0, 3200) : '';
     if (!cleanMessage && parsedMediaItems.length === 0 && !parsedEnvironmentImg) {
-      res.status(400).json({ error: 'Escribe tu pregunta o adjunta una foto, video, audio o documento para la IA de ayuda.' });
+      res.status(400).json({ error: 'Escribe tu pregunta o adjunta un audio, video o documento para la IA de ayuda.' });
       return;
     }
     const effectiveMessage =
       cleanMessage ||
       (parsedMediaItems.length > 0
-        ? 'Analiza detalladamente los medios adjuntos (imagen, video, audio o documento) considerando el entorno actual.'
+        ? 'Analiza detalladamente los medios adjuntos (audio, video o documento) considerando el entorno actual.'
         : 'Observa el entorno actual en pantalla y explica qué ves o en qué puedes ayudarme aquí.');
 
     const hasUserMedia = parsedMediaItems.length > 0;
@@ -3194,7 +3223,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       `Dispositivo: ${context?.isAndroid ? 'Móvil / APK Android' : 'Web / Escritorio'}`,
       context?.docType ? `Documento de la tienda: ${context.docType}` : '',
       hasUserMedia
-        ? `MEDIOS ADJUNTOS (${parsedMediaItems.map((m) => `${m.kind}:${m.name}`).join(', ')}): Analízalos directa y visualmente.`
+        ? `MEDIOS ADJUNTOS (${parsedMediaItems.map((m) => `${m.kind}:${m.name}`).join(', ')}): Analízalos directamente.`
         : '',
       parsedEnvironmentImg || cleanEnvText
         ? 'ENTORNO EN VIVO ACTIVO: Observas la pantalla actual del usuario.'
@@ -3215,166 +3244,262 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       textDocsNotes ? `${textDocsNotes}\n\n` : ''
     }Contexto del usuario: ${ctxLines}\n${
       hasAnyVisualOrMedia
-        ? 'IMPORTANTE: Tienes medios adjuntos y/o captura visual del entorno actual. Examínalos directamente, lee texto visible, interpreta imágenes/videos/audios/PDFs y responde basándote en lo que observas.\n'
+        ? 'IMPORTANTE: Tienes medios adjuntos y/o captura visual del entorno actual. Examínalos directamente, lee texto visible, interpreta videos/audios/documentos y responde basándote en lo que observas.\n'
         : ''
     }Solicitud actual: ${effectiveMessage}`;
 
     const baseRules = isAdminUser
       ? `Eres la IA Maestra y Asistente Técnico de AlExpressVE hablando con un ADMINISTRADOR VERIFICADO.
 Responde en español claro y completo basándote únicamente en datos reales.
-Tienes visión multimodal completa (imágenes, fotogramas/videos, audio, PDFs) y también ves el entorno actual de la consola administrativa en pantalla. Analiza lo que ves y responde con precisión.
+Tienes visión multimodal completa (fotogramas/videos, audio, PDFs) y también ves el entorno actual de la consola administrativa en pantalla. Analiza lo que ves y responde con precisión.
 ${ADMIN_CODEBASE_KNOWLEDGE}`
       : `Eres el asistente oficial de AlExpressVE (comercio electrónico exclusivo de Venezuela).
-Responde siempre en español claro, preciso y amable (máximo 6 frases, o más si explicas una imagen, video, audio o pantalla compleja).
+Responde siempre en español claro, preciso y amable (máximo 6 frases, o más si explicas un video, audio, documento o pantalla compleja).
 REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y ENTORNO:
 1. NUNCA inventes productos, precios, tiendas, ofertas, estados de pedidos ni tiempos ficticios. Para datos del catálogo/tiendas usa ÚNICAMENTE los DATOS REALES DE FIRESTORE incluidos en el contexto.
-2. REGLA DE VISIÓN DE IMÁGENES: Tienes CAPACIDAD MULTIMODAL COMPLETA (imágenes, videos, audio, documentos PDF y captura visual del entorno en pantalla). Observa directamente los medios adjuntos y la pantalla actual, describe lo que ves o escuchas, lee textos visibles y responde directamente la pregunta del usuario (no rechaces analizar medios por la regla de Firestore).
+2. REGLA DE VISIÓN DE IMÁGENES Y ENTORNO: Tienes capacidad multimodal (videos, audios, documentos PDF/TXT y contexto/captura visual del entorno en pantalla). Analiza directamente los medios adjuntos y la información del entorno actual y responde directamente la pregunta del usuario (no rechaces analizar medios por la regla de Firestore).
 3. En AlExpressVE NO existen reservas ni apartados de productos, NO existe pago contra entrega, NO existe Stripe ni Cashea, ni compras sin cuenta ni acceso con Google. Todo comprador es 18+ y verificado.
-4. Si el usuario pregunta qué hay en su pantalla o qué debe hacer donde está parado, usa la información del ENTORNO ACTUAL DE LA PANTALLA y su captura visual para guiarlo paso a paso.
+4. Si el usuario pregunta qué hay en su pantalla o qué debe hacer donde está parado, usa la información del ENTORNO ACTUAL DE LA PANTALLA para guiarlo paso a paso.
 5. Si el usuario necesita atención de un administrador humano, puede usar "Hablar con soporte humano" o abrir un ticket desde el Centro de Ayuda.`;
+
+    const buildGeminiParts = (opts: {
+      includeEnvironmentMedia: boolean;
+      preferVideoKeyframes: boolean;
+      includeUserMedia: boolean;
+    }): Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> => {
+      const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [];
+      if (opts.includeUserMedia) {
+        for (const item of parsedMediaItems) {
+          if (opts.preferVideoKeyframes && item.kind === 'video' && item.fallbackImages.length > 0) {
+            parts.push({ text: `[FOTOGRAMAS DE VIDEO ADJUNTO: ${item.name}]` });
+            for (const frame of item.fallbackImages) {
+              parts.push({ inlineData: { mimeType: frame.mimeType, data: frame.data } });
+            }
+          } else if (item.data) {
+            parts.push({ text: `[MEDIO ADJUNTO DEL USUARIO - ${item.kind.toUpperCase()}: ${item.name}]` });
+            parts.push({ inlineData: { mimeType: item.mimeType, data: item.data } });
+          } else if (item.fallbackImages.length > 0) {
+            parts.push({ text: `[FOTOGRAMAS DE VIDEO ADJUNTO: ${item.name}]` });
+            for (const frame of item.fallbackImages) {
+              parts.push({ inlineData: { mimeType: frame.mimeType, data: frame.data } });
+            }
+          }
+        }
+      }
+      if (opts.includeEnvironmentMedia) {
+        if (parsedEnvironmentImg) {
+          parts.push({ text: '[CAPTURA VISUAL DEL ENTORNO ACTUAL EN PANTALLA DEL USUARIO]' });
+          parts.push({
+            inlineData: { mimeType: parsedEnvironmentImg.mimeType, data: parsedEnvironmentImg.data },
+          });
+        }
+        if (visibleScreenMediaParts.length > 0) {
+          parts.push({ text: '[IMAGEN VISIBLE ACTUALMENTE EN LA PANTALLA]' });
+          for (const vp of visibleScreenMediaParts) {
+            parts.push({ inlineData: { mimeType: vp.mimeType, data: vp.data } });
+          }
+        }
+      }
+      parts.push({ text: prompt });
+      return parts;
+    };
 
     const providerErrors: string[] = [];
     for (const provider of orderedProviders) {
       try {
         if (provider === 'gemini' && getGeminiClient()) {
-          const geminiParts: Array<
-            { inlineData: { mimeType: string; data: string } } | { text: string }
-          > = [];
-          for (const item of parsedMediaItems) {
-            if (item.data) {
-              geminiParts.push({ text: `[MEDIO ADJUNTO DEL USUARIO - ${item.kind.toUpperCase()}: ${item.name}]` });
-              geminiParts.push({
-                inlineData: { mimeType: item.mimeType, data: item.data },
-              });
-            } else if (item.fallbackImages.length > 0) {
-              geminiParts.push({ text: `[FOTOGRAMAS DE VIDEO ADJUNTO: ${item.name}]` });
-              for (const frame of item.fallbackImages) {
-                geminiParts.push({
-                  inlineData: { mimeType: frame.mimeType, data: frame.data },
-                });
-              }
-            }
-          }
-          if (parsedEnvironmentImg) {
-            geminiParts.push({ text: '[CAPTURA VISUAL DEL ENTORNO ACTUAL EN PANTALLA DEL USUARIO]' });
-            geminiParts.push({
-              inlineData: { mimeType: parsedEnvironmentImg.mimeType, data: parsedEnvironmentImg.data },
-            });
-          }
-          if (visibleScreenMediaParts.length > 0) {
-            geminiParts.push({ text: '[IMAGEN VISIBLE ACTUALMENTE EN LA PANTALLA]' });
-            for (const vp of visibleScreenMediaParts) {
-              geminiParts.push({
-                inlineData: { mimeType: vp.mimeType, data: vp.data },
-              });
-            }
-          }
-          geminiParts.push({ text: prompt });
-
-          const response = await generateGeminiWithFallback({
-            contents: [{ role: 'user', parts: geminiParts }],
-            config: {
-              systemInstruction: baseRules,
+          const attemptPlans: Array<{
+            includeEnvironmentMedia: boolean;
+            preferVideoKeyframes: boolean;
+            includeUserMedia: boolean;
+            isMultimodal: boolean;
+          }> = [
+            {
+              includeEnvironmentMedia: true,
+              preferVideoKeyframes: false,
+              includeUserMedia: true,
+              isMultimodal: hasAnyVisualOrMedia,
             },
-            timeoutMs: hasAnyVisualOrMedia ? 36000 : 24000,
-            label: 'GEMINI_HELP',
-            isMultimodal: hasAnyVisualOrMedia,
-          });
+          ];
 
-          const finalReply = extractGeminiResponseText(response);
-          if (finalReply) {
-            res.json({
-              reply: finalReply,
-              mode: hasAnyVisualOrMedia ? 'vision' : isAdminUser ? 'admin' : 'text',
-              isAdminMode: isAdminUser,
+          if (parsedEnvironmentImg || visibleScreenMediaParts.length > 0 || parsedMediaItems.some((m) => m.kind === 'video' && m.fallbackImages.length > 0)) {
+            attemptPlans.push({
+              includeEnvironmentMedia: false,
+              preferVideoKeyframes: true,
+              includeUserMedia: hasUserMedia,
+              isMultimodal: hasUserMedia,
             });
-            return;
           }
+          if (hasAnyVisualOrMedia) {
+            attemptPlans.push({
+              includeEnvironmentMedia: false,
+              preferVideoKeyframes: false,
+              includeUserMedia: false,
+              isMultimodal: false,
+            });
+          }
+
+          let lastGeminiErr: unknown = null;
+          for (const plan of attemptPlans) {
+            try {
+              const geminiParts = buildGeminiParts(plan);
+              const response = await generateGeminiWithFallback({
+                contents: [{ role: 'user', parts: geminiParts }],
+                config: {
+                  systemInstruction: baseRules,
+                },
+                timeoutMs: plan.isMultimodal ? 36000 : 24000,
+                label: 'GEMINI_HELP',
+                isMultimodal: plan.isMultimodal,
+              });
+
+              const finalReply = extractGeminiResponseText(response);
+              if (finalReply) {
+                res.json({
+                  reply: finalReply,
+                  mode: plan.isMultimodal ? 'vision' : isAdminUser ? 'admin' : 'text',
+                  isAdminMode: isAdminUser,
+                });
+                return;
+              }
+              lastGeminiErr = new Error('EMPTY_RESPONSE');
+            } catch (gErr) {
+              lastGeminiErr = gErr;
+              const gMsg = gErr instanceof Error ? gErr.message : String(gErr || '');
+              const isHardStop = /API_KEY_INVALID|401|403|429|RESOURCE_EXHAUSTED|NOT_FOUND|404/i.test(gMsg);
+              if (isHardStop) break;
+            }
+          }
+          if (lastGeminiErr) throw lastGeminiErr;
           providerErrors.push('gemini: EMPTY_RESPONSE');
         } else if (provider === 'groq') {
           const groqImages: string[] = [];
           const audioTranscripts: string[] = [];
+          const unparsedMediaNotes: string[] = [];
 
           for (const item of parsedMediaItems) {
-            if (item.kind === 'image' && item.fullUrl && groqImages.length < 4) {
+            if (item.kind === 'image' && item.fullUrl && isAiVisionSafeImageMime(item.mimeType) && groqImages.length < 2) {
               groqImages.push(item.fullUrl);
             } else if (item.kind === 'video') {
               for (const frame of item.fallbackImages) {
-                if (groqImages.length < 4) groqImages.push(frame.fullUrl);
+                if (groqImages.length < 2 && isAiVisionSafeImageMime(frame.mimeType)) {
+                  groqImages.push(frame.fullUrl);
+                }
               }
             } else if (item.kind === 'audio' && item.data) {
               const transcript = await transcribeAudioWithGroq(item.mimeType, item.data);
               if (transcript) {
                 audioTranscripts.push(`[AUDIO "${item.name}" TRANSCRITO]: ${transcript}`);
+              } else {
+                unparsedMediaNotes.push(
+                  `El usuario adjuntó el audio "${item.name}", pero no pudo transcribirse automáticamente.`
+                );
               }
+            } else if (item.kind === 'document' && !item.textContent) {
+              unparsedMediaNotes.push(
+                `El usuario adjuntó el documento PDF "${item.name}". Si necesitas leer su contenido binario exacto y no está en texto, indícale amablemente que puede copiar el texto o abrir un ticket con soporte.`
+              );
             }
           }
-          if (parsedEnvironmentImg && groqImages.length < 4) {
+          if (parsedEnvironmentImg && isAiVisionSafeImageMime(parsedEnvironmentImg.mimeType) && groqImages.length < 2) {
             groqImages.push(parsedEnvironmentImg.fullUrl);
           }
-          for (const vp of visibleScreenMediaParts) {
-            if (groqImages.length < 4) groqImages.push(vp.fullUrl);
-          }
-
-          const groqMessages: GroqMessage[] = [{ role: 'system', content: baseRules }];
-          if (Array.isArray(history)) {
-            for (const h of history.slice(-6)) {
-              if (
-                (h?.role === 'user' || h?.role === 'assistant' || h?.role === 'model') &&
-                typeof h.text === 'string' &&
-                h.text.trim()
-              ) {
-                groqMessages.push({
-                  role: h.role === 'user' ? 'user' : 'assistant',
-                  content: h.text.trim().slice(0, 400),
-                });
+          if (groqImages.length === 0) {
+            for (const vp of visibleScreenMediaParts) {
+              if (groqImages.length < 1 && isAiVisionSafeImageMime(vp.mimeType)) {
+                groqImages.push(vp.fullUrl);
               }
             }
           }
 
-          const groqGroundedText = `${
-            groundedData
-              ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA CONSULTAS DE CATÁLOGO/TIENDAS/PEDIDOS):\n${groundedData}\n\n`
-              : ''
-          }${cleanEnvText ? `ENTORNO ACTUAL DE LA PANTALLA DEL USUARIO:\n${cleanEnvText}\n\n` : ''}${
-            textDocsNotes ? `${textDocsNotes}\n\n` : ''
-          }${audioTranscripts.length > 0 ? `${audioTranscripts.join('\n')}\n\n` : ''}Contexto del usuario: ${ctxLines}\n${
-            groqImages.length > 0
-              ? 'IMPORTANTE: Observa directamente las imágenes adjuntas y/o la vista del entorno actual y responde sobre lo que ves.\n'
-              : ''
-          }Solicitud actual: ${effectiveMessage}`;
+          const buildGroqMessages = (imagesToAttach: string[]): GroqMessage[] => {
+            const msgs: GroqMessage[] = [{ role: 'system', content: baseRules }];
+            if (Array.isArray(history)) {
+              for (const h of history.slice(-6)) {
+                if (
+                  (h?.role === 'user' || h?.role === 'assistant' || h?.role === 'model') &&
+                  typeof h.text === 'string' &&
+                  h.text.trim()
+                ) {
+                  msgs.push({
+                    role: h.role === 'user' ? 'user' : 'assistant',
+                    content: h.text.trim().slice(0, 400),
+                  });
+                }
+              }
+            }
 
+            const groqGroundedText = `${
+              groundedData
+                ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA CONSULTAS DE CATÁLOGO/TIENDAS/PEDIDOS):\n${groundedData}\n\n`
+                : ''
+            }${cleanEnvText ? `ENTORNO ACTUAL DE LA PANTALLA DEL USUARIO:\n${cleanEnvText}\n\n` : ''}${
+              textDocsNotes ? `${textDocsNotes}\n\n` : ''
+            }${audioTranscripts.length > 0 ? `${audioTranscripts.join('\n')}\n\n` : ''}${
+              unparsedMediaNotes.length > 0 ? `${unparsedMediaNotes.join('\n')}\n\n` : ''
+            }Contexto del usuario: ${ctxLines}\n${
+              imagesToAttach.length > 0
+                ? 'IMPORTANTE: Observa directamente las imágenes adjuntas y/o la vista del entorno actual y responde sobre lo que ves.\n'
+                : cleanEnvText
+                  ? 'IMPORTANTE: Usa la descripción detallada del ENTORNO ACTUAL DE LA PANTALLA DEL USUARIO para responder qué hay en pantalla y guiarlo paso a paso.\n'
+                  : ''
+            }Solicitud actual: ${effectiveMessage}`;
+
+            if (imagesToAttach.length > 0) {
+              msgs.push({
+                role: 'user',
+                content: [
+                  {
+                    type: 'text',
+                    text: groqGroundedText,
+                  },
+                  ...imagesToAttach.map((imgUrl) => ({
+                    type: 'image_url' as const,
+                    image_url: { url: imgUrl },
+                  })),
+                ],
+              });
+            } else {
+              msgs.push({
+                role: 'user',
+                content: groqGroundedText,
+              });
+            }
+            return msgs;
+          };
+
+          let rawReply = '';
           if (groqImages.length > 0) {
-            groqMessages.push({
-              role: 'user',
-              content: [
-                {
-                  type: 'text',
-                  text: groqGroundedText,
-                },
-                ...groqImages.map((imgUrl) => ({
-                  type: 'image_url' as const,
-                  image_url: { url: imgUrl },
-                })),
-              ],
-            });
+            try {
+              rawReply = await callGroqChat({
+                model: 'meta-llama/llama-4-scout-17b-16e-instruct',
+                jsonMode: false,
+                messages: buildGroqMessages(groqImages),
+                maxTokens: 900,
+                timeoutMs: 18000,
+              });
+            } catch (visionErr) {
+              providerErrors.push(
+                `groq_vision: ${sanitizeAiErrorMessage(visionErr instanceof Error ? visionErr.message : String(visionErr))}`
+              );
+              // Always fall back to Groq text mode using rich DOM environment summary & transcripts
+              rawReply = await callGroqChat({
+                model: 'llama-3.3-70b-versatile',
+                jsonMode: false,
+                messages: buildGroqMessages([]),
+                maxTokens: 900,
+                timeoutMs: 12000,
+              });
+            }
           } else {
-            groqMessages.push({
-              role: 'user',
-              content: groqGroundedText,
+            rawReply = await callGroqChat({
+              model: 'llama-3.3-70b-versatile',
+              jsonMode: false,
+              messages: buildGroqMessages([]),
+              maxTokens: 900,
+              timeoutMs: 12000,
             });
           }
-
-          const rawReply = await callGroqChat({
-            model:
-              groqImages.length > 0
-                ? 'meta-llama/llama-4-scout-17b-16e-instruct'
-                : 'llama-3.3-70b-versatile',
-            jsonMode: false,
-            messages: groqMessages,
-            maxTokens: 900,
-            timeoutMs: groqImages.length > 0 ? 22000 : 12000,
-          });
 
           if (rawReply) {
             res.json({
@@ -3393,9 +3518,17 @@ REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y ENTORNO:
       }
     }
 
-    console.error('Error en /api/help-ai tras rotación de IAs:', providerErrors.join(' | '));
-    res.status(502).json({
-      error: 'No se pudo obtener respuesta de las IAs de ayuda en este momento. Intenta enviar tu pregunta de nuevo.',
+    const combinedErr = providerErrors.join(' | ');
+    console.error('Error en /api/help-ai tras rotación de IAs:', combinedErr);
+    const isRateLimited = /429|RESOURCE_EXHAUSTED|quota|rate/i.test(combinedErr);
+    const isAuthProblem = /API_KEY_INVALID|401|403|GROQ_AUTH/i.test(combinedErr);
+    res.status(isRateLimited ? 429 : 502).json({
+      error: isRateLimited
+        ? 'Las IAs de ayuda alcanzaron temporalmente su límite de consultas. Espera unos segundos e intenta de nuevo.'
+        : isAuthProblem
+          ? 'La clave de IA configurada en el servidor no es válida o no tiene permisos activos.'
+          : 'No se pudo obtener respuesta de las IAs de ayuda en este momento.',
+      detail: sanitizeAiErrorMessage(combinedErr),
     });
   });
 

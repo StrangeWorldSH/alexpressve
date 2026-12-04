@@ -6131,6 +6131,23 @@ export async function askHelpAssistant(payload: {
     if (e?.isBackendOffline || e?.status === 405 || e?.status === 404) {
       throw new Error('STATIC_NO_BACKEND_AI');
     }
+    const hasOptionalEnvVisuals = Boolean(
+      payload.environmentImageDataUrl || (payload.visibleMediaUrls && payload.visibleMediaUrls.length > 0)
+    );
+    if (hasOptionalEnvVisuals && (e?.status === 502 || e?.status === 400 || e?.status === 413)) {
+      try {
+        return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
+          method: 'POST',
+          body: JSON.stringify({
+            ...payload,
+            environmentImageDataUrl: undefined,
+            visibleMediaUrls: undefined,
+          }),
+        });
+      } catch {
+        // Fall through to original error if text-mode retry also fails
+      }
+    }
     throw err;
   }
 }

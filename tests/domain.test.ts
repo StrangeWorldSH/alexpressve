@@ -466,5 +466,13 @@ test('RIF verifications and account creations route to Admin Console with strict
   assert.equal(adminCode.includes('adminReviewMerchantVerification'), true);
 });
 
+test('Help AI degrades gracefully from vision/environment snapshot to text-only and retries cleanly', () => {
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('isAiVisionSafeImageMime'), true);
+  assert.equal(serverCode.includes('buildGeminiParts'), true);
+  assert.equal(serverCode.includes('groq_vision:'), true);
 
-
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('hasOptionalEnvVisuals'), true);
+  assert.equal(apiCode.includes('environmentImageDataUrl: undefined'), true);
+});

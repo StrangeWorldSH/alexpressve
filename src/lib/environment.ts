@@ -304,11 +304,15 @@ export function captureAppEnvironmentContext(params: {
       visibleImagesForCanvas.push({ el: mediaEl, rect });
       if (
         src &&
-        visibleMediaUrls.length < 3 &&
+        visibleMediaUrls.length < 2 &&
+        !/\.svg(\?|$)/i.test(src) &&
+        !/favicon/i.test(src) &&
+        !src.startsWith('data:image/svg+xml') &&
+        !src.startsWith('/api/product-card-svg') &&
         (src.startsWith('http://') ||
           src.startsWith('https://') ||
           src.startsWith('/') ||
-          (src.startsWith('data:image/') && src.length < 180_000))
+          (src.startsWith('data:image/') && !src.startsWith('data:image/svg') && src.length < 180_000))
       ) {
         visibleMediaUrls.push(src);
       }
@@ -316,6 +320,19 @@ export function captureAppEnvironmentContext(params: {
       mediaLabels.push(`VIDEO(${Math.round(rect.width)}x${Math.round(rect.height)})`);
     }
     if (mediaLabels.length >= 8) break;
+  }
+
+  const visibleSnippets: string[] = [];
+  for (const el of Array.from(document.querySelectorAll('main p, section p, article, [role="status"], table td'))) {
+    if (el.closest('[data-help-assistant-root="true"]')) continue;
+    if (!isElementVisible(el)) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.bottom < 0 || rect.top > vh) continue;
+    const txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (txt && txt.length >= 8 && !visibleSnippets.some((s) => s.includes(txt.slice(0, 30)))) {
+      visibleSnippets.push(txt.slice(0, 120));
+    }
+    if (visibleSnippets.length >= 5) break;
   }
 
   const summaryParts = [
@@ -328,6 +345,7 @@ export function captureAppEnvironmentContext(params: {
     visibleButtons.length > 0 ? `Botones visibles: ${visibleButtons.join(', ')}` : '',
     visibleInputs.length > 0 ? `Campos en pantalla: ${visibleInputs.join(', ')}` : '',
     mediaLabels.length > 0 ? `Medios en pantalla: ${mediaLabels.join(', ')}` : '',
+    visibleSnippets.length > 0 ? `Contenido visible: ${visibleSnippets.join(' | ')}` : '',
   ].filter(Boolean);
 
   let visualSnapshotDataUrl: string | undefined;
