@@ -115,15 +115,7 @@ function parseFlexibleMediaDataUrl(rawUrl: string): {
   };
 }
 
-function cleanEnvSecretValue(raw: string | undefined): string {
-  const trimmed = (raw || '').trim().replace(/^["']+|["']+$/g, '').trim();
-  if (!trimmed || /^MY_[A-Z0-9_]+$/i.test(trimmed) || /^YOUR_[A-Z0-9_]+$/i.test(trimmed)) {
-    return '';
-  }
-  return trimmed;
-}
-
-// Gemini is intentionally disabled. All AI traffic must use Groq.
+// All AI traffic is routed exclusively through Groq.
 function sanitizeAiErrorMessage(msg: string): string {
   return msg
     .replace(/gsk_[A-Za-z0-9_-]+/g, '[GROQ_KEY]')
@@ -2974,7 +2966,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       try {
         let parsed: ParsedGeo | null = null;
 
-        } else if (provider === 'groq') {
+        if (provider === 'groq') {
           const text = await callGroqChat({
             model: 'llama-3.3-70b-versatile',
             jsonMode: true,
@@ -3764,10 +3756,6 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       'Analiza detalladamente los medios adjuntos (audio, video o documento) usando los datos oficiales de la base de datos.';
 
     const hasUserMedia = parsedMediaItems.length > 0;
-    const hasNativeNonImageMedia = parsedMediaItems.some(
-      (m) => (m.kind === 'video' || m.kind === 'audio' || m.kind === 'document') && Boolean(m.data)
-    );
-
     let orderedProviders = hasUserMedia ? getVisionProviderOrder() : getProviderOrder();
     if (orderedProviders.length === 0) {
       res.status(503).json({
@@ -5019,7 +5007,6 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       res.json({
         query: cleanQuery,
         options: options.slice(0, 7),
-        groundedWithGroq: getReadyGroqKeys(true).length > 0,
         groundedWithGroq: getReadyGroqKeys(true).length > 0,
       });
     } catch (err) {
