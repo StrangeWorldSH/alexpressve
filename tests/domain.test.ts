@@ -1,0 +1,637 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  calculateAgeYears,
+  calculateStoreDeliveryFee,
+  calculateSubOrderFinancials,
+  canBuyerCancelDirectly,
+  isAdult18Plus,
+  isStoreDeliveryAvailable,
+  isValidSubOrderTransition,
+  normalizeBuyerIdentifier,
+  normalizePhoneVEInput,
+  normalizeSearchText,
+  scoreProductSearchMatch,
+} from '../src/lib/commission.ts';
+
+test('calculateSubOrderFinancials applies strictly 20% commission on products and 0% on delivery', () => {
+  const sample1 = calculateSubOrderFinancials(6, 2, 50);
+  assert.equal(sample1.productsSubtotalUsd, 6);
+  assert.equal(sample1.deliveryCostUsd, 2);
+  assert.equal(sample1.alExpressCommissionUsd, 1.2);
+  assert.equal(sample1.storeNetProductsUsd, 4.8);
+  assert.equal(sample1.totalChargeUsd, 8);
+  assert.equal(sample1.totalChargeVes, 400);
+
+  const sample2 = calculateSubOrderFinancials(19.99, 3.5, 62.4);
+  assert.equal(sample2.alExpressCommissionUsd, 4);
+  assert.equal(sample2.storeNetProductsUsd, 15.99);
+  assert.equal(sample2.totalChargeUsd, 23.49);
+
+  const sample3 = calculateSubOrderFinancials(100, 0, 50);
+  assert.equal(sample3.alExpressCommissionUsd, 20);
+  assert.equal(sample3.storeNetProductsUsd, 80);
+  assert.equal(sample3.totalChargeUsd, 100);
+});
+
+test('isAdult18Plus and calculateAgeYears strictly enforce >= 18 age check', () => {
+  const refNow = new Date('2026-06-15T12:00:00Z');
+  assert.equal(calculateAgeYears('2008-06-15', refNow), 18);
+  assert.equal(isAdult18Plus('2008-06-15', refNow), true);
+
+  assert.equal(calculateAgeYears('2008-06-16', refNow), 17);
+  assert.equal(isAdult18Plus('2008-06-16', refNow), false);
+
+  assert.equal(isAdult18Plus('2012-01-01', refNow), false);
+  assert.equal(isAdult18Plus('invalid-date', refNow), false);
+  assert.equal(isAdult18Plus('2030-01-01', refNow), false);
+});
+
+test('calculateStoreDeliveryFee handles disabled, free, flat, freeOver, zone text, distance, and out-of-coverage', () => {
+  const disabledRes = calculateStoreDeliveryFee({
+    deliveryEnabled: false,
+    productsSubtotalUsd: 25,
+  });
+  assert.equal(disabledRes.available, false);
+  assert.equal(disabledRes.feeUsd, 0);
+
+  const freeRes = calculateStoreDeliveryFee({
+    deliveryEnabled: true,
+    deliveryConfig: { mode: 'free', flatFeeUsd: 0, zones: [] },
+    productsSubtotalUsd: 10,
+  });
+  assert.equal(freeRes.available, true);
+  assert.equal(freeRes.feeUsd, 0);
+
+  const flatWithFreeOver = calculateStoreDeliveryFee({
+    deliveryEnabled: true,
+    deliveryConfig: { mode: 'flat', flatFeeUsd: 4, freeOverUsd: 30, zones: [] },
+    productsSubtotalUsd: 35,
+  });
+  assert.equal(flatWithFreeOver.available, true);
+  assert.equal(flatWithFreeOver.feeUsd, 0);
+
+  const zoneTextRes = calculateStoreDeliveryFee({
+    deliveryEnabled: true,
+    deliveryConfig: {
+      mode: 'zones',
+      flatFeeUsd: 3,
+      zones: [
+        { id: 'z1', name: 'Chacao', cityOrState: 'Caracas', priceUsd: 2.5, maxDistanceKm: 5 },
+        { id: 'z2', name: 'El Hatillo', cityOrState: 'Miranda', priceUsd: 5.5, maxDistanceKm: 18 },
+      ],
+    },
+    buyerAddressText: 'Av. Francisco de Miranda, Chacao, Caracas',
+    productsSubtotalUsd: 20,
+  });
+  assert.equal(zoneTextRes.available, true);
+  assert.equal(zoneTextRes.feeUsd, 2.5);
+
+  const outOfRangeRes = calculateStoreDeliveryFee({
+    deliveryEnabled: true,
+    deliveryConfig: {
+      mode: 'zones',
+      flatFeeUsd: 3,
+      zones: [
+        { id: 'z1', name: 'Centro', cityOrState: 'Valencia', priceUsd: 2, maxDistanceKm: 5 },
+      ],
+    },
+    storeLocation: { lat: 10.162, lng: -68.007, country: 'VE', source: 'gps' },
+    buyerLocation: { lat: 10.4806, lng: -66.9036, country: 'VE', source: 'gps' },
+    buyerAddressText: 'Plaza Venezuela',
+    productsSubtotalUsd: 20,
+  });
+  assert.equal(outOfRangeRes.available, false);
+});
+
+test('isValidSubOrderTransition and canBuyerCancelDirectly enforce seller/buyer/admin state guards', () => {
+  assert.equal(canBuyerCancelDirectly('Pago pendiente'), true);
+  assert.equal(canBuyerCancelDirectly('Pago aprobado'), true);
+  assert.equal(canBuyerCancelDirectly('Pedido recibido por la tienda'), true);
+  assert.equal(canBuyerCancelDirectly('Preparando pedido'), false);
+  assert.equal(canBuyerCancelDirectly('En camino'), false);
+
+  // Seller cannot approve payments or confirm buyer delivery
+  assert.equal(isValidSubOrderTransition('Pago en verificación', 'Pago aprobado', 'seller'), false);
+  assert.equal(isValidSubOrderTransition('Entregado', 'Recepción confirmada', 'seller'), false);
+  assert.equal(isValidSubOrderTransition('Pago aprobado', 'Pedido recibido por la tienda', 'seller'), true);
+  assert.equal(isValidSubOrderTransition('Pedido recibido por la tienda', 'Preparando pedido', 'seller'), true);
+
+  // Buyer can confirm delivery only after Entregado
+  assert.equal(isValidSubOrderTransition('En camino', 'Recepción confirmada', 'buyer'), false);
+  assert.equal(isValidSubOrderTransition('Entregado', 'Recepción confirmada', 'buyer'), true);
+});
+
+test('Codebase hygiene: zero occurrences of forbidden features (Stripe, Cashea, COD, Reservations, GoogleAuthProvider)', () => {
+  const roots = ['src', 'server.ts'];
+  const forbiddenPatterns = [
+    /reservas_alexpress/i,
+    /createReservation/i,
+    /GoogleAuthProvider/i,
+    /signInWithPopup/i,
+    /signInWithRedirect/i,
+    /stripe\.com|@stripe\/|loadStripe/i,
+    /cashea\.app|cashea_payment|method\s*[:=]\s*['"]cashea['"]/i,
+    /pago_contra_entrega|cash_on_delivery|method\s*[:=]\s*['"]cod['"]/i,
+  ];
+
+  const files: string[] = [];
+  const walk = (target: string) => {
+    const stat = fs.statSync(target);
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(target)) {
+        walk(path.join(target, entry));
+      }
+    } else if (/\.(ts|tsx)$/.test(target)) {
+      files.push(target);
+    }
+  };
+
+  for (const r of roots) {
+    if (fs.existsSync(r)) walk(r);
+  }
+
+  for (const file of files) {
+    const content = fs.readFileSync(file, 'utf8');
+    for (const pattern of forbiddenPatterns) {
+      assert.equal(
+        pattern.test(content),
+        false,
+        `Forbidden integration pattern ${pattern} found in ${file}`
+      );
+    }
+  }
+});
+
+test('normalizeBuyerIdentifier & normalizePhoneVEInput classify emails and Venezuelan phones deterministically', () => {
+  assert.deepEqual(normalizeBuyerIdentifier('  Usuario.VE@Correo.COM '), {
+    kind: 'email',
+    normalized: 'usuario.ve@correo.com',
+  });
+  assert.deepEqual(normalizeBuyerIdentifier('0412-123-4567'), {
+    kind: 'phone',
+    normalized: '+584121234567',
+  });
+  assert.deepEqual(normalizeBuyerIdentifier('+58 424 765 4321'), {
+    kind: 'phone',
+    normalized: '+584247654321',
+  });
+  assert.equal(normalizePhoneVEInput('12345'), null);
+  assert.equal(normalizeBuyerIdentifier('texto-invalido'), null);
+  assert.equal(normalizeBuyerIdentifier('sin-dominio@'), null);
+});
+
+test('PowerShell & Android APK build scripts use cross-platform commands and configure required permissions', () => {
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8')) as {
+    scripts: Record<string, string>;
+  };
+  assert.equal(
+    /NODE_ENV=|rm\s+-rf/.test(pkg.scripts.start + ' ' + pkg.scripts.clean),
+    false,
+    'package.json start/clean scripts must stay compatible with Windows PowerShell'
+  );
+  assert.ok(fs.existsSync('scripts/run-prod.mjs'));
+  assert.ok(fs.existsSync('scripts/build-android-apk.ps1'));
+
+  const psScript = fs.readFileSync('scripts/build-android-apk.ps1', 'utf8');
+  for (const requiredToken of [
+    'npx cap sync android',
+    'android.permission.CAMERA',
+    'android.permission.ACCESS_FINE_LOCATION',
+    'android.permission.INTERNET',
+    'gradlew.bat',
+  ]) {
+    assert.equal(
+      psScript.includes(requiredToken),
+      true,
+      `build-android-apk.ps1 missing ${requiredToken}`
+    );
+  }
+});
+
+test('Server payment vault unlock never ships hardcoded default keys in code', () => {
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('24060208'), false);
+  const paymentPanelCode = fs.readFileSync('src/components/PaymentSettingsPanel.tsx', 'utf8');
+  assert.equal(paymentPanelCode.includes('24060208'), false);
+});
+
+test('isStoreDeliveryAvailable strictly disables purchasing when delivery is off or mode is disabled', () => {
+  assert.equal(isStoreDeliveryAvailable(false, { mode: 'flat', flatFeeUsd: 3, zones: [] }), false);
+  assert.equal(isStoreDeliveryAvailable(true, { mode: 'disabled', flatFeeUsd: 0, zones: [] }), false);
+  assert.equal(isStoreDeliveryAvailable(undefined, null), false);
+  assert.equal(isStoreDeliveryAvailable(true, { mode: 'free', flatFeeUsd: 0, zones: [] }), true);
+  assert.equal(isStoreDeliveryAvailable(true, { mode: 'flat', flatFeeUsd: 2.5, zones: [] }), true);
+});
+
+test('Application is completely ad-free (zero AdSense/ads.txt/banner references)', () => {
+  assert.equal(fs.existsSync('public/ads.txt'), false);
+  assert.equal(fs.existsSync('src/components/AdSenseBanner.tsx'), false);
+
+  const html = fs.readFileSync('index.html', 'utf8');
+  assert.equal(/adsbygoogle|google-adsense-account|ca-pub-/i.test(html), false);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(/\/ads\.txt|adsbygoogle|ca-pub-/i.test(serverCode), false);
+});
+
+test('GitHub workflows forward required frontend/backend secrets and Dockerfile configures production server', () => {
+  const pagesWf = fs.readFileSync('.github/workflows/deploy.yml', 'utf8');
+  assert.equal(pagesWf.includes('VITE_API_BASE_URL'), true);
+  assert.equal(pagesWf.includes('VITE_GOOGLE_MAPS_API_KEY'), true);
+  assert.equal(pagesWf.includes('VITE_WEB_PUSH_VAPID_PUBLIC_KEY'), true);
+
+  const backendWf = fs.readFileSync('.github/workflows/deploy-backend.yml', 'utf8');
+  assert.equal(backendWf.includes('GEMINI_API_KEY'), true);
+  assert.equal(backendWf.includes('GROQ_API_KEYS'), true);
+  assert.equal(backendWf.includes('GOOGLE_MAPS_API_KEY'), true);
+  assert.ok(fs.existsSync('Dockerfile'));
+});
+
+test('VenezuelaMapPicker gates Ubicarme on live permission + availability and renders Activar Ubicación dialog when off', () => {
+  const mapPickerCode = fs.readFileSync('src/components/VenezuelaMapPicker.tsx', 'utf8');
+  assert.equal(mapPickerCode.includes('{canUseUbicarme && ('), true);
+  assert.equal(mapPickerCode.includes('Activar Ubicación'), true);
+  assert.equal(mapPickerCode.includes('showActivateLocationModal'), true);
+  assert.equal(mapPickerCode.includes('VenezuelaFallbackMinimap'), true);
+  assert.equal(mapPickerCode.includes("internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}"), true);
+  assert.equal(mapPickerCode.includes('mapId="DEMO_MAP_ID"'), true);
+});
+
+test('Static host client guards prevent 404/405 API errors and parse dolarvzla current.usd', () => {
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('API_HTTP_${resp.status}'), false);
+  assert.equal(apiCode.includes('d.current?.usd'), true);
+  assert.equal(apiCode.includes('STATIC_NO_BACKEND_AI'), true);
+  assert.equal(apiCode.includes('resolveRuntimeApiBaseUrl'), true);
+  assert.equal(apiCode.includes('sanitizeApiBaseUrl'), true);
+  assert.equal(apiCode.includes("url.startsWith('/api/') &&\n    !ENV_API_BASE_URL"), false);
+  assert.ok(fs.existsSync('src/components/VenezuelaFallbackMinimap.tsx'));
+});
+
+test('Windows .exe Electron & Capacitor packaging scripts configure permissions and backend connectivity', () => {
+  assert.ok(fs.existsSync('scripts/build-windows-exe.ps1'));
+  const winPs = fs.readFileSync('scripts/build-windows-exe.ps1', 'utf8');
+  assert.equal(winPs.includes('electron-builder'), true);
+  assert.equal(winPs.includes('VITE_API_BASE_URL'), true);
+
+  const mainCjs = fs.readFileSync('electron/main.cjs', 'utf8');
+  assert.equal(mainCjs.includes('setPermissionRequestHandler'), true);
+  assert.equal(mainCjs.includes("'geolocation'"), true);
+  assert.equal(mainCjs.includes("'media'"), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes("origin === 'null'"), true);
+  assert.equal(serverCode.includes("origin.startsWith('file://')"), true);
+});
+
+test('normalizeSearchText and scoreProductSearchMatch rank accent-insensitive product matches accurately', () => {
+  assert.equal(normalizeSearchText('  Harina P.A.N. Azúcar Móvil! '), 'harina p a n azucar movil');
+
+  const phone = {
+    name: 'Teléfono Samsung Galaxy A55',
+    description: 'Incluye cargador rápido y estuche transparente',
+    category: 'Tecnología',
+    subcategory: 'Teléfonos',
+    storeName: 'Tecno Caracas',
+  };
+  const caseOnly = {
+    name: 'Estuche Silicona Universal',
+    description: 'Compatible con teléfono Samsung Galaxy A55',
+    category: 'Accesorios',
+    subcategory: 'Forros',
+    storeName: 'Mundo Móvil',
+  };
+
+  const phoneScore = scoreProductSearchMatch(phone, 'telefono samsung');
+  const caseScore = scoreProductSearchMatch(caseOnly, 'telefono samsung');
+  assert.ok(phoneScore > caseScore, 'Title match must outrank description-only match');
+  assert.equal(scoreProductSearchMatch(phone, 'telefono xiaomi'), 0);
+  assert.ok(scoreProductSearchMatch(phone, '') > 0);
+});
+
+test('Secrets template is removed, Firebase verification + recovery flows are wired, and admin guard prevents spontaneous error screen', () => {
+  assert.equal(fs.existsSync('SECRETS_PLANTILLA.txt'), false);
+
+  const authPortalCode = fs.readFileSync('src/components/AuthPortal.tsx', 'utf8');
+  assert.equal(authPortalCode.includes('PasswordRecoveryPanel'), true);
+  assert.equal(authPortalCode.includes('sendFirebaseEmailVerification'), true);
+
+  const buyerAuthCode = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
+  assert.equal(buyerAuthCode.includes('PasswordRecoveryPanel'), true);
+  assert.equal(buyerAuthCode.includes('sendFirebaseEmailVerification'), true);
+
+  const recoveryCode = fs.readFileSync('src/components/PasswordRecoveryPanel.tsx', 'utf8');
+  assert.equal(recoveryCode.includes('sendResetPassword'), true);
+  assert.equal(recoveryCode.includes('completePasswordResetWithOobCode'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('adminLoginAttempted'), true);
+  assert.equal(appCode.includes('replaceState'), true);
+});
+
+test('Firestore catalog/category queries comply with firestore.rules list restrictions and match Harina P.A.N', () => {
+  const harinaItem = {
+    name: 'Harina P.A.N',
+    description: 'Harina de maíz precocida blanca 1kg',
+    category: 'Alimentos y Despensa',
+    subcategory: 'Harinas',
+    storeName: 'La Libertad',
+  };
+  assert.ok(scoreProductSearchMatch(harinaItem, 'Harina') > 0);
+  assert.ok(scoreProductSearchMatch(harinaItem, 'harina pan') > 0);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes("where('vendedor_uid', 'in',"), true);
+  assert.equal(apiCode.includes("where('activa', '==', true)"), true);
+  assert.equal(apiCode.includes('await getDocs(collection(db, COLLECTIONS.PRODUCTS))'), false);
+  assert.equal(apiCode.includes('await getDocs(collection(db, COLLECTIONS.CATEGORIES))'), false);
+
+  const mapPickerCode = fs.readFileSync('src/components/VenezuelaMapPicker.tsx', 'utf8');
+  assert.equal(mapPickerCode.includes('if (apiKey || isStaticNoBackendHost())'), false);
+  assert.equal(mapPickerCode.includes("setMapMode('google')"), true);
+});
+
+test('AI vision endpoints prioritize vision-capable models and handle non-typed image uploads', () => {
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('getVisionProviderOrder'), true);
+  assert.equal(serverCode.includes('extractGeminiResponseText'), true);
+  assert.equal(serverCode.includes('REGLA DE VISIÓN DE IMÁGENES'), true);
+  assert.equal(serverCode.includes('loadImagePartForGemini(rawImageInput)'), true);
+
+  const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
+  assert.equal(helpCode.includes('attachingImage'), true);
+  assert.equal(helpCode.includes('Vista previa'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('e?.status === 503'), false);
+});
+
+test('Admin up-to-3 device limit is enforced in Firestore rules, server API, App gate, and AdminConsole', () => {
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
+    entities: {
+      AdminUser: { properties: Record<string, unknown> };
+      AdminAuthorizedDevice: { properties: Record<string, unknown> };
+    };
+    firestore: Record<string, unknown>;
+  };
+  assert.ok(blueprint.entities.AdminUser.properties.dispositivos_autorizados);
+  assert.ok(blueprint.entities.AdminAuthorizedDevice.properties.max_dispositivos);
+  assert.ok(blueprint.entities.AdminAuthorizedDevice.properties.dispositivos_autorizados);
+  assert.ok(blueprint.firestore['/administradores/{docId}']);
+
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rulesCode.includes('isValidAdminDeviceEntry(entry)'), true);
+  assert.equal(rulesCode.includes('data.max_dispositivos == 3'), true);
+  assert.equal(rulesCode.includes('data.dispositivos_autorizados.size() <= 3'), true);
+  assert.equal(rulesCode.includes('match /administradores/{docId}'), true);
+  assert.equal(rulesCode.includes('isValidAdministradorDeviceDoc(incoming())'), true);
+  assert.equal(rulesCode.includes('docId == request.auth.uid'), true);
+
+  const firebaseCode = fs.readFileSync('src/lib/firebase.ts', 'utf8');
+  assert.equal(firebaseCode.includes("ADMINISTRADORES: 'administradores'"), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('MAX_ADMIN_DEVICES = 3'), true);
+  assert.equal(serverCode.includes('/api/admin/device-lock/verify'), true);
+  assert.equal(serverCode.includes('/api/admin/device-lock/revoke'), true);
+  assert.equal(serverCode.includes('ADMIN_DEVICE_LOCKED'), true);
+  assert.equal(serverCode.includes('documents/administradores/'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('MAX_ADMIN_DEVICES = 3'), true);
+  assert.equal(apiCode.includes('COLLECTIONS.ADMINISTRADORES'), true);
+  assert.equal(apiCode.includes('subscribePrimaryAdminDeviceLock'), true);
+  assert.equal(apiCode.includes('revokeAdminAuthorizedDevice'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('verifyOrBindAdminDevice'), true);
+  assert.equal(appCode.includes("adminDeviceLock.status === 'blocked'"), true);
+
+  const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
+  assert.equal(adminCode.includes('revokeAdminAuthorizedDevice'), true);
+});
+
+test('AI is restricted strictly to ¿Necesitas ayuda? and never verifies identities, RIF, KYC, or products', () => {
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes("'human_admin_review'"), true);
+  assert.equal(serverCode.includes("provider: 'human_admin_review'"), true);
+  assert.equal(serverCode.includes('La IA no verifica identidades'), true);
+  assert.equal(serverCode.includes('NO VERIFICACIÓN DE IDENTIDAD NI DATOS SENSIBLES'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('submitMerchantVerificationToAdmin'), true);
+  assert.equal(apiCode.includes('verifyMerchantIdentityWithAi'), false);
+  assert.equal(apiCode.includes("'/api/merchant/verify-identity'"), false);
+  assert.equal(apiCode.includes("'/api/products/moderate'"), false);
+
+  const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
+  assert.equal(helpCode.includes("activeTab === 'inspect'"), false);
+  assert.equal(helpCode.includes('moderateProductContent'), false);
+
+  const identityPanel = fs.readFileSync('src/components/IdentityVerificationPanel.tsx', 'utf8');
+  assert.equal(identityPanel.includes('submitMerchantVerificationToAdmin'), true);
+  assert.equal(identityPanel.includes('Videollamada facial guiada por IA'), false);
+
+  const buyerKyc = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
+  assert.equal(buyerKyc.includes('Videollamada guiada con IA'), false);
+});
+
+test('HelpAssistant supports user drag-and-drop and audio/video/doc media without AI image upload or environment capture', async () => {
+  const { clampButtonPosition } = await import('../src/lib/environment.ts');
+  const clamped = clampButtonPosition(1500, 900, 166, 36, 1200, 800, 10);
+  assert.equal(clamped.left, 1024);
+  assert.equal(clamped.top, 754);
+
+  const envCode = fs.readFileSync('src/lib/environment.ts', 'utf8');
+  assert.equal(envCode.includes('findSafeFloatingPosition'), false);
+  assert.equal(envCode.includes('captureAppEnvironmentContext'), false);
+  assert.equal(envCode.includes('No se admiten archivos de imagen en el asistente IA'), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('parseFlexibleMediaDataUrl'), true);
+  assert.equal(serverCode.includes('environmentImageDataUrl'), false);
+  assert.equal(serverCode.includes('transcribeAudioWithGroq'), true);
+
+  const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
+  assert.equal(helpCode.includes('handleButtonPointerDown'), true);
+  assert.equal(helpCode.includes('runAutoTeleportCheck'), false);
+  assert.equal(helpCode.includes('captureAppEnvironmentContext'), false);
+  assert.equal(helpCode.includes("accept={aiDisconnected ? 'image/*,.pdf' : 'audio/*,video/*,.pdf,.txt,.csv'}"), true);
+});
+
+test('RIF verifications and account creations route to Admin Console with strict Firestore rules', () => {
+  const firebaseCode = fs.readFileSync('src/lib/firebase.ts', 'utf8');
+  assert.equal(firebaseCode.includes("ACCOUNT_REQUESTS: 'solicitudes_cuentas'"), true);
+  assert.equal(firebaseCode.includes("MERCHANT_VERIFICATIONS: 'verificaciones_rif_comercios'"), true);
+
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
+    entities: Record<string, unknown>;
+    firestore: Record<string, unknown>;
+  };
+  assert.ok(blueprint.entities.AccountCreationRequest);
+  assert.ok(blueprint.entities.MerchantVerificationRequest);
+  assert.ok(blueprint.firestore['/solicitudes_cuentas/{requestId}']);
+  assert.ok(blueprint.firestore['/verificaciones_rif_comercios/{verificationId}']);
+
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rulesCode.includes('match /solicitudes_cuentas/{requestId}'), true);
+  assert.equal(rulesCode.includes('match /verificaciones_rif_comercios/{verificationId}'), true);
+  assert.equal(rulesCode.includes('isValidAccountRequest(incoming())'), true);
+  assert.equal(rulesCode.includes('isValidMerchantVerification(incoming())'), true);
+  assert.equal(rulesCode.includes('incoming().verificado == existing().verificado'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('COLLECTIONS.ACCOUNT_REQUESTS'), true);
+  assert.equal(apiCode.includes('COLLECTIONS.MERCHANT_VERIFICATIONS'), true);
+  assert.equal(apiCode.includes('subscribeAccountRequestsForAdmin'), true);
+  assert.equal(apiCode.includes('subscribeMerchantVerificationsForAdmin'), true);
+  assert.equal(apiCode.includes('adminReviewAccountRequest'), true);
+  assert.equal(apiCode.includes('adminReviewMerchantVerification'), true);
+
+  const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
+  assert.equal(adminCode.includes('Solicitudes de creación de cuentas'), true);
+  assert.equal(adminCode.includes('Verificaciones por RIF y de comercios'), true);
+  assert.equal(adminCode.includes('adminReviewAccountRequest'), true);
+  assert.equal(adminCode.includes('adminReviewMerchantVerification'), true);
+});
+
+test('Help AI isolates user media from screen environment and avoids hijacking live backend errors', () => {
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('isAiVisionSafeImageMime'), true);
+  assert.equal(serverCode.includes('buildGeminiParts'), true);
+  assert.equal(serverCode.includes('groq_vision:'), true);
+  assert.equal(serverCode.includes('PRIVACIDAD DE ENTORNO'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('environmentImageDataUrl'), false);
+  assert.equal(apiCode.includes('resp.status === 502'), false);
+});
+
+test('Merchant Despensa supports + multi-product selection, paid vs fiado flow, payment verification stock deduction, charts, and PDF export', () => {
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
+    entities: Record<string, unknown>;
+    firestore: Record<string, unknown>;
+  };
+  assert.ok(blueprint.entities.DespensaSale);
+  assert.ok(blueprint.firestore['/ventas_despensa/{saleId}']);
+
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rulesCode.includes('match /ventas_despensa/{saleId}'), true);
+  assert.equal(rulesCode.includes('isValidDespensaSale(incoming())'), true);
+  assert.equal(rulesCode.includes('existing().pago_verificado == false'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('subscribeMerchantDespensaSales'), true);
+  assert.equal(apiCode.includes('createDespensaSale'), true);
+  assert.equal(apiCode.includes('verifyDespensaSalePayment'), true);
+  assert.equal(apiCode.includes('stock: nextStock'), true);
+
+  const dashboardCode = fs.readFileSync('src/components/MerchantDashboard.tsx', 'utf8');
+  assert.equal(dashboardCode.includes("id: 'despensa'"), true);
+  assert.equal(dashboardCode.includes('DespensaPanel'), true);
+
+  const despensaCode = fs.readFileSync('src/components/DespensaPanel.tsx', 'utf8');
+  assert.equal(despensaCode.includes('Pagó en la tienda'), true);
+  assert.equal(despensaCode.includes('Es fiado'), true);
+  assert.equal(despensaCode.includes('exportDespensaReportPdf'), true);
+  assert.ok(fs.existsSync('src/lib/despensaPdf.ts'));
+});
+
+test('Buyer cart Realizar shows Pago Móvil, Transferencia, and Fiado (disabled without delivery) sending buyer data to Seller Almacén Fiados', () => {
+  const buyerCode = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  assert.equal(buyerCode.includes('Realizar'), true);
+  assert.equal(buyerCode.includes('Pago Móvil'), true);
+  assert.equal(buyerCode.includes('Transferencia'), true);
+  assert.equal(buyerCode.includes('Fiado'), true);
+  assert.equal(buyerCode.includes('canUseFiado'), true);
+  assert.equal(buyerCode.includes('disabled={!canUseFiado}'), true);
+  assert.equal(buyerCode.includes('submitBuyerFiadoCheckout'), true);
+  assert.equal(buyerCode.includes('subscribeBuyerDespensaFiados'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('export async function submitBuyerFiadoCheckout'), true);
+  assert.equal(apiCode.includes('export async function updateDespensaDeliveryStatus'), true);
+  assert.equal(apiCode.includes("origen: 'comprador_online'"), true);
+  assert.equal(apiCode.includes("entrega_estado: 'pendiente_despacho'"), true);
+
+  const despensaCode = fs.readFileSync('src/components/DespensaPanel.tsx', 'utf8');
+  assert.equal(despensaCode.includes('updateDespensaDeliveryStatus'), true);
+  assert.equal(despensaCode.includes('Fiados ('), true);
+  assert.equal(despensaCode.includes('Salir a entregar'), true);
+  assert.equal(despensaCode.includes('Marcar entregado en casa'), true);
+  assert.equal(despensaCode.includes('s.deliveryAddress'), true);
+
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rulesCode.includes("incoming().get('origen', '') == 'comprador_online'"), true);
+  assert.equal(rulesCode.includes('delivery_habilitado == true'), true);
+  assert.equal(rulesCode.includes("incoming().entrega_estado in ['en_camino', 'entregado']"), true);
+});
+
+test('APK permissions flow opens Ajustes -> Aplicaciones -> AlExpressVE on Habilitar and displays Permisos a activar', () => {
+  const deviceCode = fs.readFileSync('src/lib/device.ts', 'utf8');
+  assert.equal(deviceCode.includes('export async function openAppSettingsForPermissions'), true);
+  assert.equal(deviceCode.includes('export async function checkAllAppPermissions'), true);
+  assert.equal(deviceCode.includes('export function openAppPermissionsPrompt'), true);
+  assert.equal(deviceCode.includes('export function subscribeCapacitorAppResume'), true);
+  assert.equal(deviceCode.includes('AlExpressSettings'), true);
+
+  const modalCode = fs.readFileSync('src/components/AppPermissionsModal.tsx', 'utf8');
+  assert.equal(modalCode.includes('Permisos a activar en AlExpressVE'), true);
+  assert.equal(modalCode.includes('Ajustes → Aplicaciones → AlExpressVE'), true);
+  assert.equal(modalCode.includes('openAppSettingsForPermissions'), true);
+  assert.equal(modalCode.includes('Habilitar'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('<AppPermissionsModal />'), true);
+
+  const mapCode = fs.readFileSync('src/components/VenezuelaMapPicker.tsx', 'utf8');
+  assert.equal(mapCode.includes('handleOpenSettingsEnablePermissions'), true);
+  assert.equal(mapCode.includes('openAppPermissionsPrompt'), true);
+
+  const notifCode = fs.readFileSync('src/components/NotificationsPanel.tsx', 'utf8');
+  assert.equal(notifCode.includes('Habilitar'), true);
+  assert.equal(notifCode.includes('openAppPermissionsPrompt'), true);
+
+  const psScript = fs.readFileSync('scripts/build-android-apk.ps1', 'utf8');
+  assert.equal(psScript.includes('AlExpressSettingsPlugin.java'), true);
+  assert.equal(psScript.includes('Settings.ACTION_APPLICATION_DETAILS_SETTINGS'), true);
+  assert.equal(psScript.includes('android.permission.POST_NOTIFICATIONS'), true);
+  assert.equal(psScript.includes('android.permission.RECORD_AUDIO'), true);
+  assert.equal(psScript.includes('registerPlugin(AlExpressSettingsPlugin.class)'), true);
+});
+
+test('Email verification and password recovery use Firebase Authentication natively without EmailJS', () => {
+  const firebaseCode = fs.readFileSync('src/lib/firebase.ts', 'utf8');
+  assert.equal(firebaseCode.includes('EMAILJS_CONFIG'), false);
+  assert.equal(firebaseCode.includes("auth.languageCode = 'es'"), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('@emailjs/browser'), false);
+  assert.equal(apiCode.includes('sendEmailOtp'), false);
+  assert.equal(apiCode.includes('sendEmailVerification('), true);
+  assert.equal(apiCode.includes('sendPasswordResetEmail('), true);
+  assert.equal(apiCode.includes('applyActionCode('), true);
+  assert.equal(apiCode.includes('completeEmailVerificationWithOobCode'), true);
+
+  const recoveryCode = fs.readFileSync('src/components/PasswordRecoveryPanel.tsx', 'utf8');
+  assert.equal(recoveryCode.includes('sendEmailOtp'), false);
+  assert.equal(recoveryCode.includes('sendResetPassword'), true);
+  assert.equal(recoveryCode.includes('completePasswordResetWithOobCode'), true);
+
+  const authPortalCode = fs.readFileSync('src/components/AuthPortal.tsx', 'utf8');
+  assert.equal(authPortalCode.includes('sendEmailOtp'), false);
+  assert.equal(authPortalCode.includes('sendFirebaseEmailVerification'), true);
+  assert.equal(authPortalCode.includes('completeEmailVerificationWithOobCode'), true);
+
+  const buyerAuthCode = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
+  assert.equal(buyerAuthCode.includes('sendEmailOtp'), false);
+  assert.equal(buyerAuthCode.includes('sendFirebaseEmailVerification'), true);
+  assert.equal(buyerAuthCode.includes('completeEmailVerificationWithOobCode'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes("params.get('mode') === 'verifyEmail'"), true);
+  assert.equal(appCode.includes('completeEmailVerificationWithOobCode'), true);
+});

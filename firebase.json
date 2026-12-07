@@ -1,0 +1,9 @@
+
+{
+  "firestore": [
+    {
+      "database": "ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702",
+      "rules": "firestore.rules"
+    }
+  ]
+}

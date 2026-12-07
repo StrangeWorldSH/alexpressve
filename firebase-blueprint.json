@@ -1,0 +1,418 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized AlExpressVE administrator or super_admin role record with up to 3 authorized console devices.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 150 },
+        "nombre": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "rol": { "type": "string", "enum": ["admin", "super_admin"] },
+        "activo": { "type": "boolean" },
+        "ultimo_ping_at": { "type": "string", "maxLength": 50 },
+        "dispositivos_autorizados": { "type": "array" },
+        "dispositivo_autorizado_id": { "type": "string", "maxLength": 128 },
+        "dispositivo_autorizado_nombre": { "type": "string", "maxLength": 120 },
+        "dispositivo_autorizado_ua": { "type": "string", "maxLength": 240 },
+        "ip_autorizada": { "type": "string", "maxLength": 80 },
+        "dispositivo_vinculado_at": { "type": "string", "maxLength": 50 },
+        "ultimo_acceso_ip": { "type": "string", "maxLength": 80 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "nombre", "rol", "activo", "ultimo_ping_at", "created_at", "updated_at"]
+    },
+    "AdminAuthorizedDevice": {
+      "title": "AdminAuthorizedDevice",
+      "description": "Per-admin authorized console devices registry (maximum 3 devices per admin) stored in the administradores collection.",
+      "type": "object",
+      "properties": {
+        "admin_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "admin_email": { "type": "string", "format": "email", "maxLength": 150 },
+        "admin_nombre": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "max_dispositivos": { "type": "integer" },
+        "dispositivos_autorizados": { "type": "array" },
+        "ultimo_acceso_ip": { "type": "string", "maxLength": 80 },
+        "ultimo_ping_at": { "type": "string", "maxLength": 50 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "admin_uid",
+        "admin_email",
+        "admin_nombre",
+        "max_dispositivos",
+        "dispositivos_autorizados",
+        "ultimo_acceso_ip",
+        "ultimo_ping_at",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "Buyer": {
+      "title": "Buyer",
+      "description": "Private buyer profile (18+, KYC verified by human admins, private Pago Móvil refund account).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "rol": { "type": "string", "enum": ["comprador"] },
+        "cedula": { "type": "string", "minLength": 5, "maxLength": 25 },
+        "nombre_completo": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "fecha_nacimiento": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "telefono": { "type": "string", "minLength": 7, "maxLength": 25 },
+        "direccion": { "type": "string", "minLength": 5, "maxLength": 300 },
+        "ubicacion_lat": { "type": "number" },
+        "ubicacion_lng": { "type": "number" },
+        "ubicacion_fuente": { "type": "string", "enum": ["gps", "map_click"] },
+        "pago_movil_reembolso": { "type": "object" },
+        "email": { "type": "string", "format": "email", "maxLength": 150 },
+        "kyc_estado": { "type": "string", "enum": ["unverified", "pending_review", "approved", "rejected"] },
+        "kyc_intentos": { "type": "integer" },
+        "consentimiento_biometrico": { "type": "boolean" },
+        "cuenta_suspendida": { "type": "boolean" },
+        "estado_aprobacion": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "aprobado_admin": { "type": "boolean" },
+        "pais": { "type": "string", "enum": ["VE"] },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid", "rol", "cedula", "nombre_completo", "fecha_nacimiento", "telefono",
+        "direccion", "ubicacion_lat", "ubicacion_lng", "ubicacion_fuente",
+        "pago_movil_reembolso", "email", "kyc_estado", "kyc_intentos",
+        "consentimiento_biometrico", "cuenta_suspendida", "pais", "created_at", "updated_at"
+      ]
+    },
+    "BuyerIdentifierIndex": {
+      "title": "BuyerIdentifierIndex",
+      "description": "Zero-PII SHA-256 hash lookup entry to detect whether an email or VE phone already exists before login/registration.",
+      "type": "object",
+      "properties": {
+        "tipo": { "type": "string", "enum": ["email", "phone"] },
+        "existe": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tipo", "existe", "created_at"]
+    },
+    "BiometricSession": {
+      "title": "BiometricSession",
+      "description": "Restricted KYC biometric verification session reviewed exclusively by human administrators.",
+      "type": "object",
+      "properties": {
+        "comprador_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "estado": { "type": "string", "enum": ["unverified", "pending_review", "approved", "rejected"] },
+        "proveedor": { "type": "string", "maxLength": 60 },
+        "cedula_imagen_url": { "type": "string", "maxLength": 300000 },
+        "rostro_frames": { "type": "array" },
+        "consentimiento_fecha": { "type": "string", "maxLength": 50 },
+        "eliminar_despues_de": { "type": "string", "maxLength": 50 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["comprador_uid", "estado", "proveedor", "consentimiento_fecha", "eliminar_despues_de", "created_at", "updated_at"]
+    },
+    "Merchant": {
+      "title": "Merchant",
+      "description": "Private merchant account record in Venezuela.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nombre_vendedor": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "nombre_tienda": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "tipo_documento": { "type": "string", "enum": ["RIF", "CEDULA"] },
+        "rif_cedula": { "type": "string", "minLength": 4, "maxLength": 30 },
+        "email": { "type": "string", "format": "email", "maxLength": 150 },
+        "slug": { "type": "string", "minLength": 3, "maxLength": 80 },
+        "verificado": { "type": "boolean" },
+        "verificacion_estado": { "type": "string", "enum": ["unverified", "pending_review", "approved", "rejected"] },
+        "estado_aprobacion": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "aprobado_admin": { "type": "boolean" },
+        "cuenta_suspendida": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "nombre_vendedor", "nombre_tienda", "tipo_documento", "rif_cedula", "email", "slug", "verificado", "cuenta_suspendida", "created_at", "updated_at"]
+    },
+    "AccountCreationRequest": {
+      "title": "AccountCreationRequest",
+      "description": "Account registration request for buyers and merchants sent to the admin console.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tipo_cuenta": { "type": "string", "enum": ["comprador", "comercio"] },
+        "nombre": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "nombre_tienda": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "maxLength": 150 },
+        "telefono": { "type": "string", "maxLength": 30 },
+        "tipo_documento": { "type": "string", "enum": ["RIF", "CEDULA"] },
+        "documento": { "type": "string", "minLength": 4, "maxLength": 30 },
+        "seniat_status": { "type": "string", "maxLength": 60 },
+        "seniat_razon_social": { "type": "string", "maxLength": 200 },
+        "direccion": { "type": "string", "maxLength": 300 },
+        "estado": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "revisado_por_uid": { "type": "string", "maxLength": 128 },
+        "revisado_por_nombre": { "type": "string", "maxLength": 120 },
+        "motivo_rechazo": { "type": "string", "maxLength": 350 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "tipo_cuenta", "nombre", "email", "tipo_documento", "documento", "estado", "created_at", "updated_at"]
+    },
+    "MerchantVerificationRequest": {
+      "title": "MerchantVerificationRequest",
+      "description": "Merchant RIF and identity verification submission routed to the admin console for human admin review.",
+      "type": "object",
+      "properties": {
+        "vendedor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nombre_vendedor": { "type": "string", "maxLength": 120 },
+        "nombre_tienda": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "slug": { "type": "string", "maxLength": 80 },
+        "tipo_solicitud": { "type": "string", "enum": ["verificacion_rif_identidad", "verificacion_identidad", "actualizacion_a_rif"] },
+        "tipo_documento": { "type": "string", "enum": ["RIF", "CEDULA"] },
+        "rif_cedula": { "type": "string", "minLength": 4, "maxLength": 30 },
+        "seniat_status": { "type": "string", "maxLength": 60 },
+        "seniat_razon_social": { "type": "string", "maxLength": 200 },
+        "estado": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "proveedor": { "type": "string", "maxLength": 80 },
+        "ai_precheck_aprobado": { "type": "boolean" },
+        "precheck_resumen": { "type": "string", "maxLength": 350 },
+        "cedula_imagen_url": { "type": "string", "maxLength": 350000 },
+        "rif_imagen_url": { "type": "string", "maxLength": 350000 },
+        "rostros_frames": { "type": "array" },
+        "revisado_por_uid": { "type": "string", "maxLength": 128 },
+        "revisado_por_nombre": { "type": "string", "maxLength": 120 },
+        "motivo_rechazo": { "type": "string", "maxLength": 350 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["vendedor_uid", "nombre_tienda", "tipo_solicitud", "tipo_documento", "rif_cedula", "estado", "created_at", "updated_at"]
+    },
+    "PublicStore": {
+      "title": "PublicStore",
+      "description": "Public storefront directory entry excluding owner PII and bank info.",
+      "type": "object",
+      "properties": {
+        "vendedor_uid": { "type": "string" },
+        "slug": { "type": "string" },
+        "nombre_tienda": { "type": "string" },
+        "verificado": { "type": "boolean" },
+        "cuenta_suspendida": { "type": "boolean" },
+        "pais": { "type": "string", "enum": ["VE"] }
+      },
+      "required": ["vendedor_uid", "slug", "nombre_tienda", "cuenta_suspendida", "pais"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Marketplace category with subcategories managed by admins.",
+      "type": "object",
+      "properties": {
+        "nombre": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "subcategorias": { "type": "array" },
+        "activa": { "type": "boolean" },
+        "orden": { "type": "integer" }
+      },
+      "required": ["nombre", "subcategorias", "activa", "orden"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Catalog product with stock, USD/VES pricing, offer flags, and availability.",
+      "type": "object",
+      "properties": {
+        "vendedor_uid": { "type": "string" },
+        "nombre": { "type": "string" },
+        "categoria": { "type": "string" },
+        "precio_usd": { "type": "number" },
+        "stock": { "type": "integer" }
+      },
+      "required": ["vendedor_uid", "nombre", "categoria", "precio_usd", "stock"]
+    },
+    "MasterPurchase": {
+      "title": "MasterPurchase",
+      "description": "Single checkout transaction across 1+ stores with central payment proof.",
+      "type": "object",
+      "properties": {
+        "comprador_uid": { "type": "string" },
+        "estado_pago": { "type": "string", "enum": ["pending_proof", "submitted", "approved", "rejected"] },
+        "total_general_usd": { "type": "number" },
+        "tasa_bcv": { "type": "number" }
+      },
+      "required": ["comprador_uid", "estado_pago", "total_general_usd", "tasa_bcv"]
+    },
+    "SubOrder": {
+      "title": "SubOrder",
+      "description": "Independent per-store sub-order with strict 20/80 product commission and 0% commission on delivery.",
+      "type": "object",
+      "properties": {
+        "compra_general_id": { "type": "string" },
+        "comprador_uid": { "type": "string" },
+        "vendedor_uid": { "type": "string" },
+        "subtotal_productos_usd": { "type": "number" },
+        "costo_delivery_usd": { "type": "number" },
+        "comision_alexpress_usd": { "type": "number" },
+        "ganancia_tienda_usd": { "type": "number" },
+        "estado": { "type": "string" },
+        "estado_liquidacion": { "type": "string" }
+      },
+      "required": ["compra_general_id", "comprador_uid", "vendedor_uid", "subtotal_productos_usd", "costo_delivery_usd", "comision_alexpress_usd", "ganancia_tienda_usd", "estado", "estado_liquidacion"]
+    },
+    "StorePayout": {
+      "title": "StorePayout",
+      "description": "Manual admin transfer to a store for confirmed sub-orders.",
+      "type": "object",
+      "properties": {
+        "vendedor_uid": { "type": "string" },
+        "estado": { "type": "string", "enum": ["Transferencia en proceso", "Pagado"] },
+        "monto_pagado": { "type": "number" },
+        "referencia": { "type": "string" }
+      },
+      "required": ["vendedor_uid", "estado", "monto_pagado", "referencia"]
+    },
+    "Refund": {
+      "title": "Refund",
+      "description": "Manual admin refund to buyer private Pago Móvil.",
+      "type": "object",
+      "properties": {
+        "subpedido_id": { "type": "string" },
+        "comprador_uid": { "type": "string" },
+        "estado": { "type": "string", "enum": ["Pendiente", "En proceso", "Reembolsado"] },
+        "monto_usd": { "type": "number" }
+      },
+      "required": ["subpedido_id", "comprador_uid", "estado", "monto_usd"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Buyer store rating/review unlocked after Recepción confirmada or for registered buyers evaluating a no-delivery store.",
+      "type": "object",
+      "properties": {
+        "subpedido_id": { "type": "string" },
+        "comprador_uid": { "type": "string" },
+        "vendedor_uid": { "type": "string" },
+        "calificacion": { "type": "integer" },
+        "comentario": { "type": "string" }
+      },
+      "required": ["subpedido_id", "comprador_uid", "vendedor_uid", "calificacion", "comentario"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Structured human support ticket with assignment, category, and attachments.",
+      "type": "object",
+      "properties": {
+        "owner_uid": { "type": "string" },
+        "asunto": { "type": "string" },
+        "estado": { "type": "string", "enum": ["abierto", "en_proceso", "esperando_usuario", "cerrado"] }
+      },
+      "required": ["owner_uid", "asunto", "estado"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "In-app notification for buyers, merchants, or admins.",
+      "type": "object",
+      "properties": {
+        "target_uid": { "type": "string" },
+        "titulo": { "type": "string" },
+        "leida": { "type": "boolean" }
+      },
+      "required": ["target_uid", "titulo", "leida"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable administrative and financial audit log.",
+      "type": "object",
+      "properties": {
+        "actor_uid": { "type": "string" },
+        "accion": { "type": "string" }
+      },
+      "required": ["actor_uid", "accion"]
+    },
+    "PlatformConfig": {
+      "title": "PlatformConfig",
+      "description": "Platform configuration documents (payment methods, exchange rate, support availability, and restricted admin security vault).",
+      "type": "object",
+      "properties": {
+        "modo": { "type": "string" },
+        "tasa_manual": { "type": "number" },
+        "admins_en_linea": { "type": "integer" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["updated_at"]
+    },
+    "DespensaSale": {
+      "title": "DespensaSale",
+      "description": "Merchant in-store or online buyer credit (fiado) sale recorded in Despensa/Almacén with payment verification, home delivery tracking, and inventory deduction.",
+      "type": "object",
+      "properties": {
+        "vendedor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nombre_tienda": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "origen": { "type": "string", "enum": ["tienda_pos", "comprador_online"] },
+        "comprador_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "cliente_nombre": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "cliente_telefono": { "type": "string", "minLength": 7, "maxLength": 30 },
+        "cliente_cedula": { "type": "string", "minLength": 4, "maxLength": 30 },
+        "cliente_email": { "type": "string", "maxLength": 150 },
+        "requiere_entrega": { "type": "boolean" },
+        "direccion_entrega": { "type": "string", "maxLength": 300 },
+        "ubicacion_lat": { "type": "number" },
+        "ubicacion_lng": { "type": "number" },
+        "zona_delivery": { "type": "string", "maxLength": 120 },
+        "entrega_estado": { "type": "string", "enum": ["pendiente_despacho", "en_camino", "entregado"] },
+        "subtotal_productos_usd": { "type": "number" },
+        "costo_delivery_usd": { "type": "number" },
+        "tipo_pago": { "type": "string", "enum": ["pago_tienda", "fiado"] },
+        "metodo_pago_detalle": { "type": "string", "maxLength": 80 },
+        "pago_verificado": { "type": "boolean" },
+        "stock_descontado": { "type": "boolean" },
+        "estado": { "type": "string", "enum": ["pagado_verificado", "pendiente_verificacion", "fiado_pendiente"] },
+        "items": { "type": "array" },
+        "total_unidades": { "type": "integer" },
+        "total_usd": { "type": "number" },
+        "total_ves": { "type": "number" },
+        "tasa_bcv": { "type": "number" },
+        "notas": { "type": "string", "maxLength": 400 },
+        "verificado_at": { "type": "string", "maxLength": 50 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "vendedor_uid",
+        "nombre_tienda",
+        "cliente_nombre",
+        "cliente_telefono",
+        "tipo_pago",
+        "pago_verificado",
+        "stock_descontado",
+        "estado",
+        "items",
+        "total_unidades",
+        "total_usd",
+        "total_ves",
+        "tasa_bcv",
+        "created_at",
+        "updated_at"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins_alexpress/{uid}": { "schema": { "$ref": "#/entities/AdminUser" }, "description": "Admin and super_admin roles." },
+    "/administradores/{docId}": { "schema": { "$ref": "#/entities/AdminAuthorizedDevice" }, "description": "Authorized admin console devices per admin (maximum 3 devices)." },
+    "/configuracion_alexpress/{configId}": { "schema": { "$ref": "#/entities/PlatformConfig" }, "description": "Platform configuration and restricted admin payment vault." },
+    "/compradores_alexpress/{buyerId}": { "schema": { "$ref": "#/entities/Buyer" }, "description": "Private buyer profiles." },
+    "/identificadores_compradores/{hashId}": { "schema": { "$ref": "#/entities/BuyerIdentifierIndex" }, "description": "Zero-PII SHA-256 buyer existence lookup." },
+    "/biometria_verificaciones/{sessionId}": { "schema": { "$ref": "#/entities/BiometricSession" }, "description": "Biometric KYC sessions." },
+    "/solicitudes_cuentas/{requestId}": { "schema": { "$ref": "#/entities/AccountCreationRequest" }, "description": "Account creation requests for buyers and merchants sent to admin console." },
+    "/verificaciones_rif_comercios/{verificationId}": { "schema": { "$ref": "#/entities/MerchantVerificationRequest" }, "description": "Merchant RIF and identity verifications queued for admin approval." },
+    "/comercios_alexpress/{merchantId}": { "schema": { "$ref": "#/entities/Merchant" }, "description": "Private merchant accounts." },
+    "/tiendas_publicas/{slug}": { "schema": { "$ref": "#/entities/PublicStore" }, "description": "Public storefront directory." },
+    "/categorias_alexpress/{categoryId}": { "schema": { "$ref": "#/entities/Category" }, "description": "Platform categories." },
+    "/productos_alexpress/{productId}": { "schema": { "$ref": "#/entities/Product" }, "description": "Marketplace products." },
+    "/compras_generales/{purchaseId}": { "schema": { "$ref": "#/entities/MasterPurchase" }, "description": "Master buyer checkouts." },
+    "/subpedidos_alexpress/{subOrderId}": { "schema": { "$ref": "#/entities/SubOrder" }, "description": "Per-store sub-orders." },
+    "/liquidaciones_tiendas/{payoutId}": { "schema": { "$ref": "#/entities/StorePayout" }, "description": "Manual store payouts." },
+    "/reembolsos_alexpress/{refundId}": { "schema": { "$ref": "#/entities/Refund" }, "description": "Manual buyer refunds." },
+    "/resenas_alexpress/{reviewId}": { "schema": { "$ref": "#/entities/Review" }, "description": "Verified reviews." },
+    "/tickets_soporte/{ticketId}": { "schema": { "$ref": "#/entities/SupportTicket" }, "description": "Support tickets." },
+    "/notificaciones_alexpress/{notifId}": { "schema": { "$ref": "#/entities/Notification" }, "description": "User notifications." },
+    "/audit_logs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "System audit log." },
+    "/ventas_despensa/{saleId}": { "schema": { "$ref": "#/entities/DespensaSale" }, "description": "Merchant Despensa in-store and fiado sales with payment verification and stock deduction." }
+  }
+}

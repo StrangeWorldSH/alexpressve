@@ -1,0 +1,879 @@
+export type AppModule = 'compradores' | 'comercios' | 'admin';
+
+export type DocType = 'RIF' | 'CEDULA';
+export type UserRole = 'comprador' | 'vendedor' | 'admin' | 'super_admin';
+
+export type BuyerKycStatus = 'unverified' | 'pending_review' | 'approved' | 'rejected';
+export type AccountApprovalStatus = 'pending_review' | 'approved' | 'rejected';
+export type MerchantVerificationStatus = 'unverified' | 'pending_review' | 'approved' | 'rejected';
+
+export interface StoreLocation {
+  lat: number;
+  lng: number;
+  country: 'VE';
+  source: 'gps' | 'map_click';
+}
+
+export interface ExchangeRateInfo {
+  rate: number;
+  source: string;
+  updatedAt: string;
+  mode?: 'alcambio_api' | 'bcv_auto' | 'manual_admin';
+  note?: string;
+}
+
+export interface PagoMovilInfo {
+  bankCode?: string;
+  bankName: string;
+  phone: string;
+  documentId: string;
+  holderName: string;
+}
+
+export interface DeliveryZoneTariff {
+  id: string;
+  name: string;
+  cityOrState: string;
+  priceUsd: number;
+  maxDistanceKm?: number;
+  notes?: string;
+}
+
+export type DeliveryMode = 'disabled' | 'free' | 'flat' | 'zones';
+
+export interface DeliveryConfig {
+  mode: DeliveryMode;
+  flatFeeUsd: number;
+  freeOverUsd?: number;
+  zones: DeliveryZoneTariff[];
+  conditions?: string;
+}
+
+export interface StoreScheduleDay {
+  day: 'Lun' | 'Mar' | 'Mie' | 'Jue' | 'Vie' | 'Sab' | 'Dom';
+  open: boolean;
+  from: string;
+  to: string;
+}
+
+export interface DeviceRecord {
+  id: string;
+  name: string;
+  userAgent: string;
+  lastAccess: string;
+  createdAt: string;
+}
+
+export type NotificationEventKey =
+  | 'registro_aprobado_rechazado'
+  | 'verificacion_identidad'
+  | 'pago_recibido'
+  | 'pago_verificado_rechazado'
+  | 'pedido_confirmado'
+  | 'pedido_preparando'
+  | 'pedido_en_camino'
+  | 'pedido_entregado'
+  | 'pedido_cancelado'
+  | 'reembolso_procesado'
+  | 'transferencia_comercio'
+  | 'soporte_tickets';
+
+export type NotificationPreferences = Record<NotificationEventKey, boolean>;
+
+export interface BuyerAccount {
+  id: string;
+  role: 'comprador';
+  cedula: string;
+  fullName: string;
+  birthDate: string; // YYYY-MM-DD (18+ verified)
+  phone: string;
+  address: string;
+  location: StoreLocation;
+  refundPagoMovil: PagoMovilInfo;
+  email: string;
+  kycStatus: BuyerKycStatus;
+  kycProvider?: string;
+  kycSummary?: string;
+  kycRejectionReason?: string;
+  kycAttempts: number;
+  kycUpdatedAt?: string;
+  biometricConsentAccepted: boolean;
+  biometricConsentAt?: string;
+  biometricRetentionUntil?: string;
+  suspended: boolean;
+  suspensionReason?: string;
+  accountApprovalStatus?: AccountApprovalStatus;
+  accountRejectionReason?: string;
+  notificationPrefs: NotificationPreferences;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BuyerKycSession {
+  id: string;
+  buyerUid: string;
+  buyerName: string;
+  cedula: string;
+  status: BuyerKycStatus;
+  provider: string;
+  externalSessionId?: string;
+  cedulaImageUrl: string;
+  faceFrames: string[];
+  instructions: string[];
+  aiPrecheckSummary: string;
+  aiPrecheckChecklist: {
+    cedulaLegible: boolean;
+    faceDetected: boolean;
+    livenessConsistent: boolean;
+    faceMatchesDocument: boolean;
+  };
+  biometricConsentAt: string;
+  deleteAfter: string;
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  reviewNote?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MerchantAccount {
+  id: string;
+  sellerName: string;
+  storeName: string;
+  slug: string;
+  docType: DocType;
+  docNumber: string;
+  seniatStatus:
+    | 'verified_seniat'
+    | 'verified_web_records'
+    | 'valid_format_seniat_unreachable'
+    | 'invalid_format'
+    | 'invalid_digit';
+  seniatTaxpayerName?: string | null;
+  phone: string;
+  payoutBank: string;
+  payoutPhone: string;
+  payoutDocument: string;
+  payoutHolderName?: string;
+  email: string;
+  description: string;
+  website: string;
+  address: string;
+  location: StoreLocation | null;
+  deliveryEnabled: boolean;
+  deliveryConfig: DeliveryConfig;
+  scheduleSummary: string;
+  schedule: StoreScheduleDay[];
+  logoUrl: string;
+  verified: boolean;
+  verifiedAt?: string;
+  verificationStatus?: MerchantVerificationStatus;
+  verificationSummary?: string;
+  verificationRejectionReason?: string;
+  suspended: boolean;
+  suspensionReason?: string;
+  suspendedUntil?: string;
+  accountStatus: 'activa' | 'suspendida' | 'eliminacion_solicitada';
+  accountApprovalStatus?: AccountApprovalStatus;
+  accountRejectionReason?: string;
+  isAdmin: boolean;
+  adminRole?: 'admin' | 'super_admin';
+  deletionRequested: boolean;
+  storeUrl: string;
+  ratingAverage: number;
+  ratingCount: number;
+  devices: DeviceRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AccountCreationRequest {
+  id: string;
+  uid: string;
+  accountType: 'comprador' | 'comercio';
+  fullName: string;
+  storeName?: string;
+  email: string;
+  phone: string;
+  docType: DocType;
+  docNumber: string;
+  seniatStatus?: string;
+  seniatTaxpayerName?: string;
+  address?: string;
+  status: AccountApprovalStatus;
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  rejectionReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MerchantVerificationRequest {
+  id: string;
+  merchantUid: string;
+  sellerName: string;
+  storeName: string;
+  slug: string;
+  requestType: 'verificacion_rif_identidad' | 'verificacion_identidad' | 'actualizacion_a_rif';
+  docType: DocType;
+  docNumber: string;
+  seniatStatus: string;
+  seniatTaxpayerName?: string;
+  status: 'pending_review' | 'approved' | 'rejected';
+  provider: string;
+  aiPrecheckApproved: boolean;
+  aiPrecheckSummary: string;
+  checklist?: {
+    cedulaOk: boolean;
+    rifOk: boolean;
+    faceVideoOk: boolean;
+    instructionsFollowed: boolean;
+    faceMatchesDocument?: boolean;
+  };
+  cedulaImageUrl?: string;
+  rifImageUrl?: string;
+  faceFrames: string[];
+  instructions: string[];
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  rejectionReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AdminAuthorizedDeviceEntry {
+  id: string;
+  name: string;
+  userAgent: string;
+  ip: string;
+  boundAt: string;
+  lastAccessIp: string;
+  lastPingAt: string;
+}
+
+export interface AdminUserRecord {
+  uid: string;
+  email: string;
+  name: string;
+  role: 'admin' | 'super_admin';
+  active: boolean;
+  lastOnlineAt: string;
+  authorizedDevices?: AdminAuthorizedDeviceEntry[];
+  authorizedDeviceId?: string;
+  authorizedDeviceName?: string;
+  authorizedIp?: string;
+  deviceBoundAt?: string;
+  lastAccessIp?: string;
+  createdAt: string;
+}
+
+export interface AdminDeviceLockStatus {
+  allowed: boolean;
+  firstBinding: boolean;
+  persistedInFirestore: boolean;
+  collectionName?: string;
+  maxDevices?: number;
+  usedDevices?: number;
+  devices?: AdminAuthorizedDeviceEntry[];
+  boundAdminEmail?: string;
+  boundDeviceId: string;
+  boundDeviceName: string;
+  boundIp: string;
+  currentIp: string;
+  boundAt: string;
+  reason?: string;
+  code?: string;
+}
+
+export interface PrimaryAdminDeviceRecord {
+  id: string;
+  adminUid: string;
+  adminEmail: string;
+  adminName: string;
+  maxDevices: number;
+  devices: AdminAuthorizedDeviceEntry[];
+  authorizedDeviceId: string;
+  authorizedDeviceName: string;
+  authorizedDeviceUa: string;
+  authorizedIp: string;
+  deviceBoundAt: string;
+  lastAccessIp: string;
+  lastPingAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Product {
+  id: string;
+  merchantId: string;
+  storeName: string;
+  storeSlug?: string;
+  name: string;
+  description: string;
+  category: string;
+  subcategory: string;
+  price: number;
+  currency: 'USD' | 'VES';
+  priceUsd: number | null;
+  priceVes: number | null;
+  offerPriceUsd?: number | null;
+  isOffer: boolean;
+  available: boolean;
+  exchangeRate: number | null;
+  stock: number;
+  salesCount?: number;
+  ratingAverage?: number;
+  ratingCount?: number;
+  imageUrl: string;
+  imageSource: 'upload' | 'google_preset';
+  googleSourceUrl?: string;
+  moderatedBlocked?: boolean;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface CategoryRecord {
+  id: string;
+  name: string;
+  subcategories: string[];
+  active: boolean;
+  order: number;
+  createdAt?: string;
+}
+
+export interface PublicStorePreview {
+  merchantId: string;
+  storeName: string;
+  slug: string;
+  docType: DocType;
+  seniatStatus: MerchantAccount['seniatStatus'];
+  description: string;
+  website: string;
+  address: string;
+  location: StoreLocation | null;
+  deliveryEnabled: boolean;
+  deliveryConfig: DeliveryConfig;
+  scheduleSummary: string;
+  schedule: StoreScheduleDay[];
+  logoUrl: string;
+  whatsappPublic: string;
+  verified: boolean;
+  suspended: boolean;
+  suspensionReason?: string;
+  suspendedUntil?: string;
+  ratingAverage: number;
+  ratingCount: number;
+  products: Product[];
+}
+
+export interface PublicStoreDirectoryItem {
+  merchantId: string;
+  slug: string;
+  storeName: string;
+  docType: DocType;
+  description: string;
+  address: string;
+  location: StoreLocation | null;
+  deliveryEnabled: boolean;
+  deliveryConfig: DeliveryConfig;
+  scheduleSummary: string;
+  logoUrl: string;
+  whatsappPublic: string;
+  verified: boolean;
+  website: string;
+  ratingAverage: number;
+  ratingCount: number;
+}
+
+export interface CartItem {
+  productId: string;
+  merchantId: string;
+  storeSlug: string;
+  storeName: string;
+  productName: string;
+  imageUrl: string;
+  unitPriceUsd: number;
+  quantity: number;
+  maxStock: number;
+}
+
+export type SubOrderStatus =
+  | 'Pago pendiente'
+  | 'Comprobante enviado'
+  | 'Pago en verificación'
+  | 'Pago aprobado'
+  | 'Pedido recibido por la tienda'
+  | 'Preparando pedido'
+  | 'En camino'
+  | 'Entregado'
+  | 'Recepción confirmada'
+  | 'Cancelado'
+  | 'Rechazado por tienda';
+
+export type PaymentVerificationStatus =
+  | 'pending_proof'
+  | 'submitted'
+  | 'approved'
+  | 'rejected';
+
+export type StorePayoutStatus =
+  | 'Pendiente de confirmación del comprador'
+  | 'Disponible para transferencia'
+  | 'Transferencia en proceso'
+  | 'Pagado'
+  | 'Cancelado';
+
+export interface SubOrderItem {
+  productId: string;
+  name: string;
+  quantity: number;
+  unitPriceUsd: number;
+  subtotalUsd: number;
+  imageUrl?: string;
+}
+
+export interface MasterPurchase {
+  id: string;
+  buyerUid: string;
+  buyerName: string;
+  buyerPhone: string;
+  deliveryAddress: string;
+  deliveryLocation: StoreLocation | null;
+  paymentMethod: 'pago_movil' | 'transferencia';
+  paymentBankOrigin: string;
+  paymentReference: string;
+  paymentDateTime: string;
+  paymentProofUrl: string;
+  paymentStatus: PaymentVerificationStatus;
+  paymentRejectionReason?: string;
+  productsSubtotalUsd: number;
+  deliveryTotalUsd: number;
+  grandTotalUsd: number;
+  grandTotalVes: number;
+  exchangeRate: number;
+  rateSource: string;
+  subOrderIds: string[];
+  verifiedByAdminUid?: string;
+  verifiedByAdminName?: string;
+  verifiedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubOrder {
+  id: string;
+  masterPurchaseId: string;
+  buyerUid: string;
+  buyerName: string;
+  buyerPhone: string;
+  merchantId: string;
+  storeSlug: string;
+  storeName: string;
+  deliveryAddress: string;
+  deliveryLocation: StoreLocation | null;
+  deliveryZoneLabel: string;
+  items: SubOrderItem[];
+  productsSubtotalUsd: number;
+  deliveryCostUsd: number; // Excluded from 20% commission
+  alExpressCommissionUsd: number; // Strictly 20% of productsSubtotalUsd
+  storeNetProductsUsd: number; // Strictly 80% of productsSubtotalUsd
+  totalChargeUsd: number; // productsSubtotalUsd + deliveryCostUsd
+  exchangeRate: number;
+  rateSource: string;
+  paymentStatus: PaymentVerificationStatus;
+  status: SubOrderStatus;
+  payoutStatus: StorePayoutStatus;
+  payoutId?: string;
+  rejectionReason?: string;
+  cancellationRequested?: boolean;
+  cancellationReason?: string;
+  cancellationStatus?: 'none' | 'requested' | 'approved' | 'rejected';
+  buyerConfirmedAt?: string;
+  archived: boolean;
+  reviewed: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StorePayoutRecord {
+  id: string;
+  merchantId: string;
+  storeName: string;
+  subOrderIds: string[];
+  productsGrossUsd: number;
+  commissionUsd: number;
+  netProductsUsd: number;
+  deliveryAmountUsd: number;
+  totalTransferUsd: number;
+  paidCurrency: 'USD' | 'VES';
+  paidAmount: number;
+  exchangeRate: number;
+  status: 'Transferencia en proceso' | 'Pagado';
+  bankDestination: string;
+  pagoMovilPhone: string;
+  pagoMovilDoc: string;
+  referenceNumber: string;
+  transferDate: string;
+  receiptUrl: string;
+  adminUid: string;
+  adminName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RefundRecord {
+  id: string;
+  masterPurchaseId: string;
+  subOrderId: string;
+  buyerUid: string;
+  buyerName: string;
+  merchantId: string;
+  storeName: string;
+  amountUsd: number;
+  currency: 'USD' | 'VES';
+  amountPaid: number;
+  exchangeRate: number;
+  reason: string;
+  buyerRefundPagoMovil: PagoMovilInfo;
+  status: 'Pendiente' | 'En proceso' | 'Reembolsado';
+  referenceNumber?: string;
+  receiptUrl?: string;
+  refundDate?: string;
+  adminUid?: string;
+  adminName?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VerifiedReview {
+  id: string;
+  subOrderId: string;
+  buyerUid: string;
+  buyerAlias: string;
+  merchantId: string;
+  storeSlug: string;
+  productId?: string;
+  rating: number; // 1..5
+  comment: string;
+  imageUrls: string[];
+  createdAt: string;
+}
+
+export interface LegalAccountingRecord {
+  id: string;
+  subOrderId: string;
+  masterPurchaseId: string;
+  buyerUid: string;
+  merchantId: string;
+  storeName: string;
+  productsSubtotalUsd: number;
+  deliveryCostUsd: number;
+  alExpressCommissionUsd: number;
+  storeNetProductsUsd: number;
+  exchangeRate: number;
+  paymentReference: string;
+  confirmedAt: string;
+  retainedUntil: string;
+}
+
+export interface NotificationItem {
+  id: string;
+  targetUid: string;
+  targetRole: 'comprador' | 'vendedor' | 'admin';
+  eventKey: NotificationEventKey;
+  title: string;
+  body: string;
+  linkModule?: AppModule;
+  referenceId?: string;
+  read: boolean;
+  createdAt: string;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  actorUid: string;
+  actorName: string;
+  actorRole: UserRole | 'system';
+  action: string;
+  targetType: string;
+  targetId: string;
+  details: string;
+  createdAt: string;
+}
+
+export interface SeniatVerificationResult {
+  valid: boolean;
+  normalized: string;
+  derivedRif?: string;
+  docType: DocType;
+  status:
+    | 'verified_seniat'
+    | 'verified_web_records'
+    | 'valid_format_seniat_unreachable'
+    | 'invalid_format'
+    | 'invalid_digit';
+  taxpayerName: string | null;
+  ivaAgent: string | null;
+  ivaContributor: string | null;
+  source: 'seniat_xml' | 'google_records' | 'math_check' | 'format_check';
+  message: string;
+}
+
+export interface GeoCheckResult {
+  allowed: boolean;
+  countryCode: string | null;
+  inVenezuelaByCoords: boolean | null;
+  message: string;
+}
+
+export interface GeoAddressAnalysis {
+  streetAddress: string;
+  streetType: string;
+  streetName: string;
+  sector: string;
+  city: string;
+  state: string;
+  source: 'gemini_osm' | 'google_geocode_v4' | 'osm_fallback' | 've_coords_fallback';
+}
+
+export interface GeoSearchResult {
+  id: string;
+  label: string;
+  streetAddress: string;
+  sector: string;
+  city: string;
+  state: string;
+  lat: number;
+  lng: number;
+  source: string;
+}
+
+export interface GoogleImageOption {
+  id: string;
+  title: string;
+  subtitle: string;
+  imageUrl: string;
+  originalImageUrl: string;
+  sourceUrl: string;
+  sourceHost: string;
+  hasRealPhoto: boolean;
+}
+
+export interface AiMediaAttachment {
+  kind: 'image' | 'video' | 'audio' | 'document';
+  name: string;
+  mimeType: string;
+  dataUrl?: string;
+  previewUrl?: string;
+  fallbackFrames?: string[];
+  textContent?: string;
+}
+
+export interface HelpChatMessage {
+  role: 'user' | 'model';
+  text: string;
+  imagePreview?: string;
+  mediaKind?: 'image' | 'video' | 'audio' | 'document';
+  mediaName?: string;
+  createdAt: string;
+}
+
+export interface HelpAssistantResponse {
+  reply: string;
+  mode: 'text' | 'vision' | 'admin';
+  isAdminMode?: boolean;
+}
+
+export interface ProductModerationResult {
+  approved: boolean;
+  titleApt: boolean;
+  descriptionApt: boolean;
+  imageApt: boolean;
+  reason: string;
+  suggestions: string[];
+  evaluatedWithAi: boolean;
+  skippedAi?: boolean;
+}
+
+export interface IdentityVerificationResult {
+  verified: boolean;
+  requiresHumanReview?: boolean;
+  provider?: string;
+  externalSessionId?: string;
+  aiUnavailable?: boolean;
+  cedulaOk: boolean;
+  rifOk: boolean;
+  faceVideoOk: boolean;
+  instructionsFollowed: boolean;
+  faceMatchesDocument?: boolean;
+  summary: string;
+  reason: string;
+  checklist?: {
+    cedulaMatch: boolean;
+    rifMatch: boolean;
+    livenessMatch: boolean;
+    faceMatch?: boolean;
+  };
+}
+
+export type SupportChatStatus = 'waiting_admin' | 'admin_connected' | 'closed';
+
+export interface SupportChatSession {
+  id: string;
+  userUid: string;
+  userRole: 'comprador' | 'vendedor';
+  displayName: string;
+  storeSlug?: string;
+  email: string;
+  docType?: DocType;
+  docNumber: string;
+  verified: boolean;
+  suspended: boolean;
+  contextSummary?: string;
+  estimatedWaitMinutes: number;
+  onlineAdminsCount: number;
+  status: SupportChatStatus;
+  aiDisconnected: boolean;
+  assignedAdminUid?: string;
+  assignedAdminName?: string;
+  lastMessagePreview: string;
+  closedBy?: 'user' | 'admin';
+  closedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SupportChatMessage {
+  id: string;
+  chatId: string;
+  ownerUid: string;
+  senderUid: string;
+  senderRole: 'comprador' | 'merchant' | 'admin' | 'system';
+  senderName: string;
+  text: string;
+  imageUrl?: string;
+  attachmentName?: string;
+  createdAt: string;
+}
+
+export type TicketStatus = 'abierto' | 'en_proceso' | 'esperando_usuario' | 'cerrado';
+export type TicketPriority = 'baja' | 'media' | 'alta';
+
+export interface SupportTicket {
+  id: string;
+  ownerUid: string;
+  ownerRole: 'comprador' | 'vendedor';
+  ownerName: string;
+  ownerEmail: string;
+  subject: string;
+  category: 'pagos' | 'pedidos' | 'verificacion' | 'reembolso' | 'soporte_tecnico' | 'otro';
+  relatedSubOrderId?: string;
+  priority: TicketPriority;
+  status: TicketStatus;
+  assignedAdminUid?: string;
+  assignedAdminName?: string;
+  estimatedWaitMinutes: number;
+  lastReplyPreview: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SupportTicketMessage {
+  id: string;
+  ticketId: string;
+  ownerUid: string;
+  senderUid: string;
+  senderRole: 'comprador' | 'vendedor' | 'admin' | 'system';
+  senderName: string;
+  text: string;
+  attachmentUrl?: string;
+  attachmentName?: string;
+  createdAt: string;
+}
+
+export interface AiQuestionLog {
+  id: string;
+  userUid: string;
+  userRole: 'comprador' | 'vendedor';
+  displayName: string;
+  docNumber: string;
+  question: string;
+  aiReply: string;
+  contextSnapshot?: string;
+  imageUrl?: string;
+  hasCanvasDraw: boolean;
+  adminReply?: string;
+  adminName?: string;
+  adminRepliedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaymentSettings {
+  pagoMovilEnabled: boolean;
+  pagoMovilBank: string;
+  pagoMovilPhone: string;
+  pagoMovilDocument: string;
+  transferenciaEnabled: boolean;
+  transferenciaBank: string;
+  transferenciaAccount: string;
+  transferenciaHolder: string;
+  transferenciaDocument: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export type DespensaPaymentType = 'pago_tienda' | 'fiado';
+export type DespensaSaleStatus =
+  | 'pagado_verificado'
+  | 'pendiente_verificacion'
+  | 'fiado_pendiente';
+export type DespensaOrigin = 'tienda_pos' | 'comprador_online';
+export type DespensaDeliveryStatus = 'pendiente_despacho' | 'en_camino' | 'entregado';
+
+export interface DespensaSaleItem {
+  productId: string;
+  name: string;
+  category: string;
+  quantity: number;
+  unitPriceUsd: number;
+  unitPriceVes: number;
+  subtotalUsd: number;
+  subtotalVes: number;
+  imageUrl?: string;
+}
+
+export interface DespensaSaleRecord {
+  id: string;
+  merchantId: string;
+  storeName: string;
+  origin: DespensaOrigin;
+  buyerUid?: string;
+  customerName: string;
+  customerPhone: string;
+  customerCedula?: string;
+  customerEmail?: string;
+  requiresDelivery: boolean;
+  deliveryAddress?: string;
+  deliveryLocation?: StoreLocation | null;
+  deliveryZoneLabel?: string;
+  deliveryStatus?: DespensaDeliveryStatus;
+  productsSubtotalUsd?: number;
+  deliveryCostUsd?: number;
+  paymentType: DespensaPaymentType;
+  paymentMethodNote?: string;
+  paymentVerified: boolean;
+  stockDeducted: boolean;
+  status: DespensaSaleStatus;
+  items: DespensaSaleItem[];
+  totalItemsCount: number;
+  totalUsd: number;
+  totalVes: number;
+  exchangeRate: number;
+  notes?: string;
+  verifiedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+

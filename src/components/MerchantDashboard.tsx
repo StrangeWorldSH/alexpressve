@@ -1,0 +1,1340 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { MotionConfig } from 'motion/react';
+import {
+  AlertCircle,
+  Bell,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  Eye,
+  Home,
+  Landmark,
+  LogOut,
+  MapPin,
+  MoreVertical,
+  Package,
+  RefreshCw,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  ShoppingBag,
+  ShoppingBasket,
+  Store,
+  TrendingUp,
+  Truck,
+  X,
+  XCircle,
+} from 'lucide-react';
+import {
+  getProducts,
+  getPublicStorePreview,
+  subscribeMerchantDespensaSales,
+  subscribeMerchantPayouts,
+  subscribeMerchantSubOrders,
+  updateProfile,
+  updateSubOrderFulfillment,
+} from '../lib/api';
+import { round2 } from '../lib/commission';
+import { formatCoords } from '../lib/venezuela';
+import type {
+  AppModule,
+  DespensaSaleRecord,
+  ExchangeRateInfo,
+  MerchantAccount,
+  Product,
+  PublicStorePreview,
+  StoreLocation,
+  StorePayoutRecord,
+  SubOrder,
+  SubOrderStatus,
+} from '../types';
+import { DespensaPanel } from './DespensaPanel';
+import { IdentityVerificationPanel } from './IdentityVerificationPanel';
+import { ProductStudio } from './ProductStudio';
+import { SettingsView } from './SettingsView';
+import { VenezuelaMapPicker } from './VenezuelaMapPicker';
+import { VerificationBadge } from './VerificationBadge';
+
+type DashboardView =
+  | 'inicio'
+  | 'verificacion'
+  | 'productos'
+  | 'despensa'
+  | 'pedidos'
+  | 'finanzas'
+  | 'tienda'
+  | 'configuracion';
+
+interface MerchantDashboardProps {
+  merchant: MerchantAccount;
+  exchangeRate: ExchangeRateInfo | null;
+  onRefreshRate: () => Promise<void>;
+  onMerchantUpdated: (merchant: MerchantAccount) => void;
+  onOpenPublicStore: (slug: string) => void;
+  onLogout: () => void;
+  unreadNotifications?: number;
+  onOpenNotifications?: () => void;
+  canAccessAdmin?: boolean;
+  onSwitchModule?: (mod: AppModule) => void;
+}
+
+const VIEW_LABELS: Record<DashboardView, string> = {
+  inicio: 'Resumen del comercio',
+  verificacion: 'Verificar cuenta',
+  productos: 'Catálogo de productos',
+  despensa: 'Almacén / Despensa (Ventas y Fiados)',
+  pedidos: 'Pedidos y despacho',
+  finanzas: 'Finanzas y liquidaciones (80%)',
+  tienda: 'Mi tienda y mapa',
+  configuracion: 'Configuración',
+};
+
+export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
+  merchant,
+  exchangeRate,
+  onRefreshRate,
+  onMerchantUpdated,
+  onOpenPublicStore,
+  onLogout,
+  unreadNotifications = 0,
+  onOpenNotifications,
+  canAccessAdmin = false,
+  onSwitchModule,
+}) => {
+  const [view, setView] = useState<DashboardView>('inicio');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
+  const [products, setProducts] = useState<Product[]>([]);
+  const [despensaSales, setDespensaSales] = useState<DespensaSaleRecord[]>([]);
+  const [loadingDespensa, setLoadingDespensa] = useState(true);
+  const [subOrders, setSubOrders] = useState<SubOrder[]>([]);
+  const [payouts, setPayouts] = useState<StorePayoutRecord[]>([]);
+  const [loadingData, setLoadingData] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+
+  // Order fulfillment action state
+  const [orderFilter, setOrderFilter] = useState<'all' | 'actionable' | 'in_progress' | 'completed'>('all');
+  const [busySubOrderId, setBusySubOrderId] = useState<string | null>(null);
+  const [rejectTarget, setRejectTarget] = useState<SubOrder | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const [orderFeedback, setOrderFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Store quick location editor
+  const [address, setAddress] = useState(merchant.address || '');
+  const [storeLocation, setStoreLocation] = useState<StoreLocation | null>(merchant.location);
+  const [savingStore, setSavingStore] = useState(false);
+  const [storeMsg, setStoreMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [publicPreview, setPublicPreview] = useState<PublicStorePreview | null>(null);
+  const [subError, setSubError] = useState<string | null>(null);
+  const [previewReceipt, setPreviewReceipt] = useState<{ url: string; title: string } | null>(null);
+
+  useEffect(() => {
+    setAddress(merchant.address || '');
+    setStoreLocation(merchant.location);
+  }, [merchant.id, merchant.address, merchant.location]);
+
+  useEffect(() => {
+    if (merchant.verified && view === 'verificacion') {
+      setView('inicio');
+    }
+  }, [merchant.verified, view]);
+
+  const loadProducts = useCallback(async () => {
+    try {
+      const prodRes = await getProducts(merchant.id);
+      setProducts(prodRes.products);
+    } finally {
+      setLoadingData(false);
+    }
+  }, [merchant.id]);
+
+  useEffect(() => {
+    void loadProducts();
+    setLoadingDespensa(true);
+    const onSubError = (err: unknown) => {
+      setSubError(err instanceof Error ? err.message : 'Error sincronizando pedidos o liquidaciones.');
+    };
+    const unsubOrders = subscribeMerchantSubOrders(merchant.id, setSubOrders, onSubError);
+    const unsubPayouts = subscribeMerchantPayouts(merchant.id, setPayouts, onSubError);
+    const unsubDespensa = subscribeMerchantDespensaSales(
+      merchant.id,
+      (rows) => {
+        setDespensaSales(rows);
+        setLoadingDespensa(false);
+      },
+      (err) => {
+        setLoadingDespensa(false);
+        onSubError(err);
+      }
+    );
+    return () => {
+      unsubOrders();
+      unsubPayouts();
+      unsubDespensa();
+    };
+  }, [loadProducts, merchant.id]);
+
+  useEffect(() => {
+    if (view === 'tienda' && !merchant.suspended) {
+      void getPublicStorePreview(merchant, products).then(setPublicPreview);
+    }
+  }, [view, merchant, products]);
+
+  const handleRefreshAll = async () => {
+    setRefreshing(true);
+    await Promise.all([loadProducts(), onRefreshRate()]);
+    setRefreshing(false);
+  };
+
+  // Strict financial totals (20% ONLY on products; 0% on delivery)
+  const financeMetrics = useMemo(() => {
+    const valid = subOrders.filter(
+      (s) =>
+        s.paymentStatus === 'approved' &&
+        s.status !== 'Cancelado' &&
+        s.status !== 'Rechazado por tienda'
+    );
+    const grossProducts = round2(valid.reduce((acc, s) => acc + s.productsSubtotalUsd, 0));
+    const commission = round2(valid.reduce((acc, s) => acc + s.alExpressCommissionUsd, 0));
+    const netProducts = round2(valid.reduce((acc, s) => acc + s.storeNetProductsUsd, 0));
+    const deliveryTotal = round2(valid.reduce((acc, s) => acc + s.deliveryCostUsd, 0));
+
+    const pendingBuyerConfirmUsd = round2(
+      valid
+        .filter((s) => s.payoutStatus === 'Pendiente de confirmación del comprador')
+        .reduce((acc, s) => acc + s.storeNetProductsUsd + s.deliveryCostUsd, 0)
+    );
+    const availableToPayoutUsd = round2(
+      valid
+        .filter((s) => s.payoutStatus === 'Disponible para transferencia')
+        .reduce((acc, s) => acc + s.storeNetProductsUsd + s.deliveryCostUsd, 0)
+    );
+    const inProcessUsd = round2(
+      valid
+        .filter((s) => s.payoutStatus === 'Transferencia en proceso')
+        .reduce((acc, s) => acc + s.storeNetProductsUsd + s.deliveryCostUsd, 0)
+    );
+    const paidTotalUsd = round2(
+      valid
+        .filter((s) => s.payoutStatus === 'Pagado')
+        .reduce((acc, s) => acc + s.storeNetProductsUsd + s.deliveryCostUsd, 0)
+    );
+
+    return {
+      grossProducts,
+      commission,
+      netProducts,
+      deliveryTotal,
+      pendingBuyerConfirmUsd,
+      availableToPayoutUsd,
+      inProcessUsd,
+      paidTotalUsd,
+      totalCount: valid.length,
+    };
+  }, [subOrders]);
+
+  const pendingActionCount = useMemo(
+    () =>
+      subOrders.filter(
+        (s) =>
+          s.paymentStatus === 'approved' &&
+          ['Pago aprobado', 'Pedido recibido por la tienda', 'Preparando pedido', 'En camino'].includes(s.status)
+      ).length,
+    [subOrders]
+  );
+
+  const pendingDespensaCount = useMemo(
+    () => despensaSales.filter((s) => !s.paymentVerified).length,
+    [despensaSales]
+  );
+
+  const filteredSubOrders = useMemo(() => {
+    if (orderFilter === 'actionable') {
+      return subOrders.filter((s) => s.paymentStatus === 'approved' && s.status === 'Pago aprobado');
+    }
+    if (orderFilter === 'in_progress') {
+      return subOrders.filter((s) =>
+        ['Pedido recibido por la tienda', 'Preparando pedido', 'En camino', 'Entregado'].includes(s.status)
+      );
+    }
+    if (orderFilter === 'completed') {
+      return subOrders.filter((s) =>
+        ['Recepción confirmada', 'Rechazado por tienda', 'Cancelado'].includes(s.status)
+      );
+    }
+    return subOrders;
+  }, [subOrders, orderFilter]);
+
+  const handleAdvanceStatus = async (so: SubOrder, nextStatus: SubOrderStatus) => {
+    setBusySubOrderId(so.id);
+    setOrderFeedback(null);
+    try {
+      await updateSubOrderFulfillment(so, nextStatus);
+      setOrderFeedback({
+        type: 'success',
+        text: `Subpedido #${so.id.slice(0, 6)} actualizado a "${nextStatus}".`,
+      });
+    } catch (err) {
+      setOrderFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo actualizar el pedido.',
+      });
+    } finally {
+      setBusySubOrderId(null);
+    }
+  };
+
+  const handleConfirmReject = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rejectTarget) return;
+    setBusySubOrderId(rejectTarget.id);
+    setOrderFeedback(null);
+    try {
+      await updateSubOrderFulfillment(rejectTarget, 'Rechazado por tienda', rejectReason);
+      setRejectTarget(null);
+      setRejectReason('');
+      setOrderFeedback({
+        type: 'success',
+        text: 'Subpedido rechazado. Administración tramitará el reembolso al comprador.',
+      });
+    } catch (err) {
+      setOrderFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo rechazar el subpedido.',
+      });
+    } finally {
+      setBusySubOrderId(null);
+    }
+  };
+
+  const handleSaveStoreLocation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingStore(true);
+    setStoreMsg(null);
+    try {
+      const res = await updateProfile({
+        address,
+        location: storeLocation || undefined,
+      });
+      onMerchantUpdated(res.merchant);
+      setStoreMsg({
+        type: 'success',
+        text: 'Dirección y ubicación en Venezuela actualizadas.',
+      });
+    } catch (err) {
+      setStoreMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo actualizar la tienda.',
+      });
+    } finally {
+      setSavingStore(false);
+    }
+  };
+
+  const navItems: {
+    id: DashboardView;
+    label: string;
+    shortLabel: string;
+    icon: React.ReactNode;
+    badge?: number;
+  }[] = [
+    { id: 'inicio', label: 'Resumen', shortLabel: 'Inicio', icon: <Home className="w-4 h-4 shrink-0" /> },
+    ...(!merchant.verified
+      ? [
+          {
+            id: 'verificacion' as const,
+            label: 'Verificar tienda',
+            shortLabel: 'Verificar',
+            icon: <ShieldAlert className="w-4 h-4 shrink-0" />,
+          },
+        ]
+      : []),
+    { id: 'productos', label: 'Productos', shortLabel: 'Productos', icon: <ShoppingBag className="w-4 h-4 shrink-0" /> },
+    {
+      id: 'despensa',
+      label: 'Despensa / Almacén',
+      shortLabel: 'Despensa',
+      icon: <ShoppingBasket className="w-4 h-4 shrink-0" />,
+      badge: pendingDespensaCount,
+    },
+    {
+      id: 'pedidos',
+      label: 'Pedidos',
+      shortLabel: 'Pedidos',
+      icon: <Package className="w-4 h-4 shrink-0" />,
+      badge: pendingActionCount,
+    },
+    { id: 'finanzas', label: 'Finanzas (80%)', shortLabel: 'Finanzas', icon: <Landmark className="w-4 h-4 shrink-0" /> },
+    { id: 'tienda', label: 'Mi tienda', shortLabel: 'Tienda', icon: <Store className="w-4 h-4 shrink-0" /> },
+    { id: 'configuracion', label: 'Configuración', shortLabel: 'Ajustes', icon: <Settings className="w-4 h-4 shrink-0" /> },
+  ];
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
+        {/* Desktop Sidebar */}
+        <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-slate-950 text-slate-200 border-r border-slate-800">
+          <div className="px-5 py-5 border-b border-slate-800 flex items-center gap-3">
+            <img
+              src="./assets/aistudio/favicon_36039323.jpeg"
+              alt="Logo AlExpressVE"
+              className="w-10 h-10 rounded-xl object-cover border border-amber-400/50 shrink-0"
+            />
+            <div className="min-w-0">
+              <div className="font-display text-lg font-extrabold tracking-tight text-white">
+                AlExpress<span className="text-amber-400">VE</span>
+              </div>
+              <p className="text-[11px] font-bold text-amber-300 truncate">Módulo Comercios</p>
+            </div>
+          </div>
+
+          <div className="px-4 py-3 border-b border-slate-800/80 space-y-1.5">
+            <p className="text-xs font-extrabold text-white truncate">{merchant.storeName}</p>
+            <VerificationBadge verified={merchant.verified} size="sm" />
+            <p className="text-[11px] font-mono text-slate-400">{merchant.docType}: {merchant.docNumber}</p>
+          </div>
+
+          <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
+            {navItems.map((item) => {
+              const active = view === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setView(item.id)}
+                  className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-bold transition-colors whitespace-nowrap cursor-pointer ${
+                    active
+                      ? 'bg-amber-400 text-slate-950 shadow-sm'
+                      : 'text-slate-300 hover:bg-slate-900 hover:text-white'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 truncate">
+                    {item.icon}
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.badge && item.badge > 0 ? (
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold tabular-nums ${
+                        active ? 'bg-slate-950 text-amber-300' : 'bg-amber-400 text-slate-950'
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="p-4 border-t border-slate-800 space-y-2">
+            {onSwitchModule && (
+              <button
+                type="button"
+                onClick={() => onSwitchModule('compradores')}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-xs font-bold text-amber-300 transition-colors cursor-pointer"
+              >
+                <ShoppingBag className="w-3.5 h-3.5" />
+                Ir a Compradores
+              </button>
+            )}
+            {canAccessAdmin && onSwitchModule && (
+              <button
+                type="button"
+                onClick={() => onSwitchModule('admin')}
+                className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-xs font-bold text-sky-300 transition-colors cursor-pointer"
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                Consola Admin
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onLogout}
+              className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-red-950/60 hover:bg-red-900/60 text-xs font-bold text-red-200 transition-colors cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Cerrar sesión
+            </button>
+          </div>
+        </aside>
+
+        {/* Main Content */}
+        <div className="flex-1 lg:pl-64 flex flex-col min-w-0 pb-20 lg:pb-6">
+          <header className="safe-top bg-amber-400 text-slate-950 border-b border-amber-500/40 px-4 sm:px-6 lg:px-8 py-3 sticky top-0 z-20">
+            <div className="max-w-6xl mx-auto flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <img
+                  src="./assets/aistudio/favicon_36039323.jpeg"
+                  alt="AlExpressVE"
+                  className="lg:hidden w-8 h-8 rounded-lg object-cover border border-slate-950/15 shrink-0"
+                />
+                <div className="min-w-0">
+                  <p className="font-display text-sm sm:text-base font-extrabold text-slate-950 truncate">
+                    {VIEW_LABELS[view]}
+                  </p>
+                  {exchangeRate && exchangeRate.rate > 0 && (
+                    <p className="text-[11px] font-mono font-bold text-slate-900 tabular-nums">
+                      BCV: Bs. {exchangeRate.rate.toLocaleString('es-VE', { maximumFractionDigits: 2 })} / USD
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {onOpenNotifications && (
+                  <button
+                    type="button"
+                    onClick={onOpenNotifications}
+                    aria-label="Notificaciones"
+                    className="relative p-2 rounded-xl bg-white/85 hover:bg-white text-slate-950 border border-slate-950/15 cursor-pointer"
+                  >
+                    <Bell className="w-4 h-4" />
+                    {unreadNotifications > 0 && (
+                      <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-slate-950 text-amber-300 text-[10px] font-extrabold flex items-center justify-center tabular-nums">
+                        {unreadNotifications}
+                      </span>
+                    )}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={handleRefreshAll}
+                  disabled={refreshing}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold text-slate-950 bg-white/85 hover:bg-white border border-slate-950/15 rounded-xl cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
+                  <span className="hidden sm:inline">Actualizar</span>
+                </button>
+
+                {/* Kebab menu */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setMenuOpen((v) => !v)}
+                    aria-label="Menú adicional"
+                    className="p-2 rounded-xl bg-white/85 hover:bg-white text-slate-950 border border-slate-950/15 cursor-pointer"
+                  >
+                    <MoreVertical className="w-4 h-4" />
+                  </button>
+                  {menuOpen && (
+                    <div className="absolute right-0 mt-2 w-60 rounded-2xl bg-white border border-slate-200 shadow-xl py-1.5 z-40 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onOpenPublicStore(merchant.slug);
+                        }}
+                        className="w-full px-3.5 py-2 text-left font-bold text-slate-800 hover:bg-amber-50 flex items-center gap-2 cursor-pointer"
+                      >
+                        <ExternalLink className="w-4 h-4 text-amber-700" />
+                        Ver ficha pública de mi tienda
+                      </button>
+                      {onSwitchModule && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onSwitchModule('compradores');
+                          }}
+                          className="w-full px-3.5 py-2 text-left font-semibold text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer"
+                        >
+                          <ShoppingBag className="w-4 h-4 text-slate-500" />
+                          Cambiar a Compradores
+                        </button>
+                      )}
+                      {canAccessAdmin && onSwitchModule && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onSwitchModule('admin');
+                          }}
+                          className="w-full px-3.5 py-2 text-left font-bold text-sky-700 hover:bg-sky-50 flex items-center gap-2 cursor-pointer"
+                        >
+                          <ShieldCheck className="w-4 h-4" />
+                          Abrir Consola Administración
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMenuOpen(false);
+                          onLogout();
+                        }}
+                        className="w-full px-3.5 py-2 text-left font-bold text-red-700 hover:bg-red-50 flex items-center gap-2 cursor-pointer border-t border-slate-100 mt-1"
+                      >
+                        <LogOut className="w-4 h-4" />
+                        Cerrar sesión
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </header>
+
+          <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+            {subError && (
+              <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 flex items-center justify-between gap-2.5 text-xs text-amber-950">
+                <span className="font-semibold">{subError}</span>
+                <button type="button" onClick={() => setSubError(null)} className="cursor-pointer">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+            {merchant.suspended && (
+              <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-950">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Tienda suspendida</p>
+                  <p className="mt-0.5">{merchant.suspensionReason || 'La tienda permanece oculta para compradores.'}</p>
+                </div>
+              </div>
+            )}
+            {merchant.accountApprovalStatus === 'pending_review' && (
+              <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200 flex items-start gap-2.5 text-xs text-sky-950">
+                <ShieldCheck className="w-4 h-4 text-sky-700 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Solicitud de creación de cuenta enviada a Consola de Administración</p>
+                  <p className="mt-0.5">
+                    Un administrador está revisando los datos de apertura de tu comercio ({merchant.docType}: {merchant.docNumber}).
+                  </p>
+                </div>
+              </div>
+            )}
+            {merchant.accountApprovalStatus === 'rejected' && (
+              <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-950">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Creación de cuenta rechazada por Administración</p>
+                  <p className="mt-0.5">
+                    {merchant.accountRejectionReason || 'Contacta a soporte en Ayuda para regularizar el registro.'}
+                  </p>
+                </div>
+              </div>
+            )}
+            {!merchant.verified && merchant.verificationStatus === 'pending_review' && (
+              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-start gap-2.5 text-xs text-amber-950">
+                <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-bold">Verificación por RIF / identidad en revisión administrativa</p>
+                  <p className="mt-0.5">
+                    {merchant.verificationSummary || 'Tu verificación fue enviada a la Consola de Administración.'}
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* INICIO */}
+            {view === 'inicio' && (
+              <div className="space-y-6">
+                <section className="rounded-3xl bg-white border border-slate-200 p-6 sm:p-7 flex flex-col md:flex-row md:items-center justify-between gap-6 shadow-xs">
+                  <div className="flex items-center gap-4">
+                    <img
+                      src={merchant.logoUrl || './assets/aistudio/favicon_36039323.jpeg'}
+                      alt={merchant.storeName}
+                      className="w-16 h-16 rounded-2xl object-cover border border-amber-300 shrink-0"
+                    />
+                    <div>
+                      <VerificationBadge verified={merchant.verified} size="md" />
+                      <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-950 mt-1">
+                        {merchant.storeName}
+                      </h1>
+                      <p className="text-xs sm:text-sm text-slate-600 mt-0.5">{merchant.description}</p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2.5 shrink-0">
+                    {!merchant.verified && (
+                      <button
+                        type="button"
+                        onClick={() => setView('verificacion')}
+                        className="px-4 py-2.5 aev-btn-primary text-xs"
+                      >
+                        Verificar cuenta ahora
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setView('productos')}
+                      className="px-4 py-2.5 aev-btn-dark text-xs"
+                    >
+                      Publicar producto
+                    </button>
+                  </div>
+                </section>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                  <article className="aev-card p-5">
+                    <p className="text-xs font-semibold text-slate-500">Neto tienda (80% + Delivery)</p>
+                    <p className="mt-2 text-2xl font-extrabold text-emerald-700 tabular-nums">
+                      ${round2(financeMetrics.netProducts + financeMetrics.deliveryTotal).toFixed(2)}
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                      Bruto prod.: ${financeMetrics.grossProducts.toFixed(2)} · Com. 20%: ${financeMetrics.commission.toFixed(2)}
+                    </p>
+                  </article>
+
+                  <article className="aev-card p-5">
+                    <p className="text-xs font-semibold text-slate-500">Disponible para transferencia</p>
+                    <p className="mt-2 text-2xl font-extrabold text-amber-700 tabular-nums">
+                      ${financeMetrics.availableToPayoutUsd.toFixed(2)}
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                      Pend. confirmar comprador: ${financeMetrics.pendingBuyerConfirmUsd.toFixed(2)}
+                    </p>
+                  </article>
+
+                  <article className="aev-card p-5">
+                    <p className="text-xs font-semibold text-slate-500">Subpedidos activos</p>
+                    <p className="mt-2 text-2xl font-extrabold text-slate-950 tabular-nums">{pendingActionCount}</p>
+                    <p className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                      {subOrders.length} subpedidos totales
+                    </p>
+                  </article>
+
+                  <article className="aev-card p-5">
+                    <p className="text-xs font-semibold text-slate-500">Catálogo publicado</p>
+                    <p className="mt-2 text-2xl font-extrabold text-slate-950 tabular-nums">
+                      {loadingData ? '—' : products.length}
+                    </p>
+                    <p className="mt-1 text-[11px] text-slate-500 tabular-nums">
+                      {products.filter((p) => p.stock <= 5).length} con stock bajo
+                    </p>
+                  </article>
+                </div>
+
+                {/* Quick alerts for paid suborders waiting acceptance */}
+                {subOrders.some((s) => s.paymentStatus === 'approved' && s.status === 'Pago aprobado') && (
+                  <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <Package className="w-5 h-5 text-amber-700 shrink-0" />
+                      <div>
+                        <p className="text-sm font-extrabold text-slate-950">
+                          Tienes subpedidos pagados y aprobados listos para preparar
+                        </p>
+                        <p className="text-xs text-slate-700">
+                          Acéptalos en Pedidos para iniciar preparación y despacho.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setView('pedidos')}
+                      className="px-4 py-2 aev-btn-primary text-xs"
+                    >
+                      Ir a Pedidos
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* VERIFICACION */}
+            {view === 'verificacion' && !merchant.verified && (
+              <IdentityVerificationPanel merchant={merchant} onMerchantUpdated={onMerchantUpdated} />
+            )}
+
+            {/* PRODUCTOS */}
+            {view === 'productos' && (
+              <ProductStudio
+                merchant={merchant}
+                exchangeRate={exchangeRate}
+                products={products}
+                onProductsChanged={loadProducts}
+              />
+            )}
+
+            {/* DESPENSA */}
+            {view === 'despensa' && (
+              <DespensaPanel
+                merchant={merchant}
+                products={products}
+                sales={despensaSales}
+                subOrders={subOrders}
+                exchangeRate={exchangeRate}
+                loadingSales={loadingDespensa}
+                onInventoryUpdated={loadProducts}
+              />
+            )}
+
+            {/* PEDIDOS (SUBPEDIDOS MULTITIENDA) */}
+            {view === 'pedidos' && (
+              <div className="space-y-5">
+                <div className="aev-card p-5 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-xl font-extrabold text-slate-950">
+                      Subpedidos de {merchant.storeName}
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      Los compradores pagan por adelantado a AlExpressVE. Solo despacha subpedidos con pago aprobado.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: 'all', label: `Todos (${subOrders.length})` },
+                        { id: 'actionable', label: 'Nuevos aprobados' },
+                        { id: 'in_progress', label: 'En curso' },
+                        { id: 'completed', label: 'Finalizados' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setOrderFilter(f.id)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer ${
+                          orderFilter === f.id
+                            ? 'bg-slate-950 text-amber-300'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {orderFeedback && (
+                  <div
+                    className={`p-3.5 rounded-xl border text-xs flex items-center gap-2 ${
+                      orderFeedback.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-red-50 border-red-200 text-red-900'
+                    }`}
+                  >
+                    {orderFeedback.type === 'success' ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>{orderFeedback.text}</span>
+                  </div>
+                )}
+
+                {filteredSubOrders.length === 0 ? (
+                  <div className="aev-card p-12 text-center text-sm text-slate-500">
+                    No hay subpedidos en esta vista todavía.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {filteredSubOrders.map((so) => {
+                      const paymentApproved = so.paymentStatus === 'approved';
+                      const busy = busySubOrderId === so.id;
+                      return (
+                        <article key={so.id} className="aev-card p-5 space-y-4">
+                          <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div>
+                              <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-slate-500">
+                                <span>Subpedido #{so.id.slice(0, 8)}</span>
+                                <span>·</span>
+                                <span>{new Date(so.createdAt).toLocaleString('es-VE')}</span>
+                                <span>·</span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-md font-sans font-bold ${
+                                    paymentApproved
+                                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                      : 'bg-amber-50 text-amber-900 border border-amber-200'
+                                  }`}
+                                >
+                                  Pago: {so.paymentStatus === 'approved' ? 'Aprobado' : so.paymentStatus}
+                                </span>
+                              </div>
+                              <p className="font-bold text-base text-slate-950 mt-1">
+                                Comprador: {so.buyerName}
+                              </p>
+                              <p className="text-xs font-semibold text-amber-800 mt-0.5">
+                                Estado: {so.status} · Liquidación: {so.payoutStatus}
+                              </p>
+                            </div>
+
+                            <div className="text-right tabular-nums text-xs space-y-0.5 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                              <p className="text-slate-600">
+                                Productos: <strong>${so.productsSubtotalUsd.toFixed(2)}</strong>
+                              </p>
+                              <p className="text-slate-500">
+                                Comisión AlExpress (20%): -${so.alExpressCommissionUsd.toFixed(2)}
+                              </p>
+                              <p className="text-emerald-700 font-bold">
+                                Neto prod. (80%): ${so.storeNetProductsUsd.toFixed(2)}
+                              </p>
+                              <p className="text-slate-700 font-semibold">
+                                Delivery (0% com.): +${so.deliveryCostUsd.toFixed(2)}
+                              </p>
+                              <p className="text-sm font-extrabold text-slate-950 pt-1 border-t border-slate-200">
+                                A recibir: ${round2(so.storeNetProductsUsd + so.deliveryCostUsd).toFixed(2)}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="space-y-1.5 border-t border-slate-100 pt-3">
+                            {so.items.map((it) => (
+                              <div key={it.productId} className="flex justify-between text-xs text-slate-700">
+                                <span>
+                                  {it.quantity}× {it.name}
+                                </span>
+                                <span className="font-mono tabular-nums">${it.subtotalUsd.toFixed(2)}</span>
+                              </div>
+                            ))}
+                          </div>
+
+                          {paymentApproved ? (
+                            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 space-y-1">
+                              <p>
+                                <strong>Entrega:</strong> {so.deliveryZoneLabel}
+                              </p>
+                              {so.deliveryAddress && (
+                                <p>
+                                  <strong>Dirección:</strong> {so.deliveryAddress} · Tel: {so.buyerPhone}
+                                </p>
+                              )}
+                              {!so.deliveryAddress && (
+                                <p>
+                                  <strong>Teléfono de coordinación:</strong> {so.buyerPhone}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 p-2.5 rounded-xl">
+                              Los datos de entrega se habilitan en cuanto Administración apruebe el pago del comprador.
+                            </p>
+                          )}
+
+                          {so.cancellationStatus === 'requested' && (
+                            <p className="text-xs text-red-800 bg-red-50 border border-red-200 p-2.5 rounded-xl font-semibold">
+                              El comprador solicitó cancelación posterior a preparación (en revisión administrativa).
+                            </p>
+                          )}
+
+                          {paymentApproved && (
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              {so.status === 'Pago aprobado' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleAdvanceStatus(so, 'Pedido recibido por la tienda')}
+                                    className="px-4 py-2 aev-btn-primary text-xs"
+                                  >
+                                    Aceptar pedido
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setRejectTarget(so);
+                                      setRejectReason('');
+                                    }}
+                                    className="px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <XCircle className="w-3.5 h-3.5" /> Rechazar con motivo
+                                  </button>
+                                </>
+                              )}
+                              {so.status === 'Pedido recibido por la tienda' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleAdvanceStatus(so, 'Preparando pedido')}
+                                    className="px-4 py-2 aev-btn-primary text-xs"
+                                  >
+                                    Marcar Preparando pedido
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setRejectTarget(so);
+                                      setRejectReason('');
+                                    }}
+                                    className="px-3.5 py-2 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-bold cursor-pointer"
+                                  >
+                                    Rechazar
+                                  </button>
+                                </>
+                              )}
+                              {so.status === 'Preparando pedido' && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleAdvanceStatus(so, 'En camino')}
+                                  className="px-4 py-2 aev-btn-primary text-xs inline-flex items-center gap-1.5"
+                                >
+                                  <Truck className="w-3.5 h-3.5" /> Marcar En camino / Listo para retiro
+                                </button>
+                              )}
+                              {so.status === 'En camino' && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleAdvanceStatus(so, 'Entregado')}
+                                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                                >
+                                  Marcar Entregado
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Reject modal */}
+                {rejectTarget && (
+                  <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+                    <form onSubmit={handleConfirmReject} className="w-full max-w-md aev-card p-6 space-y-4">
+                      <h3 className="font-display text-lg font-extrabold text-slate-950">
+                        Rechazar subpedido #{rejectTarget.id.slice(0, 8)}
+                      </h3>
+                      <p className="text-xs text-slate-600">
+                        AlExpressVE notificará al comprador y habilitará su reembolso completo. Explica el motivo brevemente.
+                      </p>
+                      <textarea
+                        rows={3}
+                        required
+                        minLength={4}
+                        value={rejectReason}
+                        onChange={(e) => setRejectReason(e.target.value)}
+                        placeholder="Ej. Producto sin existencia en inventario físico"
+                        className="w-full px-3 py-2 text-sm border border-slate-300 rounded-xl"
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setRejectTarget(null)}
+                          className="px-4 py-2 rounded-xl bg-slate-100 text-xs font-bold text-slate-700 cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={busySubOrderId === rejectTarget.id}
+                          className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold cursor-pointer"
+                        >
+                          Confirmar rechazo
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* FINANZAS & LIQUIDACIONES */}
+            {view === 'finanzas' && (
+              <div className="space-y-6">
+                <div className="aev-card p-6 space-y-4">
+                  <div className="flex items-center gap-2.5">
+                    <TrendingUp className="w-5 h-5 text-amber-700" />
+                    <div>
+                      <h2 className="font-display text-xl font-extrabold text-slate-950">
+                        Resumen financiero y liquidaciones
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        AlExpressVE cobra 20% únicamente sobre productos. Tu comercio recibe el 80% neto + 100% del delivery.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 tabular-nums">
+                    <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
+                      <p className="text-[11px] font-bold text-slate-500">Pendiente confirmación comprador</p>
+                      <p className="text-xl font-extrabold text-slate-950 mt-1">
+                        ${financeMetrics.pendingBuyerConfirmUsd.toFixed(2)}
+                      </p>
+                    </div>
+                    <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300">
+                      <p className="text-[11px] font-bold text-amber-900">Disponible para transferencia</p>
+                      <p className="text-xl font-extrabold text-amber-950 mt-1">
+                        ${financeMetrics.availableToPayoutUsd.toFixed(2)}
+                      </p>
+                    </div>
+                    <div className="p-4 rounded-2xl bg-sky-50 border border-sky-200">
+                      <p className="text-[11px] font-bold text-sky-900">Transferencia en proceso</p>
+                      <p className="text-xl font-extrabold text-sky-950 mt-1">
+                        ${financeMetrics.inProcessUsd.toFixed(2)}
+                      </p>
+                    </div>
+                    <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200">
+                      <p className="text-[11px] font-bold text-emerald-900">Total pagado</p>
+                      <p className="text-xl font-extrabold text-emerald-950 mt-1">
+                        ${financeMetrics.paidTotalUsd.toFixed(2)}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="aev-card p-6 space-y-4">
+                  <h3 className="font-display text-lg font-extrabold text-slate-950">
+                    Historial de liquidaciones enviadas por Administración
+                  </h3>
+                  {payouts.length === 0 ? (
+                    <p className="text-xs text-slate-500 py-6 text-center">
+                      Aún no tienes transferencias registradas. Cuando tus compradores confirmen recepción, Administración procesará tu transferencia manual.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      {payouts.map((pay) => (
+                        <div
+                          key={pay.id}
+                          className="p-4 rounded-2xl border border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3 text-xs"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`px-2 py-0.5 rounded-lg font-bold ${
+                                  pay.status === 'Pagado'
+                                    ? 'bg-emerald-100 text-emerald-900'
+                                    : 'bg-amber-100 text-amber-950'
+                                }`}
+                              >
+                                {pay.status}
+                              </span>
+                              <span className="font-mono text-slate-500">#{pay.id.slice(0, 8)}</span>
+                            </div>
+                            <p className="font-bold text-slate-900">
+                              Destino: {pay.bankDestination} · {pay.pagoMovilPhone}
+                            </p>
+                            {pay.referenceNumber && (
+                              <p className="font-mono text-slate-700">
+                                Ref: {pay.referenceNumber} · Fecha: {pay.transferDate} · Tasa: {pay.exchangeRate}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="text-right tabular-nums space-y-1">
+                            <p className="text-base font-extrabold text-slate-950">
+                              ${pay.totalTransferUsd.toFixed(2)} USD
+                            </p>
+                            <p className="text-[11px] text-slate-600">
+                              {pay.paidCurrency} {pay.paidAmount.toFixed(2)}
+                            </p>
+                            {pay.receiptUrl && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewReceipt({
+                                    url: pay.receiptUrl,
+                                    title: `Liquidación #${pay.id.slice(0, 8)} · Ref. ${pay.referenceNumber || 'N/A'}`,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 text-amber-800 font-bold hover:underline cursor-pointer"
+                              >
+                                Ver comprobante <ExternalLink className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* MI TIENDA Y MAPA */}
+            {view === 'tienda' && (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+                <section className="lg:col-span-7 aev-card p-6 space-y-5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <MapPin className="w-5 h-5 text-amber-700 shrink-0" />
+                      <div>
+                        <h2 className="font-display text-xl font-extrabold text-slate-950">Ubicación de la tienda</h2>
+                        <p className="text-xs text-slate-500">
+                          Configura zonas y tarifas de delivery desde Configuración → Delivery y horarios.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setView('configuracion')}
+                      className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
+                    >
+                      Editar delivery y horarios →
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleSaveStoreLocation} className="space-y-4">
+                    <div>
+                      <label htmlFor="store-addr" className="block text-xs font-bold text-slate-800">
+                        Dirección comercial (Calle / Carrera / Avenida)
+                      </label>
+                      <input
+                        id="store-addr"
+                        type="text"
+                        value={address}
+                        onChange={(e) => setAddress(e.target.value)}
+                        className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                      />
+                    </div>
+
+                    <VenezuelaMapPicker
+                      value={storeLocation}
+                      onChange={setStoreLocation}
+                      onAddressAnalyzed={(analysis) => setAddress(analysis.streetAddress)}
+                      title="Pin de tu tienda en Google Maps (Venezuela)"
+                    />
+
+                    {storeLocation && (
+                      <p className="text-[11px] font-mono text-slate-500 tabular-nums">
+                        Coordenadas internas (privadas): {formatCoords(storeLocation.lat, storeLocation.lng)}
+                      </p>
+                    )}
+
+                    {storeMsg && (
+                      <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs">
+                        {storeMsg.text}
+                      </div>
+                    )}
+
+                    <button type="submit" disabled={savingStore} className="px-5 py-2.5 aev-btn-primary text-sm">
+                      {savingStore ? 'Guardando...' : 'Guardar ubicación'}
+                    </button>
+                  </form>
+                </section>
+
+                <section className="lg:col-span-5 rounded-3xl bg-slate-950 text-white p-6 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Eye className="w-4 h-4 text-amber-300" />
+                      <h3 className="font-display text-lg font-extrabold">Vista pública en Compradores</h3>
+                    </div>
+                    <span className="text-xs font-mono text-slate-400">/{merchant.slug}</span>
+                  </div>
+
+                  {publicPreview ? (
+                    <div className="bg-white text-slate-900 rounded-2xl p-4 space-y-3">
+                      <div className="flex items-center gap-3">
+                        <img
+                          src={publicPreview.logoUrl || './assets/aistudio/favicon_36039323.jpeg'}
+                          alt={publicPreview.storeName}
+                          className="h-12 w-12 rounded-xl object-cover border border-slate-200 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <h4 className="font-bold text-slate-950 truncate">{publicPreview.storeName}</h4>
+                          <VerificationBadge verified={publicPreview.verified} size="sm" />
+                        </div>
+                      </div>
+                      <p className="text-xs text-slate-600">{publicPreview.description}</p>
+                      <p className="text-xs text-slate-700 flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <span>{publicPreview.address || 'Dirección comercial en Venezuela'}</span>
+                      </p>
+                      <div className="pt-2 border-t border-slate-100 text-[11px] text-slate-500">
+                        {publicPreview.products.length} productos visibles · Propietario privado oculto
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onOpenPublicStore(merchant.slug)}
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 aev-btn-primary text-xs"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          Abrir ficha pública
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const url = `${window.location.origin}${window.location.pathname}?tienda=${encodeURIComponent(
+                              merchant.slug
+                            )}`;
+                            await navigator.clipboard.writeText(url).catch(() => undefined);
+                            setCopiedUrl(true);
+                            window.setTimeout(() => setCopiedUrl(false), 2500);
+                          }}
+                          className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          {copiedUrl ? 'Copiado' : 'Copiar enlace'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-400">Cargando vista pública...</p>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {/* CONFIGURACION */}
+            {view === 'configuracion' && (
+              <SettingsView merchant={merchant} onMerchantUpdated={onMerchantUpdated} />
+            )}
+          </main>
+        </div>
+
+        {/* Mobile Bottom Navigation */}
+        <nav
+          aria-label="Navegación móvil comercios"
+          className="safe-bottom lg:hidden fixed bottom-0 inset-x-0 bg-white border-t border-slate-200 px-1 py-1.5 z-30 flex items-center gap-1 overflow-x-auto"
+        >
+          {navItems.map((item) => {
+            const active = view === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setView(item.id)}
+                className={`flex-1 min-w-[60px] flex flex-col items-center justify-center py-1 rounded-lg text-[10px] font-bold cursor-pointer ${
+                  active ? 'text-slate-950 bg-amber-400' : 'text-slate-500'
+                }`}
+              >
+                {item.icon}
+                <span className="mt-0.5 truncate max-w-full px-1">{item.shortLabel}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {previewReceipt && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+          >
+            <div className="w-full max-w-2xl bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+              <header className="px-4 py-3 bg-slate-950 text-white flex items-center justify-between gap-3">
+                <p className="text-xs font-bold truncate">{previewReceipt.title}</p>
+                <button
+                  type="button"
+                  onClick={() => setPreviewReceipt(null)}
+                  aria-label="Cerrar comprobante"
+                  className="p-1.5 rounded-lg hover:bg-slate-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </header>
+              <div className="p-4 bg-slate-100 overflow-auto flex-1 flex flex-col items-center justify-center gap-3">
+                {previewReceipt.url.startsWith('data:application/pdf') ? (
+                  <iframe
+                    src={previewReceipt.url}
+                    title={previewReceipt.title}
+                    className="w-full h-[65vh] rounded-xl border border-slate-300 bg-white"
+                  />
+                ) : (
+                  <img
+                    src={previewReceipt.url}
+                    alt={previewReceipt.title}
+                    className="max-h-[70vh] w-auto object-contain rounded-xl border border-slate-300 bg-white"
+                  />
+                )}
+                <a
+                  href={previewReceipt.url}
+                  download="comprobante-liquidacion"
+                  className="text-xs font-bold text-amber-800 underline"
+                >
+                  Descargar archivo
+                </a>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </MotionConfig>
+  );
+};

@@ -1,0 +1,1079 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithEmailAndPassword, type User } from 'firebase/auth';
+import { AlertCircle, ArrowLeft, KeyRound, Lock, ShieldCheck, Store, UserCheck } from 'lucide-react';
+import { AdminConsole } from './components/AdminConsole';
+import { AppPermissionsModal } from './components/AppPermissionsModal';
+import { AuthPortal } from './components/AuthPortal';
+import { BuyerAuthAndKyc } from './components/BuyerAuthAndKyc';
+import { BuyerMarketplace } from './components/BuyerMarketplace';
+import { HelpAssistant } from './components/HelpAssistant';
+import { MerchantDashboard } from './components/MerchantDashboard';
+import { NotificationsPanel } from './components/NotificationsPanel';
+import { PasswordInput } from './components/PasswordInput';
+import { PasswordRecoveryPanel } from './components/PasswordRecoveryPanel';
+import { PublicStorefront } from './components/PublicStorefront';
+import {
+  checkVenezuelaGeo,
+  completeEmailVerificationWithOobCode,
+  completePasswordResetWithOobCode,
+  detectUserContext,
+  getExchangeRate,
+  isRegistrationAuthTransition,
+  logoutFirebase,
+  mapFirebaseError,
+  subscribeBuyerProfile,
+  subscribeMerchantProfile,
+  subscribeRegistrationAuthTransition,
+  subscribeUserNotifications,
+  updateBuyerNotificationPrefs,
+  verifyOrBindAdminDevice,
+  verifyPasswordResetOobCode,
+  type DetectedUserContext,
+} from './lib/api';
+import { detectDeviceContext } from './lib/device';
+import { auth } from './lib/firebase';
+import { triggerBrowserPushNotification } from './lib/notifications';
+import type {
+  AdminDeviceLockStatus,
+  AppModule,
+  ExchangeRateInfo,
+  GeoCheckResult,
+  NotificationItem,
+} from './types';
+
+function readDefaultModule(): AppModule {
+  if (typeof window !== 'undefined') {
+    const params = new URLSearchParams(window.location.search);
+    const mod = params.get('modulo');
+    if (mod === 'compradores' || mod === 'comercios' || mod === 'admin') {
+      return mod;
+    }
+    const winDefault = (window as unknown as {
+      __ALEXPRESS_DEFAULT_MODULE__?: string;
+      __ALEXPRESS_DESKTOP__?: { module?: string };
+    });
+    const declaredMod = winDefault.__ALEXPRESS_DEFAULT_MODULE__ || winDefault.__ALEXPRESS_DESKTOP__?.module;
+    if (declaredMod === 'compradores' || declaredMod === 'comercios' || declaredMod === 'admin') {
+      return declaredMod;
+    }
+  }
+  const envDefault = import.meta.env.VITE_DEFAULT_MODULE;
+  if (envDefault === 'compradores' || envDefault === 'comercios' || envDefault === 'admin') {
+    return envDefault;
+  }
+  return 'compradores';
+}
+
+function readStoreSlugFromUrl(): string | null {
+  if (typeof window === 'undefined') return null;
+  const params = new URLSearchParams(window.location.search);
+  const slug = params.get('tienda');
+  return slug && slug.trim() ? slug.trim() : null;
+}
+
+export default function App() {
+  const [activeModule, setActiveModule] = useState<AppModule>(() => readDefaultModule());
+  const [publicStoreSlug, setPublicStoreSlug] = useState<string | null>(() => readStoreSlugFromUrl());
+  const [pendingStoreSlug, setPendingStoreSlug] = useState<string | null>(() => readStoreSlugFromUrl());
+
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [userCtx, setUserCtx] = useState<DetectedUserContext | null>(null);
+  const [checkingAuth, setCheckingAuth] = useState(true);
+
+  const [exchangeRate, setExchangeRate] = useState<ExchangeRateInfo | null>(null);
+  const [geoStatus, setGeoStatus] = useState<GeoCheckResult | null>(null);
+  const [quotaExceeded, setQuotaExceeded] = useState(false);
+
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const seenNotificationIdsRef = useRef<Set<string> | null>(null);
+
+  // Admin login form state
+  const [adminEmail, setAdminEmail] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminAuthLoading, setAdminAuthLoading] = useState(false);
+  const [adminAuthError, setAdminAuthError] = useState<string | null>(null);
+  const [adminResetMsg, setAdminResetMsg] = useState<string | null>(null);
+  const [adminLoginAttempted, setAdminLoginAttempted] = useState(false);
+  const [adminRecoveryOpen, setAdminRecoveryOpen] = useState(false);
+  const [adminDeviceLock, setAdminDeviceLock] = useState<{
+    status: 'idle' | 'checking' | 'allowed' | 'blocked';
+    info: AdminDeviceLockStatus | null;
+    error?: string;
+  }>({ status: 'idle', info: null });
+
+  // Firebase ?mode=resetPassword&oobCode=... or ?mode=verifyEmail&oobCode=... redirect handler
+  const [urlResetCode, setUrlResetCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('mode') === 'resetPassword' && params.get('oobCode')
+      ? params.get('oobCode')
+      : null;
+  });
+  const [urlVerifyEmailCode, setUrlVerifyEmailCode] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('mode') === 'verifyEmail' && params.get('oobCode')
+      ? params.get('oobCode')
+      : null;
+  });
+  const [urlVerifyStatus, setUrlVerifyStatus] = useState<'idle' | 'verifying' | 'done' | 'error'>('idle');
+  const [urlVerifyMessage, setUrlVerifyMessage] = useState<string | null>(null);
+  const [urlResetEmail, setUrlResetEmail] = useState<string | null>(null);
+  const [urlResetPassword, setUrlResetPassword] = useState('');
+  const [urlResetConfirm, setUrlResetConfirm] = useState('');
+  const [urlResetBusy, setUrlResetBusy] = useState(false);
+  const [urlResetError, setUrlResetError] = useState<string | null>(null);
+  const [urlResetDone, setUrlResetDone] = useState(false);
+
+  const device = useMemo(() => detectDeviceContext(), []);
+  const buyerPrefsRef = useRef(userCtx?.buyer?.notificationPrefs);
+  buyerPrefsRef.current = userCtx?.buyer?.notificationPrefs;
+  const lastRateFetchAtRef = useRef(0);
+
+  const refreshRate = useCallback(async (forceFresh = false) => {
+    const now = Date.now();
+    if (forceFresh && now - lastRateFetchAtRef.current < 15000) return;
+    lastRateFetchAtRef.current = now;
+    try {
+      const info = await getExchangeRate(forceFresh);
+      setExchangeRate((prev) => {
+        if (
+          prev &&
+          prev.rate === info.rate &&
+          prev.source === info.source &&
+          prev.mode === info.mode
+        ) {
+          return prev;
+        }
+        return info;
+      });
+    } catch {
+      // Keep prior rate or null
+    }
+  }, []);
+
+  const syncUrl = useCallback((mod: AppModule, slug: string | null) => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams();
+    params.set('modulo', mod);
+    if (slug) params.set('tienda', slug);
+    const nextUrl = `${window.location.pathname}?${params.toString()}`;
+    window.history.replaceState({}, '', nextUrl);
+  }, []);
+
+  const handleSwitchModule = useCallback(
+    (mod: AppModule) => {
+      if (mod !== 'admin') {
+        setAdminLoginAttempted(false);
+      }
+      setActiveModule(mod);
+      setPublicStoreSlug(null);
+      syncUrl(mod, null);
+    },
+    [syncUrl]
+  );
+
+  const handleOpenPublicStore = useCallback(
+    (slug: string) => {
+      setPublicStoreSlug(slug);
+      setPendingStoreSlug(slug);
+      syncUrl(activeModule, slug);
+    },
+    [activeModule, syncUrl]
+  );
+
+  const handleExitPublicStore = useCallback(() => {
+    setPublicStoreSlug(null);
+    syncUrl(activeModule, null);
+  }, [activeModule, syncUrl]);
+
+  useEffect(() => {
+    if (!urlResetCode) return;
+    verifyPasswordResetOobCode(urlResetCode)
+      .then((email) => setUrlResetEmail(email))
+      .catch((err) =>
+        setUrlResetError(
+          err instanceof Error ? err.message : 'El enlace de recuperación venció o es inválido.'
+        )
+      );
+  }, [urlResetCode]);
+
+  useEffect(() => {
+    if (!urlVerifyEmailCode) return;
+    setUrlVerifyStatus('verifying');
+    completeEmailVerificationWithOobCode(urlVerifyEmailCode)
+      .then(() => {
+        setUrlVerifyStatus('done');
+        setUrlVerifyMessage('¡Tu correo electrónico fue verificado correctamente con Firebase!');
+      })
+      .catch((err) => {
+        setUrlVerifyStatus('error');
+        setUrlVerifyMessage(
+          err instanceof Error ? err.message : 'El enlace de verificación de Firebase venció o es inválido.'
+        );
+      });
+  }, [urlVerifyEmailCode]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const nextMod = readDefaultModule();
+      if (nextMod !== 'admin') {
+        setAdminLoginAttempted(false);
+      }
+      setActiveModule(nextMod);
+      setPublicStoreSlug(readStoreSlugFromUrl());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
+
+  // Real-time USD/VES exchange rate polling every 25s + visibility focus
+  useEffect(() => {
+    void refreshRate(false);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void refreshRate(true);
+      }
+    }, 25000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshRate(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [refreshRate]);
+
+  // Venezuela geo check + Firebase auth state listener
+  useEffect(() => {
+    let active = true;
+    checkVenezuelaGeo()
+      .then((res) => {
+        if (active) setGeoStatus(res);
+      })
+      .catch(() => undefined);
+
+    const syncAuthUser = async (user: User | null) => {
+      if (!active || isRegistrationAuthTransition()) return;
+      setFirebaseUser(user);
+      if (!user) {
+        setUserCtx(null);
+        setNotifications([]);
+        seenNotificationIdsRef.current = null;
+        setCheckingAuth(false);
+        return;
+      }
+      try {
+        const detected = await detectUserContext(user);
+        if (active && !isRegistrationAuthTransition()) setUserCtx(detected);
+      } catch {
+        if (active && !isRegistrationAuthTransition()) setUserCtx(null);
+      } finally {
+        if (active && !isRegistrationAuthTransition()) setCheckingAuth(false);
+      }
+    };
+
+    const unsub = onAuthStateChanged(auth, (user) => {
+      void syncAuthUser(user);
+    });
+    const unsubHold = subscribeRegistrationAuthTransition(() => {
+      void syncAuthUser(auth.currentUser);
+    });
+
+    return () => {
+      active = false;
+      unsub();
+      unsubHold();
+    };
+  }, []);
+
+  // Live subscription to buyer profile
+  useEffect(() => {
+    const uid = userCtx?.buyer?.id;
+    if (!uid) return;
+    const unsub = subscribeBuyerProfile(uid, (updatedBuyer) => {
+      setUserCtx((prev) => (prev ? { ...prev, buyer: updatedBuyer } : prev));
+    });
+    return () => unsub();
+  }, [userCtx?.buyer?.id]);
+
+  // Live subscription to merchant profile
+  useEffect(() => {
+    const uid = userCtx?.merchant?.id;
+    if (!uid) return;
+    const unsub = subscribeMerchantProfile(uid, (updatedMerchant) => {
+      setUserCtx((prev) => (prev ? { ...prev, merchant: updatedMerchant } : prev));
+    });
+    return () => unsub();
+  }, [userCtx?.merchant?.id]);
+
+  // Live subscription to notifications + push alert on newly arrived unread notifications
+  useEffect(() => {
+    const uid = firebaseUser?.uid;
+    if (!uid) return;
+    const unsub = subscribeUserNotifications(uid, (items) => {
+      setNotifications(items);
+      if (seenNotificationIdsRef.current === null) {
+        seenNotificationIdsRef.current = new Set(items.map((n) => n.id));
+        return;
+      }
+      const seen = seenNotificationIdsRef.current;
+      for (const item of items) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          if (!item.read) {
+            triggerBrowserPushNotification(
+              item.title,
+              item.body,
+              buyerPrefsRef.current,
+              item.eventKey
+            );
+          }
+        }
+      }
+    });
+    return () => unsub();
+  }, [firebaseUser?.uid]);
+
+  // Prevent signed-in non-admin users (especially on Android back/tab restore) from getting stranded on unauthorized admin screen
+  useEffect(() => {
+    if (
+      !checkingAuth &&
+      activeModule === 'admin' &&
+      firebaseUser &&
+      userCtx &&
+      !userCtx.isAdmin &&
+      !adminLoginAttempted
+    ) {
+      const targetMod: AppModule = userCtx.merchant && !userCtx.buyer ? 'comercios' : 'compradores';
+      setActiveModule(targetMod);
+      syncUrl(targetMod, null);
+    }
+  }, [checkingAuth, activeModule, firebaseUser, userCtx, adminLoginAttempted, syncUrl]);
+
+  // Enforce max 3 authorized devices per admin whenever an admin opens the Admin Console
+  useEffect(() => {
+    if (checkingAuth || activeModule !== 'admin' || !firebaseUser || !userCtx?.isAdmin) {
+      setAdminDeviceLock({ status: 'idle', info: null });
+      return;
+    }
+
+    let cancelled = false;
+    setAdminDeviceLock({ status: 'checking', info: null });
+
+    verifyOrBindAdminDevice({
+      uid: userCtx.uid,
+      email: userCtx.email,
+      name: userCtx.adminName,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.allowed) {
+          setAdminDeviceLock({ status: 'allowed', info: res });
+        } else {
+          setAdminDeviceLock({
+            status: 'blocked',
+            info: res,
+            error:
+              res.reason ||
+              'Límite de dispositivos administrativos alcanzado (máximo 3 dispositivos autorizados por administrador).',
+          });
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setAdminDeviceLock({
+          status: 'blocked',
+          info: null,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo verificar los dispositivos autorizados para la consola administrativa.',
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [checkingAuth, activeModule, firebaseUser, userCtx?.isAdmin, userCtx?.uid, userCtx?.email, userCtx?.adminName]);
+
+  const unreadNotifications = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
+
+  const handleLogout = async () => {
+    await logoutFirebase();
+    setFirebaseUser(null);
+    setUserCtx(null);
+    setNotifications([]);
+    setAdminLoginAttempted(false);
+    setAdminDeviceLock({ status: 'idle', info: null });
+    seenNotificationIdsRef.current = null;
+  };
+
+  const handleAdminLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAdminAuthError(null);
+    setAdminResetMsg(null);
+    setAdminLoginAttempted(true);
+    setAdminAuthLoading(true);
+    try {
+      const cred = await signInWithEmailAndPassword(
+        auth,
+        adminEmail.trim().toLowerCase(),
+        adminPassword
+      );
+      const detected = await detectUserContext(cred.user);
+      setUserCtx(detected);
+      if (!detected.isAdmin) {
+        setAdminAuthError(
+          'Esta cuenta no tiene privilegios de administrador activos en AlExpressVE.'
+        );
+      }
+    } catch (err) {
+      setAdminAuthError(mapFirebaseError(err));
+    } finally {
+      setAdminAuthLoading(false);
+    }
+  };
+
+  // Public storefront preview when visiting ?tienda=slug before approved buyer entry
+  if (
+    publicStoreSlug &&
+    !(activeModule === 'compradores' && userCtx?.buyer?.kycStatus === 'approved')
+  ) {
+    return (
+      <PublicStorefront
+        slug={publicStoreSlug}
+        exchangeRate={exchangeRate}
+        onExitStorefront={handleExitPublicStore}
+        onRequireBuyerLogin={(slug) => {
+          setPendingStoreSlug(slug);
+          setPublicStoreSlug(null);
+          setActiveModule('compradores');
+          syncUrl('compradores', null);
+        }}
+      />
+    );
+  }
+
+  const helpScreen: 'auth' | 'dashboard' | 'buyer' | 'admin' =
+    activeModule === 'admin'
+      ? 'admin'
+      : activeModule === 'comercios'
+        ? userCtx?.merchant
+          ? 'dashboard'
+          : 'auth'
+        : 'buyer';
+
+  return (
+    <>
+      {quotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+
+      {checkingAuth ? (
+        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+          <div className="flex items-center gap-3 text-sm font-semibold text-slate-700 bg-white border border-amber-300 px-5 py-4 rounded-2xl shadow-sm">
+            <img
+              src="./assets/aistudio/favicon_36039323.jpeg"
+              alt="AlExpressVE"
+              className="w-10 h-10 rounded-xl object-cover border border-amber-300"
+            />
+            <span>Cargando plataforma AlExpressVE...</span>
+          </div>
+        </div>
+      ) : activeModule === 'admin' ? (
+        !firebaseUser ? (
+          <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center p-4 sm:p-6">
+            <div className="w-full max-w-md bg-white border border-slate-200 rounded-3xl shadow-xl overflow-hidden">
+              <div className="bg-amber-400 px-6 py-5 border-b border-amber-500/40 flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <img
+                    src="./assets/aistudio/favicon_36039323.jpeg"
+                    alt="AlExpressVE"
+                    className="w-10 h-10 rounded-xl object-cover border border-slate-900/15 bg-white"
+                  />
+                  <div>
+                    <h1 className="font-display text-lg font-extrabold text-slate-950">
+                      AlExpressVE Administración
+                    </h1>
+                    <p className="text-xs font-bold text-slate-900/80">Acceso restringido al equipo</p>
+                  </div>
+                </div>
+                <ShieldCheck className="w-6 h-6 text-slate-950" />
+              </div>
+
+                {adminRecoveryOpen ? (
+                  <div className="p-6">
+                    <PasswordRecoveryPanel
+                      initialEmail={adminEmail}
+                      accountLabel="Consola Administrativa AlExpressVE"
+                      onClose={() => setAdminRecoveryOpen(false)}
+                      onRecovered={(email) => {
+                        setAdminEmail(email);
+                        setAdminResetMsg('Contraseña actualizada. Inicia sesión con tu nueva clave.');
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <form onSubmit={handleAdminLogin} className="p-6 space-y-4">
+                    {adminAuthError && (
+                      <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-800 flex items-start gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>{adminAuthError}</span>
+                      </div>
+                    )}
+                    {adminResetMsg && (
+                      <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-800">
+                        {adminResetMsg}
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700">Correo administrativo</label>
+                      <input
+                        type="email"
+                        required
+                        value={adminEmail}
+                        onChange={(e) => setAdminEmail(e.target.value)}
+                        placeholder="carlosescalonash@gmail.com"
+                        className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700">Contraseña</label>
+                      <PasswordInput
+                        required
+                        autoComplete="current-password"
+                        value={adminPassword}
+                        onChange={(e) => setAdminPassword(e.target.value)}
+                        placeholder="••••••••"
+                        wrapperClassName="relative mt-1"
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAdminAuthError(null);
+                          setAdminResetMsg(null);
+                          setAdminRecoveryOpen(true);
+                        }}
+                        className="font-semibold text-slate-600 hover:text-slate-950 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        Olvidé mi contraseña
+                      </button>
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={adminAuthLoading}
+                      className="w-full py-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                    >
+                      <Lock className="w-4 h-4" />
+                      {adminAuthLoading ? 'Verificando acceso...' : 'Entrar a Consola Central'}
+                    </button>
+
+                    <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchModule('compradores')}
+                        className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-slate-950 cursor-pointer"
+                      >
+                        <UserCheck className="w-3.5 h-3.5 text-amber-600" />
+                        Ir a Compradores
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchModule('comercios')}
+                        className="inline-flex items-center gap-1 font-bold text-slate-700 hover:text-slate-950 cursor-pointer"
+                      >
+                        <Store className="w-3.5 h-3.5 text-amber-600" />
+                        Ir a Comercios
+                      </button>
+                    </div>
+                  </form>
+                )}
+            </div>
+          </div>
+        ) : !userCtx?.isAdmin ? (
+          <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+            <div className="max-w-md w-full bg-white border border-rose-200 rounded-3xl p-7 text-center space-y-4 shadow-lg">
+              <ShieldCheck className="w-10 h-10 text-rose-600 mx-auto" />
+              <h1 className="font-display text-xl font-extrabold text-slate-950">
+                Acceso administrativo no autorizado
+              </h1>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Tu sesión actual ({firebaseUser.email}) no tiene rol de administrador activo en{' '}
+                <span className="font-mono">admins_alexpress</span>.
+              </p>
+              <div className="flex flex-wrap justify-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchModule('compradores')}
+                  className="px-4 py-2 rounded-xl bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
+                >
+                  Ir a Compradores
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchModule('comercios')}
+                  className="px-4 py-2 rounded-xl bg-slate-100 text-slate-900 text-xs font-bold cursor-pointer"
+                >
+                  Ir a Comercios
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold cursor-pointer"
+                >
+                  Cerrar sesión
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : adminDeviceLock.status === 'idle' || adminDeviceLock.status === 'checking' ? (
+          <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+            <div className="max-w-md w-full bg-white border border-amber-300 rounded-3xl p-7 text-center space-y-3 shadow-lg">
+              <ShieldCheck className="w-10 h-10 text-amber-600 mx-auto animate-pulse" />
+              <h1 className="font-display text-lg font-extrabold text-slate-950">
+                Verificando dispositivo autorizado...
+              </h1>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Comprobando tu lista de dispositivos autorizados en la base de datos (máximo 3 dispositivos por administrador).
+              </p>
+            </div>
+          </div>
+        ) : adminDeviceLock.status === 'blocked' ? (
+          <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+            <div className="max-w-md w-full bg-white border border-rose-200 rounded-3xl p-7 text-center space-y-4 shadow-lg">
+              <Lock className="w-10 h-10 text-rose-600 mx-auto" />
+              <h1 className="font-display text-xl font-extrabold text-slate-950">
+                Límite de dispositivos administrativos alcanzado (3/3)
+              </h1>
+              <p className="text-xs text-slate-700 leading-relaxed">
+                {adminDeviceLock.error ||
+                  'Los administradores solo pueden tener hasta 3 dispositivos autorizados para usar la consola administrativa.'}
+              </p>
+              {adminDeviceLock.info && (
+                <div className="text-left p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-[11px] font-mono space-y-1.5 text-slate-700">
+                  <p>
+                    <span className="font-bold text-slate-950">Colección Firebase:</span>{' '}
+                    {adminDeviceLock.info.collectionName || 'administradores'}
+                  </p>
+                  <p>
+                    <span className="font-bold text-slate-950">Dispositivos registrados:</span>{' '}
+                    {adminDeviceLock.info.usedDevices ?? 3}/{adminDeviceLock.info.maxDevices ?? 3}
+                  </p>
+                  {adminDeviceLock.info.boundAdminEmail && (
+                    <p>
+                      <span className="font-bold text-slate-950">Administrador:</span>{' '}
+                      {adminDeviceLock.info.boundAdminEmail}
+                    </p>
+                  )}
+                  {Array.isArray(adminDeviceLock.info.devices) && adminDeviceLock.info.devices.length > 0 && (
+                    <div className="pt-1 space-y-1 border-t border-slate-200">
+                      {adminDeviceLock.info.devices.map((dev, idx) => (
+                        <p key={dev.id} className="truncate">
+                          #{idx + 1}: {dev.name} · IP {dev.lastAccessIp || dev.ip}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  {adminDeviceLock.info.currentIp && (
+                    <p>
+                      <span className="font-bold text-rose-700">Tu IP actual:</span>{' '}
+                      {adminDeviceLock.info.currentIp}
+                    </p>
+                  )}
+                  <p className="text-[10px] font-sans text-slate-600 pt-1">
+                    Para usar este equipo, abre la consola en uno de tus 3 dispositivos autorizados y desvincula uno en Configuración.
+                  </p>
+                </div>
+              )}
+              <div className="flex flex-wrap justify-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => handleSwitchModule('compradores')}
+                  className="px-4 py-2 rounded-xl bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
+                >
+                  Ir a Compradores
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchModule('comercios')}
+                  className="px-4 py-2 rounded-xl bg-slate-100 text-slate-900 text-xs font-bold cursor-pointer"
+                >
+                  Ir a Comercios
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold cursor-pointer"
+                >
+                  Cerrar sesión
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <AdminConsole
+            key={userCtx.uid}
+            adminUid={userCtx.uid}
+            adminEmail={userCtx.email}
+            adminName={userCtx.adminName}
+            adminRole={userCtx.adminRole || 'admin'}
+            deviceLockInfo={adminDeviceLock.info}
+            exchangeRate={exchangeRate}
+            onRefreshRate={() => refreshRate(true)}
+            onLogout={() => void handleLogout()}
+            onSwitchModule={handleSwitchModule}
+          />
+        )
+      ) : activeModule === 'comercios' ? (
+        !userCtx?.merchant ? (
+          <div className="min-h-screen flex flex-col">
+            {userCtx?.isAdmin && (
+              <div className="bg-slate-950 text-amber-300 px-4 py-2 text-xs flex items-center justify-between">
+                <span>Sesión administrativa activa ({userCtx.email})</span>
+                <button
+                  type="button"
+                  onClick={() => handleSwitchModule('admin')}
+                  className="px-3 py-1 rounded-lg bg-amber-400 text-slate-950 font-bold cursor-pointer inline-flex items-center gap-1"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Volver a Admin
+                </button>
+              </div>
+            )}
+            <AuthPortal
+              exchangeRate={exchangeRate}
+              geoStatus={geoStatus}
+              onOpenPublicStore={handleOpenPublicStore}
+              onAuthenticated={(authenticatedMerchant) => {
+                setUserCtx((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        merchant: authenticatedMerchant,
+                        isAdmin: prev.isAdmin || authenticatedMerchant.isAdmin,
+                        adminRole:
+                          prev.adminRole || authenticatedMerchant.adminRole || null,
+                      }
+                    : {
+                        uid: authenticatedMerchant.id,
+                        email: authenticatedMerchant.email,
+                        buyer: null,
+                        merchant: authenticatedMerchant,
+                        isAdmin: authenticatedMerchant.isAdmin,
+                        adminRole: authenticatedMerchant.adminRole || null,
+                        adminName: authenticatedMerchant.sellerName,
+                      }
+                );
+              }}
+              onSwitchToBuyer={() => handleSwitchModule('compradores')}
+            />
+          </div>
+        ) : (
+          <MerchantDashboard
+            key={userCtx.merchant.id}
+            merchant={userCtx.merchant}
+            exchangeRate={exchangeRate}
+            onRefreshRate={() => refreshRate(true)}
+            onMerchantUpdated={(updated) =>
+              setUserCtx((prev) => (prev ? { ...prev, merchant: updated } : prev))
+            }
+            onOpenPublicStore={handleOpenPublicStore}
+            onLogout={() => void handleLogout()}
+            unreadNotifications={unreadNotifications}
+            onOpenNotifications={() => setNotificationsOpen(true)}
+            canAccessAdmin={userCtx.isAdmin}
+            onSwitchModule={handleSwitchModule}
+          />
+        )
+      ) : !userCtx?.buyer || userCtx.buyer.kycStatus !== 'approved' ? (
+        <div className="min-h-screen flex flex-col">
+          {(userCtx?.isAdmin || userCtx?.merchant) && (
+            <div className="bg-slate-950 text-amber-300 px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Sesión detectada ({firebaseUser?.email}) sin perfil comprador verificado aún.
+              </span>
+              <div className="flex items-center gap-2">
+                {userCtx?.merchant && (
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchModule('comercios')}
+                    className="px-3 py-1 rounded-lg bg-white text-slate-950 font-bold cursor-pointer"
+                  >
+                    Ir a mi Comercio
+                  </button>
+                )}
+                {userCtx?.isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchModule('admin')}
+                    className="px-3 py-1 rounded-lg bg-amber-400 text-slate-950 font-bold cursor-pointer"
+                  >
+                    Ir a Consola Admin
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          <BuyerAuthAndKyc
+            buyer={userCtx?.buyer || null}
+            onAuthenticated={(authenticatedBuyer) => {
+              setUserCtx((prev) =>
+                prev
+                  ? { ...prev, buyer: authenticatedBuyer }
+                  : {
+                      uid: authenticatedBuyer.id,
+                      email: authenticatedBuyer.email,
+                      buyer: authenticatedBuyer,
+                      merchant: null,
+                      isAdmin: false,
+                      adminRole: null,
+                      adminName: authenticatedBuyer.fullName,
+                    }
+              );
+            }}
+            onSwitchToMerchant={() => handleSwitchModule('comercios')}
+          />
+        </div>
+      ) : (
+        <BuyerMarketplace
+          key={userCtx.buyer.id}
+          buyer={userCtx.buyer}
+          onBuyerUpdated={(updatedBuyer) =>
+            setUserCtx((prev) => (prev ? { ...prev, buyer: updatedBuyer } : prev))
+          }
+          exchangeRate={exchangeRate}
+          onRefreshRate={() => void refreshRate(true)}
+          unreadNotifications={unreadNotifications}
+          onOpenNotifications={() => setNotificationsOpen(true)}
+          initialStoreSlug={publicStoreSlug || pendingStoreSlug}
+          canAccessMerchant={Boolean(userCtx.merchant)}
+          canAccessAdmin={userCtx.isAdmin}
+          onSwitchModule={handleSwitchModule}
+        />
+      )}
+
+      {urlResetCode && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <span className="p-2 rounded-xl bg-amber-400 text-slate-950">
+                  <KeyRound className="w-4 h-4" />
+                </span>
+                <div>
+                  <h2 className="font-display text-base font-extrabold text-slate-950">
+                    Crear nueva contraseña
+                  </h2>
+                  {urlResetEmail && (
+                    <p className="text-xs text-slate-500">{urlResetEmail}</p>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {urlResetError && (
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-900">
+                {urlResetError}
+              </div>
+            )}
+
+            {urlResetDone ? (
+              <div className="space-y-3">
+                <p className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-900">
+                  ¡Contraseña actualizada! Ya puedes iniciar sesión con tu nueva clave.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUrlResetCode(null);
+                    syncUrl(activeModule, null);
+                  }}
+                  className="w-full py-2.5 rounded-xl bg-slate-950 text-amber-300 text-xs font-extrabold cursor-pointer"
+                >
+                  Continuar a AlExpressVE
+                </button>
+              </div>
+            ) : (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setUrlResetError(null);
+                  if (urlResetPassword.length < 8) {
+                    setUrlResetError('La contraseña debe tener al menos 8 caracteres.');
+                    return;
+                  }
+                  if (urlResetPassword !== urlResetConfirm) {
+                    setUrlResetError('Las contraseñas no coinciden.');
+                    return;
+                  }
+                  setUrlResetBusy(true);
+                  try {
+                    await completePasswordResetWithOobCode(urlResetCode, urlResetPassword);
+                    setUrlResetDone(true);
+                  } catch (err) {
+                    setUrlResetError(
+                      err instanceof Error ? err.message : 'No se pudo actualizar la contraseña.'
+                    );
+                  } finally {
+                    setUrlResetBusy(false);
+                  }
+                }}
+                className="space-y-3"
+              >
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Nueva contraseña</label>
+                  <PasswordInput
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={urlResetPassword}
+                    onChange={(e) => setUrlResetPassword(e.target.value)}
+                    placeholder="Mínimo 8 caracteres"
+                    className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700">Confirmar contraseña</label>
+                  <PasswordInput
+                    required
+                    minLength={8}
+                    autoComplete="new-password"
+                    value={urlResetConfirm}
+                    onChange={(e) => setUrlResetConfirm(e.target.value)}
+                    placeholder="Repite la contraseña"
+                    className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
+                  />
+                </div>
+                <div className="flex gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUrlResetCode(null);
+                      syncUrl(activeModule, null);
+                    }}
+                    className="px-4 py-2.5 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={urlResetBusy}
+                    className="flex-1 py-2.5 rounded-xl bg-slate-950 text-amber-300 text-xs font-extrabold cursor-pointer disabled:opacity-60"
+                  >
+                    {urlResetBusy ? 'Guardando...' : 'Guardar nueva contraseña'}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      )}
+
+      {urlVerifyEmailCode && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-center gap-2.5">
+              <span className="p-2 rounded-xl bg-amber-400 text-slate-950">
+                <ShieldCheck className="w-4 h-4" />
+              </span>
+              <h2 className="font-display text-base font-extrabold text-slate-950">
+                Verificación de correo en Firebase
+              </h2>
+            </div>
+
+            {urlVerifyStatus === 'verifying' && (
+              <p className="text-xs text-slate-600">Validando enlace de Firebase...</p>
+            )}
+
+            {urlVerifyMessage && (
+              <p
+                className={`p-3 rounded-xl text-xs font-semibold border ${
+                  urlVerifyStatus === 'done'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    : 'bg-rose-50 border-rose-200 text-rose-900'
+                }`}
+              >
+                {urlVerifyMessage}
+              </p>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setUrlVerifyEmailCode(null);
+                syncUrl(activeModule, null);
+              }}
+              className="w-full py-2.5 rounded-xl bg-slate-950 text-amber-300 text-xs font-extrabold cursor-pointer"
+            >
+              Continuar a AlExpressVE
+            </button>
+          </div>
+        </div>
+      )}
+
+      <NotificationsPanel
+        open={notificationsOpen}
+        onClose={() => setNotificationsOpen(false)}
+        notifications={notifications}
+        prefs={userCtx?.buyer?.notificationPrefs}
+        onSavePrefs={
+          userCtx?.buyer
+            ? async (nextPrefs) => {
+                const buyerId = userCtx.buyer!.id;
+                await updateBuyerNotificationPrefs(buyerId, nextPrefs);
+                setUserCtx((prev) =>
+                  prev && prev.buyer
+                    ? { ...prev, buyer: { ...prev.buyer, notificationPrefs: nextPrefs } }
+                    : prev
+                );
+              }
+            : undefined
+        }
+      />
+
+      <HelpAssistant
+        screen={helpScreen}
+        docType={userCtx?.merchant?.docType}
+        isAndroid={device.isAndroid}
+        merchant={userCtx?.merchant}
+        buyer={userCtx?.buyer}
+      />
+
+      <AppPermissionsModal />
+    </>
+  );
+}

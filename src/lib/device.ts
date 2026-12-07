@@ -1,0 +1,475 @@
+export interface DeviceContext {
+  isAndroid: boolean;
+  isIOS: boolean;
+  isMobile: boolean;
+  isWindows: boolean;
+  isInAppBrowser: boolean;
+  isEmbeddedIframe: boolean;
+  platformLabel: string;
+  deviceName: string;
+}
+
+export function detectDeviceContext(): DeviceContext {
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const isAndroid = /Android/i.test(ua);
+  const isIOS = /iPhone|iPad|iPod/i.test(ua);
+  const isMobile = isAndroid || isIOS || /Mobi|Mobile/i.test(ua);
+  const isWindows = /Windows/i.test(ua);
+  const isMac = /Macintosh|Mac OS X/i.test(ua);
+  const isInAppBrowser =
+    /(FBAN|FBAV|Instagram|Line\/|MicroMessenger|Twitter|TikTok|Snapchat|;\s*wv\)|WhatsApp)/i.test(ua);
+  const isEmbeddedIframe =
+    typeof window !== 'undefined' && (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+
+  const browser = /Edg\//.test(ua)
+    ? 'Edge'
+    : /OPR\//.test(ua)
+      ? 'Opera'
+      : /Chrome\//.test(ua)
+        ? 'Chrome'
+        : /Firefox\//.test(ua)
+          ? 'Firefox'
+          : /Safari\//.test(ua) && !/Chrome\//.test(ua)
+            ? 'Safari'
+            : 'Navegador';
+
+  const platformLabel = isAndroid
+    ? 'Android'
+    : isIOS
+      ? 'iPhone / iOS'
+      : isWindows
+        ? 'Windows'
+        : isMac
+          ? 'macOS'
+          : 'Escritorio';
+
+  return {
+    isAndroid,
+    isIOS,
+    isMobile,
+    isWindows,
+    isInAppBrowser,
+    isEmbeddedIframe,
+    platformLabel,
+    deviceName: `${browser} · ${platformLabel}`,
+  };
+}
+
+export type AppPermissionKey =
+  | 'location'
+  | 'camera'
+  | 'notifications'
+  | 'microphone'
+  | 'storage';
+
+export type AppPermissionStatus =
+  | 'granted'
+  | 'prompt'
+  | 'denied'
+  | 'unsupported'
+  | 'unknown';
+
+export type AppPermissionsSnapshot = Record<AppPermissionKey, AppPermissionStatus>;
+
+export interface OpenAppSettingsResult {
+  openedNativeSettings: boolean;
+  packageName: string;
+  targetScreen: 'application_details' | 'app_permissions' | 'web_guide';
+  message: string;
+}
+
+export interface AppPermissionsModalRequest {
+  focusPermission?: AppPermissionKey;
+  title?: string;
+  description?: string;
+  autoJumpToActivationList?: boolean;
+}
+
+const ALEXPRESS_ANDROID_PACKAGE = 'com.alexpressve.app';
+
+interface CapacitorGlobalLike {
+  Plugins?: {
+    Geolocation?: {
+      checkPermissions?: () => Promise<{ location?: string; coarseLocation?: string }>;
+      requestPermissions?: () => Promise<{ location?: string; coarseLocation?: string }>;
+      getCurrentPosition?: (options?: {
+        enableHighAccuracy?: boolean;
+        timeout?: number;
+        maximumAge?: number;
+      }) => Promise<{ coords?: { latitude: number; longitude: number } }>;
+    };
+    Camera?: {
+      checkPermissions?: () => Promise<{ camera?: string; photos?: string }>;
+      requestPermissions?: () => Promise<{ camera?: string; photos?: string }>;
+    };
+    AlExpressSettings?: {
+      openAppSettings?: () => Promise<{
+        opened?: boolean;
+        screen?: string;
+        packageName?: string;
+      }>;
+      openAppPermissions?: () => Promise<{
+        opened?: boolean;
+        screen?: string;
+        packageName?: string;
+      }>;
+      checkAppPermissions?: () => Promise<Partial<Record<AppPermissionKey, string>>>;
+    };
+    App?: {
+      addListener?: (
+        eventName: 'appStateChange',
+        listenerFunc: (state: { isActive: boolean }) => void
+      ) => Promise<{ remove: () => Promise<void> }>;
+    };
+  };
+  isNativePlatform?: () => boolean;
+}
+
+function getCapacitorGlobal(): CapacitorGlobalLike | null {
+  if (typeof window === 'undefined') return null;
+  return ((window as unknown as { Capacitor?: CapacitorGlobalLike }).Capacitor) || null;
+}
+
+export function isCapacitorNativeApp(): boolean {
+  const cap = getCapacitorGlobal();
+  if (!cap) return false;
+  if (typeof cap.isNativePlatform === 'function') {
+    try {
+      return cap.isNativePlatform();
+    } catch {
+      return false;
+    }
+  }
+  return typeof window !== 'undefined' && window.location.protocol === 'capacitor:';
+}
+
+function normalizePermStatus(raw: unknown): AppPermissionStatus {
+  const s = String(raw || '').toLowerCase();
+  if (s === 'granted') return 'granted';
+  if (s === 'denied') return 'denied';
+  if (s === 'prompt' || s === 'prompt-with-rationale' || s === 'default') return 'prompt';
+  if (s === 'unsupported') return 'unsupported';
+  return 'unknown';
+}
+
+export async function requestNativeLocationPermissionIfAvailable(): Promise<boolean> {
+  const geo = getCapacitorGlobal()?.Plugins?.Geolocation;
+  if (!geo?.requestPermissions) return false;
+  try {
+    const res = await geo.requestPermissions();
+    return res?.location === 'granted' || res?.coarseLocation === 'granted';
+  } catch {
+    return false;
+  }
+}
+
+export async function getNativeLocationIfAvailable(): Promise<{ latitude: number; longitude: number } | null> {
+  const geo = getCapacitorGlobal()?.Plugins?.Geolocation;
+  if (!geo?.getCurrentPosition) return null;
+  try {
+    const pos = await geo.getCurrentPosition({
+      enableHighAccuracy: true,
+      timeout: 10000,
+      maximumAge: 0,
+    });
+    if (
+      pos?.coords &&
+      typeof pos.coords.latitude === 'number' &&
+      typeof pos.coords.longitude === 'number'
+    ) {
+      return { latitude: pos.coords.latitude, longitude: pos.coords.longitude };
+    }
+  } catch {
+    // Fall back to standard navigator.geolocation
+  }
+  return null;
+}
+
+export async function requestNativeCameraPermissionIfAvailable(): Promise<void> {
+  const cam = getCapacitorGlobal()?.Plugins?.Camera;
+  if (!cam?.requestPermissions) return;
+  try {
+    await cam.requestPermissions();
+  } catch {
+    // Let getUserMedia handle standard fallback messaging
+  }
+}
+
+async function queryBrowserPermission(name: string): Promise<AppPermissionStatus> {
+  if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
+    return 'unknown';
+  }
+  try {
+    const res = await navigator.permissions.query({ name: name as PermissionName });
+    return normalizePermStatus(res.state);
+  } catch {
+    return 'unknown';
+  }
+}
+
+export async function checkAllAppPermissions(): Promise<AppPermissionsSnapshot> {
+  const snapshot: AppPermissionsSnapshot = {
+    location: 'unknown',
+    camera: 'unknown',
+    notifications: 'unknown',
+    microphone: 'unknown',
+    storage: isCapacitorNativeApp() ? 'prompt' : 'granted',
+  };
+
+  const cap = getCapacitorGlobal();
+  const nativeSettings = cap?.Plugins?.AlExpressSettings;
+  if (nativeSettings?.checkAppPermissions) {
+    try {
+      const nativeRes = await nativeSettings.checkAppPermissions();
+      if (nativeRes) {
+        snapshot.location = normalizePermStatus(nativeRes.location);
+        snapshot.camera = normalizePermStatus(nativeRes.camera);
+        snapshot.notifications = normalizePermStatus(nativeRes.notifications);
+        snapshot.microphone = normalizePermStatus(nativeRes.microphone);
+        snapshot.storage = normalizePermStatus(nativeRes.storage);
+        return snapshot;
+      }
+    } catch {
+      // Fallback to Capacitor/browser APIs
+    }
+  }
+
+  const geoPlugin = cap?.Plugins?.Geolocation;
+  if (geoPlugin?.checkPermissions) {
+    try {
+      const g = await geoPlugin.checkPermissions();
+      snapshot.location = normalizePermStatus(g?.location || g?.coarseLocation);
+    } catch {
+      // ignore
+    }
+  }
+  if (snapshot.location === 'unknown') {
+    if (typeof navigator !== 'undefined' && !('geolocation' in navigator)) {
+      snapshot.location = 'unsupported';
+    } else {
+      snapshot.location = await queryBrowserPermission('geolocation');
+    }
+  }
+
+  const camPlugin = cap?.Plugins?.Camera;
+  if (camPlugin?.checkPermissions) {
+    try {
+      const c = await camPlugin.checkPermissions();
+      snapshot.camera = normalizePermStatus(c?.camera);
+      if (c?.photos) {
+        snapshot.storage = normalizePermStatus(c.photos);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (snapshot.camera === 'unknown') {
+    snapshot.camera = await queryBrowserPermission('camera');
+  }
+
+  snapshot.microphone = await queryBrowserPermission('microphone');
+
+  if (typeof window !== 'undefined' && 'Notification' in window) {
+    try {
+      snapshot.notifications = normalizePermStatus(Notification.permission);
+    } catch {
+      snapshot.notifications = 'unknown';
+    }
+  } else {
+    snapshot.notifications = 'unsupported';
+  }
+
+  return snapshot;
+}
+
+export async function requestSinglePermissionRuntime(
+  key: AppPermissionKey
+): Promise<AppPermissionStatus> {
+  const cap = getCapacitorGlobal();
+
+  if (key === 'location') {
+    if (cap?.Plugins?.Geolocation?.requestPermissions) {
+      const granted = await requestNativeLocationPermissionIfAvailable();
+      if (granted) return 'granted';
+    }
+    if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {
+      return await new Promise<AppPermissionStatus>((resolve) => {
+        navigator.geolocation.getCurrentPosition(
+          () => resolve('granted'),
+          (err) => resolve(err.code === err.PERMISSION_DENIED ? 'denied' : 'prompt'),
+          { enableHighAccuracy: true, timeout: 8000, maximumAge: 0 }
+        );
+      });
+    }
+    return 'unsupported';
+  }
+
+  if (key === 'camera') {
+    await requestNativeCameraPermissionIfAvailable();
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        stream.getTracks().forEach((t) => t.stop());
+        return 'granted';
+      } catch (err) {
+        const name = err instanceof DOMException ? err.name : '';
+        return name === 'NotAllowedError' || name === 'PermissionDeniedError' ? 'denied' : 'prompt';
+      }
+    }
+    return 'unsupported';
+  }
+
+  if (key === 'microphone') {
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        stream.getTracks().forEach((t) => t.stop());
+        return 'granted';
+      } catch (err) {
+        const name = err instanceof DOMException ? err.name : '';
+        return name === 'NotAllowedError' || name === 'PermissionDeniedError' ? 'denied' : 'prompt';
+      }
+    }
+    return 'unsupported';
+  }
+
+  if (key === 'notifications') {
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      try {
+        const res = await Notification.requestPermission();
+        return normalizePermStatus(res);
+      } catch {
+        return 'denied';
+      }
+    }
+    return 'unsupported';
+  }
+
+  if (key === 'storage') {
+    if (cap?.Plugins?.Camera?.requestPermissions) {
+      try {
+        const c = await cap.Plugins.Camera.requestPermissions();
+        return normalizePermStatus(c?.photos || 'granted');
+      } catch {
+        return 'prompt';
+      }
+    }
+    return 'granted';
+  }
+
+  return 'unknown';
+}
+
+export async function openAppSettingsForPermissions(
+  preferPermissionsScreen = false
+): Promise<OpenAppSettingsResult> {
+  const cap = getCapacitorGlobal();
+  const plugin = cap?.Plugins?.AlExpressSettings;
+
+  if (plugin) {
+    try {
+      const res =
+        preferPermissionsScreen && plugin.openAppPermissions
+          ? await plugin.openAppPermissions()
+          : plugin.openAppSettings
+            ? await plugin.openAppSettings()
+            : await plugin.openAppPermissions?.();
+
+      if (res?.opened) {
+        return {
+          openedNativeSettings: true,
+          packageName: res.packageName || ALEXPRESS_ANDROID_PACKAGE,
+          targetScreen:
+            res.screen === 'app_permissions' ? 'app_permissions' : 'application_details',
+          message:
+            'Se abrió Ajustes → Aplicaciones → AlExpressVE en tu dispositivo Android. Activa los permisos necesarios y regresa a la app.',
+        };
+      }
+    } catch {
+      // Fall through to structured guidance
+    }
+  }
+
+  return {
+    openedNativeSettings: false,
+    packageName: ALEXPRESS_ANDROID_PACKAGE,
+    targetScreen: 'web_guide',
+    message: isCapacitorNativeApp()
+      ? 'Abre Ajustes → Aplicaciones → AlExpressVE → Permisos en tu teléfono para activarlos.'
+      : 'En versión APK Android este botón abre directamente Ajustes → Aplicaciones → AlExpressVE. En navegador web, activa los permisos desde el candado de la URL o usando la lista de abajo.',
+  };
+}
+
+export function subscribeCapacitorAppResume(onResume: () => void): () => void {
+  const appPlugin = getCapacitorGlobal()?.Plugins?.App;
+  let handlePromise: Promise<{ remove: () => Promise<void> }> | null = null;
+  let removed = false;
+
+  if (appPlugin?.addListener) {
+    handlePromise = appPlugin
+      .addListener('appStateChange', (state) => {
+        if (state?.isActive && !removed) {
+          onResume();
+        }
+      })
+      .catch(() => ({ remove: async () => undefined }));
+  }
+
+  const onVisibility = () => {
+    if (document.visibilityState === 'visible') {
+      onResume();
+    }
+  };
+  const onFocus = () => {
+    onResume();
+  };
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibility);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('focus', onFocus);
+  }
+
+  return () => {
+    removed = true;
+    if (handlePromise) {
+      void handlePromise.then((h) => h.remove()).catch(() => undefined);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibility);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', onFocus);
+    }
+  };
+}
+
+const APP_PERMISSIONS_MODAL_EVENT = 'aev:open-permissions-modal';
+
+export function openAppPermissionsPrompt(request: AppPermissionsModalRequest = {}): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent<AppPermissionsModalRequest>(APP_PERMISSIONS_MODAL_EVENT, {
+      detail: request,
+    })
+  );
+}
+
+export function subscribeAppPermissionsPrompt(
+  listener: (request: AppPermissionsModalRequest) => void
+): () => void {
+  if (typeof window === 'undefined') return () => undefined;
+  const handler = (ev: Event) => {
+    const custom = ev as CustomEvent<AppPermissionsModalRequest>;
+    listener(custom.detail || {});
+  };
+  window.addEventListener(APP_PERMISSIONS_MODAL_EVENT, handler);
+  return () => window.removeEventListener(APP_PERMISSIONS_MODAL_EVENT, handler);
+}
