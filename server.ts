@@ -124,25 +124,9 @@ function cleanEnvSecretValue(raw: string | undefined): string {
   return trimmed;
 }
 
-function getResolvedGeminiApiKey(): string {
-  const primary = cleanEnvSecretValue(process.env.GEMINI_API_KEY);
-  const secondary = cleanEnvSecretValue(process.env.GOOGLE_API_KEY);
-  if (primary.startsWith('AIza')) return primary;
-  if (secondary.startsWith('AIza')) return secondary;
-  return primary || secondary;
-}
-
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = getResolvedGeminiApiKey();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+// Gemini is intentionally disabled. All AI traffic must use Groq.
+function getGeminiClient(): null {
+  return null;
 }
 
 function sanitizeAiErrorMessage(msg: string): string {
