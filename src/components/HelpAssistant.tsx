@@ -764,7 +764,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                   </linearGradient>
                 </defs>
                 <path
-                  fill="url(#aev-gemini-btn-grad)"
+                  fill="url(#aev-groq-btn-grad)"
                   d="M12 1.5C12 7.2 16.8 12 22.5 12C16.8 12 12 16.8 12 22.5C12 16.8 7.2 12 1.5 12C7.2 12 12 7.2 12 1.5Z"
                 />
               </svg>
