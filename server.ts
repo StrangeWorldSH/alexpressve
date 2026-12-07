@@ -665,36 +665,12 @@ async function generateGeminiWithFallback(params: {
   );
 }
 
-function getProviderOrder(): Array<'gemini' | 'groq'> {
-  const hasGemini = Boolean(getGeminiClient());
-  const readyGroqCount = getReadyGroqKeys(false).length;
-  const fallbackGroqCount = getReadyGroqKeys(true).length;
-  const hasGroq = fallbackGroqCount > 0;
-
-  if (hasGemini && hasGroq) {
-    if (readyGroqCount === 0) {
-      return ['gemini', 'groq'];
-    }
-    if (Date.now() < geminiCooldownUntil) {
-      return ['groq', 'gemini'];
-    }
-    aiProviderTurn = (aiProviderTurn + 1) % 2;
-    return aiProviderTurn === 0 ? ['gemini', 'groq'] : ['groq', 'gemini'];
-  }
-  if (hasGemini) return ['gemini'];
-  if (hasGroq) return ['groq'];
-  return [];
+function getProviderOrder(): Array<'groq'> {
+  return getReadyGroqKeys(true).length > 0 ? ['groq'] : [];
 }
 
-function getVisionProviderOrder(): Array<'gemini' | 'groq'> {
-  const hasGemini = Boolean(getGeminiClient());
-  const hasGroq = getReadyGroqKeys(true).length > 0;
-  if (hasGemini && hasGroq) {
-    return Date.now() < geminiCooldownUntil ? ['groq', 'gemini'] : ['gemini', 'groq'];
-  }
-  if (hasGemini) return ['gemini'];
-  if (hasGroq) return ['groq'];
-  return [];
+function getVisionProviderOrder(): Array<'groq'> {
+  return getReadyGroqKeys(true).length > 0 ? ['groq'] : [];
 }
 
 // Cache Google's Firebase public x509 certificates for ID token verification
@@ -966,38 +942,7 @@ async function verifyDocumentWithSeniat(
       };
     }
 
-    if (getGeminiClient()) {
-      try {
-        const searchResp = await generateGeminiWithFallback({
-          contents: `Busca registros públicos oficiales en Venezuela para el RIF "${normalized}" (o "${letter}${bodyDigits}${digitChar}"). Si encuentras exactamente la razón social asociada a ese RIF en documentos públicos, responde SOLO JSON {"found": true, "taxpayerName": "NOMBRE EXACTO"} y si no aparece con certeza responde {"found": false, "taxpayerName": null}.`,
-          config: {
-            tools: [{ googleSearch: {} }],
-          },
-          timeoutMs: 6500,
-          label: 'SENIAT_GEMINI',
-        });
-        const text = (searchResp.text || '').trim();
-        const jsonMatch = text.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          const parsed = JSON.parse(jsonMatch[0]) as { found?: boolean; taxpayerName?: string | null };
-          if (parsed.found && parsed.taxpayerName) {
-            return {
-              valid: true,
-              normalized,
-              docType,
-              status: 'verified_web_records',
-              taxpayerName: parsed.taxpayerName,
-              ivaAgent: null,
-              ivaContributor: null,
-              source: 'google_records',
-              message: `Dígito SENIAT válido y razón social hallada en registros públicos: ${parsed.taxpayerName}.`,
-            };
-          }
-        }
-      } catch (err) {
-        markGeminiError(err);
-      }
-    }
+
 
     return {
       valid: true,
@@ -2465,23 +2410,11 @@ async function createApp() {
   });
 
   app.get('/api/ai-status', async (req, res) => {
-    const resolvedGeminiKey = getResolvedGeminiApiKey();
-    const geminiConfigured = Boolean(resolvedGeminiKey);
-    const geminiKeyFormatHint = !resolvedGeminiKey
-      ? 'missing'
-      : resolvedGeminiKey.startsWith('AIza')
-        ? 'google_api_key'
-        : resolvedGeminiKey.startsWith('__AIST')
-          ? 'aistudio_proxy'
-          : 'non_standard_prefix';
     const groqKeys = getConfiguredGroqKeys();
     const shouldProbe = req.query.probe === '1';
 
     let groqHealthyCount = groqKeys.length;
     const groqStatusCounts: Record<string, number> = {};
-    let geminiReady = geminiConfigured && Date.now() >= geminiCooldownUntil;
-    let geminiError: string | undefined;
-
     let dbConnected = false;
     let storesCount = 0;
     let categoriesCount = 0;
@@ -2587,33 +2520,16 @@ async function createApp() {
         }
       })();
 
-      const geminiProbePromise = (async () => {
-        if (!geminiConfigured) return;
-        try {
-          const gTest = await generateGeminiWithFallback({
-            contents: 'Responde OK',
-            timeoutMs: 6500,
-            label: 'PROBE',
-          });
-          geminiReady = Boolean(extractGeminiResponseText(gTest));
-        } catch (err) {
-          geminiReady = false;
-          geminiError = sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err));
-        }
-      })();
-
-      await Promise.all([dbProbePromise, groqProbePromise, geminiProbePromise]);
+      await Promise.all([dbProbePromise, groqProbePromise]);
     }
 
-    const ready = geminiReady || groqHealthyCount > 0;
+    const ready = groqHealthyCount > 0;
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      configured: geminiConfigured || groqKeys.length > 0,
+      configured: groqKeys.length > 0,
       ready,
-      geminiConfigured,
-      geminiReady,
-      geminiKeyFormatHint,
-      ...(geminiError ? { geminiError } : {}),
+      geminiConfigured: false,
+      geminiReady: false,
       groqConfigured: groqKeys.length > 0,
       groqKeyCount: groqKeys.length,
       groqHealthyCount,
@@ -3960,13 +3876,10 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     );
 
     let orderedProviders = hasUserMedia ? getVisionProviderOrder() : getProviderOrder();
-    if (hasNativeNonImageMedia && getGeminiClient()) {
-      orderedProviders = ['gemini', ...orderedProviders.filter((p) => p !== 'gemini')];
-    }
     if (orderedProviders.length === 0) {
       res.status(503).json({
         error:
-          'La IA de ayuda requiere GEMINI_API_KEY válida configurada en Settings > Secrets del servidor.',
+          'La IA de ayuda requiere al menos una clave GROQ_API_KEY válida configurada en los secretos del servidor.',
       });
       return;
     }
@@ -4277,7 +4190,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       error: isRateLimited
         ? `Las IAs de ayuda alcanzaron temporalmente su límite de consultas. ${dbNote} Espera unos segundos e intenta de nuevo.`
         : isAuthProblem
-          ? `La clave GEMINI_API_KEY en Settings > Secrets del servidor fue rechazada por Google (401/403). Verifica que sea una clave API válida de Google AI Studio (AIza...). ${dbNote}`
+          ? `Las claves GROQ_API_KEYS configuradas en los secretos del servidor fueron rechazadas (401/403). Verifica tus claves en Groq Console. ${dbNote}`
           : `No se pudo obtener respuesta de las IAs de ayuda en este momento. ${dbNote}`,
       detail: sanitizeAiErrorMessage(combinedErr),
       dbGrounded: grounded.stats,
@@ -5022,9 +4935,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           return { candidates: [] as { title: string; subtitle: string; url: string }[], parsedList: groqList };
         };
 
-        if (!getGeminiClient() || Date.now() < geminiCooldownUntil) {
-          return await suggestWithGroq();
-        }
+        return await suggestWithGroq();
         try {
           const response = await generateGeminiWithFallback({
             contents: `Busca en Google el producto exacto: "${cleanQuery}".
@@ -5368,7 +5279,8 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
       res.json({
         query: cleanQuery,
         options: options.slice(0, 7),
-        groundedWithGemini: Boolean(getGeminiClient()),
+        groundedWithGroq: getReadyGroqKeys(true).length > 0,
+        groundedWithGemini: false,
       });
     } catch (err) {
       console.error('Error en búsqueda de producto:', err);
