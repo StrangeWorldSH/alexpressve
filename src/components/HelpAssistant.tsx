@@ -170,7 +170,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   const [messages, setMessages] = useState<Array<HelpChatMessage & { isSystem?: boolean }>>([
     {
       role: 'model',
-      text: '¡Hola! Soy el asistente Gemini de AlExpressVE. Estoy conectado en tiempo real a la base de datos de tiendas, productos, tasa BCV y tus pedidos, y también puedo analizar audios, videos o documentos (PDF/TXT/CSV) que adjuntes.',
+      text: '¡Hola! Soy el asistente Groq de AlExpressVE. Estoy conectado en tiempo real a la base de datos de tiendas, productos, tasa BCV y tus pedidos, y también puedo analizar audios, videos o documentos (PDF/TXT/CSV) que adjuntes.',
       createdAt: new Date().toISOString(),
     },
   ]);
@@ -350,7 +350,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
             storesCount: s.storesCount,
             exchangeRateUsd: s.exchangeRateUsd,
           });
-          const isReady = Boolean(s.ready ?? (s.geminiReady || (s.groqHealthyCount ?? 0) > 0));
+          const isReady = Boolean(s.ready ?? ((s.groqHealthyCount ?? 0) > 0));
           setAiOnline(isReady);
           if (!isReady) {
             const groqSummary = s.groqStatusCounts
@@ -358,24 +358,11 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                   .map(([code, count]) => `${code}×${count}`)
                   .join(', ')
               : '';
-            if (
-              s.geminiKeyFormatHint === 'aistudio_proxy' ||
-              /401|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(s.geminiError || '')
-            ) {
-              setAiStatusHint(
-                `Base de datos Firestore conectada${typeof s.storesCount === 'number' ? ` (${s.storesCount} tiendas)` : ''}, pero GEMINI_API_KEY en el servidor devolvió 401 (revisa o guarda una clave AIza... en Settings > Secrets${groqSummary ? ` · Groq: ${groqSummary}` : ''}). Soporte humano y Tickets están activos.`
-              );
-            } else if (
-              s.geminiKeyFormatHint === 'non_standard_prefix' ||
-              s.geminiKeyFormatHint === 'missing' ||
-              s.geminiError
-            ) {
-              setAiStatusHint(
-                'La clave de IA configurada en el servidor no es válida o está pendiente (revisa GEMINI_API_KEY en Settings > Secrets). Soporte humano y Tickets están activos.'
-              );
-            } else {
-              setAiStatusHint('Asistente IA temporalmente no disponible. Usa "Soporte humano" o "Tickets".');
-            }
+            setAiStatusHint(
+              groqSummary
+                ? `Groq no está disponible temporalmente (estado: ${groqSummary}). Verifica las claves GROQ_API_KEYS en los secretos del backend. Soporte humano y Tickets siguen activos.`
+                : 'No hay claves Groq válidas configuradas en los secretos del backend (GROQ_API_KEYS). Soporte humano y Tickets siguen activos.'
+            );
           } else {
             setAiStatusHint(null);
           }
@@ -752,7 +739,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
             setOpen(true);
           }}
           title="Arrastra para mover o pulsa para abrir"
-          aria-label="Abrir Asistente Gemini ¿Necesitas ayuda?"
+          aria-label="Abrir Asistente Groq ¿Necesitas ayuda?"
           style={{
             transition: isDragging
               ? 'none'
@@ -770,7 +757,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
             ) : (
               <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" aria-hidden="true">
                 <defs>
-                  <linearGradient id="aev-gemini-btn-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <linearGradient id="aev-groq-btn-grad" x1="0%" y1="0%" x2="100%" y2="100%">
                     <stop offset="0%" stopColor="#4285F4" />
                     <stop offset="50%" stopColor="#9B72CB" />
                     <stop offset="100%" stopColor="#D96570" />
@@ -805,7 +792,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
               </span>
               <div className="min-w-0">
                 <h3 className="font-display text-sm font-bold truncate">
-                  {aiDisconnected ? 'Soporte Humano · AlExpressVE' : 'Centro de Ayuda · Gemini IA'}
+                  {aiDisconnected ? 'Soporte Humano · AlExpressVE' : 'Centro de Ayuda · Groq IA'}
                 </h3>
                 <p className="text-[11px] text-amber-300 truncate">
                   {aiDisconnected
