@@ -299,10 +299,20 @@ export function normalizeSearchText(value: string): string {
     .trim();
 }
 
+export function normalizeBarcodeValue(raw: string): string {
+  return (raw || '').trim().replace(/\s+/g, '').slice(0, 64);
+}
+
+export function isValidProductBarcode(raw: string): boolean {
+  const normalized = normalizeBarcodeValue(raw);
+  return /^[A-Za-z0-9\-_.]{4,64}$/.test(normalized);
+}
+
 export function scoreProductSearchMatch(
   product: {
     name?: string;
     description?: string;
+    barcode?: string;
     category?: string;
     subcategory?: string;
     storeName?: string;
@@ -319,12 +329,13 @@ export function scoreProductSearchMatch(
 
   const name = normalizeSearchText(product.name || '');
   const nameCollapsed = collapseDots(product.name || '');
+  const barcode = normalizeSearchText(product.barcode || '');
   const subcategory = normalizeSearchText(product.subcategory || '');
   const category = normalizeSearchText(product.category || '');
   const storeName = normalizeSearchText(product.storeName || '');
   const description = normalizeSearchText(product.description || '');
-  const combined = `${name} ${subcategory} ${category} ${storeName} ${description}`;
-  const combinedCollapsed = `${nameCollapsed} ${collapseDots(product.subcategory || '')} ${collapseDots(product.category || '')} ${collapseDots(product.storeName || '')} ${collapseDots(product.description || '')}`;
+  const combined = `${name} ${barcode} ${subcategory} ${category} ${storeName} ${description}`;
+  const combinedCollapsed = `${nameCollapsed} ${barcode} ${collapseDots(product.subcategory || '')} ${collapseDots(product.category || '')} ${collapseDots(product.storeName || '')} ${collapseDots(product.description || '')}`;
   const combinedCompact = combined.replace(/\s+/g, '');
 
   for (const token of tokens) {
@@ -338,11 +349,13 @@ export function scoreProductSearchMatch(
   }
 
   let score = 10;
+  if (barcode && (barcode === cleanQuery || barcode === compactQuery)) score += 250;
   if (name === cleanQuery || nameCollapsed === compactQuery) score += 200;
   else if (name.startsWith(cleanQuery) || nameCollapsed.startsWith(compactQuery)) score += 120;
   else if (name.includes(cleanQuery) || nameCollapsed.includes(compactQuery)) score += 80;
 
   for (const token of tokens) {
+    if (barcode && barcode.includes(token)) score += 45;
     if (name.includes(token) || nameCollapsed.includes(token)) score += 35;
     if (subcategory.includes(token)) score += 18;
     if (category.includes(token)) score += 14;

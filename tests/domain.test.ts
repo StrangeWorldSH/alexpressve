@@ -312,19 +312,19 @@ test('normalizeSearchText and scoreProductSearchMatch rank accent-insensitive pr
   assert.ok(scoreProductSearchMatch(phone, '') > 0);
 });
 
-test('Secrets template is removed, Firebase verification + recovery flows are wired, and admin guard prevents spontaneous error screen', () => {
+test('Secrets template is removed, strict email OTP + recovery flows are wired, and admin guard prevents spontaneous error screen', () => {
   assert.equal(fs.existsSync('SECRETS_PLANTILLA.txt'), false);
 
   const authPortalCode = fs.readFileSync('src/components/AuthPortal.tsx', 'utf8');
   assert.equal(authPortalCode.includes('PasswordRecoveryPanel'), true);
-  assert.equal(authPortalCode.includes('sendFirebaseEmailVerification'), true);
+  assert.equal(authPortalCode.includes("purpose: 'register'"), true);
 
   const buyerAuthCode = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
   assert.equal(buyerAuthCode.includes('PasswordRecoveryPanel'), true);
-  assert.equal(buyerAuthCode.includes('sendFirebaseEmailVerification'), true);
+  assert.equal(buyerAuthCode.includes("purpose: 'register'"), true);
 
   const recoveryCode = fs.readFileSync('src/components/PasswordRecoveryPanel.tsx', 'utf8');
-  assert.equal(recoveryCode.includes('sendResetPassword'), true);
+  assert.equal(recoveryCode.includes("purpose: 'recovery'"), true);
   assert.equal(recoveryCode.includes('completePasswordResetWithOobCode'), true);
 
   const appCode = fs.readFileSync('src/App.tsx', 'utf8');
@@ -358,7 +358,7 @@ test('AI vision endpoints prioritize vision-capable models and handle non-typed 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('getVisionProviderOrder'), true);
   assert.equal(serverCode.includes('extractGeminiResponseText'), true);
-  assert.equal(serverCode.includes('REGLA DE VISIÓN DE IMÁGENES'), true);
+  assert.equal(serverCode.includes('SIN OBSERVACIÓN DE PANTALLA'), true);
   assert.equal(serverCode.includes('loadImagePartForGemini(rawImageInput)'), true);
 
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
@@ -418,7 +418,7 @@ test('AI is restricted strictly to ¿Necesitas ayuda? and never verifies identit
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes("'human_admin_review'"), true);
   assert.equal(serverCode.includes("provider: 'human_admin_review'"), true);
-  assert.equal(serverCode.includes('La IA no verifica identidades'), true);
+  assert.equal(serverCode.includes('La IA nunca verifica identidades'), true);
   assert.equal(serverCode.includes('NO VERIFICACIÓN DE IDENTIDAD NI DATOS SENSIBLES'), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
@@ -439,7 +439,7 @@ test('AI is restricted strictly to ¿Necesitas ayuda? and never verifies identit
   assert.equal(buyerKyc.includes('Videollamada guiada con IA'), false);
 });
 
-test('HelpAssistant supports user drag-and-drop and audio/video/doc media without AI image upload or environment capture', async () => {
+test('HelpAssistant supports user drag-and-drop and audio/video/doc media without screen environment capture', async () => {
   const { clampButtonPosition } = await import('../src/lib/environment.ts');
   const clamped = clampButtonPosition(1500, 900, 166, 36, 1200, 800, 10);
   assert.equal(clamped.left, 1024);
@@ -453,12 +453,14 @@ test('HelpAssistant supports user drag-and-drop and audio/video/doc media withou
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('parseFlexibleMediaDataUrl'), true);
   assert.equal(serverCode.includes('environmentImageDataUrl'), false);
+  assert.equal(serverCode.includes('ENTORNO EN VIVO ACTIVO'), false);
   assert.equal(serverCode.includes('transcribeAudioWithGroq'), true);
 
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes('handleButtonPointerDown'), true);
   assert.equal(helpCode.includes('runAutoTeleportCheck'), false);
   assert.equal(helpCode.includes('captureAppEnvironmentContext'), false);
+  assert.equal(helpCode.includes('Viendo entorno'), false);
   assert.equal(helpCode.includes("accept={aiDisconnected ? 'image/*,.pdf' : 'audio/*,video/*,.pdf,.txt,.csv'}"), true);
 });
 
@@ -498,16 +500,23 @@ test('RIF verifications and account creations route to Admin Console with strict
   assert.equal(adminCode.includes('adminReviewMerchantVerification'), true);
 });
 
-test('Help AI isolates user media from screen environment and avoids hijacking live backend errors', () => {
+test('Help AI connects directly to Firestore runQuery grounding and App splits bundles with boot timeout for GitHub Pages', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('isAiVisionSafeImageMime'), true);
   assert.equal(serverCode.includes('buildGeminiParts'), true);
-  assert.equal(serverCode.includes('groq_vision:'), true);
-  assert.equal(serverCode.includes('PRIVACIDAD DE ENTORNO'), true);
+  assert.equal(serverCode.includes('runFirestoreQuery'), true);
+  assert.equal(serverCode.includes(':runQuery'), true);
+  assert.equal(serverCode.includes('ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702'), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('buildTimeoutSignal'), true);
+  assert.equal(apiCode.includes('withPromiseTimeout'), true);
   assert.equal(apiCode.includes('environmentImageDataUrl'), false);
-  assert.equal(apiCode.includes('resp.status === 502'), false);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('bootFailsafeTimer'), true);
+  assert.equal(appCode.includes('Suspense'), true);
+  assert.equal(appCode.includes('lazy(() =>'), true);
 });
 
 test('Merchant Despensa supports + multi-product selection, paid vs fiado flow, payment verification stock deduction, charts, and PDF export', () => {
@@ -603,35 +612,92 @@ test('APK permissions flow opens Ajustes -> Aplicaciones -> AlExpressVE on Habil
   assert.equal(psScript.includes('registerPlugin(AlExpressSettingsPlugin.class)'), true);
 });
 
-test('Email verification and password recovery use Firebase Authentication natively without EmailJS', () => {
-  const firebaseCode = fs.readFileSync('src/lib/firebase.ts', 'utf8');
-  assert.equal(firebaseCode.includes('EMAILJS_CONFIG'), false);
-  assert.equal(firebaseCode.includes("auth.languageCode = 'es'"), true);
+test('Mandatory product barcode validation, camera scanner, and admin-only sensitive validations work cleanly', async () => {
+  const { normalizeBarcodeValue, isValidProductBarcode, scoreProductSearchMatch } = await import(
+    '../src/lib/commission.ts'
+  );
+
+  assert.equal(normalizeBarcodeValue(' 7591-0023-4412 '), '7591-0023-4412');
+  assert.equal(normalizeBarcodeValue(' 7591 002 '), '7591002');
+  assert.equal(isValidProductBarcode('7591002344123'), true);
+  assert.equal(isValidProductBarcode('123'), false);
+  assert.equal(isValidProductBarcode('7591@002'), false);
+
+  const prodSample = {
+    id: 'p1',
+    merchantId: 'm1',
+    storeName: 'Abasto El Sol',
+    storeSlug: 'abasto-el-sol',
+    name: 'Harina P.A.N. 1 kg',
+    description: 'Harina de maíz blanco precocida',
+    barcode: '7591001001234',
+    category: 'Alimentos',
+    subcategory: 'Harinas',
+    price: 1.5,
+    currency: 'USD' as const,
+    priceUsd: 1.5,
+    priceVes: 60,
+    isOffer: false,
+    offerPriceUsd: null,
+    available: true,
+    moderatedBlocked: false,
+    approvalStatus: 'approved' as const,
+    adminApproved: true,
+    exchangeRate: 40,
+    stock: 20,
+    salesCount: 0,
+    ratingAverage: 5,
+    ratingCount: 1,
+    imageUrl: '',
+    imageSource: 'google_preset' as const,
+    createdAt: '',
+  };
+
+  assert.ok(scoreProductSearchMatch(prodSample, '7591001001234') > 100);
+  assert.equal(scoreProductSearchMatch(prodSample, '999999999'), 0);
+
+  const studioCode = fs.readFileSync('src/components/ProductStudio.tsx', 'utf8');
+  assert.equal(studioCode.includes('Html5QrcodeSupportedFormats'), true);
+  assert.equal(studioCode.includes('lector-codigo-barras-producto'), true);
+  assert.equal(studioCode.includes('Abrir cámara para escanear código de barras'), true);
+  assert.equal(studioCode.includes('Validación manual por Administración'), true);
+  assert.equal(studioCode.includes('Revisión automática con IA'), false);
+
+  const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
+  assert.equal(adminCode.includes('adminReviewProduct'), true);
+  assert.equal(adminCode.includes('Aprobar producto'), true);
+  assert.equal(adminCode.includes('pendingProductsCount'), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('requiresHumanReview: true'), true);
+  assert.equal(serverCode.includes('evaluatedWithAi: false'), true);
+  assert.equal(serverCode.includes("mode: 'human_admin_review'"), true);
+});
+
+test('Fiado buyer confirmation and immediate atomic stock deduction/restoration contracts hold', () => {
+  const buyerCode = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  assert.equal(buyerCode.includes('pendingFiadoConfirm'), true);
+  assert.equal(buyerCode.includes('Confirmar solicitud de fiado'), true);
+  assert.equal(buyerCode.includes('confirmBuyerFiadoRequest'), true);
+  assert.equal(buyerCode.includes('isStoreDeliveryAvailable(store?.deliveryEnabled, store?.deliveryConfig)'), true);
+
+  const despensaCode = fs.readFileSync('src/components/DespensaPanel.tsx', 'utf8');
+  assert.equal(despensaCode.includes('confirmFiadoNow'), true);
+  assert.equal(despensaCode.includes('confirmSellerFiadoAndDeductStock'), true);
+  assert.equal(despensaCode.includes('Confirmar fiado (-Stock)'), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
-  assert.equal(apiCode.includes('@emailjs/browser'), false);
-  assert.equal(apiCode.includes('sendEmailOtp'), false);
-  assert.equal(apiCode.includes('sendEmailVerification('), true);
-  assert.equal(apiCode.includes('sendPasswordResetEmail('), true);
-  assert.equal(apiCode.includes('applyActionCode('), true);
-  assert.equal(apiCode.includes('completeEmailVerificationWithOobCode'), true);
+  assert.equal(apiCode.includes('export async function confirmBuyerFiadoRequest'), true);
+  assert.equal(apiCode.includes('export async function confirmSellerFiadoAndDeductStock'), true);
+  assert.equal(apiCode.includes('const alreadyDeducted = Boolean(saleData.stock_descontado)'), true);
+  assert.equal(apiCode.includes("throw new Error('Este pago ya fue verificado previamente.');"), true);
+  assert.equal(apiCode.includes('const shouldRestoreStock = Boolean(saleData.stock_descontado)'), true);
 
-  const recoveryCode = fs.readFileSync('src/components/PasswordRecoveryPanel.tsx', 'utf8');
-  assert.equal(recoveryCode.includes('sendEmailOtp'), false);
-  assert.equal(recoveryCode.includes('sendResetPassword'), true);
-  assert.equal(recoveryCode.includes('completePasswordResetWithOobCode'), true);
-
-  const authPortalCode = fs.readFileSync('src/components/AuthPortal.tsx', 'utf8');
-  assert.equal(authPortalCode.includes('sendEmailOtp'), false);
-  assert.equal(authPortalCode.includes('sendFirebaseEmailVerification'), true);
-  assert.equal(authPortalCode.includes('completeEmailVerificationWithOobCode'), true);
-
-  const buyerAuthCode = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
-  assert.equal(buyerAuthCode.includes('sendEmailOtp'), false);
-  assert.equal(buyerAuthCode.includes('sendFirebaseEmailVerification'), true);
-  assert.equal(buyerAuthCode.includes('completeEmailVerificationWithOobCode'), true);
-
-  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
-  assert.equal(appCode.includes("params.get('mode') === 'verifyEmail'"), true);
-  assert.equal(appCode.includes('completeEmailVerificationWithOobCode'), true);
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rulesCode.includes("incoming().get('comprador_confirmado', false) == true"), true);
+  assert.equal(rulesCode.includes("incoming().get('vendedor_confirmado', false) == true"), true);
+  assert.equal(rulesCode.includes("incoming().stock_descontado == true"), true);
 });
+
+
+

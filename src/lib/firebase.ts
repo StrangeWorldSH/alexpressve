@@ -43,10 +43,15 @@ export const CLOUDINARY_CONFIG = {
   UPLOAD_PRESET: 'AlExpressVE',
 } as const;
 
+export const EMAILJS_CONFIG = {
+  PUBLIC_KEY: 'kUMoXPTvNIFpnuekx',
+  SERVICE_ID: 'service_tgv65w7',
+  TEMPLATE_ID: 'template_m6xtrpp',
+} as const;
+
 export const firebaseApp = initializeApp(firebaseConfig);
 export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(firebaseApp);
-auth.languageCode = 'es';
 export const storage = getStorage(firebaseApp);
 export const functions = getFunctions(firebaseApp, 'us-central1');
 

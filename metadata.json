@@ -1,11 +1,6 @@
 {
-  "name": "Remix AlExpressVE",
-  "description": "Plataforma tipo Cashea para comercios en Venezuela: registro con verificación SENIAT, acceso diferenciado Windows y Android, y catálogo inteligente con búsqueda en Google.",
-  "requestFramePermissions": [
-    "geolocation",
-    "camera"
-  ],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
+  "name": "AlExpressVE",
+  "description": "Ecosistema comercial venezolano AlExpressVE: aplicación para compradores con verificación KYC, panel independiente para comercios y consola central administrativa.",
+  "requestFramePermissions": ["geolocation", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

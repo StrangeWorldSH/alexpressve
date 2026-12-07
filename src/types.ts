@@ -303,6 +303,8 @@ export interface PrimaryAdminDeviceRecord {
   updatedAt: string;
 }
 
+export type ProductApprovalStatus = 'pending_review' | 'approved' | 'rejected';
+
 export interface Product {
   id: string;
   merchantId: string;
@@ -310,6 +312,7 @@ export interface Product {
   storeSlug?: string;
   name: string;
   description: string;
+  barcode?: string;
   category: string;
   subcategory: string;
   price: number;
@@ -328,6 +331,11 @@ export interface Product {
   imageSource: 'upload' | 'google_preset';
   googleSourceUrl?: string;
   moderatedBlocked?: boolean;
+  approvalStatus?: ProductApprovalStatus;
+  adminApproved?: boolean;
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  rejectionReason?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -827,7 +835,8 @@ export type DespensaPaymentType = 'pago_tienda' | 'fiado';
 export type DespensaSaleStatus =
   | 'pagado_verificado'
   | 'pendiente_verificacion'
-  | 'fiado_pendiente';
+  | 'fiado_pendiente'
+  | 'pendiente_confirmacion_comprador';
 export type DespensaOrigin = 'tienda_pos' | 'comprador_online';
 export type DespensaDeliveryStatus = 'pendiente_despacho' | 'en_camino' | 'entregado';
 
@@ -864,6 +873,10 @@ export interface DespensaSaleRecord {
   paymentMethodNote?: string;
   paymentVerified: boolean;
   stockDeducted: boolean;
+  buyerConfirmed?: boolean;
+  buyerConfirmedAt?: string;
+  sellerConfirmed?: boolean;
+  sellerConfirmedAt?: string;
   status: DespensaSaleStatus;
   items: DespensaSaleItem[];
   totalItemsCount: number;

@@ -1,20 +1,32 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithEmailAndPassword, type User } from 'firebase/auth';
 import { AlertCircle, ArrowLeft, KeyRound, Lock, ShieldCheck, Store, UserCheck } from 'lucide-react';
-import { AdminConsole } from './components/AdminConsole';
 import { AppPermissionsModal } from './components/AppPermissionsModal';
-import { AuthPortal } from './components/AuthPortal';
-import { BuyerAuthAndKyc } from './components/BuyerAuthAndKyc';
-import { BuyerMarketplace } from './components/BuyerMarketplace';
 import { HelpAssistant } from './components/HelpAssistant';
-import { MerchantDashboard } from './components/MerchantDashboard';
 import { NotificationsPanel } from './components/NotificationsPanel';
 import { PasswordInput } from './components/PasswordInput';
 import { PasswordRecoveryPanel } from './components/PasswordRecoveryPanel';
-import { PublicStorefront } from './components/PublicStorefront';
+
+const AdminConsole = lazy(() =>
+  import('./components/AdminConsole').then((m) => ({ default: m.AdminConsole }))
+);
+const AuthPortal = lazy(() =>
+  import('./components/AuthPortal').then((m) => ({ default: m.AuthPortal }))
+);
+const BuyerAuthAndKyc = lazy(() =>
+  import('./components/BuyerAuthAndKyc').then((m) => ({ default: m.BuyerAuthAndKyc }))
+);
+const BuyerMarketplace = lazy(() =>
+  import('./components/BuyerMarketplace').then((m) => ({ default: m.BuyerMarketplace }))
+);
+const MerchantDashboard = lazy(() =>
+  import('./components/MerchantDashboard').then((m) => ({ default: m.MerchantDashboard }))
+);
+const PublicStorefront = lazy(() =>
+  import('./components/PublicStorefront').then((m) => ({ default: m.PublicStorefront }))
+);
 import {
   checkVenezuelaGeo,
-  completeEmailVerificationWithOobCode,
   completePasswordResetWithOobCode,
   detectUserContext,
   getExchangeRate,
@@ -102,7 +114,7 @@ export default function App() {
     error?: string;
   }>({ status: 'idle', info: null });
 
-  // Firebase ?mode=resetPassword&oobCode=... or ?mode=verifyEmail&oobCode=... redirect handler
+  // Firebase ?mode=resetPassword&oobCode=... redirect handler
   const [urlResetCode, setUrlResetCode] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     const params = new URLSearchParams(window.location.search);
@@ -110,15 +122,6 @@ export default function App() {
       ? params.get('oobCode')
       : null;
   });
-  const [urlVerifyEmailCode, setUrlVerifyEmailCode] = useState<string | null>(() => {
-    if (typeof window === 'undefined') return null;
-    const params = new URLSearchParams(window.location.search);
-    return params.get('mode') === 'verifyEmail' && params.get('oobCode')
-      ? params.get('oobCode')
-      : null;
-  });
-  const [urlVerifyStatus, setUrlVerifyStatus] = useState<'idle' | 'verifying' | 'done' | 'error'>('idle');
-  const [urlVerifyMessage, setUrlVerifyMessage] = useState<string | null>(null);
   const [urlResetEmail, setUrlResetEmail] = useState<string | null>(null);
   const [urlResetPassword, setUrlResetPassword] = useState('');
   const [urlResetConfirm, setUrlResetConfirm] = useState('');
@@ -200,22 +203,6 @@ export default function App() {
   }, [urlResetCode]);
 
   useEffect(() => {
-    if (!urlVerifyEmailCode) return;
-    setUrlVerifyStatus('verifying');
-    completeEmailVerificationWithOobCode(urlVerifyEmailCode)
-      .then(() => {
-        setUrlVerifyStatus('done');
-        setUrlVerifyMessage('¡Tu correo electrónico fue verificado correctamente con Firebase!');
-      })
-      .catch((err) => {
-        setUrlVerifyStatus('error');
-        setUrlVerifyMessage(
-          err instanceof Error ? err.message : 'El enlace de verificación de Firebase venció o es inválido.'
-        );
-      });
-  }, [urlVerifyEmailCode]);
-
-  useEffect(() => {
     const onPopState = () => {
       const nextMod = readDefaultModule();
       if (nextMod !== 'admin') {
@@ -254,9 +241,13 @@ export default function App() {
     };
   }, [refreshRate]);
 
-  // Venezuela geo check + Firebase auth state listener
+  // Venezuela geo check + Firebase auth state listener (with fail-safe boot timeout for slow static hosts)
   useEffect(() => {
     let active = true;
+    const bootFailsafeTimer = window.setTimeout(() => {
+      if (active) setCheckingAuth(false);
+    }, 4500);
+
     checkVenezuelaGeo()
       .then((res) => {
         if (active) setGeoStatus(res);
@@ -270,15 +261,22 @@ export default function App() {
         setUserCtx(null);
         setNotifications([]);
         seenNotificationIdsRef.current = null;
+        window.clearTimeout(bootFailsafeTimer);
         setCheckingAuth(false);
         return;
       }
       try {
-        const detected = await detectUserContext(user);
-        if (active && !isRegistrationAuthTransition()) setUserCtx(detected);
+        const detected = await Promise.race<DetectedUserContext | null>([
+          detectUserContext(user),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 7000)),
+        ]);
+        if (active && !isRegistrationAuthTransition() && detected) {
+          setUserCtx(detected);
+        }
       } catch {
         if (active && !isRegistrationAuthTransition()) setUserCtx(null);
       } finally {
+        window.clearTimeout(bootFailsafeTimer);
         if (active && !isRegistrationAuthTransition()) setCheckingAuth(false);
       }
     };
@@ -292,6 +290,7 @@ export default function App() {
 
     return () => {
       active = false;
+      window.clearTimeout(bootFailsafeTimer);
       unsub();
       unsubHold();
     };
@@ -448,23 +447,38 @@ export default function App() {
     }
   };
 
+  const loadingFallback = (
+    <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+      <div className="flex items-center gap-3 text-sm font-semibold text-slate-700 bg-white border border-amber-300 px-5 py-4 rounded-2xl shadow-sm">
+        <img
+          src="./assets/aistudio/favicon_36039323.jpeg"
+          alt="AlExpressVE"
+          className="w-10 h-10 rounded-xl object-cover border border-amber-300"
+        />
+        <span>Cargando plataforma AlExpressVE...</span>
+      </div>
+    </div>
+  );
+
   // Public storefront preview when visiting ?tienda=slug before approved buyer entry
   if (
     publicStoreSlug &&
     !(activeModule === 'compradores' && userCtx?.buyer?.kycStatus === 'approved')
   ) {
     return (
-      <PublicStorefront
-        slug={publicStoreSlug}
-        exchangeRate={exchangeRate}
-        onExitStorefront={handleExitPublicStore}
-        onRequireBuyerLogin={(slug) => {
-          setPendingStoreSlug(slug);
-          setPublicStoreSlug(null);
-          setActiveModule('compradores');
-          syncUrl('compradores', null);
-        }}
-      />
+      <Suspense fallback={loadingFallback}>
+        <PublicStorefront
+          slug={publicStoreSlug}
+          exchangeRate={exchangeRate}
+          onExitStorefront={handleExitPublicStore}
+          onRequireBuyerLogin={(slug) => {
+            setPendingStoreSlug(slug);
+            setPublicStoreSlug(null);
+            setActiveModule('compradores');
+            syncUrl('compradores', null);
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -478,7 +492,7 @@ export default function App() {
         : 'buyer';
 
   return (
-    <>
+    <Suspense fallback={loadingFallback}>
       {quotaExceeded && (
         <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
           <span>
@@ -497,16 +511,7 @@ export default function App() {
       )}
 
       {checkingAuth ? (
-        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-          <div className="flex items-center gap-3 text-sm font-semibold text-slate-700 bg-white border border-amber-300 px-5 py-4 rounded-2xl shadow-sm">
-            <img
-              src="./assets/aistudio/favicon_36039323.jpeg"
-              alt="AlExpressVE"
-              className="w-10 h-10 rounded-xl object-cover border border-amber-300"
-            />
-            <span>Cargando plataforma AlExpressVE...</span>
-          </div>
-        </div>
+        loadingFallback
       ) : activeModule === 'admin' ? (
         !firebaseUser ? (
           <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center p-4 sm:p-6">
@@ -1003,48 +1008,6 @@ export default function App() {
         </div>
       )}
 
-      {urlVerifyEmailCode && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 shadow-2xl p-6 space-y-4">
-            <div className="flex items-center gap-2.5">
-              <span className="p-2 rounded-xl bg-amber-400 text-slate-950">
-                <ShieldCheck className="w-4 h-4" />
-              </span>
-              <h2 className="font-display text-base font-extrabold text-slate-950">
-                Verificación de correo en Firebase
-              </h2>
-            </div>
-
-            {urlVerifyStatus === 'verifying' && (
-              <p className="text-xs text-slate-600">Validando enlace de Firebase...</p>
-            )}
-
-            {urlVerifyMessage && (
-              <p
-                className={`p-3 rounded-xl text-xs font-semibold border ${
-                  urlVerifyStatus === 'done'
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                    : 'bg-rose-50 border-rose-200 text-rose-900'
-                }`}
-              >
-                {urlVerifyMessage}
-              </p>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                setUrlVerifyEmailCode(null);
-                syncUrl(activeModule, null);
-              }}
-              className="w-full py-2.5 rounded-xl bg-slate-950 text-amber-300 text-xs font-extrabold cursor-pointer"
-            >
-              Continuar a AlExpressVE
-            </button>
-          </div>
-        </div>
-      )}
-
       <NotificationsPanel
         open={notificationsOpen}
         onClose={() => setNotificationsOpen(false)}
@@ -1074,6 +1037,6 @@ export default function App() {
       />
 
       <AppPermissionsModal />
-    </>
+    </Suspense>
   );
 }

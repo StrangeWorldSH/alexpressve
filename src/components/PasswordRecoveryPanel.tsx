@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import {
   completePasswordResetWithOobCode,
+  sendEmailOtp,
   sendResetPassword,
 } from '../lib/api';
 import { PasswordInput } from './PasswordInput';
@@ -27,8 +28,11 @@ export const PasswordRecoveryPanel: React.FC<PasswordRecoveryPanelProps> = ({
   onClose,
   onRecovered,
 }) => {
-  const [step, setStep] = useState<'email' | 'link_sent' | 'done'>('email');
+  const [step, setStep] = useState<'email' | 'otp' | 'link_sent' | 'done'>('email');
   const [email, setEmail] = useState(initialEmail);
+  const [expectedOtp, setExpectedOtp] = useState('');
+  const [otpExpiresAt, setOtpExpiresAt] = useState(0);
+  const [otpInput, setOtpInput] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
 
   const [oobCodeInput, setOobCodeInput] = useState('');
@@ -45,45 +49,69 @@ export const PasswordRecoveryPanel: React.FC<PasswordRecoveryPanelProps> = ({
     return () => window.clearTimeout(id);
   }, [resendCooldown]);
 
-  const dispatchFirebaseRecoveryEmail = async (targetEmail: string) => {
+  const dispatchRecoveryOtp = async (targetEmail: string) => {
     const clean = targetEmail.trim().toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
-      throw new Error('Ingresa un correo electrónico válido.');
+    const res = await sendEmailOtp({
+      storeName: accountLabel,
+      email: clean,
+      purpose: 'recovery',
+    });
+    if (!res.sentViaEmailJs || !res.otp) {
+      throw new Error(
+        res.errorMessage ||
+          'No pudimos enviar el código de verificación a tu correo. Verifica tu dirección e inténtalo nuevamente.'
+      );
     }
-    await sendResetPassword(clean);
+    setExpectedOtp(res.otp);
+    setOtpExpiresAt(Date.now() + 10 * 60 * 1000);
+    setOtpInput('');
     setResendCooldown(45);
-    setInfo(
-      `Firebase envió el correo de recuperación para ${accountLabel} a ${clean}. Revisa tu bandeja de entrada o spam.`
-    );
+    setInfo(`Enviamos un código de 6 dígitos a ${clean}. Revisa tu bandeja de entrada o spam.`);
   };
 
-  const handleSendRecoveryEmail = async (e: React.FormEvent) => {
+  const handleSendOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setInfo(null);
+    const clean = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+      setError('Ingresa un correo electrónico válido.');
+      return;
+    }
     setBusy(true);
     try {
-      await dispatchFirebaseRecoveryEmail(email);
-      setStep('link_sent');
+      await dispatchRecoveryOtp(clean);
+      setStep('otp');
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'No se pudo enviar el correo de recuperación desde Firebase.'
-      );
+      setError(err instanceof Error ? err.message : 'No se pudo enviar el código por correo.');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleResendFirebaseEmail = async () => {
-    if (resendCooldown > 0 || busy) return;
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
     setError(null);
+    setInfo(null);
+    const cleanOtp = otpInput.trim();
+    if (Date.now() > otpExpiresAt) {
+      setError('El código venció. Presiona "Reenviar código" para recibir uno nuevo.');
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanOtp) || cleanOtp !== expectedOtp) {
+      setError('Código incorrecto. Verifica los 6 dígitos enviados a tu correo.');
+      return;
+    }
     setBusy(true);
     try {
-      await dispatchFirebaseRecoveryEmail(email);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'No se pudo reenviar el correo de recuperación desde Firebase.'
+      const clean = email.trim().toLowerCase();
+      await sendResetPassword(clean);
+      setInfo(
+        `Código verificado. También enviamos el enlace oficial de cambio de contraseña a ${clean}.`
       );
+      setStep('link_sent');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo enviar el enlace de recuperación.');
     } finally {
       setBusy(false);
     }
@@ -123,7 +151,7 @@ export const PasswordRecoveryPanel: React.FC<PasswordRecoveryPanelProps> = ({
           <div>
             <h4 className="text-sm font-extrabold text-slate-950">Recuperar contraseña</h4>
             <p className="text-[11px] text-slate-600">
-              Correo oficial y código enviados directamente por Firebase Authentication
+              Verificación en dos pasos con código enviado a tu correo
             </p>
           </div>
         </div>
@@ -152,7 +180,7 @@ export const PasswordRecoveryPanel: React.FC<PasswordRecoveryPanelProps> = ({
       )}
 
       {step === 'email' && (
-        <form onSubmit={handleSendRecoveryEmail} className="space-y-3">
+        <form onSubmit={handleSendOtp} className="space-y-3">
           <div>
             <label className="block text-xs font-bold text-slate-800">
               Correo de tu cuenta
@@ -172,21 +200,70 @@ export const PasswordRecoveryPanel: React.FC<PasswordRecoveryPanelProps> = ({
             className="w-full py-2.5 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
           >
             {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <MailCheck className="w-4 h-4" />}
-            {busy ? 'Enviando correo con Firebase...' : 'Enviar enlace y código desde Firebase'}
+            {busy ? 'Enviando código...' : 'Enviar código de verificación'}
           </button>
+        </form>
+      )}
+
+      {step === 'otp' && (
+        <form onSubmit={handleVerifyOtp} className="space-y-3">
+          <div>
+            <label className="block text-xs font-bold text-slate-800">
+              Código de 6 dígitos enviado a {email.trim().toLowerCase()}
+            </label>
+            <input
+              type="text"
+              inputMode="numeric"
+              maxLength={6}
+              required
+              value={otpInput}
+              onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
+              placeholder="000000"
+              className="mt-1 w-full px-4 py-3 text-center font-mono text-xl tracking-[0.35em] bg-white border border-slate-300 rounded-xl"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full py-2.5 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+          >
+            {busy && <Loader2 className="w-4 h-4 animate-spin" />}
+            Verificar código y enviar enlace de recuperación
+          </button>
+          <div className="flex items-center justify-between text-xs pt-1">
+            <button
+              type="button"
+              disabled={busy || resendCooldown > 0}
+              onClick={() => void dispatchRecoveryOtp(email).catch((err) => setError(err instanceof Error ? err.message : 'Error'))}
+              className="font-bold text-amber-900 hover:underline disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              {resendCooldown > 0 ? `Reenviar en ${resendCooldown}s` : 'Reenviar código'}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStep('email');
+                setError(null);
+              }}
+              className="text-slate-600 hover:text-slate-950 underline cursor-pointer"
+            >
+              Cambiar correo
+            </button>
+          </div>
         </form>
       )}
 
       {step === 'link_sent' && (
         <div className="space-y-3">
           <p className="text-xs text-slate-700 leading-relaxed">
-            Abre el enlace enviado por Firebase a <strong>{email.trim().toLowerCase()}</strong> para crear tu nueva contraseña (revisa Spam si no aparece). También puedes pegar el enlace o código (<span className="font-mono">oobCode</span>) del correo de Firebase aquí abajo para cambiarla directamente:
+            Abre el enlace enviado a <strong>{email.trim().toLowerCase()}</strong> para crear tu nueva contraseña (revisa Spam si no aparece). También puedes pegar el enlace o código del correo aquí abajo para cambiarla directamente:
           </p>
 
           <form onSubmit={handleCompleteWithOobCode} className="space-y-2.5 pt-2 border-t border-amber-200">
             <div>
               <label className="block text-[11px] font-bold text-slate-800">
-                Enlace o código (oobCode) recibido en el correo de Firebase
+                Enlace o código (oobCode) recibido en el correo
               </label>
               <input
                 type="text"
@@ -236,28 +313,6 @@ export const PasswordRecoveryPanel: React.FC<PasswordRecoveryPanelProps> = ({
               Guardar nueva contraseña aquí
             </button>
           </form>
-
-          <div className="flex items-center justify-between text-xs pt-1">
-            <button
-              type="button"
-              disabled={busy || resendCooldown > 0}
-              onClick={() => void handleResendFirebaseEmail()}
-              className="font-bold text-amber-900 hover:underline disabled:opacity-50 inline-flex items-center gap-1 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              {resendCooldown > 0 ? `Reenviar en ${resendCooldown}s` : 'Reenviar correo desde Firebase'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setStep('email');
-                setError(null);
-              }}
-              className="text-slate-600 hover:text-slate-950 underline cursor-pointer"
-            >
-              Cambiar correo
-            </button>
-          </div>
         </div>
       )}
 

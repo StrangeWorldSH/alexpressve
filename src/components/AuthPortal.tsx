@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Html5Qrcode } from 'html5-qrcode';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -26,21 +26,23 @@ import {
   UserPlus,
 } from 'lucide-react';
 import {
-  checkFirebaseEmailVerified,
   checkVenezuelaGeo,
-  completeEmailVerificationWithOobCode,
   listActivePublicStores,
   loginMerchant,
   normalizeImageFileToDataUrl,
   normalizePhoneVE,
   redeemSecretKeyLogin,
   registerMerchant,
-  sendFirebaseEmailVerification,
+  sendEmailOtp,
   validateBeforeOtp,
   verifySeniat,
 } from '../lib/api';
 import { normalizeSearchText } from '../lib/commission';
-import { detectDeviceContext } from '../lib/device';
+import {
+  detectDeviceContext,
+  openAppPermissionsPrompt,
+  requestNativeCameraPermissionIfAvailable,
+} from '../lib/device';
 import { isInsideVenezuela } from '../lib/venezuela';
 import type {
   DocType,
@@ -97,7 +99,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [storeSearch, setStoreSearch] = useState('');
 
   // Registration sub-mode
-  const [regMode, setRegMode] = useState<'form' | 'verify_email'>('form');
+  const [regMode, setRegMode] = useState<'form' | 'otp'>('form');
   const [regStep, setRegStep] = useState<1 | 2 | 3 | 4>(1);
 
   // Registration fields
@@ -127,16 +129,13 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [regLoading, setRegLoading] = useState(false);
   const [regError, setRegError] = useState<string | null>(null);
 
-  // Firebase email verification state
+  // OTP state
+  const [expectedOtp, setExpectedOtp] = useState('');
+  const [otpExpiresAt, setOtpExpiresAt] = useState(0);
   const [otpResendCooldown, setOtpResendCooldown] = useState(0);
-  const [verifyCodeInput, setVerifyCodeInput] = useState('');
+  const [otpInput, setOtpInput] = useState('');
+  const [otpVerifiedSeniat, setOtpVerifiedSeniat] = useState<SeniatVerificationResult | null>(null);
   const [otpStatus, setOtpStatus] = useState<string | null>(null);
-  const [registeredPendingVerify, setRegisteredPendingVerify] = useState<{
-    email: string;
-    password: string;
-    storeName: string;
-    seniatMessage: string;
-  } | null>(null);
 
   // Login state
   const [loginEmail, setLoginEmail] = useState('');
@@ -181,8 +180,18 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   useEffect(() => {
     return () => {
       if (qrScannerRef.current) {
-        qrScannerRef.current.stop().catch(() => undefined);
+        const instance = qrScannerRef.current;
         qrScannerRef.current = null;
+        instance
+          .stop()
+          .catch(() => undefined)
+          .finally(() => {
+            try {
+              instance.clear();
+            } catch {
+              // ignore clear error
+            }
+          });
       }
       if (regLogoUrlRef.current) {
         URL.revokeObjectURL(regLogoUrlRef.current);
@@ -192,12 +201,18 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
   const stopQrScanner = async () => {
     if (qrScannerRef.current) {
+      const instance = qrScannerRef.current;
+      qrScannerRef.current = null;
       try {
-        await qrScannerRef.current.stop();
+        await instance.stop();
       } catch {
         // ignore stop failure
       }
-      qrScannerRef.current = null;
+      try {
+        instance.clear();
+      } catch {
+        // ignore clear failure
+      }
     }
     setQrScanning(false);
   };
@@ -341,7 +356,28 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }
   };
 
-  const resetRegistrationAndGoToLogin = (successMessage: string, targetEmail: string) => {
+  const finalizeEmailRegistration = async (verifiedSeniat?: SeniatVerificationResult | null) => {
+    const res = await registerMerchant({
+      sellerName,
+      storeName,
+      docType,
+      docNumber,
+      phone,
+      payoutBank,
+      payoutPhone,
+      payoutDocument,
+      email: regEmail,
+      password: regPassword,
+      description,
+      website: regWebsite,
+      address: regAddress,
+      deliveryEnabled: regDeliveryEnabled,
+      logoFile: regLogoFile,
+      logoUrl: regLogoPreview && !regLogoPreview.startsWith('blob:') ? regLogoPreview : '',
+      location: storeLocation,
+      verifiedSeniat: verifiedSeniat || undefined,
+    });
+
     setSellerName('');
     setStoreName('');
     setDocNumber('');
@@ -361,16 +397,18 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setRegConfirmPassword('');
     setDescription('');
     setAcceptedTerms(false);
-    setVerifyCodeInput('');
+    setExpectedOtp('');
+    setOtpInput('');
     setOtpStatus(null);
-    setRegisteredPendingVerify(null);
     setRegMode('form');
     setRegStep(1);
 
-    setLoginEmail(targetEmail);
+    setLoginEmail(res.email);
     setLoginPassword('');
     setLoginError(null);
-    setLoginSuccess(successMessage);
+    setLoginSuccess(
+      `Tienda "${res.storeName}" registrada en Venezuela (${res.seniat.message}). Tu solicitud de creación de cuenta fue enviada a la Consola de Administración; ya puedes iniciar sesión.`
+    );
     setActiveTab('login');
   };
 
@@ -433,42 +471,27 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       });
 
       setSeniatResult(pre.seniat);
+      setOtpVerifiedSeniat(pre.seniat);
 
-      const res = await registerMerchant({
-        sellerName,
-        storeName,
-        docType,
-        docNumber,
-        phone,
-        payoutBank,
-        payoutPhone,
-        payoutDocument,
+      const otpRes = await sendEmailOtp({
+        storeName: storeName.trim(),
         email: pre.cleanEmail,
-        password: regPassword,
-        description,
-        website: regWebsite,
-        address: regAddress,
-        deliveryEnabled: regDeliveryEnabled,
-        logoFile: regLogoFile,
-        logoUrl: regLogoPreview && !regLogoPreview.startsWith('blob:') ? regLogoPreview : '',
-        location: storeLocation,
-        verifiedSeniat: pre.seniat,
+        description: description.trim(),
+        purpose: 'register',
       });
 
-      setRegisteredPendingVerify({
-        email: res.email,
-        password: regPassword,
-        storeName: res.storeName,
-        seniatMessage: res.seniat.message,
-      });
-      setVerifyCodeInput('');
+      if (!otpRes.sentViaEmailJs || !otpRes.otp) {
+        throw new Error(
+          otpRes.errorMessage ||
+            'No pudimos enviar el código de verificación a tu correo. Verifica la dirección e inténtalo de nuevo.'
+        );
+      }
+      setExpectedOtp(otpRes.otp);
+      setOtpExpiresAt(Date.now() + 10 * 60 * 1000);
       setOtpResendCooldown(45);
-      setOtpStatus(
-        res.verificationEmailSent
-          ? `Firebase envió un correo de verificación a ${res.email}. Abre el enlace o pega el código (oobCode) recibido para confirmar tu correo.`
-          : `Tu tienda "${res.storeName}" quedó registrada. ${res.verificationWarning || 'Pulsa "Reenviar correo desde Firebase" si no recibiste el enlace.'}`
-      );
-      setRegMode('verify_email');
+      setOtpInput('');
+      setOtpStatus(`Enviamos un código de 6 dígitos a ${pre.cleanEmail}. Revisa tu bandeja o spam.`);
+      setRegMode('otp');
     } catch (err) {
       const e2 = err as Error & { seniat?: SeniatVerificationResult };
       if (e2.seniat) setSeniatResult(e2.seniat);
@@ -478,56 +501,54 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }
   };
 
-  const handleConfirmFirebaseVerification = async (e: React.FormEvent) => {
+  const handleVerifyOtpAndRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!registeredPendingVerify) return;
     setRegError(null);
+    const cleanOtp = otpInput.trim();
+    if (Date.now() > otpExpiresAt) {
+      setRegError('El código de verificación venció. Presiona "Reenviar código" para recibir uno nuevo.');
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanOtp) || cleanOtp !== expectedOtp) {
+      setRegError('Código incorrecto. Verifica los 6 dígitos enviados a tu correo.');
+      return;
+    }
     setRegLoading(true);
     try {
-      const cleanCode = verifyCodeInput.trim();
-      if (cleanCode) {
-        await completeEmailVerificationWithOobCode(cleanCode);
-      } else {
-        const verified = await checkFirebaseEmailVerified({
-          email: registeredPendingVerify.email,
-          password: registeredPendingVerify.password,
-        });
-        if (!verified) {
-          throw new Error(
-            'Aún no aparece verificado tu correo en Firebase. Abre el enlace enviado por Firebase a tu correo o pega el código (oobCode) arriba.'
-          );
-        }
-      }
-      resetRegistrationAndGoToLogin(
-        `¡Correo verificado con Firebase! Tienda "${registeredPendingVerify.storeName}" registrada en Venezuela (${registeredPendingVerify.seniatMessage}). Tu solicitud fue enviada a Administración; ya puedes iniciar sesión.`,
-        registeredPendingVerify.email
-      );
+      await finalizeEmailRegistration(otpVerifiedSeniat);
     } catch (err) {
-      setRegError(
-        err instanceof Error ? err.message : 'No se pudo confirmar la verificación de Firebase.'
-      );
+      const e2 = err as Error & { seniat?: SeniatVerificationResult };
+      if (e2.seniat) setSeniatResult(e2.seniat);
+      setRegError(e2.message || 'No se pudo finalizar el registro.');
     } finally {
       setRegLoading(false);
     }
   };
 
-  const handleResendFirebaseVerification = async () => {
-    if (otpResendCooldown > 0 || !registeredPendingVerify) return;
+  const handleResendOtp = async () => {
+    if (otpResendCooldown > 0) return;
     setRegError(null);
     setRegLoading(true);
     try {
-      await sendFirebaseEmailVerification({
-        email: registeredPendingVerify.email,
-        password: registeredPendingVerify.password,
+      const cleanEmail = regEmail.trim().toLowerCase();
+      const otpRes = await sendEmailOtp({
+        storeName: storeName.trim(),
+        email: cleanEmail,
+        description: description.trim(),
+        purpose: 'register',
       });
+      if (!otpRes.sentViaEmailJs || !otpRes.otp) {
+        throw new Error(
+          otpRes.errorMessage ||
+            'No pudimos reenviar el código de verificación a tu correo en este momento.'
+        );
+      }
+      setExpectedOtp(otpRes.otp);
+      setOtpExpiresAt(Date.now() + 10 * 60 * 1000);
       setOtpResendCooldown(45);
-      setOtpStatus(
-        `Firebase reenvió el correo de verificación a ${registeredPendingVerify.email}. Revisa tu bandeja o spam.`
-      );
+      setOtpStatus(`Nuevo código enviado a ${cleanEmail}.`);
     } catch (err) {
-      setRegError(
-        err instanceof Error ? err.message : 'No se pudo reenviar el correo desde Firebase.'
-      );
+      setRegError(err instanceof Error ? err.message : 'No se pudo reenviar el código.');
     } finally {
       setRegLoading(false);
     }
@@ -578,37 +599,53 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     }
     setMobilePairMsg(null);
     setQrScanning(true);
-    window.setTimeout(async () => {
-      try {
-        const scanner = new Html5Qrcode('lector-qr-alexpress');
-        qrScannerRef.current = scanner;
-        await scanner.start(
-          { facingMode: 'environment' },
-          { fps: 10, qrbox: { width: 220, height: 220 } },
-          async (decodedText) => {
-            let key = decodedText.trim();
-            try {
-              const parsed = new URL(decodedText);
-              if (parsed.protocol === 'alexpressve:' || parsed.searchParams.has('key')) {
-                key = parsed.searchParams.get('key') || key;
-              }
-            } catch {
-              // raw key
-            }
-            await stopQrScanner();
-            setSecretKeyInput(key);
-            await handleSecretKeyRedeem(key);
-          },
-          () => undefined
-        );
-      } catch {
-        setQrScanning(false);
-        setMobilePairMsg({
-          type: 'error',
-          text: 'No se pudo abrir la cámara. Permite el acceso o pega tu Secret Key manualmente.',
-        });
+    try {
+      await requestNativeCameraPermissionIfAvailable();
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+      await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+
+      const containerEl = document.getElementById('lector-qr-alexpress');
+      if (!containerEl) {
+        throw new Error('No se encontró el contenedor del visor QR.');
       }
-    }, 60);
+
+      const scanner = new Html5Qrcode('lector-qr-alexpress', {
+        formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE],
+        verbose: false,
+      });
+      qrScannerRef.current = scanner;
+      await scanner.start(
+        { facingMode: 'environment' },
+        { fps: 10, qrbox: { width: 220, height: 220 } },
+        async (decodedText) => {
+          let key = decodedText.trim();
+          try {
+            const parsed = new URL(decodedText);
+            if (parsed.protocol === 'alexpressve:' || parsed.searchParams.has('key')) {
+              key = parsed.searchParams.get('key') || key;
+            }
+          } catch {
+            // raw key
+          }
+          await stopQrScanner();
+          setSecretKeyInput(key);
+          await handleSecretKeyRedeem(key);
+        },
+        () => undefined
+      );
+    } catch {
+      await stopQrScanner();
+      setMobilePairMsg({
+        type: 'error',
+        text: 'No se pudo abrir la cámara. Habilita el permiso de cámara o pega tu Secret Key manualmente.',
+      });
+      openAppPermissionsPrompt({
+        focusPermission: 'camera',
+        title: 'Habilitar cámara para escanear QR',
+        description:
+          'Al pulsar "Habilitar", abriremos Ajustes → Aplicaciones → AlExpressVE para activar el permiso de cámara.',
+      });
+    }
   };
 
   const filteredStores = publicStores.filter((s) => {
@@ -1128,29 +1165,30 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                         </div>
                       )}
 
-                      {regMode === 'verify_email' && registeredPendingVerify ? (
-                        <form onSubmit={handleConfirmFirebaseVerification} className="space-y-4">
+                      {regMode === 'otp' ? (
+                        <form onSubmit={handleVerifyOtpAndRegister} className="space-y-4">
                           <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-start gap-3">
                             <MailCheck className="w-5 h-5 text-amber-800 shrink-0 mt-0.5" />
                             <div>
-                              <h3 className="font-bold text-sm text-slate-950">
-                                Verificación de correo con Firebase
-                              </h3>
+                              <h3 className="font-bold text-sm text-slate-950">Verificación de correo comercial</h3>
                               <p className="text-xs text-slate-700 mt-0.5">{otpStatus}</p>
                             </div>
                           </div>
 
                           <div>
-                            <label htmlFor="firebase-verify-code" className="block text-xs font-bold text-slate-800">
-                              Enlace o código (oobCode) del correo de Firebase (opcional si ya hiciste clic en el enlace)
+                            <label htmlFor="otp-code" className="block text-xs font-bold text-slate-800">
+                              Código de 6 dígitos
                             </label>
                             <input
-                              id="firebase-verify-code"
+                              id="otp-code"
                               type="text"
-                              value={verifyCodeInput}
-                              onChange={(e) => setVerifyCodeInput(e.target.value)}
-                              placeholder="Pega aquí el enlace o código oobCode (o déjalo vacío si ya abriste el enlace)"
-                              className="mt-1 w-full px-3.5 py-2.5 text-xs font-mono bg-white border border-slate-300 rounded-xl"
+                              inputMode="numeric"
+                              maxLength={6}
+                              required
+                              value={otpInput}
+                              onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
+                              placeholder="000000"
+                              className="mt-1 w-full px-4 py-3 text-center font-mono text-xl tracking-[0.4em] border border-slate-300 rounded-xl"
                             />
                           </div>
 
@@ -1160,35 +1198,29 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                             className="w-full py-3 aev-btn-primary text-sm flex items-center justify-center gap-2 disabled:opacity-60"
                           >
                             {regLoading && <Loader2 className="w-4 h-4 animate-spin" />}
-                            {regLoading
-                              ? 'Validando con Firebase...'
-                              : verifyCodeInput.trim()
-                                ? 'Confirmar código de Firebase y continuar'
-                                : 'Ya verifiqué mi correo · Ir a iniciar sesión'}
+                            {regLoading ? 'Finalizando registro...' : 'Verificar código y crear tienda'}
                           </button>
 
-                          <div className="flex flex-wrap items-center justify-center gap-4 text-xs">
+                          <div className="flex items-center justify-center gap-4 text-xs">
                             <button
                               type="button"
                               disabled={regLoading || otpResendCooldown > 0}
-                              onClick={() => void handleResendFirebaseVerification()}
+                              onClick={() => void handleResendOtp()}
                               className="font-bold text-amber-800 hover:underline disabled:opacity-50 cursor-pointer"
                             >
                               {otpResendCooldown > 0
                                 ? `Reenviar en ${otpResendCooldown}s`
-                                : 'Reenviar correo desde Firebase'}
+                                : 'Reenviar código'}
                             </button>
                             <button
                               type="button"
                               onClick={() => {
-                                resetRegistrationAndGoToLogin(
-                                  `Tienda "${registeredPendingVerify.storeName}" registrada en Venezuela (${registeredPendingVerify.seniatMessage}). Tu solicitud fue enviada a Administración; ya puedes iniciar sesión.`,
-                                  registeredPendingVerify.email
-                                );
+                                setRegMode('form');
+                                setRegError(null);
                               }}
                               className="text-slate-600 hover:text-slate-950 underline cursor-pointer"
                             >
-                              Ir a iniciar sesión ahora
+                              Volver al formulario
                             </button>
                           </div>
                         </form>

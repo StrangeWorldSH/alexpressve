@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  confirmSellerFiadoAndDeductStock,
   createDespensaSale,
   deleteUnverifiedDespensaSale,
   updateDespensaDeliveryStatus,
@@ -101,6 +102,7 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
   const [customerPhone, setCustomerPhone] = useState('');
   const [paymentType, setPaymentType] = useState<DespensaPaymentType>('pago_tienda');
   const [verifyPaymentNow, setVerifyPaymentNow] = useState(true);
+  const [confirmFiadoNow, setConfirmFiadoNow] = useState(true);
   const [paymentMethodNote, setPaymentMethodNote] = useState(PAYMENT_METHODS_STORE[0]);
   const [saleNotes, setSaleNotes] = useState('');
   const [submittingSale, setSubmittingSale] = useState(false);
@@ -114,6 +116,7 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
     setCustomerPhone('');
     setPaymentType('pago_tienda');
     setVerifyPaymentNow(true);
+    setConfirmFiadoNow(true);
     setPaymentMethodNote(PAYMENT_METHODS_STORE[0]);
     setSaleNotes('');
     setWizardError(null);
@@ -133,7 +136,8 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
         return (
           p.name.toLowerCase().includes(q) ||
           p.category.toLowerCase().includes(q) ||
-          p.subcategory.toLowerCase().includes(q)
+          p.subcategory.toLowerCase().includes(q) ||
+          (p.barcode || '').toLowerCase().includes(q)
         );
       })
       .sort((a, b) => Number(b.stock > 0) - Number(a.stock > 0) || a.name.localeCompare(b.name, 'es'));
@@ -286,6 +290,7 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
         customerPhone,
         paymentType,
         verifyPaymentNow: paymentType === 'pago_tienda' && verifyPaymentNow,
+        confirmFiadoNow: paymentType === 'fiado' && confirmFiadoNow,
         paymentMethodNote: paymentType === 'pago_tienda' ? paymentMethodNote : undefined,
         notes: saleNotes,
         exchangeRate: rate || null,
@@ -299,7 +304,9 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
         text: res.sale.paymentVerified
           ? `Venta verificada para ${res.sale.customerName} ($${res.sale.totalUsd.toFixed(2)}). Se descontaron ${res.sale.totalItemsCount} unidades del inventario.`
           : res.sale.paymentType === 'fiado'
-            ? `Fiado registrado para ${res.sale.customerName} ($${res.sale.totalUsd.toFixed(2)}). El inventario se descontará cuando verifiques el pago.`
+            ? res.sale.stockDeducted
+              ? `Fiado confirmado para ${res.sale.customerName} ($${res.sale.totalUsd.toFixed(2)}). Se descontaron ${res.sale.totalItemsCount} unidades de inmediato (pago pendiente).`
+              : `Fiado registrado para ${res.sale.customerName} ($${res.sale.totalUsd.toFixed(2)}). Pendiente de confirmación para descontar el stock.`
             : `Venta guardada por verificar para ${res.sale.customerName}. Confirma el pago para descontar el inventario.`,
       });
     } catch (err) {
@@ -322,7 +329,9 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
       await onInventoryUpdated();
       setFeedback({
         type: 'success',
-        text: `Pago verificado para ${verifyTarget.customerName}. Se descontaron ${verifyTarget.totalItemsCount} unidades del catálogo.`,
+        text: verifyTarget.stockDeducted
+          ? `Pago verificado para ${verifyTarget.customerName}. El inventario ya había sido descontado al confirmar el fiado.`
+          : `Pago verificado para ${verifyTarget.customerName}. Se descontaron ${verifyTarget.totalItemsCount} unidades del catálogo.`,
       });
       setVerifyTarget(null);
       setVerifyNote('');
@@ -336,14 +345,39 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
     }
   };
 
+  const handleConfirmSellerFiado = async (sale: DespensaSaleRecord) => {
+    setBusySaleId(sale.id);
+    setFeedback(null);
+    try {
+      await confirmSellerFiadoAndDeductStock(sale);
+      await onInventoryUpdated();
+      setFeedback({
+        type: 'success',
+        text: `Fiado confirmado para ${sale.customerName}. Se descontaron ${sale.totalItemsCount} unidades del inventario (pago pendiente).`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'No se pudo confirmar el fiado ni descontar el stock.',
+      });
+    } finally {
+      setBusySaleId(null);
+    }
+  };
+
   const handleDeleteUnverified = async (sale: DespensaSaleRecord) => {
     setBusySaleId(sale.id);
     setFeedback(null);
     try {
       await deleteUnverifiedDespensaSale(sale.id);
+      if (sale.stockDeducted) {
+        await onInventoryUpdated();
+      }
       setFeedback({
         type: 'success',
-        text: `Registro pendiente de ${sale.customerName} eliminado.`,
+        text: sale.stockDeducted
+          ? `Registro pendiente de ${sale.customerName} eliminado y stock restaurado.`
+          : `Registro pendiente de ${sale.customerName} eliminado.`,
       });
     } catch (err) {
       setFeedback({
@@ -797,7 +831,9 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
                               {s.paymentVerified
                                 ? 'Pago verificado · Stock descontado'
                                 : s.paymentType === 'fiado'
-                                  ? 'Fiado pendiente (sin descontar stock)'
+                                  ? s.stockDeducted
+                                    ? 'Fiado confirmado · Stock descontado (Pago pend.)'
+                                    : 'Fiado por confirmar (sin descontar stock)'
                                   : 'Pagó en tienda · Por verificar'}
                             </span>
                           </span>
@@ -847,6 +883,17 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
                             >
                               <Truck className="w-3.5 h-3.5" />
                               {s.deliveryStatus === 'en_camino' ? 'Marcar entregado en casa' : 'Salir a entregar'}
+                            </button>
+                          )}
+
+                          {!s.paymentVerified && s.paymentType === 'fiado' && !s.stockDeducted && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleConfirmSellerFiado(s)}
+                              className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-extrabold cursor-pointer"
+                            >
+                              Confirmar fiado (-Stock)
                             </button>
                           )}
 
@@ -1174,7 +1221,7 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
                             <span>Es fiado</span>
                           </div>
                           <p className="text-xs text-slate-600 mt-1">
-                            Queda anotado a nombre del cliente. El stock se restará cuando verifiques su pago.
+                            Queda anotado a nombre del cliente. Si confirmas el fiado, se descuenta del stock inmediatamente aunque el pago no esté listo.
                           </p>
                         </button>
                       </div>
@@ -1212,8 +1259,23 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
                           </label>
                         </div>
                       ) : (
-                        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950">
-                          Este despacho quedará en <strong>Fiados pendientes</strong> sin descontar el inventario hasta que verifiques el pago del cliente.
+                        <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 space-y-2 text-xs text-amber-950">
+                          <label className="flex items-start gap-2.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={confirmFiadoNow}
+                              onChange={(e) => setConfirmFiadoNow(e.target.checked)}
+                              className="mt-0.5 rounded border-amber-400"
+                            />
+                            <span>
+                              <strong>Confirmar fiado ahora y descontar del stock inmediatamente</strong> (aunque el pago del cliente aún no esté listo).
+                            </span>
+                          </label>
+                          {!confirmFiadoNow && (
+                            <p className="text-[11px] text-amber-900">
+                              Si lo dejas sin confirmar, podrás confirmarlo luego con <strong>Confirmar fiado (-Stock)</strong> o al verificar el pago.
+                            </p>
+                          )}
                         </div>
                       )}
 
@@ -1257,7 +1319,9 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
                     {submittingSale
                       ? 'Guardando...'
                       : paymentType === 'fiado'
-                        ? 'Guardar fiado'
+                        ? confirmFiadoNow
+                          ? 'Confirmar fiado y descontar stock'
+                          : 'Guardar fiado pendiente'
                         : verifyPaymentNow
                           ? 'Verificar pago y descontar stock'
                           : 'Guardar pago por verificar'}
@@ -1282,8 +1346,17 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
                 Verificar pago de {verifyTarget.customerName}
               </h3>
               <p className="text-xs text-slate-600 mt-1">
-                Al confirmar que el cliente pagó <strong>${verifyTarget.totalUsd.toFixed(2)}</strong>, se descontarán{' '}
-                <strong>{verifyTarget.totalItemsCount} unidades</strong> de los productos en tu inventario.
+                {verifyTarget.stockDeducted ? (
+                  <>
+                    El inventario ({verifyTarget.totalItemsCount} unidades) ya fue descontado al confirmar el fiado. Al guardar se marcará el pago de{' '}
+                    <strong>${verifyTarget.totalUsd.toFixed(2)}</strong> como recibido.
+                  </>
+                ) : (
+                  <>
+                    Al confirmar que el cliente pagó <strong>${verifyTarget.totalUsd.toFixed(2)}</strong>, se descontarán{' '}
+                    <strong>{verifyTarget.totalItemsCount} unidades</strong> de los productos en tu inventario.
+                  </>
+                )}
               </p>
             </div>
 
@@ -1344,7 +1417,11 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
                 disabled={busySaleId === verifyTarget.id}
                 className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
               >
-                {busySaleId === verifyTarget.id ? 'Verificando...' : 'Confirmar pago y descontar stock'}
+                {busySaleId === verifyTarget.id
+                  ? 'Verificando...'
+                  : verifyTarget.stockDeducted
+                    ? 'Confirmar pago recibido'
+                    : 'Confirmar pago y descontar stock'}
               </button>
             </div>
           </form>

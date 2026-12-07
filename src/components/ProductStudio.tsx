@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   AlertCircle,
+  Camera,
   Check,
   CheckCircle2,
   ExternalLink,
@@ -8,6 +10,7 @@ import {
   Loader2,
   Package,
   Pencil,
+  ScanBarcode,
   Search,
   ShieldCheck,
   Tag,
@@ -25,7 +28,20 @@ import {
   subscribeCategories,
   updateProduct,
 } from '../lib/api';
-import { scoreProductSearchMatch } from '../lib/commission';
+import {
+  listVideoCameras,
+  mapCameraErrorToSpanish,
+  type VideoCameraDevice,
+} from '../lib/camera';
+import {
+  isValidProductBarcode,
+  normalizeBarcodeValue,
+  scoreProductSearchMatch,
+} from '../lib/commission';
+import {
+  openAppPermissionsPrompt,
+  requestNativeCameraPermissionIfAvailable,
+} from '../lib/device';
 import type {
   CategoryRecord,
   ExchangeRateInfo,
@@ -34,6 +50,25 @@ import type {
   Product,
   ProductModerationResult,
 } from '../types';
+
+const BARCODE_SCANNER_FORMATS = [
+  Html5QrcodeSupportedFormats.EAN_13,
+  Html5QrcodeSupportedFormats.EAN_8,
+  Html5QrcodeSupportedFormats.UPC_A,
+  Html5QrcodeSupportedFormats.UPC_E,
+  Html5QrcodeSupportedFormats.CODE_128,
+  Html5QrcodeSupportedFormats.CODE_39,
+  Html5QrcodeSupportedFormats.CODE_93,
+  Html5QrcodeSupportedFormats.ITF,
+  Html5QrcodeSupportedFormats.CODABAR,
+  Html5QrcodeSupportedFormats.QR_CODE,
+];
+
+function nextAnimationFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    window.requestAnimationFrame(() => resolve());
+  });
+}
 
 interface ProductStudioProps {
   merchant: MerchantAccount;
@@ -60,6 +95,11 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
 
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [barcode, setBarcode] = useState('');
+  const [barcodeScanning, setBarcodeScanning] = useState(false);
+  const [barcodeScannerError, setBarcodeScannerError] = useState<string | null>(null);
+  const [barcodeCameras, setBarcodeCameras] = useState<VideoCameraDevice[]>([]);
+  const [barcodeCameraId, setBarcodeCameraId] = useState('');
   const [category, setCategory] = useState('');
   const [subcategory, setSubcategory] = useState('');
   const [price, setPrice] = useState('');
@@ -90,6 +130,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [editName, setEditName] = useState('');
   const [editDescription, setEditDescription] = useState('');
+  const [editBarcode, setEditBarcode] = useState('');
+  const [editBarcodeScanning, setEditBarcodeScanning] = useState(false);
+  const [editBarcodeScannerError, setEditBarcodeScannerError] = useState<string | null>(null);
   const [editCategory, setEditCategory] = useState('');
   const [editSubcategory, setEditSubcategory] = useState('');
   const [editPrice, setEditPrice] = useState('');
@@ -101,6 +144,113 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   const [editModeration, setEditModeration] = useState<ProductModerationResult | null>(null);
+
+  const createScannerRef = useRef<Html5Qrcode | null>(null);
+  const editScannerRef = useRef<Html5Qrcode | null>(null);
+
+  const stopBarcodeScanner = async (mode: 'create' | 'edit') => {
+    const ref = mode === 'create' ? createScannerRef : editScannerRef;
+    if (ref.current) {
+      const instance = ref.current;
+      ref.current = null;
+      try {
+        await instance.stop();
+      } catch {
+        // ignore stop error
+      }
+      try {
+        instance.clear();
+      } catch {
+        // ignore clear error
+      }
+    }
+    if (mode === 'create') {
+      setBarcodeScanning(false);
+    } else {
+      setEditBarcodeScanning(false);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      void stopBarcodeScanner('create');
+      void stopBarcodeScanner('edit');
+    };
+  }, []);
+
+  const startBarcodeScanner = async (mode: 'create' | 'edit', preferredCamId?: string) => {
+    await stopBarcodeScanner(mode === 'create' ? 'edit' : 'create');
+    await stopBarcodeScanner(mode);
+
+    if (mode === 'create') {
+      setBarcodeScannerError(null);
+      setBarcodeScanning(true);
+    } else {
+      setEditBarcodeScannerError(null);
+      setEditBarcodeScanning(true);
+    }
+
+    try {
+      await requestNativeCameraPermissionIfAvailable();
+      const cams = await listVideoCameras();
+      setBarcodeCameras(cams);
+
+      await nextAnimationFrame();
+      await nextAnimationFrame();
+
+      const targetElementId =
+        mode === 'create' ? 'lector-codigo-barras-producto' : 'lector-codigo-barras-edicion';
+      const el = document.getElementById(targetElementId);
+      if (!el) {
+        throw new Error('No se pudo inicializar el visor de la cámara en pantalla.');
+      }
+
+      const scanner = new Html5Qrcode(targetElementId, {
+        formatsToSupport: BARCODE_SCANNER_FORMATS,
+        verbose: false,
+      });
+      if (mode === 'create') {
+        createScannerRef.current = scanner;
+      } else {
+        editScannerRef.current = scanner;
+      }
+
+      const activeCamId = preferredCamId || barcodeCameraId;
+      const cameraConfig: string | MediaTrackConstraints = activeCamId
+        ? activeCamId
+        : { facingMode: 'environment' };
+
+      await scanner.start(
+        cameraConfig,
+        {
+          fps: 12,
+          qrbox: { width: 260, height: 140 },
+          aspectRatio: 1.6,
+        },
+        (decodedText) => {
+          const normalized = normalizeBarcodeValue(decodedText);
+          if (!normalized) return;
+          if (mode === 'create') {
+            setBarcode(normalized);
+            setBarcodeScannerError(null);
+          } else {
+            setEditBarcode(normalized);
+            setEditBarcodeScannerError(null);
+          }
+          void stopBarcodeScanner(mode);
+        },
+        () => undefined
+      );
+    } catch (err) {
+      await stopBarcodeScanner(mode);
+      const msg = mapCameraErrorToSpanish(err);
+      if (mode === 'create') {
+        setBarcodeScannerError(msg);
+      } else {
+        setEditBarcodeScannerError(msg);
+      }
+    }
+  };
 
   const equivalentText = useMemo(() => {
     const val = Number(price);
@@ -174,7 +324,16 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
     if (description.trim().length < 5) {
       setFormFeedback({
         type: 'error',
-        text: 'Agrega una descripción clara del producto (mínimo 5 caracteres) para la revisión de la IA.',
+        text: 'Agrega una descripción clara del producto (mínimo 5 caracteres) para la revisión del equipo de administración.',
+      });
+      return;
+    }
+
+    const cleanBarcode = normalizeBarcodeValue(barcode);
+    if (!isValidProductBarcode(cleanBarcode)) {
+      setFormFeedback({
+        type: 'error',
+        text: 'El código de barras es obligatorio. Pulsa "Abrir cámara para escanear" o ingresa un código válido (4 a 64 caracteres).',
       });
       return;
     }
@@ -215,6 +374,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
 
     setSaving(true);
     try {
+      await stopBarcodeScanner('create');
       const usingGoogle = Boolean(selectedGoogleOption);
       const imageToSave = usingGoogle
         ? selectedGoogleOption!.originalImageUrl || selectedGoogleOption!.imageUrl
@@ -225,6 +385,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         exchangeRate: exchangeRate?.rate ?? null,
         name: name.trim(),
         description: description.trim(),
+        barcode: cleanBarcode,
         category,
         subcategory: subcategory.trim(),
         price: Number(price),
@@ -241,6 +402,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
 
       setName('');
       setDescription('');
+      setBarcode('');
       setCategory('');
       setSubcategory('');
       setPrice('');
@@ -256,8 +418,8 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       setFormFeedback({
         type: 'success',
         text: createdRes.photoWarning
-          ? `Producto publicado. ${createdRes.photoWarning}`
-          : 'Producto publicado en el catálogo.',
+          ? `Producto enviado a revisión de Administración. ${createdRes.photoWarning}`
+          : 'Producto enviado a revisión de Administración. Cuando sea aprobado con su código de barras será visible para los compradores.',
       });
       await onProductsChanged();
     } catch (err) {
@@ -274,9 +436,13 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   };
 
   const openEditModal = (p: Product) => {
+    void stopBarcodeScanner('create');
+    void stopBarcodeScanner('edit');
     setEditingProduct(p);
     setEditName(p.name);
     setEditDescription(p.description || '');
+    setEditBarcode(p.barcode || '');
+    setEditBarcodeScannerError(null);
     setEditCategory(p.category);
     setEditSubcategory(p.subcategory);
     setEditPrice(String(p.price));
@@ -298,6 +464,11 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       setEditError('Indica una descripción válida (mínimo 5 caracteres).');
       return;
     }
+    const cleanEditBarcode = normalizeBarcodeValue(editBarcode);
+    if (!isValidProductBarcode(cleanEditBarcode)) {
+      setEditError('El código de barras es obligatorio (4 a 64 caracteres). Puedes escanearlo con la cámara.');
+      return;
+    }
     const parsedStock = Math.floor(Number(editStock));
     if (editStock.trim() === '' || !Number.isFinite(parsedStock) || parsedStock < 0) {
       setEditError('Indica una cantidad disponible válida (0 o más).');
@@ -311,10 +482,12 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
 
     setEditSaving(true);
     try {
+      await stopBarcodeScanner('edit');
       await updateProduct({
         product: editingProduct,
         name: editName.trim(),
         description: editDescription.trim(),
+        barcode: cleanEditBarcode,
         category: editCategory,
         subcategory: editSubcategory.trim(),
         price: Number(editPrice),
@@ -395,7 +568,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
           <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 flex items-start gap-2.5 text-xs text-slate-800">
             <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <span>
-              <strong>Revisión automática con IA:</strong> al publicar o editar, validamos imagen, título y descripción para asegurar que el catálogo cumpla las normas comerciales de AlExpressVE.
+              <strong>Validación manual por Administración:</strong> cada producto nuevo (con su código de barras, foto, título y descripción) es revisado por el equipo administrativo antes de mostrarse al público en AlExpressVE.
             </span>
           </div>
 
@@ -432,7 +605,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
 
           <div>
             <label htmlFor="prod-desc" className="block text-sm font-semibold text-slate-800">
-              Descripción del producto (obligatoria · revisada por IA)
+              Descripción del producto (obligatoria · revisada por Administración)
             </label>
             <textarea
               id="prod-desc"
@@ -445,6 +618,118 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
               placeholder="Ej. Paquete sellado de 1 kg, ideal para arepas y empanadas. Entrega inmediata."
               className="mt-1.5 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400/50 focus:border-amber-500"
             />
+          </div>
+
+          {/* Mandatory Barcode Camera Scanner Section */}
+          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ScanBarcode className="w-4 h-4 text-amber-700 shrink-0" />
+                <div>
+                  <label htmlFor="prod-barcode" className="block text-sm font-bold text-slate-900">
+                    Código de barras del producto * (obligatorio)
+                  </label>
+                  <p className="text-xs text-slate-500">
+                    Escanea el código de barras con la cámara de tu dispositivo para registrar el producto.
+                  </p>
+                </div>
+              </div>
+              {isValidProductBarcode(barcode) && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-900 text-[11px] font-bold">
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Código listo
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <button
+                type="button"
+                onClick={() =>
+                  barcodeScanning
+                    ? void stopBarcodeScanner('create')
+                    : void startBarcodeScanner('create')
+                }
+                className="px-4 py-2.5 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs font-extrabold inline-flex items-center justify-center gap-2 whitespace-nowrap cursor-pointer"
+              >
+                <Camera className="w-4 h-4 shrink-0" />
+                {barcodeScanning ? 'Cerrar cámara' : 'Abrir cámara para escanear código de barras'}
+              </button>
+
+              <input
+                id="prod-barcode"
+                type="text"
+                required
+                minLength={4}
+                maxLength={64}
+                value={barcode}
+                onChange={(e) => setBarcode(normalizeBarcodeValue(e.target.value))}
+                placeholder="Código escaneado (EAN-13, UPC, Code-128...)"
+                className="flex-1 px-3.5 py-2.5 text-sm font-mono bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-amber-400/50 focus:border-amber-500"
+              />
+            </div>
+
+            {barcodeCameras.length > 1 && (
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label htmlFor="prod-barcode-cam" className="font-semibold text-slate-700">
+                  Cámara:
+                </label>
+                <select
+                  id="prod-barcode-cam"
+                  value={barcodeCameraId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setBarcodeCameraId(nextId);
+                    if (barcodeScanning) {
+                      void startBarcodeScanner('create', nextId);
+                    }
+                  }}
+                  className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs"
+                >
+                  <option value="">Automática (cámara trasera)</option>
+                  {barcodeCameras.map((c) => (
+                    <option key={c.deviceId} value={c.deviceId}>
+                      {c.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {barcodeScanning && (
+              <div className="space-y-2 pt-1">
+                <div
+                  id="lector-codigo-barras-producto"
+                  className="w-full max-w-md mx-auto rounded-2xl overflow-hidden border border-slate-300 bg-black min-h-[220px]"
+                />
+                <p className="text-[11px] text-center text-slate-600 font-medium">
+                  Apunta el código de barras frente a la cámara hasta que se detecte automáticamente.
+                </p>
+              </div>
+            )}
+
+            {barcodeScannerError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 flex flex-wrap items-center justify-between gap-2 text-xs text-red-900">
+                <span className="flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                  {barcodeScannerError}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    openAppPermissionsPrompt({
+                      focusPermission: 'camera',
+                      title: 'Habilitar cámara para código de barras',
+                      description:
+                        'Al pulsar "Habilitar", abriremos Ajustes → Aplicaciones → AlExpressVE para activar el permiso de cámara.',
+                    })
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold cursor-pointer"
+                >
+                  Habilitar
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -875,14 +1160,25 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                         OFERTA ${p.offerPriceUsd.toFixed(2)}
                       </span>
                     ) : null}
-                    {p.moderatedBlocked && (
+                    {p.moderatedBlocked ? (
                       <span className="absolute top-2 right-2 px-2 py-0.5 rounded-lg bg-red-600 text-white text-[10px] font-bold">
                         BLOQUEADO ADMIN
                       </span>
-                    )}
-                    {p.available === false && !p.moderatedBlocked && (
+                    ) : p.approvalStatus === 'rejected' ? (
+                      <span className="absolute top-2 right-2 px-2 py-0.5 rounded-lg bg-red-600 text-white text-[10px] font-bold">
+                        RECHAZADO ADMIN
+                      </span>
+                    ) : p.approvalStatus === 'pending_review' || p.adminApproved === false ? (
+                      <span className="absolute top-2 right-2 px-2 py-0.5 rounded-lg bg-amber-400 text-slate-950 text-[10px] font-extrabold">
+                        PENDIENTE ADMIN
+                      </span>
+                    ) : p.available === false ? (
                       <span className="absolute top-2 right-2 px-2 py-0.5 rounded-lg bg-slate-800 text-white text-[10px] font-bold">
                         OCULTO
+                      </span>
+                    ) : (
+                      <span className="absolute top-2 right-2 px-2 py-0.5 rounded-lg bg-emerald-600 text-white text-[10px] font-bold">
+                        APROBADO
                       </span>
                     )}
                   </div>
@@ -892,8 +1188,19 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                       {p.imageSource === 'google_preset' ? 'Google catálogo' : 'Foto propia'}
                     </p>
                     <h3 className="mt-1 text-base font-bold text-slate-900 line-clamp-2">{p.name}</h3>
+                    {p.barcode && (
+                      <p className="mt-1 text-[11px] font-mono text-slate-600 inline-flex items-center gap-1">
+                        <ScanBarcode className="w-3 h-3 text-slate-400" />
+                        Cód: {p.barcode}
+                      </p>
+                    )}
                     {p.description && (
                       <p className="mt-1 text-xs text-slate-600 line-clamp-2">{p.description}</p>
+                    )}
+                    {p.approvalStatus === 'rejected' && p.rejectionReason && (
+                      <p className="mt-1.5 text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 px-2 py-1 rounded-lg">
+                        Motivo rechazo: {p.rejectionReason}
+                      </p>
                     )}
                     <div className="mt-2 flex items-center justify-between text-xs">
                       <span
@@ -977,7 +1284,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setEditingProduct(null)}
+                onClick={() => {
+                  void stopBarcodeScanner('edit');
+                  setEditingProduct(null);
+                }}
                 aria-label="Cerrar editor"
                 className="p-1.5 rounded-lg text-slate-900 hover:bg-amber-300 cursor-pointer"
               >
@@ -1033,6 +1343,46 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                   onChange={(e) => setEditDescription(e.target.value)}
                   className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
                 />
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                <label htmlFor="edit-prod-barcode" className="block text-xs font-bold text-slate-800">
+                  Código de barras * (obligatorio)
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      editBarcodeScanning
+                        ? void stopBarcodeScanner('edit')
+                        : void startBarcodeScanner('edit')
+                    }
+                    className="px-3 py-2 rounded-xl bg-slate-950 text-amber-300 text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    {editBarcodeScanning ? 'Cerrar cámara' : 'Escanear cámara'}
+                  </button>
+                  <input
+                    id="edit-prod-barcode"
+                    type="text"
+                    required
+                    minLength={4}
+                    maxLength={64}
+                    value={editBarcode}
+                    onChange={(e) => setEditBarcode(normalizeBarcodeValue(e.target.value))}
+                    placeholder="Código de barras"
+                    className="flex-1 px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-xl"
+                  />
+                </div>
+                {editBarcodeScanning && (
+                  <div
+                    id="lector-codigo-barras-edicion"
+                    className="w-full rounded-xl overflow-hidden border border-slate-300 bg-black min-h-[180px]"
+                  />
+                )}
+                {editBarcodeScannerError && (
+                  <p className="text-[11px] text-red-700 font-semibold">{editBarcodeScannerError}</p>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1157,7 +1507,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
               <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={() => setEditingProduct(null)}
+                  onClick={() => {
+                    void stopBarcodeScanner('edit');
+                    setEditingProduct(null);
+                  }}
                   className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
                 >
                   Cancelar

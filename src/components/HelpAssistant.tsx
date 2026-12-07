@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Clock,
+  Database,
   FileText,
   Film,
   Headset,
@@ -57,14 +58,14 @@ interface HelpAssistantProps {
 }
 
 const BUYER_PROMPTS = [
-  '¿Cómo compro y pago mis pedidos en AlExpressVE?',
+  '¿Qué tiendas y productos hay disponibles ahora?',
   '¿Cómo funciona el carrito multitienda y el delivery?',
-  '¿Cómo verifico mi identidad con videollamada?',
+  '¿Cómo va el estado de mis pedidos y pagos?',
   '¿A dónde realizo el pago de mi compra?',
 ];
 
 const SELLER_PROMPTS = [
-  '¿Cómo publico productos y configuro mi tienda?',
+  '¿Cómo va el resumen de mis ventas, pedidos y fiados?',
   '¿Cómo se calcula la comisión del 20% y el 80%?',
   '¿Cuándo pasa mi saldo a Disponible para transferencia?',
   '¿Cómo configuro tarifas de delivery por zonas?',
@@ -169,7 +170,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   const [messages, setMessages] = useState<Array<HelpChatMessage & { isSystem?: boolean }>>([
     {
       role: 'model',
-      text: '¡Hola! Soy el asistente de AlExpressVE. Puedo responder tus dudas sobre la plataforma y analizar audios, videos o documentos (PDF/TXT/CSV) que adjuntes.',
+      text: '¡Hola! Soy el asistente Gemini de AlExpressVE. Estoy conectado en tiempo real a la base de datos de tiendas, productos, tasa BCV y tus pedidos, y también puedo analizar audios, videos o documentos (PDF/TXT/CSV) que adjuntes.',
       createdAt: new Date().toISOString(),
     },
   ]);
@@ -329,6 +330,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   }, [selectedTicket?.id]);
 
   const [aiOnline, setAiOnline] = useState<boolean | null>(null);
+  const [aiStatusHint, setAiStatusHint] = useState<string | null>(null);
 
   useEffect(() => {
     if (open && isAuthenticated) {
@@ -336,8 +338,25 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     }
     if (open) {
       void getAiStatus(true)
-        .then((s) => setAiOnline(Boolean(s.geminiReady || (s.groqHealthyCount ?? 0) > 0)))
-        .catch(() => setAiOnline(false));
+        .then((s) => {
+          const isReady = Boolean(s.ready ?? (s.geminiReady || (s.groqHealthyCount ?? 0) > 0));
+          setAiOnline(isReady);
+          if (!isReady) {
+            if (s.geminiKeyFormatHint === 'non_standard_prefix' || s.geminiKeyFormatHint === 'missing' || s.geminiError) {
+              setAiStatusHint(
+                'La clave de IA configurada en el servidor no es válida o está pendiente (revisa GEMINI_API_KEY en Settings > Secrets). Soporte humano y Tickets están activos.'
+              );
+            } else {
+              setAiStatusHint('Asistente IA temporalmente no disponible. Usa "Soporte humano" o "Tickets".');
+            }
+          } else {
+            setAiStatusHint(null);
+          }
+        })
+        .catch(() => {
+          setAiOnline(false);
+          setAiStatusHint('No se pudo verificar el estado de la IA. Soporte humano y Tickets siguen activos.');
+        });
     }
   }, [open, isAuthenticated]);
 
@@ -561,6 +580,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
       });
 
       setAiOnline(true);
+      setAiStatusHint(null);
       setMessages((prev) => [
         ...prev,
         { role: 'model', text: res.reply, createdAt: new Date().toISOString() },
@@ -759,7 +779,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                       : `Esperando agente (~${activeSupportChat?.estimatedWaitMinutes || 10} min)`
                     : aiOnline === false
                       ? 'Soporte humano y tickets disponibles'
-                      : waitEstimateNote || 'Responde dudas + audios, videos y PDF'}
+                      : waitEstimateNote || 'Conectado a Firestore + audio, video y PDF'}
                 </p>
               </div>
             </div>
@@ -822,8 +842,9 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                   </>
                 ) : (
                   <>
-                    <span className="px-2 py-1 rounded-lg font-bold inline-flex items-center gap-1 bg-white text-slate-700 border border-slate-300">
-                      Chat privado · Sin acceso a tu pantalla
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-900 truncate">
+                      <Database className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                      Base de datos en vivo · Audio/Video/PDF
                     </span>
                     {isAuthenticated ? (
                       <button
@@ -837,12 +858,18 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                       </button>
                     ) : (
                       <span className="text-[10px] text-slate-600 truncate">
-                        Audio, video o PDF
+                        Catálogo y BCV en vivo
                       </span>
                     )}
                   </>
                 )}
               </div>
+
+              {!aiDisconnected && aiOnline === false && aiStatusHint && (
+                <div className="px-3.5 py-2 bg-amber-100 border-b border-amber-300 text-[11px] text-amber-950 font-medium leading-snug">
+                  {aiStatusHint}
+                </div>
+              )}
 
               <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 max-h-80">
                 {aiDisconnected ? (
@@ -909,7 +936,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 {loading && (
                   <div className="flex items-center gap-2 text-xs text-slate-500">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
-                    <span>Analizando consulta...</span>
+                    <span>Consultando base de datos e IA...</span>
                   </div>
                 )}
               </div>

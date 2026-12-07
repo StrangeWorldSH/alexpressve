@@ -482,7 +482,13 @@ export function exportDespensaReportPdf(payload: DespensaPdfPayload): void {
       const dateStr = s.createdAt ? new Date(s.createdAt).toLocaleDateString('es-VE') : '-';
       const itemsText = s.items.map((it) => `${it.quantity}x ${it.name}`).join(', ');
       const modeLabel = s.paymentType === 'fiado' ? (s.origin === 'comprador_online' ? 'Fiado casa' : 'Fiado') : 'En tienda';
-      const statusLabel = s.paymentVerified ? 'Verificado (-Stock)' : s.paymentType === 'fiado' ? 'Fiado pend.' : 'Por verificar';
+      const statusLabel = s.paymentVerified
+        ? 'Verificado (-Stock)'
+        : s.paymentType === 'fiado'
+          ? s.stockDeducted
+            ? 'Stock desc. (Pago pend.)'
+            : 'Por confirmar'
+          : 'Por verificar';
       const deliveryLabel =
         s.requiresDelivery
           ? s.deliveryStatus === 'entregado'
@@ -591,16 +597,21 @@ export function exportDespensaReportPdf(payload: DespensaPdfPayload): void {
       const ves = rate > 0 ? round2(usd * rate) : round2(p.priceVes || 0);
       const statusTxt = p.moderatedBlocked
         ? 'Bloqueado'
-        : p.stock <= 0
-          ? 'Agotado'
-          : p.available
-            ? 'Activo'
-            : 'Oculto';
+        : p.approvalStatus === 'pending_review'
+          ? 'Pend. Admin'
+          : p.approvalStatus === 'rejected'
+            ? 'Rechazado'
+            : p.stock <= 0
+              ? 'Agotado'
+              : p.available
+                ? 'Activo'
+                : 'Oculto';
 
       doc.setFont('helvetica', 'bold');
       doc.setFontSize(7.2);
       doc.setTextColor(15, 23, 42);
-      doc.text(asciiSafe(p.name).slice(0, 36), margin + 2, y + 4.8);
+      const nameWithCode = p.barcode ? `${p.name} [${p.barcode}]` : p.name;
+      doc.text(asciiSafe(nameWithCode).slice(0, 38), margin + 2, y + 4.8);
 
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(7);

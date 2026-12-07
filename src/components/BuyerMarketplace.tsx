@@ -43,6 +43,7 @@ import {
 import {
   cancelSubOrderDirectly,
   confirmBuyerDelivery,
+  confirmBuyerFiadoRequest,
   listActivePublicStores,
   listAllActiveProducts,
   loadPublicStoreBySlug,
@@ -203,6 +204,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [payDateTime, setPayDateTime] = useState(() => new Date().toISOString().slice(0, 16));
   const [proofFile, setProofFile] = useState<File | null>(null);
   const [fiadoNotes, setFiadoNotes] = useState('');
+  const [pendingFiadoConfirm, setPendingFiadoConfirm] = useState(false);
+  const [fiadoConfirmAck, setFiadoConfirmAck] = useState(false);
+  const [confirmingFiadoId, setConfirmingFiadoId] = useState<string | null>(null);
   const [submittingCheckout, setSubmittingCheckout] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [checkoutSuccess, setCheckoutSuccess] = useState<string | null>(null);
@@ -601,7 +605,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const canUseFiado =
     groupedCart.length > 0 &&
     !hasUnavailableDeliveryGroup &&
-    groupedCart.every((g) => stores.find((s) => s.merchantId === g.merchantId)?.deliveryEnabled === true);
+    groupedCart.every((g) => {
+      const store = stores.find((s) => s.merchantId === g.merchantId);
+      return isStoreDeliveryAvailable(store?.deliveryEnabled, store?.deliveryConfig);
+    });
   const cartProductsTotalUsd = round2(groupedCart.reduce((a, g) => a + g.productsSubtotalUsd, 0));
   const cartDeliveryTotalUsd = round2(groupedCart.reduce((a, g) => a + g.deliveryCostUsd, 0));
   const cartGrandTotalUsd = round2(cartProductsTotalUsd + cartDeliveryTotalUsd);
@@ -629,6 +636,50 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const verifiedFiadoOrders = fiadoOrders.filter((f) => f.paymentVerified);
   const totalCartItemsCount = cart.reduce((a, b) => a + b.quantity, 0);
 
+  const executeFiadoSubmission = async () => {
+    setCheckoutError(null);
+    setSubmittingCheckout(true);
+    try {
+      const res = await submitBuyerFiadoCheckout({
+        buyer,
+        deliveryAddress: checkoutAddress,
+        deliveryLocation: checkoutLoc,
+        notes: fiadoNotes,
+        exchangeRate,
+        storeGroups: groupedCart,
+      });
+      setCart([]);
+      setFiadoNotes('');
+      setPendingFiadoConfirm(false);
+      setFiadoConfirmAck(false);
+      setCheckoutStarted(false);
+      setPayMethod('pago_movil');
+      setCheckoutSuccess(
+        `Solicitud de Fiado confirmada (${res.records.length} tienda${res.records.length > 1 ? 's' : ''}). El stock ya fue descontado del catálogo y tus datos están en Almacén → Fiados del vendedor para entregarte en casa.`
+      );
+      setTab('orders');
+      void refreshCatalog();
+    } catch (err) {
+      setPendingFiadoConfirm(false);
+      setCheckoutError(err instanceof Error ? err.message : 'No se pudo enviar tu pedido Fiado.');
+    } finally {
+      setSubmittingCheckout(false);
+    }
+  };
+
+  const handleConfirmExistingFiado = async (fiado: DespensaSaleRecord) => {
+    setConfirmingFiadoId(fiado.id);
+    try {
+      await confirmBuyerFiadoRequest(fiado, buyer);
+      showToast('Solicitud de Fiado confirmada. El stock se descontó de inmediato aunque el pago quede pendiente.');
+      void refreshCatalog();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo confirmar el pedido Fiado.');
+    } finally {
+      setConfirmingFiadoId(null);
+    }
+  };
+
   const handleCheckoutSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setCheckoutError(null);
@@ -652,29 +703,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         );
         return;
       }
-      setSubmittingCheckout(true);
-      try {
-        const res = await submitBuyerFiadoCheckout({
-          buyer,
-          deliveryAddress: checkoutAddress,
-          deliveryLocation: checkoutLoc,
-          notes: fiadoNotes,
-          exchangeRate,
-          storeGroups: groupedCart,
-        });
-        setCart([]);
-        setFiadoNotes('');
-        setCheckoutStarted(false);
-        setPayMethod('pago_movil');
-        setCheckoutSuccess(
-          `Pedido Fiado enviado (${res.records.length} tienda${res.records.length > 1 ? 's' : ''}). Todos tus datos de contacto y ubicación ya están en Almacén → Fiados del vendedor para entregarte en casa.`
-        );
-        setTab('orders');
-      } catch (err) {
-        setCheckoutError(err instanceof Error ? err.message : 'No se pudo enviar tu pedido Fiado.');
-      } finally {
-        setSubmittingCheckout(false);
-      }
+      setFiadoConfirmAck(false);
+      setPendingFiadoConfirm(true);
       return;
     }
 
@@ -709,6 +739,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         `Compra registrada (#${res.purchase.id.slice(0, 8)}). Se generaron ${res.subOrders.length} subpedido(s) independientes. Administración verificará tu pago pronto.`
       );
       setTab('orders');
+      void refreshCatalog();
     } catch (err) {
       setCheckoutError(err instanceof Error ? err.message : 'No se pudo procesar tu compra.');
     } finally {
@@ -2472,10 +2503,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         )}
                         {submittingCheckout
                           ? payMethod === 'fiado'
-                            ? 'Enviando Fiado al vendedor...'
+                            ? 'Confirmando Fiado...'
                             : 'Registrando compra...'
                           : payMethod === 'fiado'
-                            ? 'Confirmar Fiado y enviar datos al vendedor'
+                            ? 'Solicitar Fiado (requiere tu confirmación)'
                             : payMethod === 'transferencia'
                               ? 'Confirmar transferencia y enviar comprobante'
                               : 'Confirmar Pago Móvil y enviar comprobante'}
@@ -2658,7 +2689,13 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                                 ${fiado.totalUsd.toFixed(2)} USD
                               </p>
                               <p className="text-[11px] font-semibold text-slate-600">
-                                {fiado.paymentVerified ? 'Pago verificado por tienda' : 'Fiado pendiente de pago'}
+                                {fiado.paymentVerified
+                                  ? 'Pago verificado por tienda'
+                                  : fiado.buyerConfirmed === false && !fiado.stockDeducted
+                                    ? 'Pendiente de tu confirmación'
+                                    : fiado.stockDeducted
+                                      ? 'Confirmado · Stock descontado · Pago pendiente'
+                                      : 'Fiado pendiente de pago'}
                               </p>
                             </div>
                           </div>
@@ -2685,6 +2722,24 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               <MapPin className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                               <span>Entrega en: {fiado.deliveryAddress}</span>
                             </p>
+                          )}
+
+                          {fiado.buyerConfirmed === false && !fiado.paymentVerified && (
+                            <div className="p-3 rounded-xl bg-amber-100/80 border border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <span className="font-semibold text-amber-950">
+                                Confirma esta solicitud para que el vendedor reserve y descuente el stock de inmediato.
+                              </span>
+                              <button
+                                type="button"
+                                disabled={confirmingFiadoId === fiado.id}
+                                onClick={() => void handleConfirmExistingFiado(fiado)}
+                                className="px-3.5 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 font-extrabold cursor-pointer disabled:opacity-50"
+                              >
+                                {confirmingFiadoId === fiado.id
+                                  ? 'Confirmando...'
+                                  : 'Confirmar solicitud de fiado'}
+                              </button>
+                            </div>
                           )}
                         </article>
                       );
@@ -3197,6 +3252,91 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Buyer Fiado Confirmation Modal */}
+      {pendingFiadoConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="fiado-confirm-title"
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-lg aev-card p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 id="fiado-confirm-title" className="font-display text-lg font-extrabold text-slate-950">
+                  Confirmar solicitud de fiado
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  Verifica tus datos y los productos antes de confirmar el fiado con la tienda.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingFiadoConfirm(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer"
+                aria-label="Cerrar confirmación de fiado"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+              <p>
+                <strong>Comprador:</strong> {buyer.fullName} ({buyer.cedula})
+              </p>
+              <p className="font-mono">
+                <strong>Teléfono:</strong> {buyer.phone}
+              </p>
+              <p>
+                <strong>Dirección de entrega:</strong> {checkoutAddress}
+              </p>
+              <p className="font-mono font-extrabold text-slate-950 pt-1 border-t border-slate-200">
+                Total Fiado: ${cartGrandTotalUsd.toFixed(2)} USD
+                {cartGrandTotalVes > 0 ? ` · Bs. ${cartGrandTotalVes.toLocaleString('es-VE')}` : ''}
+              </p>
+            </div>
+
+            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 space-y-1">
+              <p className="font-bold">Compromiso y reserva inmediata de inventario:</p>
+              <p>
+                Al confirmar esta solicitud de fiado, se descontarán inmediatamente las unidades del stock disponible de cada tienda incluso aunque el pago quede pendiente por verificar.
+              </p>
+            </div>
+
+            <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={fiadoConfirmAck}
+                onChange={(e) => setFiadoConfirmAck(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300"
+              />
+              <span>
+                Confirmo mi solicitud de Fiado por <strong>${cartGrandTotalUsd.toFixed(2)} USD</strong> para recibirlo en mi domicilio y autorizo el envío de mis datos al vendedor.
+              </span>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setPendingFiadoConfirm(false)}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={!fiadoConfirmAck || submittingCheckout}
+                onClick={() => void executeFiadoSubmission()}
+                className="px-4 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs font-extrabold inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+              >
+                {submittingCheckout && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {submittingCheckout ? 'Confirmando...' : 'Confirmar solicitud de fiado'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

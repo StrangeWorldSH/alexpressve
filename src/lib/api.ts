@@ -1,10 +1,9 @@
+import emailjs from '@emailjs/browser';
 import {
   EmailAuthProvider,
-  applyActionCode,
   confirmPasswordReset,
   createUserWithEmailAndPassword,
   reauthenticateWithCredential,
-  reload,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithCustomToken,
@@ -38,6 +37,7 @@ import { getDownloadURL, ref as storageRef, uploadBytes } from 'firebase/storage
 import {
   CLOUDINARY_CONFIG,
   COLLECTIONS,
+  EMAILJS_CONFIG,
   OperationType,
   auth,
   db,
@@ -52,7 +52,9 @@ import {
   defaultNotificationPreferences,
   isAdult18Plus,
   isStoreDeliveryAvailable,
+  isValidProductBarcode,
   isValidSubOrderTransition,
+  normalizeBarcodeValue,
   normalizeBuyerIdentifier,
   normalizePhoneVEInput,
   round2,
@@ -101,6 +103,7 @@ import type {
   PagoMovilInfo,
   PrimaryAdminDeviceRecord,
   Product,
+  ProductApprovalStatus,
   ProductModerationResult,
   PublicStoreDirectoryItem,
   PublicStorePreview,
@@ -121,6 +124,8 @@ import type {
   UserRole,
   VerifiedReview,
 } from '../types';
+
+emailjs.init({ publicKey: EMAILJS_CONFIG.PUBLIC_KEY });
 
 export const BOOTSTRAP_SUPER_ADMIN_EMAIL = 'carlosescalonash@gmail.com';
 
@@ -387,8 +392,52 @@ function toIsoDate(val: unknown): string {
 }
 
 const RAILWAY_BACKEND_URL = 'https://alexpressve-backend-production.up.railway.app';
+const CLOUD_RUN_BACKUP_BACKEND_URL =
+  'https://ais-pre-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app';
 const DEFAULT_PACKAGED_BACKEND_URL = RAILWAY_BACKEND_URL;
-const FALLBACK_BACKEND_CANDIDATES = [RAILWAY_BACKEND_URL];
+const FALLBACK_BACKEND_CANDIDATES = [RAILWAY_BACKEND_URL, CLOUD_RUN_BACKUP_BACKEND_URL];
+
+function buildTimeoutSignal(existingSignal: AbortSignal | null | undefined, timeoutMs: number): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  if (existingSignal) {
+    return { signal: existingSignal, cleanup: () => undefined };
+  }
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(new Error('FETCH_TIMEOUT')), timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => globalThis.clearTimeout(timer),
+  };
+}
+
+function withPromiseTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = globalThis.setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        resolve(fallback);
+      }
+    }, timeoutMs);
+    promise
+      .then((val) => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(timer);
+          resolve(val);
+        }
+      })
+      .catch(() => {
+        if (!settled) {
+          settled = true;
+          globalThis.clearTimeout(timer);
+          resolve(fallback);
+        }
+      });
+  });
+}
 
 function isPackagedAppOrigin(): boolean {
   if (typeof window === 'undefined') return false;
@@ -440,8 +489,8 @@ export function mapFirebaseError(error: unknown): string {
     'auth/network-request-failed': 'Sin conexión a internet. Verifica tu red.',
     'auth/operation-not-allowed': 'Activa Correo y Contraseña en Firebase Authentication.',
     'auth/requires-recent-login': 'Por seguridad, confirma tu contraseña actual.',
-    'auth/expired-action-code': 'El código o enlace de Firebase venció. Solicita uno nuevo.',
-    'auth/invalid-action-code': 'El código o enlace de Firebase es inválido o ya fue utilizado.',
+    'auth/expired-action-code': 'El código o enlace de recuperación venció. Solicita uno nuevo.',
+    'auth/invalid-action-code': 'El código de recuperación es inválido o ya fue utilizado.',
     'permission-denied': 'Firestore rechazó la operación por reglas de seguridad (permission-denied).',
     'firestore/permission-denied': 'Firestore rechazó la operación por reglas de seguridad (permission-denied).',
   };
@@ -567,12 +616,21 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     }
   }
 
+  const requestTimeoutMs = url.startsWith('/api/help-ai')
+    ? 28_000
+    : url.includes('probe=1')
+      ? 10_000
+      : 8_000;
+
   let resp: Response | null = null;
   let fetchErr: unknown = null;
+  const primarySig = buildTimeoutSignal(options.signal, requestTimeoutMs);
   try {
-    resp = await fetch(resolveApiUrl(url), { ...options, headers });
+    resp = await fetch(resolveApiUrl(url), { ...options, headers, signal: primarySig.signal });
   } catch (err) {
     fetchErr = err;
+  } finally {
+    primarySig.cleanup();
   }
 
   let contentType = resp?.headers.get('content-type') || '';
@@ -581,7 +639,9 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     (!resp ||
       !contentType.includes('application/json') ||
       resp.status === 404 ||
-      resp.status === 405);
+      resp.status === 405 ||
+      resp.status === 502 ||
+      resp.status === 504);
 
   // Auto-failover to Railway / same-origin / Cloud Run backend if primary origin failed, 404'd, or served static HTML
   if (needsFallback) {
@@ -598,10 +658,12 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     ];
     for (const candidate of candidates) {
       if (candidate === currentOrigin) continue;
+      const retrySig = buildTimeoutSignal(options.signal, requestTimeoutMs);
       try {
         const retryResp = await fetch(`${candidate}${url}`, {
           ...options,
           headers,
+          signal: retrySig.signal,
         });
         const retryCt = retryResp.headers.get('content-type') || '';
         if (retryCt.includes('application/json') && retryResp.status !== 404 && retryResp.status !== 405) {
@@ -613,6 +675,8 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
         }
       } catch {
         // try next candidate
+      } finally {
+        retrySig.cleanup();
       }
     }
   }
@@ -1223,77 +1287,49 @@ async function resolveMandatoryProfilePhoto(
   return { url: cleanUrl };
 }
 
-export async function sendFirebaseEmailVerification(credentials?: {
+export async function sendEmailOtp(payload: {
+  storeName: string;
   email: string;
-  password: string;
-}): Promise<void> {
-  await persistenceReady;
-  const cleanEmail = credentials?.email?.trim().toLowerCase() || '';
-  const password = credentials?.password || '';
-  if (auth.currentUser && (!cleanEmail || auth.currentUser.email?.toLowerCase() === cleanEmail)) {
-    try {
-      await sendEmailVerification(auth.currentUser);
-      return;
-    } catch (err) {
-      throw new Error(mapFirebaseError(err));
-    }
+  description?: string;
+  purpose?: 'register' | 'recovery';
+}): Promise<{ otp: string; sentViaEmailJs: boolean; errorMessage?: string }> {
+  const cleanEmail = payload.email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { otp: '', sentViaEmailJs: false, errorMessage: 'Correo electrónico inválido.' };
   }
-  if (!cleanEmail || !password) {
-    throw new Error('Inicia sesión para reenviar el correo de verificación desde Firebase.');
-  }
-  try {
-    await runWithRegistrationAuthHold(async () => {
-      const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
-      try {
-        await sendEmailVerification(cred.user);
-      } finally {
-        await signOut(auth).catch(() => undefined);
-      }
-    });
-  } catch (err) {
-    throw new Error(mapFirebaseError(err));
-  }
-}
+  const otp = String(Math.floor(100000 + Math.random() * 900000));
+  const label = (payload.storeName || cleanEmail).trim();
+  const messageText =
+    payload.purpose === 'recovery'
+      ? `Código de recuperación de contraseña para ${label} en AlExpressVE: ${otp}. Si no solicitaste cambiar tu clave, ignora este mensaje.`
+      : payload.description?.trim() ||
+        `Código de verificación para crear tu cuenta en AlExpressVE (${label}): ${otp}. Válido por 10 minutos.`;
 
-export async function completeEmailVerificationWithOobCode(rawCode: string): Promise<void> {
-  const code = extractPasswordResetCode(rawCode);
-  if (!code) throw new Error('Ingresa el código o enlace recibido en el correo de Firebase.');
   try {
-    await applyActionCode(auth, code);
-    if (auth.currentUser) {
-      await reload(auth.currentUser).catch(() => undefined);
-    }
+    await withTimeout(
+      emailjs.send(
+        EMAILJS_CONFIG.SERVICE_ID,
+        EMAILJS_CONFIG.TEMPLATE_ID,
+        {
+          user_name: label,
+          user_email: cleanEmail,
+          codigo_otp: otp,
+          message: messageText,
+        },
+        { publicKey: EMAILJS_CONFIG.PUBLIC_KEY }
+      ),
+      'enviar código OTP por correo',
+      15000
+    );
+    return { otp, sentViaEmailJs: true };
   } catch (err) {
-    throw new Error(mapFirebaseError(err));
-  }
-}
-
-export async function checkFirebaseEmailVerified(credentials?: {
-  email: string;
-  password: string;
-}): Promise<boolean> {
-  await persistenceReady;
-  const cleanEmail = credentials?.email?.trim().toLowerCase() || '';
-  const password = credentials?.password || '';
-  if (auth.currentUser && (!cleanEmail || auth.currentUser.email?.toLowerCase() === cleanEmail)) {
-    await reload(auth.currentUser);
-    return Boolean(auth.currentUser.emailVerified);
-  }
-  if (!cleanEmail || !password) {
-    return false;
-  }
-  try {
-    return await runWithRegistrationAuthHold(async () => {
-      const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
-      try {
-        await reload(cred.user);
-        return Boolean(cred.user.emailVerified);
-      } finally {
-        await signOut(auth).catch(() => undefined);
-      }
-    });
-  } catch (err) {
-    throw new Error(mapFirebaseError(err));
+    console.warn('EmailJS no pudo enviar OTP:', err);
+    return {
+      otp,
+      sentViaEmailJs: false,
+      errorMessage:
+        err instanceof Error ? err.message : 'No se pudo enviar el código de verificación al correo.',
+    };
   }
 }
 
@@ -1747,11 +1783,15 @@ export async function detectUserContext(user: User): Promise<DetectedUserContext
   const email = (user.email || '').trim().toLowerCase();
   const isBootstrap = email === BOOTSTRAP_SUPER_ADMIN_EMAIL && user.emailVerified;
 
-  const [buyerSnap, merchantSnap, adminSnap] = await Promise.all([
-    getDoc(doc(db, COLLECTIONS.BUYERS, user.uid)).catch(() => null),
-    getDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid)).catch(() => null),
-    getDoc(doc(db, COLLECTIONS.ADMINS, user.uid)).catch(() => null),
-  ]);
+  const [buyerSnap, merchantSnap, adminSnap] = await withPromiseTimeout(
+    Promise.all([
+      getDoc(doc(db, COLLECTIONS.BUYERS, user.uid)).catch(() => null),
+      getDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid)).catch(() => null),
+      getDoc(doc(db, COLLECTIONS.ADMINS, user.uid)).catch(() => null),
+    ]),
+    6500,
+    [null, null, null]
+  );
 
   const buyer = buyerSnap?.exists()
     ? mapFirestoreBuyer(user.uid, buyerSnap.data() as Record<string, unknown>)
@@ -1760,7 +1800,7 @@ export async function detectUserContext(user: User): Promise<DetectedUserContext
     ? mapFirestoreMerchant(
         user.uid,
         merchantSnap.data() as Record<string, unknown>,
-        await listDevicesFromFirestore(user.uid)
+        await withPromiseTimeout(listDevicesFromFirestore(user.uid), 4000, [])
       )
     : null;
 
@@ -1935,7 +1975,7 @@ export async function registerBuyer(payload: {
   email: string;
   password: string;
   biometricConsentAccepted: boolean;
-}): Promise<{ buyer: BuyerAccount; verificationEmailSent: boolean; verificationWarning?: string }> {
+}): Promise<{ buyer: BuyerAccount }> {
   await persistenceReady;
 
   const cleanName = payload.fullName.trim().slice(0, 120);
@@ -2018,21 +2058,7 @@ export async function registerBuyer(payload: {
               created_at: serverTimestamp(),
               updated_at: serverTimestamp(),
             }).catch(() => undefined);
-            let verificationEmailSent = Boolean(signInCred.user.emailVerified);
-            let verificationWarning: string | undefined;
-            if (!signInCred.user.emailVerified) {
-              try {
-                await sendEmailVerification(signInCred.user);
-                verificationEmailSent = true;
-              } catch (verErr) {
-                verificationWarning = mapFirebaseError(verErr);
-              }
-            }
-            return {
-              uid: signInCred.user.uid,
-              verificationEmailSent,
-              verificationWarning,
-            };
+            return signInCred.user.uid;
           }
           await signOut(auth).catch(() => undefined);
           throw new Error('Este correo ya tiene una cuenta de comprador registrada. Inicia sesión.');
@@ -2100,19 +2126,11 @@ export async function registerBuyer(payload: {
         });
       }
 
-      let verificationEmailSent = Boolean(credUser.emailVerified);
-      let verificationWarning: string | undefined;
-
       try {
         await batch.commit();
         await updateAuthProfile(credUser, { displayName: cleanName }).catch(() => undefined);
-        if (!credUser.emailVerified) {
-          try {
-            await sendEmailVerification(credUser);
-            verificationEmailSent = true;
-          } catch (verErr) {
-            verificationWarning = mapFirebaseError(verErr);
-          }
+        if (createdNew) {
+          await sendEmailVerification(credUser).catch(() => undefined);
         }
       } catch (writeErr) {
         if (createdNew) {
@@ -2126,10 +2144,10 @@ export async function registerBuyer(payload: {
         throw writeErr;
       }
 
-      return { uid, verificationEmailSent, verificationWarning };
+      return uid;
     });
 
-    const buyer = await loadBuyerByUid(registeredUid.uid);
+    const buyer = await loadBuyerByUid(registeredUid);
     if (!buyer) throw new Error('No se pudo cargar el perfil del comprador.');
     void recordBuyerIdentifierHashes(buyer.email, buyer.phone);
     void writeAuditLog({
@@ -2137,14 +2155,10 @@ export async function registerBuyer(payload: {
       actorRole: 'comprador',
       action: 'BUYER_ACCOUNT_CREATED',
       targetType: 'solicitud_cuenta',
-      targetId: `comprador_${registeredUid.uid}`,
+      targetId: `comprador_${registeredUid}`,
       details: `Solicitud de cuenta de comprador enviada a Consola Admin (${seniatCedula.normalized}).`,
     });
-    return {
-      buyer,
-      verificationEmailSent: registeredUid.verificationEmailSent,
-      verificationWarning: registeredUid.verificationWarning,
-    };
+    return { buyer };
   } catch (err) {
     throw new Error(mapFirebaseError(err));
   }
@@ -2587,8 +2601,6 @@ export async function registerMerchant(payload: {
   storeName: string;
   seniat: SeniatVerificationResult;
   photoWarning?: string;
-  verificationEmailSent: boolean;
-  verificationWarning?: string;
 }> {
   await persistenceReady;
 
@@ -2819,15 +2831,8 @@ export async function registerMerchant(payload: {
         throw writeErr;
       }
 
-      let verificationEmailSent = Boolean(credUser?.emailVerified);
-      let verificationWarning: string | undefined;
-      if (credUser && !credUser.emailVerified) {
-        try {
-          await sendEmailVerification(credUser);
-          verificationEmailSent = true;
-        } catch (verErr) {
-          verificationWarning = mapFirebaseError(verErr);
-        }
+      if (createdNewAuthUser && credUser) {
+        await sendEmailVerification(credUser).catch(() => undefined);
       }
 
       await writeAuditLog({
@@ -2840,14 +2845,7 @@ export async function registerMerchant(payload: {
       });
 
       await signOut(auth).catch(() => undefined);
-      return {
-        email: cleanEmail,
-        storeName: cleanStore,
-        seniat,
-        photoWarning,
-        verificationEmailSent,
-        verificationWarning,
-      };
+      return { email: cleanEmail, storeName: cleanStore, seniat, photoWarning };
     });
   } catch (err) {
     throw new Error(mapFirebaseError(err));
@@ -3499,6 +3497,18 @@ function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid = '')
   const rawUsd = Number(p.precio_usd || 0);
   const rawVes = Number(p.precio_ves || 0);
   const rawStock = typeof p.stock === 'number' && Number.isFinite(p.stock) ? Math.max(0, Math.floor(p.stock)) : 0;
+  const rawApproval =
+    p.estado_aprobacion === 'pending_review' ||
+    p.estado_aprobacion === 'approved' ||
+    p.estado_aprobacion === 'rejected'
+      ? (p.estado_aprobacion as ProductApprovalStatus)
+      : undefined;
+  const adminApproved =
+    typeof p.aprobado_admin === 'boolean'
+      ? p.aprobado_admin
+      : rawApproval
+        ? rawApproval === 'approved'
+        : undefined;
   return {
     id,
     merchantId: String(p.vendedor_uid || fallbackUid),
@@ -3506,6 +3516,7 @@ function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid = '')
     storeSlug: typeof p.slug_tienda === 'string' ? p.slug_tienda : undefined,
     name: String(p.nombre || ''),
     description: String(p.descripcion || ''),
+    barcode: typeof p.codigo_barras === 'string' && p.codigo_barras.trim() ? p.codigo_barras.trim() : undefined,
     category: String(p.categoria || 'Otros'),
     subcategory: String(p.subcategoria || ''),
     price: Number(p.precio || 0),
@@ -3524,9 +3535,21 @@ function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid = '')
     imageSource: p.image_source === 'google_preset' ? 'google_preset' : 'upload',
     googleSourceUrl: typeof p.google_source_url === 'string' && p.google_source_url ? p.google_source_url : undefined,
     moderatedBlocked: Boolean(p.bloqueado_admin),
+    ...(rawApproval ? { approvalStatus: rawApproval } : {}),
+    ...(adminApproved !== undefined ? { adminApproved } : {}),
+    ...(typeof p.revisado_por_uid === 'string' && p.revisado_por_uid ? { reviewedByUid: p.revisado_por_uid } : {}),
+    ...(typeof p.revisado_por_nombre === 'string' && p.revisado_por_nombre ? { reviewedByName: p.revisado_por_nombre } : {}),
+    ...(typeof p.motivo_rechazo_admin === 'string' && p.motivo_rechazo_admin ? { rejectionReason: p.motivo_rechazo_admin } : {}),
     createdAt: toIsoDate(p.created_at),
     updatedAt: toIsoDate(p.updated_at),
   };
+}
+
+function isProductPubliclyVisible(p: Product): boolean {
+  if (p.moderatedBlocked || !p.available) return false;
+  if (p.approvalStatus === 'pending_review' || p.approvalStatus === 'rejected') return false;
+  if (p.adminApproved === false) return false;
+  return true;
 }
 
 export async function getProducts(uid: string): Promise<{ products: Product[] }> {
@@ -3579,7 +3602,7 @@ export async function listAllActiveProducts(merchantIds?: string[]): Promise<Pro
       for (const p of group) {
         if (seenIds.has(p.id)) continue;
         seenIds.add(p.id);
-        if (!p.moderatedBlocked && p.available) {
+        if (isProductPubliclyVisible(p)) {
           collected.push(p);
         }
       }
@@ -3666,7 +3689,63 @@ export async function adminSetProductBlocked(productId: string, blocked: boolean
   await updateDoc(doc(db, COLLECTIONS.PRODUCTS, productId), {
     bloqueado_admin: blocked,
     disponible: !blocked,
+    ...(blocked ? { estado_aprobacion: 'rejected', aprobado_admin: false } : {}),
     updated_at: serverTimestamp(),
+  });
+}
+
+export async function adminReviewProduct(
+  product: Product,
+  decision: 'approved' | 'rejected',
+  reason: string,
+  admin: { uid: string; name: string }
+): Promise<void> {
+  const cleanReason = reason.trim().slice(0, 350);
+  if (decision === 'rejected' && cleanReason.length < 4) {
+    throw new Error('Indica el motivo del rechazo del producto (mínimo 4 caracteres).');
+  }
+  const updates: Record<string, unknown> = {
+    estado_aprobacion: decision,
+    aprobado_admin: decision === 'approved',
+    bloqueado_admin: decision === 'rejected',
+    disponible: decision === 'approved' ? product.stock > 0 : false,
+    motivo_rechazo_admin: decision === 'rejected' ? cleanReason : '',
+    revisado_por_uid: admin.uid,
+    revisado_por_nombre: admin.name.slice(0, 120),
+    updated_at: serverTimestamp(),
+  };
+  try {
+    await updateDoc(doc(db, COLLECTIONS.PRODUCTS, product.id), updates);
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.PRODUCTS}/${product.id}`);
+    }
+    throw err;
+  }
+
+  await sendNotification({
+    targetUid: product.merchantId,
+    targetRole: 'vendedor',
+    eventKey: 'registro_aprobado_rechazado',
+    title:
+      decision === 'approved'
+        ? `Producto aprobado: ${product.name}`
+        : `Producto rechazado: ${product.name}`,
+    body:
+      decision === 'approved'
+        ? `Tu producto "${product.name}"${product.barcode ? ` (Cód. ${product.barcode})` : ''} fue aprobado por Administración y ya está visible en el marketplace.`
+        : `Tu producto "${product.name}" fue rechazado por Administración: ${cleanReason}.`,
+    linkModule: 'comercios',
+    referenceId: product.id,
+  });
+
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: decision === 'approved' ? 'PRODUCT_APPROVED' : 'PRODUCT_REJECTED',
+    targetType: 'producto',
+    targetId: product.id,
+    details: `${product.name} (${product.storeName}) · ${cleanReason || decision}`,
   });
 }
 
@@ -3781,6 +3860,7 @@ export async function createProduct(payload: {
   exchangeRate: number | null;
   name: string;
   description: string;
+  barcode: string;
   category: string;
   subcategory: string;
   price: number;
@@ -3799,12 +3879,16 @@ export async function createProduct(payload: {
 
   const cleanName = payload.name.trim().slice(0, 120);
   const cleanDescription = payload.description.trim().slice(0, 500);
+  const cleanBarcode = normalizeBarcodeValue(payload.barcode);
   const cleanCategory = payload.category.trim().slice(0, 60);
   const cleanSubcategory = payload.subcategory.trim().slice(0, 80);
   const cleanStock = Math.floor(Number(payload.stock));
 
   if (cleanName.length < 2) throw new Error('El nombre del producto debe tener al menos 2 caracteres.');
   if (cleanDescription.length < 5) throw new Error('La descripción debe tener al menos 5 caracteres.');
+  if (!isValidProductBarcode(cleanBarcode)) {
+    throw new Error('Escanea con la cámara o ingresa un código de barras válido (4 a 64 caracteres).');
+  }
   if (!(payload.price > 0)) throw new Error('El precio debe ser mayor a 0.');
   if (!Number.isFinite(cleanStock) || cleanStock < 0) throw new Error('Stock inválido.');
   if (payload.merchant.docType === 'CEDULA' && payload.imageSource !== 'google_preset') {
@@ -3843,6 +3927,7 @@ export async function createProduct(payload: {
     slug_tienda: payload.merchant.slug,
     nombre: cleanName,
     descripcion: cleanDescription,
+    codigo_barras: cleanBarcode,
     categoria: cleanCategory,
     subcategoria: cleanSubcategory,
     precio: payload.price,
@@ -3856,6 +3941,11 @@ export async function createProduct(payload: {
         : 0,
     disponible: payload.available !== false,
     bloqueado_admin: false,
+    estado_aprobacion: 'pending_review',
+    aprobado_admin: false,
+    motivo_rechazo_admin: '',
+    revisado_por_uid: '',
+    revisado_por_nombre: '',
     tasa_usd_ves: rate ?? 0,
     stock: cleanStock,
     ventas_totales: 0,
@@ -3868,7 +3958,25 @@ export async function createProduct(payload: {
     updated_at: serverTimestamp(),
   };
 
-  const ref = await addDoc(collection(db, COLLECTIONS.PRODUCTS), docData);
+  let ref;
+  try {
+    ref = await addDoc(collection(db, COLLECTIONS.PRODUCTS), docData);
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.PRODUCTS);
+    }
+    throw err;
+  }
+
+  await writeAuditLog({
+    actorName: payload.merchant.storeName,
+    actorRole: 'vendedor',
+    action: 'PRODUCT_SUBMITTED_FOR_ADMIN_REVIEW',
+    targetType: 'producto',
+    targetId: ref.id,
+    details: `${cleanName} · Cód. ${cleanBarcode} · Pendiente aprobación admin`,
+  });
+
   return {
     photoWarning,
     moderation,
@@ -3880,6 +3988,7 @@ export async function updateProduct(payload: {
   product: Product;
   name: string;
   description: string;
+  barcode?: string;
   category: string;
   subcategory: string;
   price: number;
@@ -3894,9 +4003,15 @@ export async function updateProduct(payload: {
   if (!user) throw new Error('Inicia sesión para editar productos.');
   const cleanName = payload.name.trim().slice(0, 120);
   const cleanDescription = payload.description.trim().slice(0, 500);
+  const rawBarcode = payload.barcode !== undefined ? payload.barcode : payload.product.barcode || '';
+  const cleanBarcode = normalizeBarcodeValue(rawBarcode);
   const cleanCategory = payload.category.trim().slice(0, 60);
   const cleanSubcategory = payload.subcategory.trim().slice(0, 80);
   const cleanStock = Math.floor(Number(payload.stock));
+
+  if (!isValidProductBarcode(cleanBarcode)) {
+    throw new Error('Escanea o ingresa un código de barras válido (4 a 64 caracteres).');
+  }
 
   const moderation = await moderateProductContent({
     title: cleanName,
@@ -3911,9 +4026,23 @@ export async function updateProduct(payload: {
   const priceUsd = payload.currency === 'USD' ? payload.price : rate > 0 ? round2(payload.price / rate) : 0;
   const priceVes = payload.currency === 'VES' ? payload.price : rate > 0 ? round2(payload.price * rate) : 0;
 
-  await updateDoc(doc(db, COLLECTIONS.PRODUCTS, payload.product.id), {
+  const substantiveChange =
+    cleanName !== payload.product.name ||
+    cleanDescription !== payload.product.description ||
+    cleanBarcode !== (payload.product.barcode || '') ||
+    cleanCategory !== payload.product.category ||
+    cleanSubcategory !== payload.product.subcategory;
+
+  const nextApprovalStatus: ProductApprovalStatus =
+    substantiveChange || payload.product.approvalStatus === 'rejected'
+      ? 'pending_review'
+      : payload.product.approvalStatus || 'approved';
+  const nextAdminApproved = nextApprovalStatus === 'approved';
+
+  const updates: Record<string, unknown> = {
     nombre: cleanName,
     descripcion: cleanDescription,
+    codigo_barras: cleanBarcode,
     categoria: cleanCategory,
     subcategoria: cleanSubcategory,
     precio: payload.price,
@@ -3926,16 +4055,29 @@ export async function updateProduct(payload: {
         ? round2(payload.offerPriceUsd)
         : 0,
     disponible: payload.available !== false,
+    estado_aprobacion: nextApprovalStatus,
+    aprobado_admin: nextAdminApproved,
+    ...(nextApprovalStatus === 'pending_review' ? { motivo_rechazo_admin: '' } : {}),
     tasa_usd_ves: rate,
     stock: cleanStock,
     updated_at: serverTimestamp(),
-  });
+  };
+
+  try {
+    await updateDoc(doc(db, COLLECTIONS.PRODUCTS, payload.product.id), updates);
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.PRODUCTS}/${payload.product.id}`);
+    }
+    throw err;
+  }
 
   return {
     product: {
       ...payload.product,
       name: cleanName,
       description: cleanDescription,
+      barcode: cleanBarcode,
       category: cleanCategory,
       subcategory: cleanSubcategory,
       price: payload.price,
@@ -3945,6 +4087,8 @@ export async function updateProduct(payload: {
       isOffer: Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0),
       offerPriceUsd: payload.isOffer && payload.offerPriceUsd ? round2(payload.offerPriceUsd) : null,
       available: payload.available !== false,
+      approvalStatus: nextApprovalStatus,
+      adminApproved: nextAdminApproved,
       stock: cleanStock,
     },
   };
@@ -4042,7 +4186,7 @@ export async function loadPublicStoreBySlug(slug: string): Promise<{
       suspendedUntil: typeof data.suspension_hasta === 'string' ? data.suspension_hasta : undefined,
       ratingAverage: Number(data.calificacion_promedio || 0),
       ratingCount: Number(data.calificacion_total || 0),
-      products: products.filter((p) => !p.moderatedBlocked && p.available),
+      products: products.filter((p) => isProductPubliclyVisible(p)),
     },
   };
 }
@@ -4436,9 +4580,14 @@ export async function submitMultiStoreCheckout(payload: {
 
   let productsSubtotalSum = 0;
   let deliveryTotalSum = 0;
-
-  const batch = writeBatch(db);
   const createdSubOrders: SubOrder[] = [];
+
+  const allCheckoutItems = payload.storeGroups.flatMap((g) => g.items);
+  const preparedSubOrders: Array<{
+    subRef: ReturnType<typeof doc>;
+    subDoc: Record<string, unknown>;
+    items: CartItem[];
+  }> = [];
 
   for (let i = 0; i < payload.storeGroups.length; i++) {
     const group = payload.storeGroups[i];
@@ -4489,17 +4638,8 @@ export async function submitMultiStoreCheckout(payload: {
       created_at: serverTimestamp(),
       updated_at: serverTimestamp(),
     };
-    batch.set(subRef, subDoc);
+    preparedSubOrders.push({ subRef, subDoc, items: group.items });
     createdSubOrders.push(mapSubOrder(subRef.id, { ...subDoc, created_at: new Date(), updated_at: new Date() }));
-
-    // Update stock & sales count cleanly
-    for (const it of group.items) {
-      const nextStock = Math.max(0, it.maxStock - it.quantity);
-      batch.update(doc(db, COLLECTIONS.PRODUCTS, it.productId), {
-        stock: nextStock,
-        updated_at: serverTimestamp(),
-      });
-    }
   }
 
   const grandTotalUsd = round2(productsSubtotalSum + deliveryTotalSum);
@@ -4528,9 +4668,66 @@ export async function submitMultiStoreCheckout(payload: {
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
   };
-  batch.set(masterRef, masterDoc);
 
-  await withTimeout(batch.commit(), 'registrar compra multitienda en Firestore', 25000);
+  const uniqueProductIds = Array.from(new Set(allCheckoutItems.map((it) => it.productId)));
+  const qtyByProductId = new Map<string, number>();
+  for (const it of allCheckoutItems) {
+    qtyByProductId.set(it.productId, (qtyByProductId.get(it.productId) || 0) + Math.max(1, Math.floor(it.quantity)));
+  }
+
+  await withTimeout(
+    runTransaction(db, async (tx) => {
+      const prodSnaps = await Promise.all(
+        uniqueProductIds.map((pid) => tx.get(doc(db, COLLECTIONS.PRODUCTS, pid)))
+      );
+
+      const updates: Array<{
+        ref: ReturnType<typeof doc>;
+        nextStock: number;
+        nextSales: number;
+        nextAvailable: boolean;
+      }> = [];
+
+      for (let i = 0; i < uniqueProductIds.length; i++) {
+        const pid = uniqueProductIds[i];
+        const snap = prodSnaps[i];
+        const qtyNeeded = qtyByProductId.get(pid) || 0;
+        if (!snap.exists()) {
+          throw new Error('Uno de los productos de tu carrito ya no existe.');
+        }
+        const pData = snap.data() as Record<string, unknown>;
+        const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
+        if (currentStock < qtyNeeded) {
+          throw new Error(
+            `Stock insuficiente para "${String(pData.nombre || 'producto')}". Disponible: ${currentStock}, solicitado: ${qtyNeeded}.`
+          );
+        }
+        const nextStock = currentStock - qtyNeeded;
+        const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
+        updates.push({
+          ref: doc(db, COLLECTIONS.PRODUCTS, pid),
+          nextStock,
+          nextSales: currentSales + qtyNeeded,
+          nextAvailable: nextStock > 0 ? pData.disponible !== false : false,
+        });
+      }
+
+      for (const entry of preparedSubOrders) {
+        tx.set(entry.subRef, entry.subDoc);
+      }
+      tx.set(masterRef, masterDoc);
+      for (const u of updates) {
+        tx.update(u.ref, {
+          stock: u.nextStock,
+          ventas_totales: u.nextSales,
+          disponible: u.nextAvailable,
+          updated_at: serverTimestamp(),
+        });
+      }
+    }),
+    'registrar compra multitienda en Firestore',
+    25000
+  );
 
   await sendNotification({
     targetUid: user.uid,
@@ -6440,8 +6637,11 @@ export async function adminUnsuspendMerchant(
 
 export async function getAiStatus(probe = false): Promise<{
   configured: boolean;
+  ready?: boolean;
   geminiConfigured: boolean;
   geminiReady?: boolean;
+  geminiKeyFormatHint?: string;
+  geminiError?: string;
   groqConfigured: boolean;
   groqKeyCount: number;
   groqHealthyCount?: number;
@@ -6452,8 +6652,10 @@ export async function getAiStatus(probe = false): Promise<{
   if (isStaticNoBackendHost() || (!probe && isBackendCurrentlyOffline())) {
     return {
       configured: false,
+      ready: false,
       geminiConfigured: false,
       geminiReady: false,
+      geminiKeyFormatHint: 'missing',
       groqConfigured: false,
       groqKeyCount: 0,
       groqHealthyCount: 0,
@@ -6464,6 +6666,7 @@ export async function getAiStatus(probe = false): Promise<{
   } catch {
     return {
       configured: false,
+      ready: false,
       geminiConfigured: false,
       geminiReady: false,
       groqConfigured: false,
@@ -7120,9 +7323,11 @@ function mapDespensaSaleDoc(id: string, data: Record<string, unknown>): Despensa
   const rawStatus: DespensaSaleStatus =
     data.estado === 'pagado_verificado'
       ? 'pagado_verificado'
-      : data.estado === 'fiado_pendiente'
-        ? 'fiado_pendiente'
-        : 'pendiente_verificacion';
+      : data.estado === 'pendiente_confirmacion_comprador'
+        ? 'pendiente_confirmacion_comprador'
+        : data.estado === 'fiado_pendiente'
+          ? 'fiado_pendiente'
+          : 'pendiente_verificacion';
   const rawOrigin: DespensaOrigin = data.origen === 'comprador_online' ? 'comprador_online' : 'tienda_pos';
   const rawDeliveryStatus: DespensaDeliveryStatus | undefined =
     data.entrega_estado === 'en_camino'
@@ -7168,6 +7373,10 @@ function mapDespensaSaleDoc(id: string, data: Record<string, unknown>): Despensa
       : {}),
     paymentVerified: Boolean(data.pago_verificado),
     stockDeducted: Boolean(data.stock_descontado),
+    ...(typeof data.comprador_confirmado === 'boolean' ? { buyerConfirmed: data.comprador_confirmado } : {}),
+    ...(data.comprador_confirmado_at ? { buyerConfirmedAt: toIsoDate(data.comprador_confirmado_at) } : {}),
+    ...(typeof data.vendedor_confirmado === 'boolean' ? { sellerConfirmed: data.vendedor_confirmado } : {}),
+    ...(data.vendedor_confirmado_at ? { sellerConfirmedAt: toIsoDate(data.vendedor_confirmado_at) } : {}),
     status: rawStatus,
     items,
     totalItemsCount: Math.max(1, Math.floor(Number(data.total_unidades || items.reduce((a, b) => a + b.quantity, 0)))),
@@ -7233,6 +7442,7 @@ export async function createDespensaSale(payload: {
   customerPhone: string;
   paymentType: DespensaPaymentType;
   verifyPaymentNow: boolean;
+  confirmFiadoNow?: boolean;
   paymentMethodNote?: string;
   notes?: string;
   exchangeRate: number | null;
@@ -7296,6 +7506,8 @@ export async function createDespensaSale(payload: {
   const totalVes = round2(normalizedItems.reduce((acc, it) => acc + it.subtotalVes, 0));
 
   const verifyNow = payload.paymentType === 'pago_tienda' && payload.verifyPaymentNow;
+  const confirmFiado = payload.paymentType === 'fiado' && payload.confirmFiadoNow !== false;
+  const deductStockNow = verifyNow || confirmFiado;
   const status: DespensaSaleStatus = verifyNow
     ? 'pagado_verificado'
     : payload.paymentType === 'fiado'
@@ -7316,7 +7528,8 @@ export async function createDespensaSale(payload: {
     tipo_pago: payload.paymentType,
     ...(cleanMethodNote ? { metodo_pago_detalle: cleanMethodNote } : {}),
     pago_verificado: verifyNow,
-    stock_descontado: verifyNow,
+    stock_descontado: deductStockNow,
+    ...(confirmFiado ? { vendedor_confirmado: true, vendedor_confirmado_at: serverTimestamp() } : {}),
     estado: status,
     items: normalizedItems,
     total_unidades: totalItemsCount,
@@ -7329,7 +7542,7 @@ export async function createDespensaSale(payload: {
     updated_at: serverTimestamp(),
   };
 
-  if (verifyNow) {
+  if (deductStockNow) {
     await runTransaction(db, async (tx) => {
       const prodSnapshots = await Promise.all(
         normalizedItems.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId)))
@@ -7391,7 +7604,8 @@ export async function createDespensaSale(payload: {
       paymentType: payload.paymentType,
       ...(cleanMethodNote ? { paymentMethodNote: cleanMethodNote } : {}),
       paymentVerified: verifyNow,
-      stockDeducted: verifyNow,
+      stockDeducted: deductStockNow,
+      ...(confirmFiado ? { sellerConfirmed: true, sellerConfirmedAt: nowIso } : {}),
       status,
       items: normalizedItems,
       totalItemsCount,
@@ -7477,9 +7691,12 @@ export async function submitBuyerFiadoCheckout(payload: {
     throw new Error('Completa tu nombre y teléfono en tu perfil para solicitar fiado.');
   }
 
-  const batch = writeBatch(db);
   const nowIso = new Date().toISOString();
-  const createdRecords: DespensaSaleRecord[] = [];
+  const preparedSales: Array<{
+    ref: ReturnType<typeof doc>;
+    docPayload: Record<string, unknown>;
+    record: DespensaSaleRecord;
+  }> = [];
 
   for (const group of payload.storeGroups) {
     if (group.items.length === 0 || group.items.length > 40) {
@@ -7533,7 +7750,9 @@ export async function submitBuyerFiadoCheckout(payload: {
       tipo_pago: 'fiado',
       metodo_pago_detalle: 'Fiado a domicilio (AlExpressVE)',
       pago_verificado: false,
-      stock_descontado: false,
+      stock_descontado: true,
+      comprador_confirmado: true,
+      comprador_confirmado_at: serverTimestamp(),
       estado: 'fiado_pendiente',
       items: normalizedItems,
       total_unidades: totalItemsCount,
@@ -7545,45 +7764,113 @@ export async function submitBuyerFiadoCheckout(payload: {
       updated_at: serverTimestamp(),
     };
 
-    batch.set(saleRef, docPayload);
-    createdRecords.push({
-      id: saleRef.id,
-      merchantId: group.merchantId,
-      storeName: group.storeName,
-      origin: 'comprador_online',
-      buyerUid: user.uid,
-      customerName: cleanCustomerName,
-      customerPhone: cleanCustomerPhone,
-      ...(cleanCustomerCedula ? { customerCedula: cleanCustomerCedula } : {}),
-      ...(cleanCustomerEmail ? { customerEmail: cleanCustomerEmail } : {}),
-      requiresDelivery: true,
-      deliveryAddress: cleanAddress,
-      deliveryLocation: payload.deliveryLocation,
-      deliveryZoneLabel: zoneLabel,
-      deliveryStatus: 'pendiente_despacho',
-      productsSubtotalUsd,
-      deliveryCostUsd,
-      paymentType: 'fiado',
-      paymentMethodNote: 'Fiado a domicilio (AlExpressVE)',
-      paymentVerified: false,
-      stockDeducted: false,
-      status: 'fiado_pendiente',
-      items: normalizedItems,
-      totalItemsCount,
-      totalUsd,
-      totalVes,
-      exchangeRate: rate,
-      ...(cleanNotes ? { notes: cleanNotes } : {}),
-      createdAt: nowIso,
-      updatedAt: nowIso,
+    preparedSales.push({
+      ref: saleRef,
+      docPayload,
+      record: {
+        id: saleRef.id,
+        merchantId: group.merchantId,
+        storeName: group.storeName,
+        origin: 'comprador_online',
+        buyerUid: user.uid,
+        customerName: cleanCustomerName,
+        customerPhone: cleanCustomerPhone,
+        ...(cleanCustomerCedula ? { customerCedula: cleanCustomerCedula } : {}),
+        ...(cleanCustomerEmail ? { customerEmail: cleanCustomerEmail } : {}),
+        requiresDelivery: true,
+        deliveryAddress: cleanAddress,
+        deliveryLocation: payload.deliveryLocation,
+        deliveryZoneLabel: zoneLabel,
+        deliveryStatus: 'pendiente_despacho',
+        productsSubtotalUsd,
+        deliveryCostUsd,
+        paymentType: 'fiado',
+        paymentMethodNote: 'Fiado a domicilio (AlExpressVE)',
+        paymentVerified: false,
+        stockDeducted: true,
+        buyerConfirmed: true,
+        buyerConfirmedAt: nowIso,
+        status: 'fiado_pendiente',
+        items: normalizedItems,
+        totalItemsCount,
+        totalUsd,
+        totalVes,
+        exchangeRate: rate,
+        ...(cleanNotes ? { notes: cleanNotes } : {}),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
     });
   }
 
-  try {
-    await withTimeout(batch.commit(), 'registrar pedido fiado en almacén del vendedor', 25000);
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.DESPENSA_SALES);
+  const allItems = preparedSales.flatMap((s) => s.record.items);
+  const uniqueProductIds = Array.from(new Set(allItems.map((it) => it.productId)));
+  const qtyByProductId = new Map<string, number>();
+  for (const it of allItems) {
+    qtyByProductId.set(it.productId, (qtyByProductId.get(it.productId) || 0) + it.quantity);
   }
+
+  try {
+    await withTimeout(
+      runTransaction(db, async (tx) => {
+        const prodSnaps = await Promise.all(
+          uniqueProductIds.map((pid) => tx.get(doc(db, COLLECTIONS.PRODUCTS, pid)))
+        );
+
+        const stockUpdates: Array<{
+          ref: ReturnType<typeof doc>;
+          nextStock: number;
+          nextSales: number;
+          nextAvailable: boolean;
+        }> = [];
+
+        for (let i = 0; i < uniqueProductIds.length; i++) {
+          const pid = uniqueProductIds[i];
+          const snap = prodSnaps[i];
+          const qtyNeeded = qtyByProductId.get(pid) || 0;
+          if (!snap.exists()) {
+            throw new Error('Uno de los productos ya no existe en el catálogo.');
+          }
+          const pData = snap.data() as Record<string, unknown>;
+          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
+          if (currentStock < qtyNeeded) {
+            throw new Error(
+              `Stock insuficiente para "${String(pData.nombre || 'producto')}". Disponible: ${currentStock}, solicitado: ${qtyNeeded}.`
+            );
+          }
+          const nextStock = currentStock - qtyNeeded;
+          const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
+          stockUpdates.push({
+            ref: doc(db, COLLECTIONS.PRODUCTS, pid),
+            nextStock,
+            nextSales: currentSales + qtyNeeded,
+            nextAvailable: nextStock > 0 ? pData.disponible !== false : false,
+          });
+        }
+
+        for (const s of preparedSales) {
+          tx.set(s.ref, s.docPayload);
+        }
+        for (const u of stockUpdates) {
+          tx.update(u.ref, {
+            stock: u.nextStock,
+            ventas_totales: u.nextSales,
+            disponible: u.nextAvailable,
+            updated_at: serverTimestamp(),
+          });
+        }
+      }),
+      'registrar pedido fiado confirmado y descontar inventario',
+      25000
+    );
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.DESPENSA_SALES);
+    }
+    throw err;
+  }
+
+  const createdRecords = preparedSales.map((s) => s.record);
 
   await Promise.all(
     createdRecords.map((rec) =>
@@ -7591,8 +7878,8 @@ export async function submitBuyerFiadoCheckout(payload: {
         targetUid: rec.merchantId,
         targetRole: 'vendedor',
         eventKey: 'pedido_confirmado',
-        title: `Nuevo pedido Fiado a domicilio — ${rec.customerName}`,
-        body: `Total $${rec.totalUsd.toFixed(2)} (${rec.totalItemsCount} uds). Revisa Almacén / Despensa → Fiados para llevarlo a ${rec.deliveryAddress || 'su domicilio'}.`,
+        title: `Nuevo pedido Fiado confirmado — ${rec.customerName}`,
+        body: `Total $${rec.totalUsd.toFixed(2)} (${rec.totalItemsCount} uds, stock descontado). Revisa Almacén / Despensa → Fiados para llevarlo a ${rec.deliveryAddress || 'su domicilio'}.`,
         linkModule: 'comercios',
         referenceId: rec.id,
       })
@@ -7602,13 +7889,164 @@ export async function submitBuyerFiadoCheckout(payload: {
   await writeAuditLog({
     actorName: cleanCustomerName,
     actorRole: 'comprador',
-    action: 'COMPRA_FIADO_ENVIADA_A_ALMACEN',
+    action: 'COMPRA_FIADO_CONFIRMADA_STOCK_DESCONTADO',
     targetType: 'ventas_despensa',
     targetId: createdRecords.map((r) => r.id).join(','),
-    details: `${createdRecords.length} tienda(s) · Entrega en ${cleanAddress}`,
+    details: `${createdRecords.length} tienda(s) · Entrega en ${cleanAddress} · Stock descontado inmediatamente`,
   });
 
   return { records: createdRecords };
+}
+
+export async function confirmBuyerFiadoRequest(
+  sale: DespensaSaleRecord,
+  buyer: BuyerAccount
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== buyer.id || sale.buyerUid !== buyer.id) {
+    throw new Error('Debes iniciar sesión como el comprador titular de esta solicitud.');
+  }
+
+  const saleRef = doc(db, COLLECTIONS.DESPENSA_SALES, sale.id);
+  try {
+    await runTransaction(db, async (tx) => {
+      const saleSnap = await tx.get(saleRef);
+      if (!saleSnap.exists()) throw new Error('La solicitud de fiado ya no existe.');
+      const saleData = saleSnap.data() as Record<string, unknown>;
+      if (Boolean(saleData.comprador_confirmado)) return;
+
+      const mapped = mapDespensaSaleDoc(saleSnap.id, saleData);
+      const alreadyDeducted = Boolean(saleData.stock_descontado);
+      const prodSnapshots = alreadyDeducted
+        ? []
+        : await Promise.all(mapped.items.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId))));
+
+      const updates: Array<{
+        ref: ReturnType<typeof doc>;
+        nextStock: number;
+        nextSales: number;
+        nextAvailable: boolean;
+      }> = [];
+
+      if (!alreadyDeducted) {
+        for (let i = 0; i < mapped.items.length; i++) {
+          const item = mapped.items[i];
+          const snap = prodSnapshots[i];
+          if (!snap.exists()) {
+            throw new Error(`El producto "${item.name}" ya no existe en el catálogo.`);
+          }
+          const pData = snap.data() as Record<string, unknown>;
+          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
+          if (currentStock < item.quantity) {
+            throw new Error(`Stock insuficiente para "${item.name}" (${currentStock} disponible).`);
+          }
+          const nextStock = currentStock - item.quantity;
+          const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
+          updates.push({
+            ref: doc(db, COLLECTIONS.PRODUCTS, item.productId),
+            nextStock,
+            nextSales: currentSales + item.quantity,
+            nextAvailable: nextStock > 0 ? pData.disponible !== false : false,
+          });
+        }
+      }
+
+      tx.update(saleRef, {
+        comprador_confirmado: true,
+        comprador_confirmado_at: serverTimestamp(),
+        stock_descontado: true,
+        estado: 'fiado_pendiente',
+        updated_at: serverTimestamp(),
+      });
+
+      for (const u of updates) {
+        tx.update(u.ref, {
+          stock: u.nextStock,
+          ventas_totales: u.nextSales,
+          disponible: u.nextAvailable,
+          updated_at: serverTimestamp(),
+        });
+      }
+    });
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DESPENSA_SALES}/${sale.id}`);
+    }
+    throw err;
+  }
+
+  await sendNotification({
+    targetUid: sale.merchantId,
+    targetRole: 'vendedor',
+    eventKey: 'pedido_confirmado',
+    title: `Fiado confirmado por ${buyer.fullName}`,
+    body: `${buyer.fullName} confirmó la solicitud de fiado (#${sale.id.slice(0, 6)}). El inventario fue descontado.`,
+    linkModule: 'comercios',
+    referenceId: sale.id,
+  });
+}
+
+export async function confirmSellerFiadoAndDeductStock(sale: DespensaSaleRecord): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== sale.merchantId) {
+    throw new Error('Debes iniciar sesión como dueño del comercio para confirmar este fiado.');
+  }
+
+  const saleRef = doc(db, COLLECTIONS.DESPENSA_SALES, sale.id);
+  try {
+    await runTransaction(db, async (tx) => {
+      const saleSnap = await tx.get(saleRef);
+      if (!saleSnap.exists()) throw new Error('El registro de fiado no existe.');
+      const saleData = saleSnap.data() as Record<string, unknown>;
+      if (Boolean(saleData.stock_descontado)) return;
+
+      const mapped = mapDespensaSaleDoc(saleSnap.id, saleData);
+      const prodSnapshots = await Promise.all(
+        mapped.items.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId)))
+      );
+
+      for (let i = 0; i < mapped.items.length; i++) {
+        const item = mapped.items[i];
+        const snap = prodSnapshots[i];
+        if (!snap.exists()) {
+          throw new Error(`El producto "${item.name}" ya no existe en el catálogo.`);
+        }
+        const pData = snap.data() as Record<string, unknown>;
+        const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
+        if (currentStock < item.quantity) {
+          throw new Error(`Stock insuficiente para "${item.name}" (${currentStock} disponible).`);
+        }
+      }
+
+      tx.update(saleRef, {
+        vendedor_confirmado: true,
+        vendedor_confirmado_at: serverTimestamp(),
+        stock_descontado: true,
+        estado: 'fiado_pendiente',
+        updated_at: serverTimestamp(),
+      });
+
+      for (let i = 0; i < mapped.items.length; i++) {
+        const item = mapped.items[i];
+        const snap = prodSnapshots[i];
+        const pData = snap.data() as Record<string, unknown>;
+        const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
+        const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
+        const nextStock = Math.max(0, currentStock - item.quantity);
+        tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
+          stock: nextStock,
+          ventas_totales: currentSales + item.quantity,
+          disponible: nextStock > 0 ? pData.disponible !== false : false,
+          updated_at: serverTimestamp(),
+        });
+      }
+    });
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DESPENSA_SALES}/${sale.id}`);
+    }
+    throw err;
+  }
 }
 
 export async function updateDespensaDeliveryStatus(
@@ -7670,14 +8108,15 @@ export async function verifyDespensaSalePayment(
       throw new Error('El registro de Despensa no existe.');
     }
     const saleData = saleSnap.data() as Record<string, unknown>;
-    if (Boolean(saleData.pago_verificado) || Boolean(saleData.stock_descontado)) {
-      throw new Error('Este pago ya fue verificado y descontado del inventario.');
+    if (Boolean(saleData.pago_verificado)) {
+      throw new Error('Este pago ya fue verificado previamente.');
     }
 
     const mapped = mapDespensaSaleDoc(saleSnap.id, saleData);
-    const prodSnapshots = await Promise.all(
-      mapped.items.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId)))
-    );
+    const alreadyDeducted = Boolean(saleData.stock_descontado);
+    const prodSnapshots = alreadyDeducted
+      ? []
+      : await Promise.all(mapped.items.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId))));
 
     tx.update(saleRef, {
       pago_verificado: true,
@@ -7689,30 +8128,73 @@ export async function verifyDespensaSalePayment(
       updated_at: serverTimestamp(),
     });
 
-    for (let i = 0; i < mapped.items.length; i++) {
-      const item = mapped.items[i];
-      const snap = prodSnapshots[i];
-      if (!snap.exists()) continue;
-      const pData = snap.data() as Record<string, unknown>;
-      if (String(pData.vendedor_uid || '') !== user.uid) continue;
-      const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-      const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
-      const nextStock = Math.max(0, currentStock - item.quantity);
-      tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
-        stock: nextStock,
-        ventas_totales: currentSales + item.quantity,
-        disponible: nextStock > 0 ? pData.disponible !== false : false,
-        updated_at: serverTimestamp(),
-      });
+    if (!alreadyDeducted) {
+      for (let i = 0; i < mapped.items.length; i++) {
+        const item = mapped.items[i];
+        const snap = prodSnapshots[i];
+        if (!snap.exists()) continue;
+        const pData = snap.data() as Record<string, unknown>;
+        if (String(pData.vendedor_uid || '') !== user.uid) continue;
+        const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
+        const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
+        const nextStock = Math.max(0, currentStock - item.quantity);
+        tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
+          stock: nextStock,
+          ventas_totales: currentSales + item.quantity,
+          disponible: nextStock > 0 ? pData.disponible !== false : false,
+          updated_at: serverTimestamp(),
+        });
+      }
     }
   });
 }
 
 export async function deleteUnverifiedDespensaSale(saleId: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sesión no activa.');
+
+  const saleRef = doc(db, COLLECTIONS.DESPENSA_SALES, saleId);
   try {
-    await deleteDoc(doc(db, COLLECTIONS.DESPENSA_SALES, saleId));
+    await runTransaction(db, async (tx) => {
+      const saleSnap = await tx.get(saleRef);
+      if (!saleSnap.exists()) return;
+      const saleData = saleSnap.data() as Record<string, unknown>;
+      if (Boolean(saleData.pago_verificado)) {
+        throw new Error('No puedes eliminar un registro con pago ya verificado.');
+      }
+
+      const mapped = mapDespensaSaleDoc(saleSnap.id, saleData);
+      const shouldRestoreStock = Boolean(saleData.stock_descontado) && String(saleData.vendedor_uid || '') === user.uid;
+      const prodSnapshots = shouldRestoreStock
+        ? await Promise.all(mapped.items.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId))))
+        : [];
+
+      if (shouldRestoreStock) {
+        for (let i = 0; i < mapped.items.length; i++) {
+          const item = mapped.items[i];
+          const snap = prodSnapshots[i];
+          if (!snap.exists()) continue;
+          const pData = snap.data() as Record<string, unknown>;
+          if (String(pData.vendedor_uid || '') !== user.uid) continue;
+          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
+          const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
+          const nextStock = currentStock + item.quantity;
+          tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
+            stock: nextStock,
+            ventas_totales: Math.max(0, currentSales - item.quantity),
+            disponible: pData.bloqueado_admin ? false : true,
+            updated_at: serverTimestamp(),
+          });
+        }
+      }
+
+      tx.delete(saleRef);
+    });
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `${COLLECTIONS.DESPENSA_SALES}/${saleId}`);
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.DELETE, `${COLLECTIONS.DESPENSA_SALES}/${saleId}`);
+    }
+    throw err;
   }
 }
 

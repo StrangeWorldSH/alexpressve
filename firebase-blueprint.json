@@ -216,16 +216,22 @@
     },
     "Product": {
       "title": "Product",
-      "description": "Catalog product with stock, USD/VES pricing, offer flags, and availability.",
+      "description": "Catalog product with mandatory barcode, stock, USD/VES pricing, offer flags, availability, and human-admin approval status.",
       "type": "object",
       "properties": {
         "vendedor_uid": { "type": "string" },
         "nombre": { "type": "string" },
+        "codigo_barras": { "type": "string", "minLength": 4, "maxLength": 64 },
         "categoria": { "type": "string" },
         "precio_usd": { "type": "number" },
-        "stock": { "type": "integer" }
+        "stock": { "type": "integer" },
+        "estado_aprobacion": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "aprobado_admin": { "type": "boolean" },
+        "motivo_rechazo_admin": { "type": "string", "maxLength": 350 },
+        "revisado_por_uid": { "type": "string", "maxLength": 128 },
+        "revisado_por_nombre": { "type": "string", "maxLength": 120 }
       },
-      "required": ["vendedor_uid", "nombre", "categoria", "precio_usd", "stock"]
+      "required": ["vendedor_uid", "nombre", "codigo_barras", "categoria", "precio_usd", "stock"]
     },
     "MasterPurchase": {
       "title": "MasterPurchase",
@@ -362,7 +368,11 @@
         "metodo_pago_detalle": { "type": "string", "maxLength": 80 },
         "pago_verificado": { "type": "boolean" },
         "stock_descontado": { "type": "boolean" },
-        "estado": { "type": "string", "enum": ["pagado_verificado", "pendiente_verificacion", "fiado_pendiente"] },
+        "comprador_confirmado": { "type": "boolean" },
+        "comprador_confirmado_at": { "type": "string", "maxLength": 50 },
+        "vendedor_confirmado": { "type": "boolean" },
+        "vendedor_confirmado_at": { "type": "string", "maxLength": 50 },
+        "estado": { "type": "string", "enum": ["pagado_verificado", "pendiente_verificacion", "fiado_pendiente", "pendiente_confirmacion_comprador"] },
         "items": { "type": "array" },
         "total_unidades": { "type": "integer" },
         "total_usd": { "type": "number" },

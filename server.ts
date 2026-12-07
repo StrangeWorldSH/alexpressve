@@ -116,22 +116,24 @@ function parseFlexibleMediaDataUrl(rawUrl: string): {
   };
 }
 
-function cleanSecretEnvValue(raw: string | undefined): string {
-  const cleaned = (raw || '')
-    .trim()
-    .replace(/^['"]+|['"]+$/g, '')
-    .trim();
-  if (!cleaned || /^MY_[A-Z0-9_]+$/i.test(cleaned) || /^(YOUR_|PLACEHOLDER|REPLACE_ME|CHANGE_ME)/i.test(cleaned)) {
+function cleanEnvSecretValue(raw: string | undefined): string {
+  const trimmed = (raw || '').trim().replace(/^["']+|["']+$/g, '').trim();
+  if (!trimmed || /^MY_[A-Z0-9_]+$/i.test(trimmed) || /^YOUR_[A-Z0-9_]+$/i.test(trimmed)) {
     return '';
   }
-  return cleaned;
+  return trimmed;
+}
+
+function getResolvedGeminiApiKey(): string {
+  const primary = cleanEnvSecretValue(process.env.GEMINI_API_KEY);
+  const secondary = cleanEnvSecretValue(process.env.GOOGLE_API_KEY);
+  if (primary.startsWith('AIza')) return primary;
+  if (secondary.startsWith('AIza')) return secondary;
+  return primary || secondary;
 }
 
 function getGeminiClient(): GoogleGenAI | null {
-  const apiKey =
-    cleanSecretEnvValue(process.env.GEMINI_API_KEY) ||
-    cleanSecretEnvValue(process.env.GOOGLE_API_KEY) ||
-    cleanSecretEnvValue(process.env.GOOGLE_GENAI_API_KEY);
+  const apiKey = getResolvedGeminiApiKey();
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
@@ -184,7 +186,7 @@ function getConfiguredGroqKeys(): string[] {
   }
 
   for (const part of combined.split(/[\s,;]+/)) {
-    const clean = cleanSecretEnvValue(part.replace(/^['"\[\(]+|['"\]\)]+$/g, ''));
+    const clean = part.trim().replace(/^['"\[\(]+|['"\]\)]+$/g, '');
     if (clean.length >= 16 && !seen.has(clean)) {
       seen.add(clean);
       keys.push(clean);
@@ -639,7 +641,7 @@ async function generateGeminiWithFallback(params: {
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err || '');
-      const isAuthInvalid = /API_KEY_INVALID|UNAUTHENTICATED|INVALID_ARGUMENT.*API key|401/i.test(msg);
+      const isAuthInvalid = /API_KEY_INVALID|INVALID_ARGUMENT.*API key|401|403/i.test(msg);
       if (isAuthInvalid) throw err;
       geminiH4CooldownUntil = Date.now() + 90_000;
     }
@@ -665,10 +667,14 @@ function getProviderOrder(): Array<'gemini' | 'groq'> {
   const hasGroq = fallbackGroqCount > 0;
 
   if (hasGemini && hasGroq) {
-    if (Date.now() < geminiCooldownUntil && readyGroqCount > 0) {
+    if (readyGroqCount === 0) {
+      return ['gemini', 'groq'];
+    }
+    if (Date.now() < geminiCooldownUntil) {
       return ['groq', 'gemini'];
     }
-    return ['gemini', 'groq'];
+    aiProviderTurn = (aiProviderTurn + 1) % 2;
+    return aiProviderTurn === 0 ? ['gemini', 'groq'] : ['groq', 'gemini'];
   }
   if (hasGemini) return ['gemini'];
   if (hasGroq) return ['groq'];
@@ -2454,7 +2460,13 @@ async function createApp() {
   });
 
   app.get('/api/ai-status', async (req, res) => {
-    const geminiConfigured = Boolean(getGeminiClient());
+    const resolvedGeminiKey = getResolvedGeminiApiKey();
+    const geminiConfigured = Boolean(resolvedGeminiKey);
+    const geminiKeyFormatHint = !resolvedGeminiKey
+      ? 'missing'
+      : resolvedGeminiKey.startsWith('AIza')
+        ? 'google_api_key'
+        : 'non_standard_prefix';
     const groqKeys = getConfiguredGroqKeys();
     const shouldProbe = req.query.probe === '1';
 
@@ -2485,11 +2497,14 @@ async function createApp() {
       }
     }
 
+    const ready = geminiReady || groqHealthyCount > 0;
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       configured: geminiConfigured || groqKeys.length > 0,
+      ready,
       geminiConfigured,
       geminiReady,
+      geminiKeyFormatHint,
       ...(geminiError ? { geminiError } : {}),
       groqConfigured: groqKeys.length > 0,
       groqKeyCount: groqKeys.length,
@@ -3088,67 +3103,214 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
   const ADMIN_CODEBASE_KNOWLEDGE = `
 ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados):
 - Módulos compartiendo 1 base de datos Firestore ('marketplaceomnicanal' / DB 'ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702'):
-  1. AlExpressVE Compradores: registro obligatorio 18+ con Cédula, GPS VE y Pago Móvil privado para reembolsos + verificación KYC guiada + carrito multitienda + checkout único dividido en subpedidos por tienda + tracking 9 estados + reseñas verificadas.
-  2. AlExpressVE Comercios: registro RIF/Cédula SENIAT, horarios, tarifas de delivery por zonas, catálogo con ofertas y disponibilidad, subpedidos propios (sin poder aprobar pagos ni marcarse como pagado) y liquidaciones 80%/20%.
-  3. AlExpressVE Administración: 15 secciones con roles admin/super_admin, verificación KYC, aprobación manual de pagos, transferencias 80% a tiendas, reembolsos a compradores, tickets/chat en vivo, categorías y auditoría.
+  1. AlExpressVE Compradores: registro obligatorio 18+ con Cédula, GPS VE y Pago Móvil privado para reembolsos + verificación KYC enviada a revisión humana + carrito multitienda + Pago Móvil, Transferencia y Fiado confirmado con descuento inmediato de stock + tracking y reseñas verificadas.
+  2. AlExpressVE Comercios: registro RIF/Cédula SENIAT, horarios, tarifas de delivery por zonas, catálogo con código de barras obligatorio por cámara y aprobación administrativa, Almacén/Despensa con ventas en tienda y fiados confirmados, subpedidos propios y liquidaciones 80%/20%.
+  3. AlExpressVE Administración: 15 secciones con roles admin/super_admin (máximo 3 dispositivos por admin), validación humana exclusiva de identidad/KYC/RIF y aprobación/rechazo de productos, aprobación manual de pagos, transferencias 80% a tiendas, reembolsos, tickets/chat en vivo, categorías y auditoría.
 - Regla financiera estricta: 20% comisión AlExpressVE y 80% ganancia tienda aplican SOLO al valor de productos; el delivery tiene 0% comisión y se calcula aparte.`;
 
-  async function buildGroundedCatalogContext(idToken: string, uid: string | null): Promise<string> {
-    const baseUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents`;
-    const headers: Record<string, string> = idToken ? { Authorization: `Bearer ${idToken}` } : {};
+  async function runFirestoreQuery(
+    structuredQuery: Record<string, unknown>,
+    headers: Record<string, string>
+  ): Promise<Array<{ id: string; fields: Record<string, any> }>> {
+    const runQueryUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:runQuery`;
+    const resp = await fetch(runQueryUrl, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ structuredQuery }),
+      signal: AbortSignal.timeout(4000),
+    });
+    if (!resp.ok) return [];
+    const rows = (await resp.json()) as Array<{ document?: { name?: string; fields?: Record<string, any> } }>;
+    return rows
+      .filter((r) => Boolean(r.document?.fields))
+      .map((r) => ({
+        id: (r.document?.name || '').split('/').pop() || '',
+        fields: r.document!.fields!,
+      }));
+  }
 
+  async function readFirestoreDoc(
+    docPath: string,
+    headers: Record<string, string>
+  ): Promise<Record<string, any> | null> {
+    const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/${docPath}`;
+    const resp = await fetch(url, { headers, signal: AbortSignal.timeout(3500) });
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as { fields?: Record<string, any> };
+    return json.fields || null;
+  }
+
+  async function buildGroundedCatalogContext(idToken: string, uid: string | null): Promise<string> {
+    const headers: Record<string, string> = idToken ? { Authorization: `Bearer ${idToken}` } : {};
     const lines: string[] = [];
+
     try {
-      const [storesResp, productsResp] = await Promise.all([
-        fetch(`${baseUrl}/tiendas_publicas?pageSize=25`, { headers, signal: AbortSignal.timeout(3500) }),
-        fetch(`${baseUrl}/productos_alexpress?pageSize=40`, { headers, signal: AbortSignal.timeout(3500) }),
+      const [rateInfo, paymentFields, storeRows, categoryRows] = await Promise.all([
+        fetchExchangeRate(false).catch(() => null),
+        readFirestoreDoc('configuracion_alexpress/metodos_pago', headers).catch(() => null),
+        runFirestoreQuery(
+          {
+            from: [{ collectionId: 'tiendas_publicas' }],
+            where: {
+              compositeFilter: {
+                op: 'AND',
+                filters: [
+                  {
+                    fieldFilter: {
+                      field: { fieldPath: 'cuenta_suspendida' },
+                      op: 'EQUAL',
+                      value: { booleanValue: false },
+                    },
+                  },
+                  {
+                    fieldFilter: {
+                      field: { fieldPath: 'pais' },
+                      op: 'EQUAL',
+                      value: { stringValue: 'VE' },
+                    },
+                  },
+                ],
+              },
+            },
+            limit: 25,
+          },
+          headers
+        ).catch(() => []),
+        runFirestoreQuery(
+          {
+            from: [{ collectionId: 'categorias_alexpress' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'activa' },
+                op: 'EQUAL',
+                value: { booleanValue: true },
+              },
+            },
+            limit: 30,
+          },
+          headers
+        ).catch(() => []),
       ]);
 
-      if (storesResp.ok) {
-        const sJson = (await storesResp.json()) as { documents?: Array<{ fields?: Record<string, any> }> };
-        const stores = (sJson.documents || [])
-          .filter((d) => d.fields?.cuenta_suspendida?.booleanValue !== true)
-          .slice(0, 15)
-          .map((d) => {
-            const f = d.fields || {};
-            const name = f.nombre_tienda?.stringValue || 'Tienda';
-            const ver = f.verificado?.booleanValue ? 'Verificada' : 'No verificada';
-            const dir = f.direccion?.stringValue || '';
-            const deliv = f.delivery_habilitado?.booleanValue ? 'Con delivery' : 'Sin delivery (solo observación y calificaciones)';
-            return `- ${name} (${ver}, ${deliv}, ${dir})`;
-          });
-        if (stores.length > 0) {
-          lines.push(`TIENDAS REALES ACTIVAS:\n${stores.join('\n')}`);
+      if (rateInfo && rateInfo.rate > 0) {
+        lines.push(`TASA BCV EN FIRESTORE/SERVIDOR: Bs. ${rateInfo.rate.toFixed(2)} / USD (${rateInfo.source})`);
+      }
+
+      if (paymentFields) {
+        const pmBank = paymentFields.pago_movil_banco?.stringValue || paymentFields.banco_pago_movil?.stringValue || '';
+        const pmPhone = paymentFields.pago_movil_telefono?.stringValue || paymentFields.telefono_pago_movil?.stringValue || '';
+        const trBank = paymentFields.transferencia_banco?.stringValue || '';
+        if (pmBank || pmPhone || trBank) {
+          lines.push(
+            `CUENTAS OFICIALES DE PAGO ALEXPRESSVE (BD): Pago Móvil ${pmBank || 'Banco VE'} (${pmPhone || 'en checkout'})${
+              trBank ? ` · Transferencia ${trBank}` : ''
+            }.`
+          );
         }
       }
 
-      if (productsResp.ok) {
-        const pJson = (await productsResp.json()) as { documents?: Array<{ fields?: Record<string, any> }> };
-        const products = (pJson.documents || [])
-          .filter((d) => d.fields?.disponible?.booleanValue !== false && Number(d.fields?.stock?.integerValue || 0) > 0)
-          .slice(0, 25)
+      if (categoryRows.length > 0) {
+        const cats = categoryRows
+          .map((c) => c.fields.nombre?.stringValue || '')
+          .filter(Boolean)
+          .slice(0, 20);
+        if (cats.length > 0) {
+          lines.push(`CATEGORÍAS ACTIVAS EN FIRESTORE: ${cats.join(', ')}`);
+        }
+      }
+
+      const activeStores = storeRows
+        .filter((d) => d.fields.cuenta_suspendida?.booleanValue !== true)
+        .slice(0, 20);
+
+      if (activeStores.length > 0) {
+        const storesText = activeStores.map((d) => {
+          const f = d.fields;
+          const name = f.nombre_tienda?.stringValue || 'Tienda';
+          const ver = f.verificado?.booleanValue ? 'Verificada' : 'Sin check';
+          const dir = f.direccion?.stringValue || '';
+          const deliv = f.delivery_habilitado?.booleanValue
+            ? 'Con delivery'
+            : 'Sin delivery (solo observación y calificaciones)';
+          return `- ${name} (${ver}, ${deliv}${dir ? `, ${dir}` : ''})`;
+        });
+        lines.push(`TIENDAS ACTIVAS EN FIRESTORE:\n${storesText.join('\n')}`);
+
+        const storeUids = Array.from(
+          new Set(
+            activeStores
+              .map((s) => s.fields.vendedor_uid?.stringValue || '')
+              .filter(Boolean)
+          )
+        );
+        const productChunks: Array<Array<{ id: string; fields: Record<string, any> }>> = [];
+        for (let i = 0; i < storeUids.length && i < 30; i += 10) {
+          const chunk = storeUids.slice(i, i + 10);
+          const rows = await runFirestoreQuery(
+            {
+              from: [{ collectionId: 'productos_alexpress' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'vendedor_uid' },
+                  op: 'IN',
+                  value: { arrayValue: { values: chunk.map((v) => ({ stringValue: v })) } },
+                },
+              },
+              limit: 40,
+            },
+            headers
+          ).catch(() => []);
+          productChunks.push(rows);
+        }
+
+        const products = productChunks
+          .flat()
+          .filter(
+            (d) =>
+              d.fields.disponible?.booleanValue !== false &&
+              d.fields.bloqueado_admin?.booleanValue !== true &&
+              d.fields.estado_aprobacion?.stringValue !== 'pending_review' &&
+              d.fields.estado_aprobacion?.stringValue !== 'rejected' &&
+              d.fields.aprobado_admin?.booleanValue !== false &&
+              Number(d.fields.stock?.integerValue || d.fields.stock?.doubleValue || 0) > 0
+          )
+          .slice(0, 35)
           .map((d) => {
-            const f = d.fields || {};
+            const f = d.fields;
             const name = f.nombre?.stringValue || 'Producto';
             const store = f.nombre_tienda?.stringValue || '';
             const cat = f.categoria?.stringValue || '';
-            const usd = Number(f.precio_usd?.doubleValue ?? f.precio_usd?.integerValue ?? f.precio?.doubleValue ?? 0);
-            const offer = f.en_oferta?.booleanValue ? Number(f.precio_oferta_usd?.doubleValue ?? 0) : 0;
-            const stock = Number(f.stock?.integerValue || 0);
-            return `- ${name} | Tienda: ${store} | Cat: ${cat} | Precio: $${usd.toFixed(2)}${offer > 0 ? ` (OFERTA $${offer.toFixed(2)})` : ''} | Stock: ${stock}`;
+            const usd = Number(
+              f.precio_usd?.doubleValue ?? f.precio_usd?.integerValue ?? f.precio?.doubleValue ?? 0
+            );
+            const offer = f.en_oferta?.booleanValue
+              ? Number(f.precio_oferta_usd?.doubleValue ?? f.precio_oferta_usd?.integerValue ?? 0)
+              : 0;
+            const stock = Number(f.stock?.integerValue ?? f.stock?.doubleValue ?? 0);
+            return `- ${name} | Tienda: ${store} | Cat: ${cat} | Precio: $${usd.toFixed(2)}${
+              offer > 0 ? ` (OFERTA $${offer.toFixed(2)})` : ''
+            } | Stock: ${stock}`;
           });
         if (products.length > 0) {
-          lines.push(`PRODUCTOS REALES EN CATÁLOGO:\n${products.join('\n')}`);
+          lines.push(`PRODUCTOS REALES EN FIRESTORE:\n${products.join('\n')}`);
         }
       }
 
       if (uid && idToken) {
-        const runQueryUrl = `${baseUrl}:runQuery`;
-        const qResp = await fetch(runQueryUrl, {
-          method: 'POST',
-          headers: { ...headers, 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            structuredQuery: {
+        const [
+          buyerDoc,
+          merchantDoc,
+          buyerOrders,
+          sellerOrders,
+          sellerDespensa,
+          buyerDespensa,
+          userTickets,
+          userRefunds,
+        ] = await Promise.all([
+          readFirestoreDoc(`compradores_alexpress/${encodeURIComponent(uid)}`, headers).catch(() => null),
+          readFirestoreDoc(`comercios_alexpress/${encodeURIComponent(uid)}`, headers).catch(() => null),
+          runFirestoreQuery(
+            {
               from: [{ collectionId: 'subpedidos_alexpress' }],
               where: {
                 fieldFilter: {
@@ -3157,18 +3319,107 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                   value: { stringValue: uid },
                 },
               },
-              limit: 8,
+              limit: 10,
             },
-          }),
-          signal: AbortSignal.timeout(3500),
-        });
-        if (qResp.ok) {
-          const rows = (await qResp.json()) as Array<{ document?: { name?: string; fields?: Record<string, any> } }>;
-          const orders = rows
-            .filter((r) => r.document?.fields)
+            headers
+          ).catch(() => []),
+          runFirestoreQuery(
+            {
+              from: [{ collectionId: 'subpedidos_alexpress' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'vendedor_uid' },
+                  op: 'EQUAL',
+                  value: { stringValue: uid },
+                },
+              },
+              limit: 10,
+            },
+            headers
+          ).catch(() => []),
+          runFirestoreQuery(
+            {
+              from: [{ collectionId: 'ventas_despensa' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'vendedor_uid' },
+                  op: 'EQUAL',
+                  value: { stringValue: uid },
+                },
+              },
+              limit: 10,
+            },
+            headers
+          ).catch(() => []),
+          runFirestoreQuery(
+            {
+              from: [{ collectionId: 'ventas_despensa' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'comprador_uid' },
+                  op: 'EQUAL',
+                  value: { stringValue: uid },
+                },
+              },
+              limit: 10,
+            },
+            headers
+          ).catch(() => []),
+          runFirestoreQuery(
+            {
+              from: [{ collectionId: 'tickets_soporte' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'owner_uid' },
+                  op: 'EQUAL',
+                  value: { stringValue: uid },
+                },
+              },
+              limit: 6,
+            },
+            headers
+          ).catch(() => []),
+          runFirestoreQuery(
+            {
+              from: [{ collectionId: 'reembolsos_alexpress' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'comprador_uid' },
+                  op: 'EQUAL',
+                  value: { stringValue: uid },
+                },
+              },
+              limit: 6,
+            },
+            headers
+          ).catch(() => []),
+        ]);
+
+        if (buyerDoc) {
+          const bName = buyerDoc.nombre_completo?.stringValue || 'Comprador';
+          const kyc = buyerDoc.kyc_estado?.stringValue || 'pending';
+          lines.push(`PERFIL COMPRADOR EN FIRESTORE: ${bName} | KYC: ${kyc}`);
+        }
+
+        if (merchantDoc) {
+          const sName = merchantDoc.nombre_tienda?.stringValue || 'Comercio';
+          const ver = merchantDoc.verificado?.booleanValue ? 'Verificado' : merchantDoc.verificacion_estado?.stringValue || 'Sin verificar';
+          const deliv = merchantDoc.delivery_habilitado?.booleanValue ? 'Delivery activo' : 'Delivery desactivado';
+          lines.push(`PERFIL COMERCIO EN FIRESTORE: ${sName} | Estado verificación: ${ver} | ${deliv}`);
+        }
+
+        const mergedOrders = [...buyerOrders, ...sellerOrders];
+        if (mergedOrders.length > 0) {
+          const seenOrderIds = new Set<string>();
+          const orders = mergedOrders
+            .filter((r) => {
+              if (!r.id || seenOrderIds.has(r.id)) return false;
+              seenOrderIds.add(r.id);
+              return true;
+            })
+            .slice(0, 12)
             .map((r) => {
-              const id = (r.document?.name || '').split('/').pop() || '';
-              const f = r.document!.fields!;
+              const f = r.fields;
               const store = f.nombre_tienda?.stringValue || 'Tienda';
               const est = f.estado?.stringValue || 'Pago pendiente';
               const total = Number(
@@ -3178,16 +3429,57 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                   f.subtotal_productos_usd?.doubleValue ??
                   0
               );
-              return `- Subpedido #${id.slice(0, 8)} (${store}): Estado "${est}", Total $${total.toFixed(2)}`;
+              return `- Subpedido #${r.id.slice(0, 8)} (${store}): Estado "${est}", Total $${total.toFixed(2)}`;
             });
-          if (orders.length > 0) {
-            lines.push(`PEDIDOS REALES DEL USUARIO:\n${orders.join('\n')}`);
-          }
+          lines.push(`PEDIDOS REALES DEL USUARIO EN FIRESTORE:\n${orders.join('\n')}`);
+        }
+
+        const mergedDespensa = [...sellerDespensa, ...buyerDespensa];
+        if (mergedDespensa.length > 0) {
+          const seenSaleIds = new Set<string>();
+          const sales = mergedDespensa
+            .filter((r) => {
+              if (!r.id || seenSaleIds.has(r.id)) return false;
+              seenSaleIds.add(r.id);
+              return true;
+            })
+            .slice(0, 10)
+            .map((r) => {
+              const f = r.fields;
+              const cliente = f.cliente_nombre?.stringValue || 'Cliente';
+              const tipo = f.tipo_pago?.stringValue || 'contado';
+              const est = f.estado?.stringValue || 'pendiente';
+              const entrega = f.entrega_estado?.stringValue || '';
+              const total = Number(f.total_usd?.doubleValue ?? f.total_usd?.integerValue ?? 0);
+              return `- Venta Despensa #${r.id.slice(0, 8)} (${cliente}): ${tipo} | Estado "${est}"${
+                entrega ? ` | Entrega "${entrega}"` : ''
+              } | $${total.toFixed(2)}`;
+            });
+          lines.push(`DESPENSA Y FIADOS EN FIRESTORE:\n${sales.join('\n')}`);
+        }
+
+        if (userTickets.length > 0) {
+          const tLines = userTickets.map((t) => {
+            const subj = t.fields.asunto?.stringValue || 'Ticket';
+            const est = t.fields.estado?.stringValue || 'abierto';
+            return `- Ticket "${subj}": Estado "${est}"`;
+          });
+          lines.push(`TICKETS DE SOPORTE DEL USUARIO:\n${tLines.join('\n')}`);
+        }
+
+        if (userRefunds.length > 0) {
+          const rLines = userRefunds.map((rf) => {
+            const est = rf.fields.estado?.stringValue || 'Pendiente';
+            const monto = Number(rf.fields.monto_usd?.doubleValue ?? rf.fields.monto_usd?.integerValue ?? 0);
+            return `- Reembolso $${monto.toFixed(2)}: Estado "${est}"`;
+          });
+          lines.push(`REEMBOLSOS DEL USUARIO:\n${rLines.join('\n')}`);
         }
       }
     } catch {
       // Non-blocking grounding lookup
     }
+
     return lines.join('\n\n');
   }
 
@@ -3358,22 +3650,21 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     }
     const effectiveMessage =
       cleanMessage ||
-      'Analiza detalladamente los medios adjuntos (audio, video o documento).';
+      'Analiza detalladamente los medios adjuntos (audio, video o documento) usando los datos oficiales de la base de datos.';
 
     const hasUserMedia = parsedMediaItems.length > 0;
     const hasNativeNonImageMedia = parsedMediaItems.some(
       (m) => (m.kind === 'video' || m.kind === 'audio' || m.kind === 'document') && Boolean(m.data)
     );
-    const hasAnyVisualOrMedia = hasUserMedia;
 
-    let orderedProviders = hasAnyVisualOrMedia ? getVisionProviderOrder() : getProviderOrder();
+    let orderedProviders = hasUserMedia ? getVisionProviderOrder() : getProviderOrder();
     if (hasNativeNonImageMedia && getGeminiClient()) {
       orderedProviders = ['gemini', ...orderedProviders.filter((p) => p !== 'gemini')];
     }
     if (orderedProviders.length === 0) {
       res.status(503).json({
         error:
-          'El asistente de IA requiere una clave GEMINI_API_KEY activa configurada en los secretos del servidor (Settings > Secrets).',
+          'La IA de ayuda requiere GEMINI_API_KEY válida configurada en Settings > Secrets del servidor.',
       });
       return;
     }
@@ -3394,20 +3685,21 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     const groundedData = await buildGroundedCatalogContext(bearerToken, verifiedUid);
 
     const ctxLines = [
-      `Módulo: ${
+      `Módulo actual: ${
         context?.adminPanel && isAdminUser
           ? 'AlExpressVE Administración'
           : context?.userRole === 'comprador'
             ? 'AlExpressVE Compradores'
             : context?.screen === 'dashboard'
               ? 'AlExpressVE Comercios'
-              : 'AlExpressVE'
+              : 'Acceso / Registro'
       }`,
-      `Plataforma: ${context?.isAndroid ? 'Móvil / APK Android' : 'Web / Escritorio'}`,
+      `Dispositivo: ${context?.isAndroid ? 'Móvil / APK Android' : 'Web / Escritorio'}`,
       context?.docType ? `Documento de la tienda: ${context.docType}` : '',
       hasUserMedia
         ? `MEDIOS ADJUNTOS (${parsedMediaItems.map((m) => `${m.kind}:${m.name}`).join(', ')}): Analízalos directamente.`
         : '',
+      `BASE DE DATOS FIRESTORE CONECTADA (${FIRESTORE_DATABASE_ID}): ${groundedData ? 'Datos en vivo cargados.' : 'Consulta pública activa.'}`,
       isAdminUser ? 'ROL VERIFICADO: ADMINISTRADOR DEL SISTEMA.' : '',
     ]
       .filter(Boolean)
@@ -3419,28 +3711,27 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       .join('\n\n');
 
     const prompt = `${safeHistory ? `Historial reciente:\n${safeHistory}\n\n` : ''}${
-      groundedData ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA CONSULTAS DE CATÁLOGO/TIENDAS/PEDIDOS):\n${groundedData}\n\n` : ''
+      groundedData ? `DATOS REALES EN VIVO DE FIRESTORE (${FIRESTORE_DATABASE_ID}):\n${groundedData}\n\n` : ''
     }${textDocsNotes ? `${textDocsNotes}\n\n` : ''}Contexto del usuario: ${ctxLines}\n${
-      hasAnyVisualOrMedia
-        ? 'IMPORTANTE: Tienes medios adjuntos por el usuario. Examínalos directamente e interpreta videos, audios o documentos para responder.\n'
+      hasUserMedia
+        ? 'IMPORTANTE: Tienes medios adjuntos enviados explícitamente por el usuario. Examínalos directamente y responde basándote en ellos y en la base de datos.\n'
         : ''
     }Solicitud actual: ${effectiveMessage}`;
 
     const baseRules = isAdminUser
       ? `Eres la IA de ayuda de AlExpressVE hablando con un ADMINISTRADOR VERIFICADO en el Centro de Ayuda.
-Responde en español claro y completo basándote únicamente en datos reales.
-IMPORTANTE: Tu rol es exclusivamente responder dudas y orientar; nunca verificas identidades, cédulas, RIFs, pagos ni información sensible (eso lo hacen únicamente los administradores humanos en la Consola de Administración).
-PRIVACIDAD DE ENTORNO: NO tienes acceso ni puedes ver la pantalla, interfaz, botones ni datos visibles del usuario; solo analizas las preguntas del usuario y los archivos (audios, videos o documentos) que adjunte explícitamente.
+Responde en español claro y completo basándote únicamente en los datos reales conectados de la base de datos Firestore (${FIRESTORE_DATABASE_ID}).
+IMPORTANTE: NO observas ni capturas la pantalla del usuario (el modo de entorno visual está desactivado). Si el usuario adjunta audio, video o documento PDF/TXT, analízalo directamente junto con los registros de Firestore.
+Tu rol es exclusivamente responder dudas y orientar; nunca verificas identidades, cédulas, RIFs, pagos ni información sensible (eso lo hacen únicamente los administradores humanos en la Consola de Administración).
 ${ADMIN_CODEBASE_KNOWLEDGE}`
       : `Eres el asistente oficial de AlExpressVE en la sección "¿Necesitas ayuda?" (comercio electrónico exclusivo de Venezuela).
-Responde siempre en español claro, preciso y amable (máximo 6 frases, o más si explicas un video, audio o documento complejo).
-REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y PRIVACIDAD:
-1. NUNCA inventes productos, precios, tiendas, ofertas, estados de pedidos ni tiempos ficticios. Para datos del catálogo/tiendas usa ÚNICAMENTE los DATOS REALES DE FIRESTORE incluidos en el contexto.
-2. REGLA DE VISIÓN DE IMÁGENES Y MEDIOS ADJUNTOS: Tienes capacidad multimodal para analizar únicamente los videos, audios o documentos (PDF/TXT/CSV) que el usuario adjunte explícitamente en el chat.
-3. PRIVACIDAD DE ENTORNO: NO ves ni tienes acceso a la pantalla ni al entorno actual del usuario. Si el usuario pregunta qué hay en su pantalla, indícale amablemente que no puedes ver su pantalla por privacidad y pídele que describa su duda.
-4. NO VERIFICACIÓN DE IDENTIDAD NI DATOS SENSIBLES: Tu función es únicamente ayudar y responder dudas aquí en "¿Necesitas ayuda?". Nunca apruebes, rechaces ni verifiques cédulas, RIFs, biometría, pagos o cuentas; indica siempre que esas verificaciones delicadas las realizan exclusivamente los administradores humanos en la Consola de Administración.
-5. En AlExpressVE NO existen reservas ni apartados de productos, NO existe pago contra entrega, NO existe Stripe ni Cashea, ni compras sin cuenta ni acceso con Google. Todo comprador es 18+ y verificado por Administración.
-6. Si el usuario necesita atención de un administrador humano, puede usar "Hablar con soporte humano" o abrir un ticket desde el Centro de Ayuda.`;
+Responde siempre en español claro, preciso y amable (máximo 6 frases, o más si explicas un video, audio o documento).
+REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
+1. NUNCA inventes productos, precios, tiendas, ofertas, estados de pedidos ni tiempos ficticios. Para datos del catálogo, tasa BCV, tiendas, pedidos, despensa/fiados, reembolsos y tickets usa ÚNICAMENTE los DATOS REALES EN VIVO DE FIRESTORE incluidos en el contexto.
+2. SIN OBSERVACIÓN DE PANTALLA: NO ves ni capturas la pantalla del usuario. Si el usuario adjunta un audio, video o documento PDF/TXT, analízalo directamente; de lo contrario apóyate en los registros de la base de datos Firestore.
+3. NO VERIFICACIÓN DE IDENTIDAD NI DATOS SENSIBLES: Tu función es únicamente ayudar y responder dudas aquí en "¿Necesitas ayuda?". Nunca apruebes, rechaces ni verifiques cédulas, RIFs, biometría, pagos o cuentas; indica siempre que esas verificaciones delicadas las realizan exclusivamente los administradores humanos en la Consola de Administración.
+4. En AlExpressVE existen pagos por adelantado (Pago Móvil y Transferencia a cuentas de AlExpressVE a tasa BCV) y la opción de Fiado en tiendas con delivery habilitado (que llega a Despensa → Fiados del comercio). NO existen apartados/reservas de productos, NO existe Stripe ni Cashea, ni acceso con Google. Todo comprador es 18+ y verificado por Administración.
+5. Si el usuario necesita atención de un administrador humano, puede usar "Hablar con soporte humano" o abrir un ticket desde el Centro de Ayuda.`;
 
     const buildGeminiParts = (opts: {
       preferVideoKeyframes: boolean;
@@ -3480,8 +3771,8 @@ REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y PRIVACIDAD:
           }> = [
             {
               preferVideoKeyframes: false,
-              includeUserMedia: true,
-              isMultimodal: hasAnyVisualOrMedia,
+              includeUserMedia: hasUserMedia,
+              isMultimodal: hasUserMedia,
             },
           ];
 
@@ -3492,7 +3783,7 @@ REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y PRIVACIDAD:
               isMultimodal: hasUserMedia,
             });
           }
-          if (hasAnyVisualOrMedia) {
+          if (hasUserMedia) {
             attemptPlans.push({
               preferVideoKeyframes: false,
               includeUserMedia: false,
@@ -3527,7 +3818,9 @@ REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y PRIVACIDAD:
             } catch (gErr) {
               lastGeminiErr = gErr;
               const gMsg = gErr instanceof Error ? gErr.message : String(gErr || '');
-              const isHardStop = /API_KEY_INVALID|401|403|429|RESOURCE_EXHAUSTED|NOT_FOUND|404/i.test(gMsg);
+              const isHardStop = /API_KEY_INVALID|ACCESS_TOKEN_TYPE_UNSUPPORTED|401|403|429|RESOURCE_EXHAUSTED|NOT_FOUND|404/i.test(
+                gMsg
+              );
               if (isHardStop) break;
             }
           }
@@ -3582,13 +3875,13 @@ REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y PRIVACIDAD:
 
             const groqGroundedText = `${
               groundedData
-                ? `DATOS REALES DE FIRESTORE (ÚSALOS PARA CONSULTAS DE CATÁLOGO/TIENDAS/PEDIDOS):\n${groundedData}\n\n`
+                ? `DATOS REALES EN VIVO DE FIRESTORE (${FIRESTORE_DATABASE_ID}):\n${groundedData}\n\n`
                 : ''
             }${textDocsNotes ? `${textDocsNotes}\n\n` : ''}${
               audioTranscripts.length > 0 ? `${audioTranscripts.join('\n')}\n\n` : ''
             }${unparsedMediaNotes.length > 0 ? `${unparsedMediaNotes.join('\n')}\n\n` : ''}Contexto del usuario: ${ctxLines}\n${
               imagesToAttach.length > 0
-                ? 'IMPORTANTE: Observa directamente las imágenes o fotogramas adjuntos y responde sobre lo que ves.\n'
+                ? 'IMPORTANTE: Analiza los medios adjuntos del usuario junto con los datos de Firestore.\n'
                 : ''
             }Solicitud actual: ${effectiveMessage}`;
 
@@ -3667,12 +3960,12 @@ REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y PRIVACIDAD:
     const combinedErr = providerErrors.join(' | ');
     console.error('Error en /api/help-ai tras rotación de IAs:', combinedErr);
     const isRateLimited = /429|RESOURCE_EXHAUSTED|quota|rate/i.test(combinedErr);
-    const isAuthProblem = /API_KEY_INVALID|UNAUTHENTICATED|401|403|GROQ_AUTH/i.test(combinedErr);
+    const isAuthProblem = /API_KEY_INVALID|ACCESS_TOKEN_TYPE_UNSUPPORTED|401|403|GROQ_AUTH/i.test(combinedErr);
     res.status(isRateLimited ? 429 : 502).json({
       error: isRateLimited
         ? 'Las IAs de ayuda alcanzaron temporalmente su límite de consultas. Espera unos segundos e intenta de nuevo.'
         : isAuthProblem
-          ? 'La clave de IA configurada en el servidor no es válida o no tiene permisos activos. Verifica GEMINI_API_KEY en Settings > Secrets.'
+          ? 'La clave GEMINI_API_KEY en Settings > Secrets del servidor no es válida o no tiene permisos activos.'
           : 'No se pudo obtener respuesta de las IAs de ayuda en este momento.',
       detail: sanitizeAiErrorMessage(combinedErr),
     });
@@ -3977,22 +4270,15 @@ REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y PRIVACIDAD:
 
   // Human Admin Buyer KYC Verification (AI never verifies identity)
   app.get('/api/kyc/provider-status', (_req, res) => {
-    const providerUrl = (process.env.KYC_PROVIDER_API_URL || '').trim();
-    const providerKey = (process.env.KYC_PROVIDER_API_KEY || '').trim();
-    const providerName = (process.env.KYC_PROVIDER_NAME || '').trim();
-    const configured = Boolean(providerUrl && providerKey);
     res.json({
-      configured,
-      providerName: configured ? providerName || 'Proveedor KYC Externo' : null,
-      mode: configured ? 'external_provider' : 'human_admin_review',
-      missingCredentials: configured
-        ? []
-        : ['KYC_PROVIDER_NAME', 'KYC_PROVIDER_API_URL', 'KYC_PROVIDER_API_KEY', 'KYC_WEBHOOK_SECRET'],
+      configured: false,
+      providerName: null,
+      mode: 'human_admin_review',
+      missingCredentials: [],
     });
   });
 
   app.post('/api/kyc/verify-buyer', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
-    const uid = req.uid || 'anon';
     const body = req.body as {
       fullName?: string;
       cedula?: string;
@@ -4043,73 +4329,11 @@ REGLAS ESTRICTAS DE VERACIDAD, MEDIOS Y PRIVACIDAD:
       return;
     }
 
-    const kycUrl = (process.env.KYC_PROVIDER_API_URL || '').trim();
-    const kycKey = (process.env.KYC_PROVIDER_API_KEY || '').trim();
-    const kycName = (process.env.KYC_PROVIDER_NAME || 'ExternalKYC').trim();
-
-    if (kycUrl && kycKey) {
-      try {
-        const providerResp = await fetch(`${kycUrl.replace(/\/+$/, '')}/verifications`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${kycKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            externalUserId: uid,
-            country: 'VE',
-            documentType: 'CEDULA',
-            documentNumber: String(body.cedula || '').slice(0, 25),
-            fullName: String(body.fullName || '').slice(0, 120),
-            documentImage: parsedCedula.fullUrl,
-            livenessFrames: faceFrames.map((f) => f.fullUrl),
-            instructions: Array.isArray(body.instructions) ? body.instructions : [],
-          }),
-          signal: AbortSignal.timeout(15000),
-        });
-        if (!providerResp.ok) {
-          throw new Error(`Proveedor KYC respondió HTTP ${providerResp.status}`);
-        }
-        const ext = (await providerResp.json()) as {
-          approved?: boolean;
-          sessionId?: string;
-          reason?: string;
-        };
-        res.json({
-          verified: Boolean(ext.approved),
-          requiresHumanReview: !ext.approved,
-          provider: kycName,
-          externalSessionId: ext.sessionId || '',
-          cedulaOk: Boolean(ext.approved),
-          rifOk: true,
-          faceVideoOk: Boolean(ext.approved),
-          instructionsFollowed: Boolean(ext.approved),
-          summary: ext.approved
-            ? `Identidad aprobada por ${kycName}.`
-            : `Validación delegada a revisión administrativa (${kycName}).`,
-          reason:
-            ext.reason ||
-            (ext.approved
-              ? 'Documento y prueba de vida facial verificados por proveedor especializado.'
-              : 'Enviado a revisión humana del equipo de administración.'),
-        });
-        return;
-      } catch (err) {
-        res.status(502).json({
-          verified: false,
-          requiresHumanReview: true,
-          provider: kycName,
-          error: `Error al contactar al proveedor KYC (${err instanceof Error ? err.message : 'red'}). Puedes enviar a revisión humana.`,
-        });
-        return;
-      }
-    }
-
     const instructions = Array.isArray(body.instructions)
       ? body.instructions.map((s) => String(s).trim().slice(0, 120)).filter(Boolean).slice(0, 5)
       : [];
 
-    // La IA no verifica identidades ni biometría; todo pasa directamente a los administradores humanos.
+    // La IA nunca verifica identidades ni biometría; todo pasa exclusivamente a los administradores humanos.
     res.json({
       verified: false,
       requiresHumanReview: true,

@@ -29,20 +29,17 @@ import {
 } from 'lucide-react';
 import {
   checkBuyerIdentifierExists,
-  checkFirebaseEmailVerified,
-  completeEmailVerificationWithOobCode,
   deleteBuyerBiometrics,
   getKycProviderStatus,
   loginBuyer,
   logoutFirebase,
   normalizeImageFileToDataUrl,
   registerBuyer,
-  sendFirebaseEmailVerification,
+  sendEmailOtp,
   submitBuyerKycVerification,
   subscribeBuyerKycSessions,
   verifySeniat,
 } from '../lib/api';
-import { auth } from '../lib/firebase';
 import { calculateAgeYears, isAdult18Plus, normalizeBuyerIdentifier, normalizePhoneVEInput } from '../lib/commission';
 import {
   captureLitVideoFrame,
@@ -123,12 +120,11 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
   const [regPass, setRegPass] = useState('');
   const [biometricConsent, setBiometricConsent] = useState(false);
 
-  // Firebase email verification & recovery panel
-  const [emailVerified, setEmailVerified] = useState<boolean>(() => Boolean(auth.currentUser?.emailVerified));
-  const [emailVerifyCodeInput, setEmailVerifyCodeInput] = useState('');
-  const [emailVerifyBusy, setEmailVerifyBusy] = useState(false);
-  const [emailVerifyError, setEmailVerifyError] = useState<string | null>(null);
-  const [emailVerifyMsg, setEmailVerifyMsg] = useState<string | null>(null);
+  // Email OTP for buyer registration & recovery panel
+  const [regPhase, setRegPhase] = useState<'form' | 'otp'>('form');
+  const [expectedOtp, setExpectedOtp] = useState('');
+  const [otpExpiresAt, setOtpExpiresAt] = useState(0);
+  const [otpInput, setOtpInput] = useState('');
   const [otpResendCooldown, setOtpResendCooldown] = useState(0);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
 
@@ -167,7 +163,6 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
 
   useEffect(() => {
     if (!buyer?.id) return;
-    setEmailVerified(Boolean(auth.currentUser?.emailVerified));
     const unsub = subscribeBuyerKycSessions(buyer.id, setKycSessions);
     return () => unsub();
   }, [buyer?.id]);
@@ -273,6 +268,26 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     }
   };
 
+  const dispatchBuyerRegistrationOtp = async () => {
+    const cleanEmail = regEmail.trim().toLowerCase();
+    const res = await sendEmailOtp({
+      storeName: fullName.trim() || cleanEmail,
+      email: cleanEmail,
+      purpose: 'register',
+    });
+    if (!res.sentViaEmailJs || !res.otp) {
+      throw new Error(
+        res.errorMessage ||
+          'No pudimos enviar el código de verificación a tu correo. Revisa tu dirección e intenta nuevamente.'
+      );
+    }
+    setExpectedOtp(res.otp);
+    setOtpExpiresAt(Date.now() + 10 * 60 * 1000);
+    setOtpResendCooldown(45);
+    setOtpInput('');
+    setInfoMsg(`Enviamos un código de 6 dígitos a ${cleanEmail}. Ingrésalo para activar tu cuenta.`);
+  };
+
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
@@ -323,11 +338,35 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
 
     setBusy(true);
     try {
-      const {
-        buyer: created,
-        verificationEmailSent,
-        verificationWarning,
-      } = await registerBuyer({
+      const seniatCedula = await verifySeniat('CEDULA', cedula);
+      if (!seniatCedula.valid) {
+        throw new Error(seniatCedula.message);
+      }
+      await dispatchBuyerRegistrationOtp();
+      setRegPhase('otp');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo enviar el código al correo.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyBuyerOtpAndRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    const cleanOtp = otpInput.trim();
+    if (Date.now() > otpExpiresAt) {
+      setErrorMsg('El código venció. Presiona "Reenviar código" para recibir uno nuevo.');
+      return;
+    }
+    if (!/^\d{6}$/.test(cleanOtp) || cleanOtp !== expectedOtp) {
+      setErrorMsg('Código incorrecto. Verifica los 6 dígitos enviados a tu correo.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const { buyer: created } = await registerBuyer({
         cedula,
         fullName,
         birthDate,
@@ -340,84 +379,15 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
           documentId: pmDoc,
           holderName: pmHolder,
         },
-        email: cleanEmail,
+        email: regEmail,
         password: regPass,
         biometricConsentAccepted: biometricConsent,
       });
-      setEmailVerified(Boolean(auth.currentUser?.emailVerified));
-      setOtpResendCooldown(verificationEmailSent ? 45 : 0);
-      setEmailVerifyMsg(
-        verificationEmailSent
-          ? `Firebase envió un enlace de verificación a ${created.email}.`
-          : verificationWarning || 'Pulsa "Reenviar correo desde Firebase" para verificar tu correo.'
-      );
       onAuthenticated(created);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo completar el registro.');
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handleApplyFirebaseVerificationCode = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setEmailVerifyError(null);
-    setEmailVerifyMsg(null);
-    setEmailVerifyBusy(true);
-    try {
-      await completeEmailVerificationWithOobCode(emailVerifyCodeInput);
-      setEmailVerified(true);
-      setEmailVerifyCodeInput('');
-      setEmailVerifyMsg('¡Correo verificado correctamente con Firebase!');
-    } catch (err) {
-      setEmailVerifyError(
-        err instanceof Error ? err.message : 'No se pudo validar el código o enlace de Firebase.'
-      );
-    } finally {
-      setEmailVerifyBusy(false);
-    }
-  };
-
-  const handleRefreshFirebaseEmailStatus = async () => {
-    setEmailVerifyError(null);
-    setEmailVerifyMsg(null);
-    setEmailVerifyBusy(true);
-    try {
-      const ok = await checkFirebaseEmailVerified();
-      setEmailVerified(ok);
-      if (ok) {
-        setEmailVerifyMsg('¡Correo verificado correctamente con Firebase!');
-      } else {
-        setEmailVerifyError(
-          'Aún no se confirma la verificación en Firebase. Abre el enlace de tu correo o pega el código (oobCode) aquí.'
-        );
-      }
-    } catch (err) {
-      setEmailVerifyError(
-        err instanceof Error ? err.message : 'No se pudo consultar el estado en Firebase.'
-      );
-    } finally {
-      setEmailVerifyBusy(false);
-    }
-  };
-
-  const handleResendFirebaseVerification = async () => {
-    if (otpResendCooldown > 0 || emailVerifyBusy) return;
-    setEmailVerifyError(null);
-    setEmailVerifyMsg(null);
-    setEmailVerifyBusy(true);
-    try {
-      await sendFirebaseEmailVerification();
-      setOtpResendCooldown(45);
-      setEmailVerifyMsg(
-        `Firebase reenvió el correo de verificación a ${buyer?.email || auth.currentUser?.email || 'tu correo'}. Revisa Spam si no aparece.`
-      );
-    } catch (err) {
-      setEmailVerifyError(
-        err instanceof Error ? err.message : 'No se pudo reenviar el correo desde Firebase.'
-      );
-    } finally {
-      setEmailVerifyBusy(false);
     }
   };
 
@@ -590,79 +560,6 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
             Cerrar sesión
           </button>
         </div>
-
-        {emailVerified ? (
-          <div className="p-3.5 rounded-xl border border-emerald-200 bg-emerald-50 text-xs text-emerald-950 flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>
-              Correo electrónico verificado con Firebase (<strong>{buyer.email}</strong>).
-            </span>
-          </div>
-        ) : (
-          <div className="p-4 rounded-2xl border border-amber-300 bg-amber-50/80 space-y-3">
-            <div className="flex items-start gap-2.5">
-              <MailCheck className="w-5 h-5 text-amber-800 shrink-0 mt-0.5" />
-              <div className="text-xs text-slate-800">
-                <p className="font-extrabold text-slate-950">
-                  Verifica tu correo con Firebase ({buyer.email})
-                </p>
-                <p className="mt-0.5 text-slate-700">
-                  Firebase envió un enlace de verificación a tu bandeja (revisa también Spam). Abre el enlace en tu correo o pega aquí el enlace/código (<span className="font-mono">oobCode</span>).
-                </p>
-              </div>
-            </div>
-
-            {emailVerifyError && (
-              <p className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-rose-900">
-                {emailVerifyError}
-              </p>
-            )}
-            {emailVerifyMsg && (
-              <p className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-900">
-                {emailVerifyMsg}
-              </p>
-            )}
-
-            <form onSubmit={handleApplyFirebaseVerificationCode} className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={emailVerifyCodeInput}
-                onChange={(e) => setEmailVerifyCodeInput(e.target.value)}
-                placeholder="Pega aquí el enlace o código oobCode del correo de Firebase"
-                className="flex-1 px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-xl"
-              />
-              <button
-                type="submit"
-                disabled={emailVerifyBusy || !emailVerifyCodeInput.trim()}
-                className="px-4 py-2 rounded-xl bg-slate-950 text-amber-300 text-xs font-bold cursor-pointer disabled:opacity-50"
-              >
-                {emailVerifyBusy ? 'Validando...' : 'Aplicar código Firebase'}
-              </button>
-            </form>
-
-            <div className="flex flex-wrap items-center gap-3 text-xs">
-              <button
-                type="button"
-                disabled={emailVerifyBusy}
-                onClick={() => void handleRefreshFirebaseEmailStatus()}
-                className="font-bold text-slate-900 hover:underline cursor-pointer disabled:opacity-50"
-              >
-                Ya abrí el enlace en mi correo
-              </button>
-              <span className="text-slate-300">|</span>
-              <button
-                type="button"
-                disabled={emailVerifyBusy || otpResendCooldown > 0}
-                onClick={() => void handleResendFirebaseVerification()}
-                className="font-bold text-amber-900 hover:underline cursor-pointer disabled:opacity-50"
-              >
-                {otpResendCooldown > 0
-                  ? `Reenviar en ${otpResendCooldown}s`
-                  : 'Reenviar correo desde Firebase'}
-              </button>
-            </div>
-          </div>
-        )}
 
         {buyer.accountApprovalStatus === 'pending_review' && (
           <div className="p-4 rounded-xl border border-sky-200 bg-sky-50 text-xs text-sky-950 flex items-start gap-2.5">
@@ -1428,6 +1325,7 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                             type="button"
                             onClick={() => {
                               setErrorMsg(null);
+                              setRegPhase('form');
                               setMode('register');
                             }}
                             className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
@@ -1450,6 +1348,84 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                         </button>
                       </form>
                     )
+                  ) : regPhase === 'otp' ? (
+                    <form onSubmit={handleVerifyBuyerOtpAndRegister} className="space-y-4">
+                      <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-start gap-3">
+                        <MailCheck className="w-5 h-5 text-amber-800 shrink-0 mt-0.5" />
+                        <div>
+                          <h3 className="font-bold text-sm text-slate-950">
+                            Verifica tu correo electrónico
+                          </h3>
+                          <p className="text-xs text-slate-700 mt-0.5">
+                            Enviamos un código de 6 dígitos a{' '}
+                            <strong>{regEmail.trim().toLowerCase()}</strong> para confirmar que el correo te pertenece antes de crear tu cuenta.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label htmlFor="buyer-reg-otp" className="block text-xs font-bold text-slate-800">
+                          Código de verificación (6 dígitos)
+                        </label>
+                        <input
+                          id="buyer-reg-otp"
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          required
+                          value={otpInput}
+                          onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, ''))}
+                          placeholder="000000"
+                          className="mt-1 w-full px-4 py-3 text-center font-mono text-xl tracking-[0.4em] bg-white border border-slate-300 rounded-xl"
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={busy}
+                        className="w-full py-3 rounded-xl aev-btn-dark text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
+                      >
+                        {busy ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <UserCheck className="w-4 h-4 text-amber-400" />
+                        )}
+                        {busy ? 'Creando cuenta...' : 'Verificar código y continuar a KYC facial'}
+                      </button>
+
+                      <div className="flex items-center justify-center gap-4 text-xs">
+                        <button
+                          type="button"
+                          disabled={busy || otpResendCooldown > 0}
+                          onClick={() => {
+                            setErrorMsg(null);
+                            setBusy(true);
+                            void dispatchBuyerRegistrationOtp()
+                              .catch((err) =>
+                                setErrorMsg(
+                                  err instanceof Error ? err.message : 'No se pudo reenviar el código.'
+                                )
+                              )
+                              .finally(() => setBusy(false));
+                          }}
+                          className="font-bold text-amber-800 hover:underline disabled:opacity-50 cursor-pointer"
+                        >
+                          {otpResendCooldown > 0
+                            ? `Reenviar en ${otpResendCooldown}s`
+                            : 'Reenviar código'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRegPhase('form');
+                            setErrorMsg(null);
+                          }}
+                          className="text-slate-600 hover:text-slate-950 underline cursor-pointer"
+                        >
+                          Editar mis datos
+                        </button>
+                      </div>
+                    </form>
                   ) : (
                     <form onSubmit={handleRegister} className="space-y-5">
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

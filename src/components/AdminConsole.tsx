@@ -27,6 +27,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ScanBarcode,
   Search,
   Send,
   Settings,
@@ -54,6 +55,7 @@ import {
   adminReviewAccountRequest,
   adminReviewBuyerKyc,
   adminReviewMerchantVerification,
+  adminReviewProduct,
   adminRevokeVerification,
   adminSaveAdminRole,
   adminSaveExchangeRateConfig,
@@ -204,9 +206,11 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   // Section filters & forms
   const [searchTerm, setSearchTerm] = useState('');
   const [verifFilter, setVerifFilter] = useState<'all' | 'cuentas' | 'rif' | 'kyc'>('all');
+  const [productFilter, setProductFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
   const [accountRejectNotes, setAccountRejectNotes] = useState<Record<string, string>>({});
   const [rifRejectNotes, setRifRejectNotes] = useState<Record<string, string>>({});
   const [kycRejectNotes, setKycRejectNotes] = useState<Record<string, string>>({});
+  const [productRejectNotes, setProductRejectNotes] = useState<Record<string, string>>({});
   const [paymentRejectNotes, setPaymentRejectNotes] = useState<Record<string, string>>({});
   const [cancelNotes, setCancelNotes] = useState<Record<string, string>>({});
 
@@ -361,6 +365,13 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   );
   const pendingVerificationsTotal =
     pendingAccountRequestsCount + pendingMerchantVerificationsCount + pendingKycCount;
+  const pendingProductsCount = useMemo(
+    () =>
+      products.filter(
+        (p) => (p.approvalStatus === 'pending_review' || p.adminApproved === false) && !p.moderatedBlocked && p.approvalStatus !== 'rejected'
+      ).length,
+    [products]
+  );
   const pendingPaymentsCount = useMemo(
     () => masterPurchases.filter((p) => p.paymentStatus === 'submitted').length,
     [masterPurchases]
@@ -569,7 +580,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'compradores', label: '2. Compradores', icon: <Users className="w-4 h-4 shrink-0" />, badge: buyers.length },
     { id: 'comercios', label: '3. Comercios', icon: <Store className="w-4 h-4 shrink-0" />, badge: merchants.length },
     { id: 'verificaciones', label: '4. Verificaciones', icon: <IdCard className="w-4 h-4 shrink-0" />, badge: pendingVerificationsTotal },
-    { id: 'productos', label: '5. Productos', icon: <ShoppingBag className="w-4 h-4 shrink-0" /> },
+    { id: 'productos', label: '5. Productos', icon: <ShoppingBag className="w-4 h-4 shrink-0" />, badge: pendingProductsCount },
     { id: 'categorias', label: '6. Categorías', icon: <FolderTree className="w-4 h-4 shrink-0" /> },
     { id: 'pedidos', label: '7. Pedidos', icon: <Package className="w-4 h-4 shrink-0" /> },
     { id: 'pagos', label: '8. Pagos', icon: <CreditCard className="w-4 h-4 shrink-0" />, badge: pendingPaymentsCount },
@@ -1634,80 +1645,246 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           {section === 'productos' && (
             <section className="aev-card p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <h2 className="font-display text-lg font-extrabold text-slate-950">
-                  Catálogo global de productos ({products.length})
-                </h2>
+                <div>
+                  <h2 className="font-display text-lg font-extrabold text-slate-950">
+                    Validación y catálogo global de productos ({products.length})
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Revisa manualmente título, descripción, código de barras e imagen antes de aprobar productos nuevos o editados.
+                  </p>
+                </div>
                 <input
                   type="search"
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Filtrar producto o tienda..."
-                  className="w-full sm:w-72 px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                  placeholder="Filtrar producto, tienda o código de barras..."
+                  className="w-full sm:w-80 px-3 py-2 text-xs border border-slate-300 rounded-xl"
                 />
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: `Todos (${products.length})` },
+                    { id: 'pending', label: `Pendientes por aprobar (${pendingProductsCount})` },
+                    {
+                      id: 'approved',
+                      label: `Aprobados (${
+                        products.filter(
+                          (p) =>
+                            !p.moderatedBlocked &&
+                            p.approvalStatus !== 'rejected' &&
+                            p.approvalStatus !== 'pending_review' &&
+                            p.adminApproved !== false
+                        ).length
+                      })`,
+                    },
+                    {
+                      id: 'rejected',
+                      label: `Rechazados / Bloqueados (${
+                        products.filter((p) => p.moderatedBlocked || p.approvalStatus === 'rejected').length
+                      })`,
+                    },
+                  ] as const
+                ).map((tabItem) => (
+                  <button
+                    key={tabItem.id}
+                    type="button"
+                    onClick={() => setProductFilter(tabItem.id)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold cursor-pointer transition-colors ${
+                      productFilter === tabItem.id
+                        ? 'bg-slate-950 text-amber-300'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {tabItem.label}
+                  </button>
+                ))}
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {products
-                  .filter(
-                    (p) =>
-                      !q ||
+                  .filter((p) => {
+                    const isRejectedOrBlocked = Boolean(p.moderatedBlocked || p.approvalStatus === 'rejected');
+                    const isPending =
+                      !isRejectedOrBlocked &&
+                      (p.approvalStatus === 'pending_review' || p.adminApproved === false);
+                    const isApproved = !isRejectedOrBlocked && !isPending;
+                    if (productFilter === 'pending' && !isPending) return false;
+                    if (productFilter === 'approved' && !isApproved) return false;
+                    if (productFilter === 'rejected' && !isRejectedOrBlocked) return false;
+                    if (!q) return true;
+                    return (
                       p.name.toLowerCase().includes(q) ||
                       p.storeName.toLowerCase().includes(q) ||
-                      p.category.toLowerCase().includes(q)
-                  )
-                  .map((p) => (
-                    <div key={p.id} className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50 flex flex-col justify-between gap-3 text-xs">
-                      <div className="flex gap-3">
-                        <img
-                          src={p.imageUrl}
-                          alt={p.name}
-                          className="w-16 h-16 rounded-xl object-contain bg-white border border-slate-200 shrink-0"
-                        />
-                        <div className="min-w-0">
-                          <p className="font-bold text-slate-950 truncate">{p.name}</p>
-                          <p className="text-slate-500 truncate">{p.storeName} · {p.category}</p>
-                          <p className="font-mono font-bold text-emerald-700 mt-1 tabular-nums">
-                            ${(p.priceUsd ?? p.price).toFixed(2)} · Stock: {p.stock}
-                          </p>
+                      p.category.toLowerCase().includes(q) ||
+                      (p.barcode || '').toLowerCase().includes(q)
+                    );
+                  })
+                  .map((p) => {
+                    const isBlocked = Boolean(p.moderatedBlocked);
+                    const isRejected = p.approvalStatus === 'rejected';
+                    const isPending = !isBlocked && !isRejected && (p.approvalStatus === 'pending_review' || p.adminApproved === false);
+                    return (
+                      <div key={p.id} className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50 flex flex-col justify-between gap-3 text-xs">
+                        <div className="space-y-2">
+                          <div className="flex gap-3">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewMedia({ url: p.imageUrl, title: `${p.name} · ${p.storeName}` })}
+                              className="w-16 h-16 rounded-xl bg-white border border-slate-200 shrink-0 overflow-hidden cursor-pointer hover:border-amber-500"
+                              title="Ampliar imagen"
+                            >
+                              <img
+                                src={p.imageUrl}
+                                alt={p.name}
+                                className="w-full h-full object-contain"
+                              />
+                            </button>
+                            <div className="min-w-0 flex-1">
+                              <p className="font-bold text-slate-950 truncate">{p.name}</p>
+                              <p className="text-slate-500 truncate">{p.storeName} · {p.category}</p>
+                              <p className="font-mono text-[11px] text-slate-700 inline-flex items-center gap-1 mt-0.5">
+                                <ScanBarcode className="w-3 h-3 text-slate-400 shrink-0" />
+                                <span className="truncate">{p.barcode || 'Sin código de barras'}</span>
+                              </p>
+                              <p className="font-mono font-bold text-emerald-700 mt-0.5 tabular-nums">
+                                ${(p.priceUsd ?? p.price).toFixed(2)} · Stock: {p.stock}
+                              </p>
+                            </div>
+                          </div>
+
+                          {p.description && (
+                            <p className="text-[11px] text-slate-600 line-clamp-2 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+                              {p.description}
+                            </p>
+                          )}
+
+                          {isRejected && p.rejectionReason && (
+                            <p className="text-[11px] font-semibold text-red-700 bg-red-50 border border-red-200 px-2.5 py-1.5 rounded-lg">
+                              Motivo rechazo: {p.rejectionReason}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="space-y-2 pt-2 border-t border-slate-200">
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded-md font-bold text-[11px] ${
+                                isBlocked
+                                  ? 'bg-red-100 text-red-800'
+                                  : isRejected
+                                    ? 'bg-red-100 text-red-800'
+                                    : isPending
+                                      ? 'bg-amber-100 text-amber-950'
+                                      : 'bg-emerald-100 text-emerald-800'
+                              }`}
+                            >
+                              {isBlocked
+                                ? 'Bloqueado por admin'
+                                : isRejected
+                                  ? 'Rechazado por admin'
+                                  : isPending
+                                    ? 'Pendiente revisión admin'
+                                    : 'Aprobado y visible'}
+                            </span>
+
+                            <button
+                              type="button"
+                              disabled={busyId === p.id}
+                              onClick={async () => {
+                                setBusyId(p.id);
+                                try {
+                                  await adminSetProductBlocked(p.id, !p.moderatedBlocked);
+                                  showToast(
+                                    'success',
+                                    p.moderatedBlocked
+                                      ? `Producto "${p.name}" desbloqueado.`
+                                      : `Producto "${p.name}" bloqueado.`
+                                  );
+                                } catch (err) {
+                                  showToast(
+                                    'error',
+                                    err instanceof Error ? err.message : 'No se pudo actualizar la visibilidad del producto.'
+                                  );
+                                } finally {
+                                  setBusyId(null);
+                                }
+                              }}
+                              className={`px-2.5 py-1 rounded-lg font-bold cursor-pointer disabled:opacity-50 ${
+                                p.moderatedBlocked
+                                  ? 'bg-slate-800 text-white'
+                                  : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
+                              }`}
+                            >
+                              {p.moderatedBlocked ? 'Desbloquear' : 'Bloquear'}
+                            </button>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <input
+                              type="text"
+                              value={productRejectNotes[p.id] || ''}
+                              onChange={(e) =>
+                                setProductRejectNotes((prev) => ({ ...prev, [p.id]: e.target.value }))
+                              }
+                              placeholder="Motivo si rechazas (mín. 4 caracteres)"
+                              className="w-full px-2.5 py-1.5 text-[11px] bg-white border border-slate-300 rounded-lg"
+                            />
+                            <div className="grid grid-cols-2 gap-1.5">
+                              <button
+                                type="button"
+                                disabled={busyId === p.id}
+                                onClick={async () => {
+                                  setBusyId(p.id);
+                                  try {
+                                    await adminReviewProduct(p, 'approved', '', adminActor);
+                                    showToast('success', `Producto "${p.name}" aprobado por Administración.`);
+                                  } catch (err) {
+                                    showToast(
+                                      'error',
+                                      err instanceof Error ? err.message : 'No se pudo aprobar el producto.'
+                                    );
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Aprobar producto
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === p.id}
+                                onClick={async () => {
+                                  const note = (productRejectNotes[p.id] || '').trim();
+                                  if (note.length < 4) {
+                                    showToast('error', 'Indica el motivo de rechazo (mínimo 4 caracteres).');
+                                    return;
+                                  }
+                                  setBusyId(p.id);
+                                  try {
+                                    await adminReviewProduct(p, 'rejected', note, adminActor);
+                                    showToast('success', `Producto "${p.name}" rechazado.`);
+                                  } catch (err) {
+                                    showToast(
+                                      'error',
+                                      err instanceof Error ? err.message : 'No se pudo rechazar el producto.'
+                                    );
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                                className="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Rechazar
+                              </button>
+                            </div>
+                          </div>
                         </div>
                       </div>
-                      <div className="flex items-center justify-between pt-2 border-t border-slate-200">
-                        <span className={p.moderatedBlocked ? 'text-red-700 font-bold' : 'text-emerald-700 font-semibold'}>
-                          {p.moderatedBlocked ? 'Bloqueado por admin' : 'Visible'}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={busyId === p.id}
-                          onClick={async () => {
-                            setBusyId(p.id);
-                            try {
-                              await adminSetProductBlocked(p.id, !p.moderatedBlocked);
-                              showToast(
-                                'success',
-                                p.moderatedBlocked
-                                  ? `Producto "${p.name}" desbloqueado.`
-                                  : `Producto "${p.name}" bloqueado.`
-                              );
-                            } catch (err) {
-                              showToast(
-                                'error',
-                                err instanceof Error ? err.message : 'No se pudo actualizar la visibilidad del producto.'
-                              );
-                            } finally {
-                              setBusyId(null);
-                            }
-                          }}
-                          className={`px-3 py-1.5 rounded-xl font-bold cursor-pointer disabled:opacity-50 ${
-                            p.moderatedBlocked
-                              ? 'bg-emerald-600 text-white'
-                              : 'bg-red-600 text-white'
-                          }`}
-                        >
-                          {p.moderatedBlocked ? 'Desbloquear' : 'Bloquear'}
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
               </div>
             </section>
           )}
