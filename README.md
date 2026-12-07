@@ -142,3 +142,10 @@ npx electron-builder --win nsis portable
 1. `deliverables/alexpressve-completo-web-admin.zip`: Plataforma completa unificada (Web, Backend Express, Reglas Firebase, Consola Admin, Compradores, Comercios, Capacitor y Electron).
 2. `deliverables/alexpressve-compradores.zip`: Código listo configurado por defecto para el módulo **AlExpressVE Compradores** (`VITE_DEFAULT_MODULE=compradores`) + soporte Capacitor Android / Electron Windows.
 3. `deliverables/alexpressve-comercios.zip`: Código listo configurado por defecto para el módulo **AlExpressVE Comercios** (`VITE_DEFAULT_MODULE=comercios`) + soporte Capacitor Android / Electron Windows.
+
+
+## Configuración de IA (Groq exclusivo)
+
+AlExpressVE utiliza Groq como único proveedor activo de IA. Configura una o varias claves en los secretos del backend mediante `GROQ_API_KEY` o `GROQ_API_KEYS`. No configures claves en el cliente web, APK o EXE.
+
+Al consultar el estado de IA desde una sesión administrativa, el backend sincroniza metadatos del proveedor en `configuracion_alexpress/IA/Apis/groq` (proveedor, estado, cantidad de claves y origen de secretos). **Las claves secretas no se guardan en Firestore**: permanecen en los secretos del servidor para evitar que puedan filtrarse mediante lecturas del cliente. La configuración de Firestore es únicamente metadato operativo.

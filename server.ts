@@ -1,4 +1,3 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import crypto from 'crypto';
 import dns from 'dns/promises';
 import dotenv from 'dotenv';
@@ -116,39 +115,10 @@ function parseFlexibleMediaDataUrl(rawUrl: string): {
   };
 }
 
-function cleanEnvSecretValue(raw: string | undefined): string {
-  const trimmed = (raw || '').trim().replace(/^["']+|["']+$/g, '').trim();
-  if (!trimmed || /^MY_[A-Z0-9_]+$/i.test(trimmed) || /^YOUR_[A-Z0-9_]+$/i.test(trimmed)) {
-    return '';
-  }
-  return trimmed;
-}
-
-function getResolvedGeminiApiKey(): string {
-  const primary = cleanEnvSecretValue(process.env.GEMINI_API_KEY);
-  const secondary = cleanEnvSecretValue(process.env.GOOGLE_API_KEY);
-  if (primary.startsWith('AIza')) return primary;
-  if (secondary.startsWith('AIza')) return secondary;
-  return primary || secondary;
-}
-
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = getResolvedGeminiApiKey();
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
-}
-
+// Groq is the only supported AI provider.
 function sanitizeAiErrorMessage(msg: string): string {
   return msg
     .replace(/gsk_[A-Za-z0-9_-]+/g, '[GROQ_KEY]')
-    .replace(/AIza[A-Za-z0-9_-]+/g, '[GEMINI_KEY]')
     .replace(/Bearer\s+[^\s"']+/gi, 'Bearer [REDACTED]')
     .slice(0, 220);
 }
@@ -566,135 +536,12 @@ function parseJsonFromAiText<T>(rawText: string): T | null {
   }
 }
 
-let aiProviderTurn = 0;
-let geminiCooldownUntil = 0;
-
-function markGeminiError(err: unknown) {
-  const msg = err instanceof Error ? err.message : String(err || '');
-  if (/429|RESOURCE_EXHAUSTED|quota|rate/i.test(msg)) {
-    geminiCooldownUntil = Date.now() + 60_000;
-  }
+function getProviderOrder(): Array<'groq'> {
+  return getReadyGroqKeys(true).length > 0 ? ['groq'] : [];
 }
 
-async function withAiTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label}_TIMEOUT`)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
-
-let geminiH4CooldownUntil = 0;
-
-function extractGeminiResponseText(response: {
-  text?: string;
-  candidates?: Array<{ content?: { parts?: Array<{ text?: string; thought?: boolean }> } }>;
-}): string {
-  const parts = response.candidates?.[0]?.content?.parts || [];
-  const nonThoughtText = parts
-    .filter((p) => !p.thought && typeof p.text === 'string')
-    .map((p) => p.text || '')
-    .join('')
-    .trim();
-  if (nonThoughtText) return nonThoughtText;
-
-  try {
-    if (typeof response.text === 'string' && response.text.trim()) {
-      return response.text.trim();
-    }
-  } catch {
-    // Fallback to joining candidate text parts below
-  }
-  const partsText = parts
-    .map((p) => (typeof p.text === 'string' ? p.text : ''))
-    .join('');
-  return partsText.trim();
-}
-
-async function generateGeminiWithFallback(params: {
-  contents: unknown;
-  config?: Record<string, unknown>;
-  timeoutMs?: number;
-  label?: string;
-  isMultimodal?: boolean;
-}) {
-  const aiClient = getGeminiClient();
-  if (!aiClient) throw new Error('GEMINI_NOT_CONFIGURED');
-  const timeoutMs = params.timeoutMs ?? (params.isMultimodal ? 32000 : 24000);
-  const label = params.label ?? 'GEMINI';
-  const baseConfig = params.config || {};
-
-  if (Date.now() >= geminiH4CooldownUntil) {
-    try {
-      return await withAiTimeout(
-        aiClient.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: params.contents as never,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            ...baseConfig,
-          },
-        }),
-        Math.min(timeoutMs, params.isMultimodal ? 26000 : 12000),
-        `${label}_H4`
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err || '');
-      const isAuthInvalid = /API_KEY_INVALID|INVALID_ARGUMENT.*API key|401|403/i.test(msg);
-      if (isAuthInvalid) throw err;
-      geminiH4CooldownUntil = Date.now() + 90_000;
-    }
-  }
-
-  const fallbackConfig = { ...baseConfig };
-  delete fallbackConfig.thinkingConfig;
-  return await withAiTimeout(
-    aiClient.models.generateContent({
-      model: 'gemini-3.1-flash-lite',
-      contents: params.contents as never,
-      config: fallbackConfig,
-    }),
-    Math.max(timeoutMs, params.isMultimodal ? 34000 : 24000),
-    `${label}_LITE`
-  );
-}
-
-function getProviderOrder(): Array<'gemini' | 'groq'> {
-  const hasGemini = Boolean(getGeminiClient());
-  const readyGroqCount = getReadyGroqKeys(false).length;
-  const fallbackGroqCount = getReadyGroqKeys(true).length;
-  const hasGroq = fallbackGroqCount > 0;
-
-  if (hasGemini && hasGroq) {
-    if (readyGroqCount === 0) {
-      return ['gemini', 'groq'];
-    }
-    if (Date.now() < geminiCooldownUntil) {
-      return ['groq', 'gemini'];
-    }
-    aiProviderTurn = (aiProviderTurn + 1) % 2;
-    return aiProviderTurn === 0 ? ['gemini', 'groq'] : ['groq', 'gemini'];
-  }
-  if (hasGemini) return ['gemini'];
-  if (hasGroq) return ['groq'];
-  return [];
-}
-
-function getVisionProviderOrder(): Array<'gemini' | 'groq'> {
-  const hasGemini = Boolean(getGeminiClient());
-  const hasGroq = getReadyGroqKeys(true).length > 0;
-  if (hasGemini && hasGroq) {
-    return Date.now() < geminiCooldownUntil ? ['groq', 'gemini'] : ['gemini', 'groq'];
-  }
-  if (hasGemini) return ['gemini'];
-  if (hasGroq) return ['groq'];
-  return [];
+function getVisionProviderOrder(): Array<'groq'> {
+  return getReadyGroqKeys(true).length > 0 ? ['groq'] : [];
 }
 
 // Cache Google's Firebase public x509 certificates for ID token verification
@@ -966,38 +813,7 @@ async function verifyDocumentWithSeniat(
       };
     }
 
-    if (getGeminiClient()) {
-      try {
-        const searchResp = await generateGeminiWithFallback({
-          contents: `Busca registros públicos oficiales en Venezuela para el RIF "${normalized}" (o "${letter}${bodyDigits}${digitChar}"). Si encuentras exactamente la razón social asociada a ese RIF en documentos públicos, responde SOLO JSON {"found": true, "taxpayerName": "NOMBRE EXACTO"} y si no aparece con certeza responde {"found": false, "taxpayerName": null}.`,
-          config: {
-            tools: [{ googleSearch: {} }],
-          },
-          timeoutMs: 6500,
-          label: 'SENIAT_GEMINI',
-        });
-        const text = (searchResp.text || '').trim();
-        const jsonMatch = text.match(/\{[\s\S]*\}/);
-        if (jsonMatch) {
-          const parsed = JSON.parse(jsonMatch[0]) as { found?: boolean; taxpayerName?: string | null };
-          if (parsed.found && parsed.taxpayerName) {
-            return {
-              valid: true,
-              normalized,
-              docType,
-              status: 'verified_web_records',
-              taxpayerName: parsed.taxpayerName,
-              ivaAgent: null,
-              ivaContributor: null,
-              source: 'google_records',
-              message: `Dígito SENIAT válido y razón social hallada en registros públicos: ${parsed.taxpayerName}.`,
-            };
-          }
-        }
-      } catch (err) {
-        markGeminiError(err);
-      }
-    }
+
 
     return {
       valid: true,
@@ -2465,23 +2281,48 @@ async function createApp() {
   });
 
   app.get('/api/ai-status', async (req, res) => {
-    const resolvedGeminiKey = getResolvedGeminiApiKey();
-    const geminiConfigured = Boolean(resolvedGeminiKey);
-    const geminiKeyFormatHint = !resolvedGeminiKey
-      ? 'missing'
-      : resolvedGeminiKey.startsWith('AIza')
-        ? 'google_api_key'
-        : resolvedGeminiKey.startsWith('__AIST')
-          ? 'aistudio_proxy'
-          : 'non_standard_prefix';
     const groqKeys = getConfiguredGroqKeys();
     const shouldProbe = req.query.probe === '1';
+    // Persist only non-secret Groq metadata. The actual API keys remain in backend secrets.
+    if (shouldProbe) {
+      const authorization = String(req.headers.authorization || '');
+      const idToken = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+      if (idToken) {
+        try {
+          const claims = await getFirebaseTokenClaims(idToken);
+          if (claims && (await verifyMerchantIsAdminFromToken(idToken, claims.uid))) {
+            const configUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/IA/Apis/groq`;
+            const configWrite = await fetch(configUrl, {
+              method: 'PATCH',
+              headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                fields: {
+                  provider: { stringValue: 'groq' },
+                  enabled: { booleanValue: groqKeys.length > 0 },
+                  key_count: { integerValue: String(groqKeys.length) },
+                  key_source: { stringValue: 'server_environment' },
+                  updated_at: { timestampValue: new Date().toISOString() },
+                  updated_by: { stringValue: claims.uid },
+                },
+              }),
+              signal: AbortSignal.timeout(4000),
+            });
+            if (!configWrite.ok) {
+              console.warn('No se pudieron sincronizar los metadatos Groq en Firestore:', configWrite.status);
+            }
+          }
+        } catch (error) {
+          console.warn('No se pudo verificar la sesión administrativa para sincronizar IA Groq.');
+        }
+      }
+    }
+
 
     let groqHealthyCount = groqKeys.length;
     const groqStatusCounts: Record<string, number> = {};
-    let geminiReady = geminiConfigured && Date.now() >= geminiCooldownUntil;
-    let geminiError: string | undefined;
-
     let dbConnected = false;
     let storesCount = 0;
     let categoriesCount = 0;
@@ -2587,33 +2428,14 @@ async function createApp() {
         }
       })();
 
-      const geminiProbePromise = (async () => {
-        if (!geminiConfigured) return;
-        try {
-          const gTest = await generateGeminiWithFallback({
-            contents: 'Responde OK',
-            timeoutMs: 6500,
-            label: 'PROBE',
-          });
-          geminiReady = Boolean(extractGeminiResponseText(gTest));
-        } catch (err) {
-          geminiReady = false;
-          geminiError = sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err));
-        }
-      })();
-
-      await Promise.all([dbProbePromise, groqProbePromise, geminiProbePromise]);
+      await Promise.all([dbProbePromise, groqProbePromise]);
     }
 
-    const ready = geminiReady || groqHealthyCount > 0;
+    const ready = groqHealthyCount > 0;
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      configured: geminiConfigured || groqKeys.length > 0,
+      configured: groqKeys.length > 0,
       ready,
-      geminiConfigured,
-      geminiReady,
-      geminiKeyFormatHint,
-      ...(geminiError ? { geminiError } : {}),
       groqConfigured: groqKeys.length > 0,
       groqKeyCount: groqKeys.length,
       groqHealthyCount,
@@ -3142,29 +2964,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       try {
         let parsed: ParsedGeo | null = null;
 
-        if (provider === 'gemini' && getGeminiClient()) {
-          const response = await generateGeminiWithFallback({
-            contents: addressPrompt,
-            config: {
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  streetAddress: { type: Type.STRING },
-                  streetType: { type: Type.STRING },
-                  streetName: { type: Type.STRING },
-                  sector: { type: Type.STRING },
-                  city: { type: Type.STRING },
-                  state: { type: Type.STRING },
-                },
-                required: ['streetAddress', 'streetType', 'streetName', 'sector', 'city', 'state'],
-              },
-            },
-            timeoutMs: 7500,
-            label: 'GEMINI_GEO',
-          });
-          parsed = parseJsonFromAiText<ParsedGeo>(response.text || '');
-        } else if (provider === 'groq') {
+        if (provider === 'groq') {
           const text = await callGroqChat({
             model: 'llama-3.3-70b-versatile',
             jsonMode: true,
@@ -3190,12 +2990,11 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
             sector: (parsed?.sector || osmSuburb || 'Centro').trim().slice(0, 80),
             city: (parsed?.city || osmCity || 'Venezuela').trim().slice(0, 80),
             state: (parsed?.state || osmState || 'Venezuela').trim().slice(0, 80),
-            source: 'gemini_osm' as const,
+            source: 'groq_osm' as const,
           });
           return;
         }
       } catch (err) {
-        if (provider === 'gemini') markGeminiError(err);
       }
     }
 
@@ -3870,7 +3669,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           fallbackImages: [],
         });
       } else {
-        const loadedExternal = await loadImagePartForGemini(rawImageInput);
+        const loadedExternal = await loadImagePartForAi(rawImageInput);
         if (loadedExternal.part) {
           parsedImage = {
             mimeType: loadedExternal.part.inlineData.mimeType,
@@ -3955,18 +3754,11 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       'Analiza detalladamente los medios adjuntos (audio, video o documento) usando los datos oficiales de la base de datos.';
 
     const hasUserMedia = parsedMediaItems.length > 0;
-    const hasNativeNonImageMedia = parsedMediaItems.some(
-      (m) => (m.kind === 'video' || m.kind === 'audio' || m.kind === 'document') && Boolean(m.data)
-    );
-
     let orderedProviders = hasUserMedia ? getVisionProviderOrder() : getProviderOrder();
-    if (hasNativeNonImageMedia && getGeminiClient()) {
-      orderedProviders = ['gemini', ...orderedProviders.filter((p) => p !== 'gemini')];
-    }
     if (orderedProviders.length === 0) {
       res.status(503).json({
         error:
-          'La IA de ayuda requiere GEMINI_API_KEY válida configurada en Settings > Secrets del servidor.',
+          'La IA de ayuda requiere al menos una clave GROQ_API_KEY válida configurada en los secretos del servidor.',
       });
       return;
     }
@@ -4040,101 +3832,10 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
 4. En AlExpressVE existen pagos por adelantado (Pago Móvil y Transferencia a cuentas de AlExpressVE a tasa BCV) y la opción de Fiado en tiendas con delivery habilitado (que llega a Despensa → Fiados del comercio). NO existen apartados/reservas de productos, NO existe Stripe ni Cashea, ni acceso con Google. Todo comprador es 18+ y verificado por Administración.
 5. Si el usuario necesita atención de un administrador humano, puede usar "Hablar con soporte humano" o abrir un ticket desde el Centro de Ayuda.`;
 
-    const buildGeminiParts = (opts: {
-      preferVideoKeyframes: boolean;
-      includeUserMedia: boolean;
-    }): Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> => {
-      const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [];
-      if (opts.includeUserMedia) {
-        for (const item of parsedMediaItems) {
-          if (opts.preferVideoKeyframes && item.kind === 'video' && item.fallbackImages.length > 0) {
-            parts.push({ text: `[FOTOGRAMAS DE VIDEO ADJUNTO: ${item.name}]` });
-            for (const frame of item.fallbackImages) {
-              parts.push({ inlineData: { mimeType: frame.mimeType, data: frame.data } });
-            }
-          } else if (item.data) {
-            parts.push({ text: `[MEDIO ADJUNTO DEL USUARIO - ${item.kind.toUpperCase()}: ${item.name}]` });
-            parts.push({ inlineData: { mimeType: item.mimeType, data: item.data } });
-          } else if (item.fallbackImages.length > 0) {
-            parts.push({ text: `[FOTOGRAMAS DE VIDEO ADJUNTO: ${item.name}]` });
-            for (const frame of item.fallbackImages) {
-              parts.push({ inlineData: { mimeType: frame.mimeType, data: frame.data } });
-            }
-          }
-        }
-      }
-      parts.push({ text: prompt });
-      return parts;
-    };
-
     const providerErrors: string[] = [];
     for (const provider of orderedProviders) {
       try {
-        if (provider === 'gemini' && getGeminiClient()) {
-          const attemptPlans: Array<{
-            preferVideoKeyframes: boolean;
-            includeUserMedia: boolean;
-            isMultimodal: boolean;
-          }> = [
-            {
-              preferVideoKeyframes: false,
-              includeUserMedia: hasUserMedia,
-              isMultimodal: hasUserMedia,
-            },
-          ];
-
-          if (parsedMediaItems.some((m) => m.kind === 'video' && m.fallbackImages.length > 0)) {
-            attemptPlans.push({
-              preferVideoKeyframes: true,
-              includeUserMedia: hasUserMedia,
-              isMultimodal: hasUserMedia,
-            });
-          }
-          if (hasUserMedia) {
-            attemptPlans.push({
-              preferVideoKeyframes: false,
-              includeUserMedia: false,
-              isMultimodal: false,
-            });
-          }
-
-          let lastGeminiErr: unknown = null;
-          for (const plan of attemptPlans) {
-            try {
-              const geminiParts = buildGeminiParts(plan);
-              const response = await generateGeminiWithFallback({
-                contents: [{ role: 'user', parts: geminiParts }],
-                config: {
-                  systemInstruction: baseRules,
-                },
-                timeoutMs: plan.isMultimodal ? 36000 : 24000,
-                label: 'GEMINI_HELP',
-                isMultimodal: plan.isMultimodal,
-              });
-
-              const finalReply = extractGeminiResponseText(response);
-              if (finalReply) {
-                res.json({
-                  reply: finalReply,
-                  mode: plan.isMultimodal ? 'vision' : isAdminUser ? 'admin' : 'text',
-                  isAdminMode: isAdminUser,
-                  dbGrounded: grounded.stats,
-                });
-                return;
-              }
-              lastGeminiErr = new Error('EMPTY_RESPONSE');
-            } catch (gErr) {
-              lastGeminiErr = gErr;
-              const gMsg = gErr instanceof Error ? gErr.message : String(gErr || '');
-              const isHardStop = /API_KEY_INVALID|ACCESS_TOKEN_TYPE_UNSUPPORTED|401|403|429|RESOURCE_EXHAUSTED|NOT_FOUND|404/i.test(
-                gMsg
-              );
-              if (isHardStop) break;
-            }
-          }
-          if (lastGeminiErr) throw lastGeminiErr;
-          providerErrors.push('gemini: EMPTY_RESPONSE');
-        } else if (provider === 'groq') {
+        if (provider === 'groq') {
           const groqImages: string[] = [];
           const audioTranscripts: string[] = [];
           const unparsedMediaNotes: string[] = [];
@@ -4260,7 +3961,6 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           providerErrors.push('groq: EMPTY_RESPONSE');
         }
       } catch (err) {
-        if (provider === 'gemini') markGeminiError(err);
         const msg = sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err));
         providerErrors.push(`${provider}: ${msg}`);
       }
@@ -4277,7 +3977,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       error: isRateLimited
         ? `Las IAs de ayuda alcanzaron temporalmente su límite de consultas. ${dbNote} Espera unos segundos e intenta de nuevo.`
         : isAuthProblem
-          ? `La clave GEMINI_API_KEY en Settings > Secrets del servidor fue rechazada por Google (401/403). Verifica que sea una clave API válida de Google AI Studio (AIza...). ${dbNote}`
+          ? `Las claves GROQ_API_KEYS configuradas en los secretos del servidor fueron rechazadas (401/403). Verifica tus claves en Groq Console. ${dbNote}`
           : `No se pudo obtener respuesta de las IAs de ayuda en este momento. ${dbNote}`,
       detail: sanitizeAiErrorMessage(combinedErr),
       dbGrounded: grounded.stats,
@@ -4289,7 +3989,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
 
   const moderateRateLimit = new Map<string, { count: number; resetAt: number }>();
 
-  async function loadImagePartForGemini(rawImageUrl: string): Promise<{
+  async function loadImagePartForAi(rawImageUrl: string): Promise<{
     part: { inlineData: { mimeType: string; data: string } } | null;
     isSvgPlaceholder: boolean;
     note: string;
@@ -4986,7 +4686,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       const options: GoogleImageOption[] = [];
       const seenImages = new Set<string>();
 
-      const geminiPromise = (async () => {
+      const aiSuggestionsPromise = (async () => {
         const suggestWithGroq = async () => {
           let groqList: { title: string; subtitle: string; url: string }[] = [];
           try {
@@ -5022,70 +4722,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           return { candidates: [] as { title: string; subtitle: string; url: string }[], parsedList: groqList };
         };
 
-        if (!getGeminiClient() || Date.now() < geminiCooldownUntil) {
-          return await suggestWithGroq();
-        }
-        try {
-          const response = await generateGeminiWithFallback({
-            contents: `Busca en Google el producto exacto: "${cleanQuery}".
-Devuelve exactamente 7 opciones o presentaciones reales de este producto encontradas en tiendas o catálogos web en Google.
-Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial exacto", "subtitle": "Marca o presentación", "url": "https://..."}].`,
-            config: {
-              tools: [{ googleSearch: {} }],
-            },
-            timeoutMs: 6500,
-            label: 'GEMINI_SEARCH',
-          });
-
-          const text = response.text || '';
-          const list: { title: string; subtitle: string; url: string }[] = [];
-          try {
-            const arrMatch = text.match(/\[[\s\S]*\]/);
-            if (arrMatch) {
-              const parsed = JSON.parse(arrMatch[0]) as Array<{
-                title?: string;
-                subtitle?: string;
-                url?: string;
-              }>;
-              for (const item of parsed) {
-                if (item?.title) {
-                  list.push({
-                    title: String(item.title).slice(0, 90),
-                    subtitle: String(item.subtitle || cleanQuery).slice(0, 60),
-                    url: typeof item.url === 'string' && /^https?:\/\//i.test(item.url) ? item.url : '',
-                  });
-                }
-              }
-            }
-          } catch {
-            // Fallback to grounding chunks
-          }
-
-          const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-          const chunkUrls: { title: string; url: string }[] = [];
-          for (const c of chunks) {
-            if (c.web?.uri && /^https?:\/\//i.test(c.web.uri)) {
-              chunkUrls.push({
-                title: c.web.title || cleanQuery,
-                url: c.web.uri,
-              });
-            }
-          }
-
-          const combinedUrls = [
-            ...chunkUrls.map((c, idx) => ({
-              title: list[idx]?.title || c.title || cleanQuery,
-              subtitle: list[idx]?.subtitle || 'Resultado verificado en Google',
-              url: c.url,
-            })),
-            ...list.filter((l) => l.url),
-          ];
-
-          return { candidates: combinedUrls.slice(0, 12), parsedList: list };
-        } catch (err) {
-          markGeminiError(err);
-          return await suggestWithGroq();
-        }
+        return await suggestWithGroq();
       })();
 
       const webImageSearchPromise = (async () => {
@@ -5272,10 +4909,10 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
         return results;
       })();
 
-      const [geminiData, catalogImages] = await Promise.all([geminiPromise, webImageSearchPromise]);
+      const [aiSuggestions, catalogImages] = await Promise.all([aiSuggestionsPromise, webImageSearchPromise]);
 
       const scrapedFromGoogle = await Promise.all(
-        (geminiData.candidates || []).slice(0, 8).map(async (c) => {
+        (aiSuggestions.candidates || []).slice(0, 8).map(async (c) => {
           const extracted = await extractOgImageFromPage(c.url);
           if (!extracted) return null;
           const ok = await verifyImageReachable(extracted.imageUrl);
@@ -5335,10 +4972,10 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
         });
       }
 
-      const textCandidates = geminiData.parsedList || [];
+      const textCandidates = aiSuggestions.parsedList || [];
       let fallbackIdx = 0;
       while (options.length < 7) {
-        const meta = textCandidates[fallbackIdx] || geminiData.candidates[fallbackIdx];
+        const meta = textCandidates[fallbackIdx] || aiSuggestions.candidates[fallbackIdx];
         const title = meta?.title || `${cleanQuery} — Opción ${options.length + 1}`;
         const subtitle = meta?.subtitle || 'Catálogo estándar AlExpressVE';
         const sourceUrl =
@@ -5368,7 +5005,7 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
       res.json({
         query: cleanQuery,
         options: options.slice(0, 7),
-        groundedWithGemini: Boolean(getGeminiClient()),
+        groundedWithGroq: getReadyGroqKeys(true).length > 0,
       });
     } catch (err) {
       console.error('Error en búsqueda de producto:', err);

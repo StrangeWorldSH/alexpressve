@@ -593,6 +593,25 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // AI provider configuration metadata. Secret API keys stay in backend secrets, never in Firestore.
+    match /configuracion_alexpress/{configId}/Apis/{apiId} {
+      allow get, list: if configId == 'IA' && isAdmin();
+      allow create, update: if configId == 'IA'
+        && apiId == 'groq'
+        && isAdmin()
+        && incoming().keys().hasAll(['provider', 'enabled', 'key_count', 'key_source', 'updated_at', 'updated_by'])
+        && incoming().keys().hasOnly(['provider', 'enabled', 'key_count', 'key_source', 'updated_at', 'updated_by'])
+        && incoming().provider == 'groq'
+        && incoming().enabled is bool
+        && incoming().key_count is int
+        && incoming().key_count >= 0
+        && incoming().key_count <= 50
+        && incoming().key_source == 'server_environment'
+        && incoming().updated_at is timestamp
+        && incoming().updated_by == request.auth.uid;
+      allow delete: if false;
+    }
+
     // 0c. Marketplace Categories (public read, admin write)
     match /categorias_alexpress/{categoryId} {
       allow get: if isValidId(categoryId);

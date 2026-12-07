@@ -244,7 +244,7 @@ test('GitHub workflows forward required frontend/backend secrets and Dockerfile 
   assert.equal(pagesWf.includes('VITE_WEB_PUSH_VAPID_PUBLIC_KEY'), true);
 
   const backendWf = fs.readFileSync('.github/workflows/deploy-backend.yml', 'utf8');
-  assert.equal(backendWf.includes('GEMINI_API_KEY'), true);
+  assert.equal(backendWf.includes('GEMINI_API_KEY'), false);
   assert.equal(backendWf.includes('GROQ_API_KEYS'), true);
   assert.equal(backendWf.includes('GOOGLE_MAPS_API_KEY'), true);
   assert.ok(fs.existsSync('Dockerfile'));
@@ -357,9 +357,9 @@ test('Firestore catalog/category queries comply with firestore.rules list restri
 test('AI vision endpoints prioritize vision-capable models and handle non-typed image uploads', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('getVisionProviderOrder'), true);
-  assert.equal(serverCode.includes('extractGeminiResponseText'), true);
+  assert.equal(serverCode.includes('callGroqChat'), true);
   assert.equal(serverCode.includes('SIN OBSERVACIÓN DE PANTALLA'), true);
-  assert.equal(serverCode.includes('loadImagePartForGemini(rawImageInput)'), true);
+  assert.equal(serverCode.includes('loadImagePartForAi(rawImageInput)'), true);
 
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes('attachingImage'), true);
@@ -503,7 +503,7 @@ test('RIF verifications and account creations route to Admin Console with strict
 test('Help AI connects directly to Firestore runQuery grounding and App splits bundles with boot timeout for GitHub Pages', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('isAiVisionSafeImageMime'), true);
-  assert.equal(serverCode.includes('buildGeminiParts'), true);
+  assert.equal(serverCode.includes('buildGroqMessages'), true);
   assert.equal(serverCode.includes('runFirestoreQuery'), true);
   assert.equal(serverCode.includes(':runQuery'), true);
   assert.equal(serverCode.includes('ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702'), true);
@@ -746,7 +746,7 @@ test('Help AI grounds responses and diagnostics in live Firestore DB status', ()
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('dbConnected'), true);
   assert.equal(serverCode.includes('dbGrounded'), true);
-  assert.equal(serverCode.includes('aistudio_proxy'), true);
+  assert.equal(serverCode.includes('GROQ_API_KEYS'), true);
   assert.equal(serverCode.includes('groqStatusCounts'), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
@@ -756,7 +756,7 @@ test('Help AI grounds responses and diagnostics in live Firestore DB status', ()
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes('BD Firestore en vivo'), true);
   assert.equal(helpCode.includes('res.dbGrounded'), true);
-  assert.equal(helpCode.includes('aistudio_proxy'), true);
+  assert.equal(helpCode.includes('GROQ_API_KEYS'), true);
 });
 
 

@@ -3803,7 +3803,7 @@ export async function moderateProductContent(payload: {
 export async function searchGoogleProductImages(queryText: string): Promise<{
   query: string;
   options: GoogleImageOption[];
-  groundedWithGemini: boolean;
+  groundedWithGroq: boolean;
 }> {
   if (!isStaticNoBackendHost()) {
     try {
@@ -3856,7 +3856,7 @@ export async function searchGoogleProductImages(queryText: string): Promise<{
     } catch {
       // ignore
     }
-    return { query: clean, options: collected.slice(0, 7), groundedWithGemini: false };
+    return { query: clean, options: collected.slice(0, 7), groundedWithGroq: false };
   }
 }
 
@@ -6643,10 +6643,6 @@ export async function adminUnsuspendMerchant(
 export async function getAiStatus(probe = false): Promise<{
   configured: boolean;
   ready?: boolean;
-  geminiConfigured: boolean;
-  geminiReady?: boolean;
-  geminiKeyFormatHint?: string;
-  geminiError?: string;
   groqConfigured: boolean;
   groqKeyCount: number;
   groqHealthyCount?: number;
@@ -6664,9 +6660,6 @@ export async function getAiStatus(probe = false): Promise<{
     return {
       configured: false,
       ready: false,
-      geminiConfigured: false,
-      geminiReady: false,
-      geminiKeyFormatHint: 'missing',
       groqConfigured: false,
       groqKeyCount: 0,
       groqHealthyCount: 0,
@@ -6679,8 +6672,6 @@ export async function getAiStatus(probe = false): Promise<{
     return {
       configured: false,
       ready: false,
-      geminiConfigured: false,
-      geminiReady: false,
       groqConfigured: false,
       groqKeyCount: 0,
       groqHealthyCount: 0,
