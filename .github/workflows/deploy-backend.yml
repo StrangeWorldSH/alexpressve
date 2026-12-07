@@ -61,7 +61,7 @@ jobs:
           node -e "
             const fs = require('fs');
             const keys = [
-              'ADMIN_PAYMENT_ACCESS_KEY','AL_CAMBIO_API_URL','AL_CAMBIO_API_TOKEN',
+              'GROQ_API_KEYS','ADMIN_PAYMENT_ACCESS_KEY','AL_CAMBIO_API_URL','AL_CAMBIO_API_TOKEN',
               'KYC_PROVIDER_NAME','KYC_PROVIDER_API_URL','KYC_PROVIDER_API_KEY',
               'KYC_WEBHOOK_SECRET','ALLOWED_ORIGINS','VITE_API_BASE_URL',
               'VITE_GOOGLE_MAPS_API_KEY','VITE_WEB_PUSH_VAPID_PUBLIC_KEY'
