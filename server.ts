@@ -2396,6 +2396,43 @@ async function createApp() {
   app.get('/api/ai-status', async (req, res) => {
     const groqKeys = getConfiguredGroqKeys();
     const shouldProbe = req.query.probe === '1';
+    // Persist only non-secret Groq metadata. The actual API keys remain in backend secrets.
+    if (shouldProbe) {
+      const authorization = String(req.headers.authorization || '');
+      const idToken = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+      if (idToken) {
+        try {
+          const claims = await getFirebaseTokenClaims(idToken);
+          if (claims && (await verifyMerchantIsAdminFromToken(idToken, claims.uid))) {
+            const configUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/IA/Apis/groq`;
+            const configWrite = await fetch(configUrl, {
+              method: 'PATCH',
+              headers: {
+                Authorization: `Bearer ${idToken}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                fields: {
+                  provider: { stringValue: 'groq' },
+                  enabled: { booleanValue: groqKeys.length > 0 },
+                  key_count: { integerValue: String(groqKeys.length) },
+                  key_source: { stringValue: 'server_environment' },
+                  updated_at: { timestampValue: new Date().toISOString() },
+                  updated_by: { stringValue: claims.uid },
+                },
+              }),
+              signal: AbortSignal.timeout(4000),
+            });
+            if (!configWrite.ok) {
+              console.warn('No se pudieron sincronizar los metadatos Groq en Firestore:', configWrite.status);
+            }
+          }
+        } catch (error) {
+          console.warn('No se pudo verificar la sesión administrativa para sincronizar IA Groq.');
+        }
+      }
+    }
+
 
     let groqHealthyCount = groqKeys.length;
     const groqStatusCounts: Record<string, number> = {};
