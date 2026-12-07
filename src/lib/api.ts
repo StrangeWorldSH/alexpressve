@@ -3803,7 +3803,7 @@ export async function moderateProductContent(payload: {
 export async function searchGoogleProductImages(queryText: string): Promise<{
   query: string;
   options: GoogleImageOption[];
-  groundedWithGemini: boolean;
+  groundedWithGroq: boolean;
 }> {
   if (!isStaticNoBackendHost()) {
     try {
@@ -3856,7 +3856,7 @@ export async function searchGoogleProductImages(queryText: string): Promise<{
     } catch {
       // ignore
     }
-    return { query: clean, options: collected.slice(0, 7), groundedWithGemini: false };
+    return { query: clean, options: collected.slice(0, 7), groundedWithGroq: false };
   }
 }
 
