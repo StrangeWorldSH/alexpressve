@@ -115,7 +115,7 @@ function parseFlexibleMediaDataUrl(rawUrl: string): {
   };
 }
 
-// All AI traffic is routed exclusively through Groq.
+// Groq is the only supported AI provider.
 function sanitizeAiErrorMessage(msg: string): string {
   return msg
     .replace(/gsk_[A-Za-z0-9_-]+/g, '[GROQ_KEY]')
@@ -2436,8 +2436,6 @@ async function createApp() {
     res.json({
       configured: groqKeys.length > 0,
       ready,
-      geminiConfigured: false,
-      geminiReady: false,
       groqConfigured: groqKeys.length > 0,
       groqKeyCount: groqKeys.length,
       groqHealthyCount,
