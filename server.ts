@@ -125,7 +125,7 @@ function cleanEnvSecretValue(raw: string | undefined): string {
 }
 
 // Gemini is intentionally disabled. All AI traffic must use Groq.
-function getGeminiClient(): null {
+function getGeminiClient(): GoogleGenAI | null {
   return null;
 }
 
