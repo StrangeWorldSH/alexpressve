@@ -1,4 +1,4 @@
-const { contextBridge } = require('electron');
+const { contextBridge, ipcRenderer } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
@@ -13,7 +13,12 @@ try {
 }
 
 contextBridge.exposeInMainWorld('__ALEXPRESS_DESKTOP__', {
+  isElectron: true,
   platform: process.platform,
   module: process.env.ALEXPRESS_MODULE || appConfig.module || '',
   apiBaseUrl: process.env.ALEXPRESS_API_URL || appConfig.apiBaseUrl || '',
+  requestDesktopPermission: (permission) =>
+    ipcRenderer.invoke('alexpress:request-desktop-permission', permission),
+  openSystemPrivacySettings: (permission) =>
+    ipcRenderer.invoke('alexpress:open-system-privacy', permission),
 });

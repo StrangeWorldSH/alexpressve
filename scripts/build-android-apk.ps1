@@ -116,26 +116,39 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 @CapacitorPlugin(name = "AlExpressSettings")
 public class AlExpressSettingsPlugin extends Plugin {
 
-  private void launchAppDetailsIntent(String targetScreen, PluginCall call) {
+  private void launchAppDetailsIntent(String targetScreen, String requestedPermission, PluginCall call) {
     Context ctx = getContext();
     String pkg = ctx.getPackageName();
 
-    Intent[] candidates = new Intent[] {
+    java.util.List<Intent> candidates = new java.util.ArrayList<>();
+    if ("notifications".equals(requestedPermission) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      candidates.add(
+        new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+          .putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      );
+    }
+    candidates.add(
       new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", pkg, null))
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    );
+    candidates.add(
       new Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS)
-        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    );
+    candidates.add(
       new Intent(Settings.ACTION_SETTINGS)
         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    };
+    );
 
     for (Intent intent : candidates) {
       try {
         ctx.startActivity(intent);
         JSObject ret = new JSObject();
         ret.put("opened", true);
-        ret.put("screen", targetScreen);
+        ret.put("screen", "notifications".equals(requestedPermission) ? "app_permissions" : targetScreen);
         ret.put("packageName", pkg);
+        ret.put("permission", requestedPermission);
         call.resolve(ret);
         return;
       } catch (Exception ignored) {
@@ -147,17 +160,20 @@ public class AlExpressSettingsPlugin extends Plugin {
     fail.put("opened", false);
     fail.put("screen", targetScreen);
     fail.put("packageName", pkg);
+    fail.put("permission", requestedPermission);
     call.resolve(fail);
   }
 
   @PluginMethod
   public void openAppSettings(PluginCall call) {
-    launchAppDetailsIntent("application_details", call);
+    String perm = call.getString("permission", "");
+    launchAppDetailsIntent("application_details", perm, call);
   }
 
   @PluginMethod
   public void openAppPermissions(PluginCall call) {
-    launchAppDetailsIntent("application_details", call);
+    String perm = call.getString("permission", "");
+    launchAppDetailsIntent("app_permissions", perm, call);
   }
 
   private String permStatus(Context ctx, String permission) {

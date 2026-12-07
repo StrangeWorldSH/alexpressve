@@ -331,6 +331,12 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
 
   const [aiOnline, setAiOnline] = useState<boolean | null>(null);
   const [aiStatusHint, setAiStatusHint] = useState<string | null>(null);
+  const [dbStatus, setDbStatus] = useState<{
+    connected: boolean | null;
+    storesCount?: number;
+    productsCount?: number;
+    exchangeRateUsd?: number | null;
+  }>({ connected: null });
 
   useEffect(() => {
     if (open && isAuthenticated) {
@@ -339,10 +345,31 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
     if (open) {
       void getAiStatus(true)
         .then((s) => {
+          setDbStatus({
+            connected: typeof s.dbConnected === 'boolean' ? s.dbConnected : null,
+            storesCount: s.storesCount,
+            exchangeRateUsd: s.exchangeRateUsd,
+          });
           const isReady = Boolean(s.ready ?? (s.geminiReady || (s.groqHealthyCount ?? 0) > 0));
           setAiOnline(isReady);
           if (!isReady) {
-            if (s.geminiKeyFormatHint === 'non_standard_prefix' || s.geminiKeyFormatHint === 'missing' || s.geminiError) {
+            const groqSummary = s.groqStatusCounts
+              ? Object.entries(s.groqStatusCounts)
+                  .map(([code, count]) => `${code}×${count}`)
+                  .join(', ')
+              : '';
+            if (
+              s.geminiKeyFormatHint === 'aistudio_proxy' ||
+              /401|ACCESS_TOKEN_TYPE_UNSUPPORTED/i.test(s.geminiError || '')
+            ) {
+              setAiStatusHint(
+                `Base de datos Firestore conectada${typeof s.storesCount === 'number' ? ` (${s.storesCount} tiendas)` : ''}, pero GEMINI_API_KEY en el servidor devolvió 401 (revisa o guarda una clave AIza... en Settings > Secrets${groqSummary ? ` · Groq: ${groqSummary}` : ''}). Soporte humano y Tickets están activos.`
+              );
+            } else if (
+              s.geminiKeyFormatHint === 'non_standard_prefix' ||
+              s.geminiKeyFormatHint === 'missing' ||
+              s.geminiError
+            ) {
               setAiStatusHint(
                 'La clave de IA configurada en el servidor no es válida o está pendiente (revisa GEMINI_API_KEY en Settings > Secrets). Soporte humano y Tickets están activos.'
               );
@@ -581,6 +608,14 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
 
       setAiOnline(true);
       setAiStatusHint(null);
+      if (res.dbGrounded) {
+        setDbStatus({
+          connected: res.dbGrounded.connected,
+          storesCount: res.dbGrounded.storesCount,
+          productsCount: res.dbGrounded.productsCount,
+          exchangeRateUsd: res.dbGrounded.exchangeRateUsd,
+        });
+      }
       setMessages((prev) => [
         ...prev,
         { role: 'model', text: res.reply, createdAt: new Date().toISOString() },
@@ -844,7 +879,11 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                   <>
                     <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-900 truncate">
                       <Database className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                      Base de datos en vivo · Audio/Video/PDF
+                      {dbStatus.connected
+                        ? `BD Firestore en vivo · ${dbStatus.storesCount ?? 0} tiendas${dbStatus.exchangeRateUsd ? ` · BCV Bs. ${Number(dbStatus.exchangeRateUsd).toFixed(2)}` : ''}`
+                        : dbStatus.connected === false
+                          ? 'BD Firestore sin respuesta · Reconectando...'
+                          : 'Base de datos Firestore en vivo · Audio/Video/PDF'}
                     </span>
                     {isAuthenticated ? (
                       <button

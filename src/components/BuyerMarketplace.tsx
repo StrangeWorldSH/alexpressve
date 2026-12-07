@@ -3043,10 +3043,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
             <div className="aev-card p-6 flex flex-wrap items-center justify-between gap-4">
               <div>
                 <h2 className="font-display text-base font-extrabold text-slate-950">
-                  Permisos del teléfono (APK · Ajustes → AlExpressVE)
+                  Permisos de la aplicación
                 </h2>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Activa ubicación GPS, cámara, notificaciones o almacenamiento entrando a Ajustes → Aplicaciones → AlExpressVE.
+                  Activa ubicación GPS, cámara, notificaciones, micrófono y archivos directamente desde tu navegador/sistema o en Ajustes → Aplicaciones → AlExpressVE (APK).
                 </p>
               </div>
               <button
@@ -3054,8 +3054,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 onClick={() =>
                   openAppPermissionsPrompt({
                     title: 'Habilitar permisos de AlExpressVE',
-                    description:
-                      'Al pulsar "Habilitar", abriremos Ajustes → Aplicaciones → AlExpressVE y te mostraremos los permisos a activar.',
                   })
                 }
                 className="px-4 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold cursor-pointer shrink-0"

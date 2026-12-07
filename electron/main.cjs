@@ -1,4 +1,4 @@
-const { app, BrowserWindow, session, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, session, shell, systemPreferences } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
@@ -22,6 +22,29 @@ function resolveWindowIconPath() {
   const pngIcon = path.join(__dirname, 'icon.png');
   if (fs.existsSync(pngIcon)) return pngIcon;
   return path.join(__dirname, '..', 'public', 'assets', 'aistudio', 'favicon_36039323.jpeg');
+}
+
+function getSystemPrivacyUri(permission) {
+  if (process.platform === 'win32') {
+    const map = {
+      location: 'ms-settings:privacy-location',
+      camera: 'ms-settings:privacy-webcam',
+      microphone: 'ms-settings:privacy-microphone',
+      notifications: 'ms-settings:notifications',
+      storage: 'ms-settings:privacy-broadfilesystemaccess',
+    };
+    return map[permission] || 'ms-settings:privacy';
+  }
+  if (process.platform === 'darwin') {
+    const map = {
+      location: 'x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices',
+      camera: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Camera',
+      microphone: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone',
+      notifications: 'x-apple.systempreferences:com.apple.preference.notifications',
+    };
+    return map[permission] || 'x-apple.systempreferences:com.apple.preference.security?Privacy';
+  }
+  return '';
 }
 
 function createMainWindow() {
@@ -78,6 +101,31 @@ app.whenReady().then(() => {
 
   session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
     callback(allowedPermissions.has(permission));
+  });
+
+  ipcMain.handle('alexpress:request-desktop-permission', async (_event, permission) => {
+    if (process.platform === 'darwin' && (permission === 'camera' || permission === 'microphone')) {
+      try {
+        const ok = await systemPreferences.askForMediaAccess(permission);
+        return { granted: Boolean(ok), platform: process.platform };
+      } catch {
+        return { granted: false, platform: process.platform };
+      }
+    }
+    return { granted: true, platform: process.platform };
+  });
+
+  ipcMain.handle('alexpress:open-system-privacy', async (_event, permission) => {
+    const uri = getSystemPrivacyUri(String(permission || ''));
+    if (!uri) {
+      return { opened: false, uri: '' };
+    }
+    try {
+      await shell.openExternal(uri);
+      return { opened: true, uri };
+    } catch {
+      return { opened: false, uri };
+    }
   });
 
   createMainWindow();

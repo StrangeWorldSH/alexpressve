@@ -699,5 +699,66 @@ test('Fiado buyer confirmation and immediate atomic stock deduction/restoration 
   assert.equal(rulesCode.includes("incoming().stock_descontado == true"), true);
 });
 
+test('Favicons exist in public and electron directories and are wired in index.html and server.ts', () => {
+  assert.equal(fs.existsSync('public/favicon.ico'), true);
+  assert.equal(fs.existsSync('public/favicon-32x32.png'), true);
+  assert.equal(fs.existsSync('public/favicon-192x192.png'), true);
+  assert.equal(fs.existsSync('public/apple-touch-icon.png'), true);
+  assert.equal(fs.existsSync('electron/icon.png'), true);
+
+  const indexHtml = fs.readFileSync('index.html', 'utf8');
+  assert.equal(indexHtml.includes('./favicon-32x32.png'), true);
+  assert.equal(indexHtml.includes('./favicon.ico'), true);
+  assert.equal(indexHtml.includes('./apple-touch-icon.png'), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes("'/favicon.ico'"), true);
+  assert.equal(serverCode.includes('favicon-32x32.png'), true);
+});
+
+test('Web and Windows EXE request permissions directly while Android APK opens Ajustes -> Aplicaciones -> AlExpressVE on focused permission', () => {
+  const deviceCode = fs.readFileSync('src/lib/device.ts', 'utf8');
+  assert.equal(deviceCode.includes('export function isElectronDesktopApp'), true);
+  assert.equal(deviceCode.includes('export function getRuntimePlatformKind'), true);
+  assert.equal(deviceCode.includes('requestSinglePermissionRuntime'), true);
+  assert.equal(deviceCode.includes('openSystemPrivacySettings'), true);
+
+  const modalCode = fs.readFileSync('src/components/AppPermissionsModal.tsx', 'utf8');
+  assert.equal(modalCode.includes("platformKind === 'apk'"), true);
+  assert.equal(modalCode.includes('Privacidad PC'), true);
+  assert.equal(modalCode.includes('focusPermission'), true);
+
+  const electronMain = fs.readFileSync('electron/main.cjs', 'utf8');
+  assert.equal(electronMain.includes('alexpress:request-desktop-permission'), true);
+  assert.equal(electronMain.includes('alexpress:open-system-privacy'), true);
+  assert.equal(electronMain.includes('ms-settings:privacy-webcam'), true);
+
+  const electronPreload = fs.readFileSync('electron/preload.cjs', 'utf8');
+  assert.equal(electronPreload.includes('isElectron: true'), true);
+  assert.equal(electronPreload.includes('openSystemPrivacySettings'), true);
+
+  const psScript = fs.readFileSync('scripts/build-android-apk.ps1', 'utf8');
+  assert.equal(psScript.includes('ACTION_APP_NOTIFICATION_SETTINGS'), true);
+  assert.equal(psScript.includes('call.getString("permission", "")'), true);
+});
+
+test('Help AI grounds responses and diagnostics in live Firestore DB status', () => {
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('dbConnected'), true);
+  assert.equal(serverCode.includes('dbGrounded'), true);
+  assert.equal(serverCode.includes('aistudio_proxy'), true);
+  assert.equal(serverCode.includes('groqStatusCounts'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('await persistenceReady;'), true);
+  assert.equal(apiCode.includes('dbConnected?: boolean;'), true);
+
+  const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
+  assert.equal(helpCode.includes('BD Firestore en vivo'), true);
+  assert.equal(helpCode.includes('res.dbGrounded'), true);
+  assert.equal(helpCode.includes('aistudio_proxy'), true);
+});
+
+
 
 

@@ -690,6 +690,18 @@ export interface HelpAssistantResponse {
   reply: string;
   mode: 'text' | 'vision' | 'admin';
   isAdminMode?: boolean;
+  dbGrounded?: {
+    connected: boolean;
+    databaseId: string;
+    storesCount: number;
+    productsCount: number;
+    categoriesCount: number;
+    exchangeRateUsd: number | null;
+    userOrdersCount: number;
+    despensaCount: number;
+    ticketsCount: number;
+    adminQueueCount?: number;
+  };
 }
 
 export interface ProductModerationResult {

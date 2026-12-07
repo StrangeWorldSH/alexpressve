@@ -607,6 +607,11 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
       // ignore
     }
   }
+  try {
+    await persistenceReady;
+  } catch {
+    // ignore persistence wait errors
+  }
   if (auth.currentUser) {
     try {
       const idToken = await auth.currentUser.getIdToken();
@@ -6645,6 +6650,12 @@ export async function getAiStatus(probe = false): Promise<{
   groqConfigured: boolean;
   groqKeyCount: number;
   groqHealthyCount?: number;
+  groqStatusCounts?: Record<string, number>;
+  dbConnected?: boolean;
+  dbDatabaseId?: string;
+  storesCount?: number;
+  categoriesCount?: number;
+  exchangeRateUsd?: number | null;
 }> {
   if (probe) {
     backendOfflineUntil = 0;
@@ -6659,6 +6670,7 @@ export async function getAiStatus(probe = false): Promise<{
       groqConfigured: false,
       groqKeyCount: 0,
       groqHealthyCount: 0,
+      dbConnected: false,
     };
   }
   try {
@@ -6672,6 +6684,7 @@ export async function getAiStatus(probe = false): Promise<{
       groqConfigured: false,
       groqKeyCount: 0,
       groqHealthyCount: 0,
+      dbConnected: false,
     };
   }
 }

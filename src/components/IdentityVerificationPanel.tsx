@@ -584,8 +584,6 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
                 openAppPermissionsPrompt({
                   focusPermission: 'camera',
                   title: 'Habilitar Cámara en AlExpressVE',
-                  description:
-                    'Al pulsar "Habilitar", abriremos Ajustes → Aplicaciones → AlExpressVE para activar la Cámara y los demás permisos.',
                 })
               }
               className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold cursor-pointer shrink-0"

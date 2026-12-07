@@ -5,9 +5,11 @@ import {
   CheckCircle2,
   ExternalLink,
   FolderOpen,
+  Globe,
   Loader2,
   MapPin,
   Mic,
+  Monitor,
   RefreshCw,
   Settings,
   ShieldAlert,
@@ -17,7 +19,7 @@ import {
 } from 'lucide-react';
 import {
   checkAllAppPermissions,
-  isCapacitorNativeApp,
+  getRuntimePlatformKind,
   openAppSettingsForPermissions,
   requestSinglePermissionRuntime,
   subscribeAppPermissionsPrompt,
@@ -49,7 +51,7 @@ const PERMISSION_ITEMS: PermissionMeta[] = [
     key: 'camera',
     label: 'Cámara',
     androidName: 'Cámara',
-    purpose: 'Videollamada de verificación KYC, foto de cédula/RIF y catálogo.',
+    purpose: 'Escáner de código de barras, verificación KYC, cédula/RIF y catálogo.',
     icon: <Camera className="w-4 h-4 text-amber-600 shrink-0" />,
   },
   {
@@ -75,7 +77,10 @@ const PERMISSION_ITEMS: PermissionMeta[] = [
   },
 ];
 
-function getStatusBadge(status: AppPermissionStatus): {
+function getStatusBadge(
+  status: AppPermissionStatus,
+  platformKind: 'apk' | 'exe' | 'web'
+): {
   text: string;
   cls: string;
 } {
@@ -87,7 +92,12 @@ function getStatusBadge(status: AppPermissionStatus): {
   }
   if (status === 'denied') {
     return {
-      text: 'Desactivado · Activar en Ajustes',
+      text:
+        platformKind === 'apk'
+          ? 'Desactivado · Activar en Ajustes'
+          : platformKind === 'exe'
+            ? 'Bloqueado · Revisar sistema'
+            : 'Bloqueado · Activar en navegador',
       cls: 'bg-red-100 text-red-900 border-red-300',
     };
   }
@@ -118,12 +128,21 @@ export const AppPermissionsModal: React.FC = () => {
   const [openingSettings, setOpeningSettings] = useState(false);
   const [busyPermKey, setBusyPermKey] = useState<AppPermissionKey | null>(null);
   const [settingsResult, setSettingsResult] = useState<OpenAppSettingsResult | null>(null);
+  const [directFeedback, setDirectFeedback] = useState<{
+    type: 'success' | 'warning';
+    text: string;
+  } | null>(null);
+
+  const platformKind = getRuntimePlatformKind();
+  const isApk = platformKind === 'apk';
+  const isExe = platformKind === 'exe';
 
   const refreshSnapshot = useCallback(async () => {
     setChecking(true);
     try {
       const next = await checkAllAppPermissions();
       setSnapshot(next);
+      return next;
     } finally {
       setChecking(false);
     }
@@ -133,6 +152,7 @@ export const AppPermissionsModal: React.FC = () => {
     return subscribeAppPermissionsPrompt((req) => {
       setRequestMeta(req);
       setSettingsResult(null);
+      setDirectFeedback(null);
       setStage(req.autoJumpToActivationList ? 'activation_list' : 'prompt');
       setOpen(true);
       void refreshSnapshot();
@@ -148,22 +168,66 @@ export const AppPermissionsModal: React.FC = () => {
 
   const handleEnableAllClick = async () => {
     setOpeningSettings(true);
+    setDirectFeedback(null);
     try {
-      // 1. Open Android Ajustes -> Aplicaciones -> AlExpressVE directly when running as .apk
-      const res = await openAppSettingsForPermissions(true);
-      setSettingsResult(res);
-
-      // 2. If a focused permission is still in browser prompt mode on web, attempt runtime prompt too
-      if (!res.openedNativeSettings && requestMeta.focusPermission) {
-        const current = snapshot[requestMeta.focusPermission];
-        if (current === 'prompt' || current === 'unknown') {
-          await requestSinglePermissionRuntime(requestMeta.focusPermission);
-        }
+      if (isApk) {
+        // Android .apk: open Ajustes -> Aplicaciones -> AlExpressVE directly for the requested permission
+        const res = await openAppSettingsForPermissions(true, requestMeta.focusPermission);
+        setSettingsResult(res);
+        setStage('activation_list');
+        await refreshSnapshot();
+        return;
       }
 
-      // 3. Always show the permissions checklist to activate in AlExpressVE
+      // Web browser or Windows .exe (Electron): request and activate directly in-app / OS without Android route
+      const keysToRequest: AppPermissionKey[] = requestMeta.focusPermission
+        ? [requestMeta.focusPermission]
+        : (['location', 'camera', 'notifications', 'microphone'] as AppPermissionKey[]).filter(
+            (k) => snapshot[k] !== 'granted' && snapshot[k] !== 'unsupported'
+          );
+
+      const results: Partial<Record<AppPermissionKey, AppPermissionStatus>> = {};
+      for (const k of keysToRequest.length > 0 ? keysToRequest : (['location'] as AppPermissionKey[])) {
+        results[k] = await requestSinglePermissionRuntime(k);
+      }
+
+      const fresh = await refreshSnapshot();
+      const focusKey = requestMeta.focusPermission;
+      if (focusKey) {
+        const finalStatus = results[focusKey] || fresh[focusKey];
+        if (finalStatus === 'granted') {
+          const item = PERMISSION_ITEMS.find((p) => p.key === focusKey);
+          setDirectFeedback({
+            type: 'success',
+            text: `Permiso de ${item?.label || focusKey} activado directamente.`,
+          });
+          setStage('activation_list');
+          return;
+        }
+        if (finalStatus === 'denied') {
+          if (isExe) {
+            const res = await openAppSettingsForPermissions(true, focusKey);
+            setSettingsResult(res);
+          }
+          setDirectFeedback({
+            type: 'warning',
+            text: isExe
+              ? 'El sistema tiene bloqueado este permiso. Actívalo en Privacidad del sistema y pulsa Verificar.'
+              : 'El navegador bloqueó este permiso. Haz clic en el ícono del candado/ajustes junto a la URL para permitirlo.',
+          });
+        }
+      } else {
+        const grantedCount = Object.values(results).filter((v) => v === 'granted').length;
+        setDirectFeedback({
+          type: grantedCount > 0 ? 'success' : 'warning',
+          text:
+            grantedCount > 0
+              ? 'Permisos activados directamente. Revisa el estado de cada uno abajo.'
+              : 'Si algún permiso quedó bloqueado, actívalo desde el navegador o la configuración del sistema.',
+        });
+      }
+
       setStage('activation_list');
-      await refreshSnapshot();
     } finally {
       setOpeningSettings(false);
     }
@@ -172,7 +236,7 @@ export const AppPermissionsModal: React.FC = () => {
   const handleOpenSettingsAgain = async () => {
     setOpeningSettings(true);
     try {
-      const res = await openAppSettingsForPermissions(true);
+      const res = await openAppSettingsForPermissions(true, requestMeta.focusPermission);
       setSettingsResult(res);
       await refreshSnapshot();
     } finally {
@@ -182,12 +246,37 @@ export const AppPermissionsModal: React.FC = () => {
 
   const handleActivateSinglePermission = async (key: AppPermissionKey) => {
     setBusyPermKey(key);
+    setDirectFeedback(null);
     try {
+      if (isApk) {
+        const resultStatus = await requestSinglePermissionRuntime(key);
+        await refreshSnapshot();
+        if (resultStatus !== 'granted') {
+          const res = await openAppSettingsForPermissions(true, key);
+          setSettingsResult(res);
+        }
+        return;
+      }
+
       const resultStatus = await requestSinglePermissionRuntime(key);
-      await refreshSnapshot();
-      if (resultStatus === 'denied' || isCapacitorNativeApp()) {
-        const res = await openAppSettingsForPermissions(true);
-        setSettingsResult(res);
+      const fresh = await refreshSnapshot();
+      const item = PERMISSION_ITEMS.find((p) => p.key === key);
+      if (resultStatus === 'granted' || fresh[key] === 'granted') {
+        setDirectFeedback({
+          type: 'success',
+          text: `Permiso de ${item?.label || key} activado.`,
+        });
+      } else if (resultStatus === 'denied') {
+        if (isExe) {
+          const res = await openAppSettingsForPermissions(true, key);
+          setSettingsResult(res);
+        }
+        setDirectFeedback({
+          type: 'warning',
+          text: isExe
+            ? `Permiso de ${item?.label || key} bloqueado en el sistema. Actívalo en Privacidad de Windows/macOS.`
+            : `Permiso de ${item?.label || key} bloqueado en el navegador. Habilítalo en el candado de la URL.`,
+        });
       }
     } finally {
       setBusyPermKey(null);
@@ -197,10 +286,25 @@ export const AppPermissionsModal: React.FC = () => {
   if (!open) return null;
 
   const focusedItem = PERMISSION_ITEMS.find((p) => p.key === requestMeta.focusPermission);
+  const orderedItems = focusedItem
+    ? [focusedItem, ...PERMISSION_ITEMS.filter((p) => p.key !== focusedItem.key)]
+    : PERMISSION_ITEMS;
   const allCoreGranted =
     snapshot.location === 'granted' &&
     snapshot.camera === 'granted' &&
     snapshot.notifications === 'granted';
+
+  const defaultPromptDescription = isApk
+    ? focusedItem
+      ? `Al pulsar "Habilitar", abriremos Ajustes → Aplicaciones → AlExpressVE en el permiso "${focusedItem.androidName}" para activarlo.`
+      : 'Al pulsar "Habilitar", abriremos Ajustes → Aplicaciones → AlExpressVE y luego verás los permisos a activar.'
+    : isExe
+      ? focusedItem
+        ? `Al pulsar "Habilitar", AlExpressVE (.exe) activará directamente el permiso de ${focusedItem.label} en tu equipo.`
+        : 'Al pulsar "Habilitar", AlExpressVE (.exe) solicitará y activará directamente los permisos del sistema.'
+      : focusedItem
+        ? `Al pulsar "Habilitar", tu navegador te pedirá activar directamente el permiso de ${focusedItem.label}.`
+        : 'Al pulsar "Habilitar", tu navegador solicitará directamente los permisos necesarios para AlExpressVE.';
 
   return (
     <div
@@ -213,7 +317,13 @@ export const AppPermissionsModal: React.FC = () => {
         <header className="px-5 py-4 bg-slate-950 text-white flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <span className="w-9 h-9 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
-              <Settings className="w-5 h-5" />
+              {isApk ? (
+                <Settings className="w-5 h-5" />
+              ) : isExe ? (
+                <Monitor className="w-5 h-5" />
+              ) : (
+                <Globe className="w-5 h-5" />
+              )}
             </span>
             <div className="min-w-0">
               <h2 id="aev-permissions-modal-title" className="font-display text-base font-extrabold truncate">
@@ -222,7 +332,11 @@ export const AppPermissionsModal: React.FC = () => {
                   : 'Permisos a activar en AlExpressVE'}
               </h2>
               <p className="text-[11px] text-amber-300 truncate">
-                Ajustes → Aplicaciones → AlExpressVE → Permisos
+                {isApk
+                  ? `Ajustes → Aplicaciones → AlExpressVE → Permisos${focusedItem ? ` → ${focusedItem.androidName}` : ''}`
+                  : isExe
+                    ? 'Activación directa en aplicación de escritorio (.exe)'
+                    : 'Activación directa desde tu navegador web'}
               </p>
             </div>
           </div>
@@ -240,16 +354,25 @@ export const AppPermissionsModal: React.FC = () => {
           {stage === 'prompt' ? (
             <>
               <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-start gap-3">
-                <Smartphone className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                {isApk ? (
+                  <Smartphone className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                ) : isExe ? (
+                  <Monitor className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                ) : (
+                  <Globe className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                )}
                 <div className="text-xs text-slate-800 space-y-1.5 leading-relaxed">
                   <p className="font-extrabold text-slate-950">
                     {focusedItem
                       ? `AlExpressVE necesita permiso de ${focusedItem.label}`
-                      : 'Habilitar permisos de AlExpressVE en Ajustes'}
+                      : isApk
+                        ? 'Habilitar permisos de AlExpressVE en Ajustes'
+                        : 'Habilitar permisos de AlExpressVE'}
                   </p>
                   <p>
-                    {requestMeta.description ||
-                      'Al pulsar "Habilitar", la aplicación abrirá la configuración del sistema en Ajustes → Aplicaciones → AlExpressVE y luego te mostrará los permisos a activar.'}
+                    {isApk
+                      ? requestMeta.description || defaultPromptDescription
+                      : defaultPromptDescription}
                   </p>
                 </div>
               </div>
@@ -266,36 +389,80 @@ export const AppPermissionsModal: React.FC = () => {
                 </div>
               )}
 
-              <div className="rounded-2xl border border-slate-200 p-3.5 bg-white space-y-2 text-xs text-slate-700">
-                <p className="font-bold text-slate-950">Ruta automática en Android (.apk):</p>
-                <p className="font-mono text-[11px] px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-900">
-                  Ajustes → Aplicaciones → AlExpressVE → Permisos
-                </p>
-              </div>
+              {isApk && (
+                <div className="rounded-2xl border border-slate-200 p-3.5 bg-white space-y-2 text-xs text-slate-700">
+                  <p className="font-bold text-slate-950">Ruta automática en Android (.apk):</p>
+                  <p className="font-mono text-[11px] px-2.5 py-1.5 rounded-lg bg-slate-100 text-slate-900">
+                    Ajustes → Aplicaciones → AlExpressVE → Permisos
+                    {focusedItem ? ` → ${focusedItem.androidName}` : ''}
+                  </p>
+                </div>
+              )}
             </>
           ) : (
             <>
-              <div className="p-3.5 rounded-2xl bg-slate-950 text-white space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-extrabold text-amber-300 flex items-center gap-1.5">
-                    <ShieldAlert className="w-4 h-4 shrink-0" />
-                    Ruta en tu teléfono: Ajustes → Aplicaciones → AlExpressVE
+              {isApk ? (
+                <div className="p-3.5 rounded-2xl bg-slate-950 text-white space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-extrabold text-amber-300 flex items-center gap-1.5">
+                      <ShieldAlert className="w-4 h-4 shrink-0" />
+                      Ajustes → Aplicaciones → AlExpressVE
+                      {focusedItem ? ` → ${focusedItem.androidName}` : ''}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={openingSettings}
+                      onClick={() => void handleOpenSettingsAgain()}
+                      className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      Abrir Ajustes
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    {settingsResult?.message ||
+                      'Entra en AlExpressVE dentro de Ajustes → Aplicaciones, abre "Permisos" y activa el permiso solicitado.'}
                   </p>
-                  <button
-                    type="button"
-                    disabled={openingSettings}
-                    onClick={() => void handleOpenSettingsAgain()}
-                    className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer shrink-0"
-                  >
-                    <ExternalLink className="w-3 h-3" />
-                    Abrir Ajustes
-                  </button>
                 </div>
-                <p className="text-[11px] text-slate-300 leading-relaxed">
-                  {settingsResult?.message ||
-                    'Entra en AlExpressVE dentro de Ajustes → Aplicaciones, abre "Permisos" y activa los que necesites de la lista inferior.'}
-                </p>
-              </div>
+              ) : (
+                <div className="p-3.5 rounded-2xl bg-slate-950 text-white space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-extrabold text-amber-300 flex items-center gap-1.5">
+                      {isExe ? <Monitor className="w-4 h-4 shrink-0" /> : <Globe className="w-4 h-4 shrink-0" />}
+                      {isExe ? 'Permisos del sistema (.exe)' : 'Permisos directos en navegador web'}
+                    </p>
+                    {isExe && (
+                      <button
+                        type="button"
+                        disabled={openingSettings}
+                        onClick={() => void handleOpenSettingsAgain()}
+                        className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-[11px] font-extrabold inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                        Privacidad PC
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    {settingsResult?.message ||
+                      (isExe
+                        ? 'Pulsa "Habilitar" en cualquier permiso pendiente para activarlo directamente en la app o en la configuración de privacidad de tu PC.'
+                        : 'Pulsa "Habilitar" en cualquier permiso pendiente para que el navegador lo active directamente. Si estaba bloqueado, habilítalo desde el candado de la URL.')}
+                  </p>
+                </div>
+              )}
+
+              {directFeedback && (
+                <div
+                  className={`p-3 rounded-xl border text-xs font-semibold ${
+                    directFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-amber-50 border-amber-300 text-amber-950'
+                  }`}
+                >
+                  {directFeedback.text}
+                </div>
+              )}
 
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -313,9 +480,9 @@ export const AppPermissionsModal: React.FC = () => {
                   </button>
                 </div>
 
-                {PERMISSION_ITEMS.map((item) => {
+                {orderedItems.map((item) => {
                   const status = snapshot[item.key];
-                  const badge = getStatusBadge(status);
+                  const badge = getStatusBadge(status, platformKind);
                   const isFocused = requestMeta.focusPermission === item.key;
                   const isGranted = status === 'granted';
 
@@ -346,9 +513,11 @@ export const AppPermissionsModal: React.FC = () => {
                           <p className="text-[11px] text-slate-600 mt-0.5 leading-snug">
                             {item.purpose}
                           </p>
-                          <p className="text-[10px] font-mono text-slate-500 mt-0.5">
-                            Ajustes → AlExpressVE → Permisos → {item.androidName}
-                          </p>
+                          {isApk && (
+                            <p className="text-[10px] font-mono text-slate-500 mt-0.5">
+                              Ajustes → Aplicaciones → AlExpressVE → Permisos → {item.androidName}
+                            </p>
+                          )}
                         </div>
                       </div>
 
@@ -365,7 +534,7 @@ export const AppPermissionsModal: React.FC = () => {
                             onClick={() => void handleActivateSinglePermission(item.key)}
                             className="px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-extrabold cursor-pointer whitespace-nowrap"
                           >
-                            {busyPermKey === item.key ? 'Abriendo...' : 'Habilitar'}
+                            {busyPermKey === item.key ? 'Activando...' : 'Habilitar'}
                           </button>
                         )}
                       </div>

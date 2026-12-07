@@ -421,18 +421,19 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
               : 'Permiso de ubicación denegado. Pulsa "Habilitar" para abrir Ajustes → AlExpressVE y activar los permisos.'
           );
           if (isCapacitorNativeApp()) {
-            await openAppSettingsForPermissions(true);
+            await openAppSettingsForPermissions(true, 'location');
             setShowActivateLocationModal(false);
             openAppPermissionsPrompt({
               focusPermission: 'location',
               title: 'Habilitar Ubicación en AlExpressVE',
-              description: 'Se abrió Ajustes → Aplicaciones → AlExpressVE. Activa Ubicación en Permisos y regresa a la app.',
               autoJumpToActivationList: true,
             });
           }
         } else if (err.code === err.POSITION_UNAVAILABLE) {
           setModalError(
-            'La ubicación (GPS) del dispositivo está apagada o sin señal. Pulsa "Habilitar" para revisar Ajustes → AlExpressVE o coloca tu PIN manualmente en el minimapa.'
+            isCapacitorNativeApp()
+              ? 'La ubicación (GPS) del dispositivo está apagada o sin señal. Pulsa "Habilitar" para revisar Ajustes → AlExpressVE o coloca tu PIN manualmente en el minimapa.'
+              : 'La ubicación del dispositivo está apagada o sin señal. Activa la ubicación o coloca tu PIN manualmente en el minimapa.'
           );
         } else {
           setModalError(
@@ -451,15 +452,21 @@ export const VenezuelaMapPicker: React.FC<VenezuelaMapPickerProps> = ({
   const handleOpenSettingsEnablePermissions = async () => {
     setActivatingLocation(true);
     try {
-      await openAppSettingsForPermissions(true);
-      setShowActivateLocationModal(false);
-      openAppPermissionsPrompt({
-        focusPermission: 'location',
-        title: 'Permisos a activar en AlExpressVE',
-        description:
-          'Entra en Ajustes → Aplicaciones → AlExpressVE → Permisos y activa Ubicación (GPS) junto a los permisos que necesites.',
-        autoJumpToActivationList: true,
-      });
+      if (isCapacitorNativeApp()) {
+        await openAppSettingsForPermissions(true, 'location');
+        setShowActivateLocationModal(false);
+        openAppPermissionsPrompt({
+          focusPermission: 'location',
+          title: 'Permisos a activar en AlExpressVE',
+          autoJumpToActivationList: true,
+        });
+      } else {
+        setShowActivateLocationModal(false);
+        openAppPermissionsPrompt({
+          focusPermission: 'location',
+          title: 'Habilitar Ubicación en AlExpressVE',
+        });
+      }
     } finally {
       setActivatingLocation(false);
     }

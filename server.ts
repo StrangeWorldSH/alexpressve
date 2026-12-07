@@ -270,9 +270,14 @@ async function getGroqModelsForKey(
       },
       signal: AbortSignal.timeout(Math.min(3200, timeoutMs)),
     });
-    if (resp.status === 401 || resp.status === 403) {
-      groqAuthFailedUntil.set(key, Date.now() + 30 * 60_000);
-      groqCooldownUntil.set(key, Date.now() + 30 * 60_000);
+    if (resp.status === 401) {
+      groqAuthFailedUntil.set(key, Date.now() + 5 * 60_000);
+      groqCooldownUntil.set(key, Date.now() + 5 * 60_000);
+      return { ok: false, status: resp.status, models: [] };
+    }
+    if (resp.status === 403) {
+      groqAuthFailedUntil.set(key, Date.now() + 2 * 60_000);
+      groqCooldownUntil.set(key, Date.now() + 2 * 60_000);
       return { ok: false, status: resp.status, models: [] };
     }
     if (resp.status === 429) {
@@ -280,7 +285,7 @@ async function getGroqModelsForKey(
       return { ok: false, status: 429, models: [] };
     }
     if (!resp.ok) {
-      return { ok: true, status: resp.status, models: [] };
+      return { ok: false, status: resp.status, models: [] };
     }
     const data = (await resp.json()) as { data?: Array<{ id?: string }> };
     const ids = (data.data || [])
@@ -289,9 +294,9 @@ async function getGroqModelsForKey(
     if (ids.length > 0) {
       groqModelsCache.set(key, { models: ids, expiresAt: Date.now() + 10 * 60_000 });
     }
-    return { ok: true, models: ids };
+    return { ok: true, status: 200, models: ids };
   } catch {
-    return { ok: true, models: [] };
+    return { ok: false, status: 0, models: [] };
   }
 }
 
@@ -2466,23 +2471,124 @@ async function createApp() {
       ? 'missing'
       : resolvedGeminiKey.startsWith('AIza')
         ? 'google_api_key'
-        : 'non_standard_prefix';
+        : resolvedGeminiKey.startsWith('__AIST')
+          ? 'aistudio_proxy'
+          : 'non_standard_prefix';
     const groqKeys = getConfiguredGroqKeys();
     const shouldProbe = req.query.probe === '1';
 
     let groqHealthyCount = groqKeys.length;
+    const groqStatusCounts: Record<string, number> = {};
     let geminiReady = geminiConfigured && Date.now() >= geminiCooldownUntil;
     let geminiError: string | undefined;
+
+    let dbConnected = false;
+    let storesCount = 0;
+    let categoriesCount = 0;
+    let exchangeRateUsd: number | null = null;
+
     if (shouldProbe) {
-      if (groqKeys.length > 0) {
+      const dbProbePromise = (async () => {
+        try {
+          const [rateRes, storesResp, catsResp] = await Promise.all([
+            fetchExchangeRate(false).catch(() => null),
+            fetch(
+              `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:runQuery`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  structuredQuery: {
+                    from: [{ collectionId: 'tiendas_publicas' }],
+                    where: {
+                      compositeFilter: {
+                        op: 'AND',
+                        filters: [
+                          {
+                            fieldFilter: {
+                              field: { fieldPath: 'cuenta_suspendida' },
+                              op: 'EQUAL',
+                              value: { booleanValue: false },
+                            },
+                          },
+                          {
+                            fieldFilter: {
+                              field: { fieldPath: 'pais' },
+                              op: 'EQUAL',
+                              value: { stringValue: 'VE' },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                    limit: 25,
+                  },
+                }),
+                signal: AbortSignal.timeout(4000),
+              }
+            ).catch(() => null),
+            fetch(
+              `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:runQuery`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  structuredQuery: {
+                    from: [{ collectionId: 'categorias_alexpress' }],
+                    where: {
+                      fieldFilter: {
+                        field: { fieldPath: 'activa' },
+                        op: 'EQUAL',
+                        value: { booleanValue: true },
+                      },
+                    },
+                    limit: 30,
+                  },
+                }),
+                signal: AbortSignal.timeout(4000),
+              }
+            ).catch(() => null),
+          ]);
+
+          if (rateRes && rateRes.rate > 0) {
+            exchangeRateUsd = rateRes.rate;
+          }
+          if (storesResp?.ok) {
+            dbConnected = true;
+            const sRows = (await storesResp.json()) as Array<{ document?: unknown }>;
+            storesCount = sRows.filter((r) => Boolean(r.document)).length;
+          }
+          if (catsResp?.ok) {
+            dbConnected = true;
+            const cRows = (await catsResp.json()) as Array<{ document?: unknown }>;
+            categoriesCount = cRows.filter((r) => Boolean(r.document)).length;
+          }
+        } catch {
+          dbConnected = false;
+        }
+      })();
+
+      const groqProbePromise = (async () => {
+        if (groqKeys.length === 0) return;
         const probeResults = await Promise.allSettled(
           groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3200))
         );
-        groqHealthyCount = probeResults.filter(
-          (r) => r.status === 'fulfilled' && r.value.ok && r.value.models.length > 0
-        ).length;
-      }
-      if (geminiConfigured) {
+        groqHealthyCount = 0;
+        for (const r of probeResults) {
+          if (r.status === 'fulfilled') {
+            const codeKey = String(r.value.status ?? (r.value.ok ? 200 : 'err'));
+            groqStatusCounts[codeKey] = (groqStatusCounts[codeKey] || 0) + 1;
+            if (r.value.ok && r.value.models.length > 0) {
+              groqHealthyCount += 1;
+            }
+          } else {
+            groqStatusCounts.rejected = (groqStatusCounts.rejected || 0) + 1;
+          }
+        }
+      })();
+
+      const geminiProbePromise = (async () => {
+        if (!geminiConfigured) return;
         try {
           const gTest = await generateGeminiWithFallback({
             contents: 'Responde OK',
@@ -2494,7 +2600,9 @@ async function createApp() {
           geminiReady = false;
           geminiError = sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err));
         }
-      }
+      })();
+
+      await Promise.all([dbProbePromise, groqProbePromise, geminiProbePromise]);
     }
 
     const ready = geminiReady || groqHealthyCount > 0;
@@ -2509,7 +2617,13 @@ async function createApp() {
       groqConfigured: groqKeys.length > 0,
       groqKeyCount: groqKeys.length,
       groqHealthyCount,
+      ...(Object.keys(groqStatusCounts).length > 0 ? { groqStatusCounts } : {}),
       groqModelsPreferred: GROQ_TEXT_PREFERRED.slice(0, 4),
+      dbConnected,
+      dbDatabaseId: FIRESTORE_DATABASE_ID,
+      storesCount,
+      categoriesCount,
+      exchangeRateUsd,
     });
   });
 
@@ -3111,22 +3225,32 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
   async function runFirestoreQuery(
     structuredQuery: Record<string, unknown>,
     headers: Record<string, string>
-  ): Promise<Array<{ id: string; fields: Record<string, any> }>> {
+  ): Promise<{ ok: boolean; rows: Array<{ id: string; fields: Record<string, any> }> }> {
     const runQueryUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:runQuery`;
-    const resp = await fetch(runQueryUrl, {
-      method: 'POST',
-      headers: { ...headers, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ structuredQuery }),
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!resp.ok) return [];
-    const rows = (await resp.json()) as Array<{ document?: { name?: string; fields?: Record<string, any> } }>;
-    return rows
-      .filter((r) => Boolean(r.document?.fields))
-      .map((r) => ({
-        id: (r.document?.name || '').split('/').pop() || '',
-        fields: r.document!.fields!,
-      }));
+    try {
+      const resp = await fetch(runQueryUrl, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ structuredQuery }),
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!resp.ok) {
+        console.warn(`[Firestore REST runQuery ${resp.status}]`);
+        return { ok: false, rows: [] };
+      }
+      const rows = (await resp.json()) as Array<{ document?: { name?: string; fields?: Record<string, any> } }>;
+      return {
+        ok: true,
+        rows: rows
+          .filter((r) => Boolean(r.document?.fields))
+          .map((r) => ({
+            id: (r.document?.name || '').split('/').pop() || '',
+            fields: r.document!.fields!,
+          })),
+      };
+    } catch {
+      return { ok: false, rows: [] };
+    }
   }
 
   async function readFirestoreDoc(
@@ -3134,20 +3258,54 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     headers: Record<string, string>
   ): Promise<Record<string, any> | null> {
     const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/${docPath}`;
-    const resp = await fetch(url, { headers, signal: AbortSignal.timeout(3500) });
-    if (!resp.ok) return null;
-    const json = (await resp.json()) as { fields?: Record<string, any> };
-    return json.fields || null;
+    try {
+      const resp = await fetch(url, { headers, signal: AbortSignal.timeout(3500) });
+      if (!resp.ok) return null;
+      const json = (await resp.json()) as { fields?: Record<string, any> };
+      return json.fields || null;
+    } catch {
+      return null;
+    }
   }
 
-  async function buildGroundedCatalogContext(idToken: string, uid: string | null): Promise<string> {
+  async function buildGroundedCatalogContext(
+    idToken: string,
+    uid: string | null,
+    isAdminUser = false
+  ): Promise<{
+    summaryText: string;
+    stats: {
+      connected: boolean;
+      databaseId: string;
+      storesCount: number;
+      productsCount: number;
+      categoriesCount: number;
+      exchangeRateUsd: number | null;
+      userOrdersCount: number;
+      despensaCount: number;
+      ticketsCount: number;
+      adminQueueCount: number;
+    };
+  }> {
     const headers: Record<string, string> = idToken ? { Authorization: `Bearer ${idToken}` } : {};
     const lines: string[] = [];
+    const stats = {
+      connected: false,
+      databaseId: FIRESTORE_DATABASE_ID,
+      storesCount: 0,
+      productsCount: 0,
+      categoriesCount: 0,
+      exchangeRateUsd: null as number | null,
+      userOrdersCount: 0,
+      despensaCount: 0,
+      ticketsCount: 0,
+      adminQueueCount: 0,
+    };
 
     try {
-      const [rateInfo, paymentFields, storeRows, categoryRows] = await Promise.all([
+      const [rateInfo, paymentFields, storeQueryRes, categoryQueryRes] = await Promise.all([
         fetchExchangeRate(false).catch(() => null),
-        readFirestoreDoc('configuracion_alexpress/metodos_pago', headers).catch(() => null),
+        readFirestoreDoc('configuracion_alexpress/metodos_pago', headers),
         runFirestoreQuery(
           {
             from: [{ collectionId: 'tiendas_publicas' }],
@@ -3172,10 +3330,10 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                 ],
               },
             },
-            limit: 25,
+            limit: 30,
           },
           headers
-        ).catch(() => []),
+        ),
         runFirestoreQuery(
           {
             from: [{ collectionId: 'categorias_alexpress' }],
@@ -3189,10 +3347,13 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
             limit: 30,
           },
           headers
-        ).catch(() => []),
+        ),
       ]);
 
+      stats.connected = Boolean(paymentFields || storeQueryRes.ok || categoryQueryRes.ok);
+
       if (rateInfo && rateInfo.rate > 0) {
+        stats.exchangeRateUsd = rateInfo.rate;
         lines.push(`TASA BCV EN FIRESTORE/SERVIDOR: Bs. ${rateInfo.rate.toFixed(2)} / USD (${rateInfo.source})`);
       }
 
@@ -3209,6 +3370,8 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         }
       }
 
+      const categoryRows = categoryQueryRes.rows;
+      stats.categoriesCount = categoryRows.length;
       if (categoryRows.length > 0) {
         const cats = categoryRows
           .map((c) => c.fields.nombre?.stringValue || '')
@@ -3219,9 +3382,10 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         }
       }
 
-      const activeStores = storeRows
+      const activeStores = storeQueryRes.rows
         .filter((d) => d.fields.cuenta_suspendida?.booleanValue !== true)
-        .slice(0, 20);
+        .slice(0, 25);
+      stats.storesCount = activeStores.length;
 
       if (activeStores.length > 0) {
         const storesText = activeStores.map((d) => {
@@ -3234,7 +3398,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
             : 'Sin delivery (solo observación y calificaciones)';
           return `- ${name} (${ver}, ${deliv}${dir ? `, ${dir}` : ''})`;
         });
-        lines.push(`TIENDAS ACTIVAS EN FIRESTORE:\n${storesText.join('\n')}`);
+        lines.push(`TIENDAS ACTIVAS EN FIRESTORE (${activeStores.length}):\n${storesText.join('\n')}`);
 
         const storeUids = Array.from(
           new Set(
@@ -3246,7 +3410,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         const productChunks: Array<Array<{ id: string; fields: Record<string, any> }>> = [];
         for (let i = 0; i < storeUids.length && i < 30; i += 10) {
           const chunk = storeUids.slice(i, i + 10);
-          const rows = await runFirestoreQuery(
+          const qRes = await runFirestoreQuery(
             {
               from: [{ collectionId: 'productos_alexpress' }],
               where: {
@@ -3256,15 +3420,17 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                   value: { arrayValue: { values: chunk.map((v) => ({ stringValue: v })) } },
                 },
               },
-              limit: 40,
+              limit: 60,
             },
             headers
-          ).catch(() => []);
-          productChunks.push(rows);
+          );
+          if (qRes.ok) stats.connected = true;
+          productChunks.push(qRes.rows);
         }
 
-        const products = productChunks
-          .flat()
+        const liveRate = rateInfo && rateInfo.rate > 0 ? rateInfo.rate : 0;
+        const rawProducts = productChunks.flat();
+        const products = rawProducts
           .filter(
             (d) =>
               d.fields.disponible?.booleanValue !== false &&
@@ -3274,12 +3440,13 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               d.fields.aprobado_admin?.booleanValue !== false &&
               Number(d.fields.stock?.integerValue || d.fields.stock?.doubleValue || 0) > 0
           )
-          .slice(0, 35)
+          .slice(0, 40)
           .map((d) => {
             const f = d.fields;
             const name = f.nombre?.stringValue || 'Producto';
             const store = f.nombre_tienda?.stringValue || '';
             const cat = f.categoria?.stringValue || '';
+            const barcode = f.codigo_barras?.stringValue || '';
             const usd = Number(
               f.precio_usd?.doubleValue ?? f.precio_usd?.integerValue ?? f.precio?.doubleValue ?? 0
             );
@@ -3287,12 +3454,17 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               ? Number(f.precio_oferta_usd?.doubleValue ?? f.precio_oferta_usd?.integerValue ?? 0)
               : 0;
             const stock = Number(f.stock?.integerValue ?? f.stock?.doubleValue ?? 0);
+            const effectiveUsd = offer > 0 ? offer : usd;
+            const vesNote = liveRate > 0 ? ` (~Bs. ${(effectiveUsd * liveRate).toFixed(2)})` : '';
             return `- ${name} | Tienda: ${store} | Cat: ${cat} | Precio: $${usd.toFixed(2)}${
               offer > 0 ? ` (OFERTA $${offer.toFixed(2)})` : ''
-            } | Stock: ${stock}`;
+            }${vesNote} | Stock: ${stock}${barcode ? ` | Cód: ${barcode}` : ''}`;
           });
+        stats.productsCount = products.length;
         if (products.length > 0) {
-          lines.push(`PRODUCTOS REALES EN FIRESTORE:\n${products.join('\n')}`);
+          lines.push(`PRODUCTOS REALES EN FIRESTORE (${products.length}):\n${products.join('\n')}`);
+        } else {
+          lines.push('PRODUCTOS EN FIRESTORE: Actualmente hay 0 productos aprobados con stock en las tiendas activas.');
         }
       }
 
@@ -3300,15 +3472,16 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         const [
           buyerDoc,
           merchantDoc,
-          buyerOrders,
-          sellerOrders,
-          sellerDespensa,
-          buyerDespensa,
-          userTickets,
-          userRefunds,
+          buyerOrdersRes,
+          sellerOrdersRes,
+          sellerDespensaRes,
+          buyerDespensaRes,
+          userTicketsRes,
+          userRefundsRes,
+          userNotifRes,
         ] = await Promise.all([
-          readFirestoreDoc(`compradores_alexpress/${encodeURIComponent(uid)}`, headers).catch(() => null),
-          readFirestoreDoc(`comercios_alexpress/${encodeURIComponent(uid)}`, headers).catch(() => null),
+          readFirestoreDoc(`compradores_alexpress/${encodeURIComponent(uid)}`, headers),
+          readFirestoreDoc(`comercios_alexpress/${encodeURIComponent(uid)}`, headers),
           runFirestoreQuery(
             {
               from: [{ collectionId: 'subpedidos_alexpress' }],
@@ -3319,10 +3492,10 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                   value: { stringValue: uid },
                 },
               },
-              limit: 10,
+              limit: 12,
             },
             headers
-          ).catch(() => []),
+          ),
           runFirestoreQuery(
             {
               from: [{ collectionId: 'subpedidos_alexpress' }],
@@ -3333,10 +3506,10 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                   value: { stringValue: uid },
                 },
               },
-              limit: 10,
+              limit: 12,
             },
             headers
-          ).catch(() => []),
+          ),
           runFirestoreQuery(
             {
               from: [{ collectionId: 'ventas_despensa' }],
@@ -3347,10 +3520,10 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                   value: { stringValue: uid },
                 },
               },
-              limit: 10,
+              limit: 12,
             },
             headers
-          ).catch(() => []),
+          ),
           runFirestoreQuery(
             {
               from: [{ collectionId: 'ventas_despensa' }],
@@ -3361,10 +3534,10 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                   value: { stringValue: uid },
                 },
               },
-              limit: 10,
+              limit: 12,
             },
             headers
-          ).catch(() => []),
+          ),
           runFirestoreQuery(
             {
               from: [{ collectionId: 'tickets_soporte' }],
@@ -3375,10 +3548,10 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                   value: { stringValue: uid },
                 },
               },
-              limit: 6,
+              limit: 8,
             },
             headers
-          ).catch(() => []),
+          ),
           runFirestoreQuery(
             {
               from: [{ collectionId: 'reembolsos_alexpress' }],
@@ -3392,7 +3565,21 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               limit: 6,
             },
             headers
-          ).catch(() => []),
+          ),
+          runFirestoreQuery(
+            {
+              from: [{ collectionId: 'notificaciones_alexpress' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'destino_uid' },
+                  op: 'EQUAL',
+                  value: { stringValue: uid },
+                },
+              },
+              limit: 8,
+            },
+            headers
+          ),
         ]);
 
         if (buyerDoc) {
@@ -3408,58 +3595,57 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           lines.push(`PERFIL COMERCIO EN FIRESTORE: ${sName} | Estado verificación: ${ver} | ${deliv}`);
         }
 
-        const mergedOrders = [...buyerOrders, ...sellerOrders];
+        const mergedOrders = [...buyerOrdersRes.rows, ...sellerOrdersRes.rows];
         if (mergedOrders.length > 0) {
           const seenOrderIds = new Set<string>();
-          const orders = mergedOrders
-            .filter((r) => {
-              if (!r.id || seenOrderIds.has(r.id)) return false;
-              seenOrderIds.add(r.id);
-              return true;
-            })
-            .slice(0, 12)
-            .map((r) => {
-              const f = r.fields;
-              const store = f.nombre_tienda?.stringValue || 'Tienda';
-              const est = f.estado?.stringValue || 'Pago pendiente';
-              const total = Number(
-                f.total_cobro_usd?.doubleValue ??
-                  f.total_cobro_usd?.integerValue ??
-                  f.total_cobrado_usd?.doubleValue ??
-                  f.subtotal_productos_usd?.doubleValue ??
-                  0
-              );
-              return `- Subpedido #${r.id.slice(0, 8)} (${store}): Estado "${est}", Total $${total.toFixed(2)}`;
-            });
+          const uniqueOrders = mergedOrders.filter((r) => {
+            if (!r.id || seenOrderIds.has(r.id)) return false;
+            seenOrderIds.add(r.id);
+            return true;
+          });
+          stats.userOrdersCount = uniqueOrders.length;
+          const orders = uniqueOrders.slice(0, 12).map((r) => {
+            const f = r.fields;
+            const store = f.nombre_tienda?.stringValue || 'Tienda';
+            const est = f.estado?.stringValue || 'Pago pendiente';
+            const total = Number(
+              f.total_cobro_usd?.doubleValue ??
+                f.total_cobro_usd?.integerValue ??
+                f.total_cobrado_usd?.doubleValue ??
+                f.subtotal_productos_usd?.doubleValue ??
+                0
+            );
+            return `- Subpedido #${r.id.slice(0, 8)} (${store}): Estado "${est}", Total $${total.toFixed(2)}`;
+          });
           lines.push(`PEDIDOS REALES DEL USUARIO EN FIRESTORE:\n${orders.join('\n')}`);
         }
 
-        const mergedDespensa = [...sellerDespensa, ...buyerDespensa];
+        const mergedDespensa = [...sellerDespensaRes.rows, ...buyerDespensaRes.rows];
         if (mergedDespensa.length > 0) {
           const seenSaleIds = new Set<string>();
-          const sales = mergedDespensa
-            .filter((r) => {
-              if (!r.id || seenSaleIds.has(r.id)) return false;
-              seenSaleIds.add(r.id);
-              return true;
-            })
-            .slice(0, 10)
-            .map((r) => {
-              const f = r.fields;
-              const cliente = f.cliente_nombre?.stringValue || 'Cliente';
-              const tipo = f.tipo_pago?.stringValue || 'contado';
-              const est = f.estado?.stringValue || 'pendiente';
-              const entrega = f.entrega_estado?.stringValue || '';
-              const total = Number(f.total_usd?.doubleValue ?? f.total_usd?.integerValue ?? 0);
-              return `- Venta Despensa #${r.id.slice(0, 8)} (${cliente}): ${tipo} | Estado "${est}"${
-                entrega ? ` | Entrega "${entrega}"` : ''
-              } | $${total.toFixed(2)}`;
-            });
+          const uniqueSales = mergedDespensa.filter((r) => {
+            if (!r.id || seenSaleIds.has(r.id)) return false;
+            seenSaleIds.add(r.id);
+            return true;
+          });
+          stats.despensaCount = uniqueSales.length;
+          const sales = uniqueSales.slice(0, 12).map((r) => {
+            const f = r.fields;
+            const cliente = f.cliente_nombre?.stringValue || 'Cliente';
+            const tipo = f.tipo_pago?.stringValue || 'contado';
+            const est = f.estado?.stringValue || 'pendiente';
+            const entrega = f.entrega_estado?.stringValue || '';
+            const total = Number(f.total_usd?.doubleValue ?? f.total_usd?.integerValue ?? 0);
+            return `- Venta Despensa #${r.id.slice(0, 8)} (${cliente}): ${tipo} | Estado "${est}"${
+              entrega ? ` | Entrega "${entrega}"` : ''
+            } | $${total.toFixed(2)}`;
+          });
           lines.push(`DESPENSA Y FIADOS EN FIRESTORE:\n${sales.join('\n')}`);
         }
 
-        if (userTickets.length > 0) {
-          const tLines = userTickets.map((t) => {
+        stats.ticketsCount = userTicketsRes.rows.length;
+        if (userTicketsRes.rows.length > 0) {
+          const tLines = userTicketsRes.rows.map((t) => {
             const subj = t.fields.asunto?.stringValue || 'Ticket';
             const est = t.fields.estado?.stringValue || 'abierto';
             return `- Ticket "${subj}": Estado "${est}"`;
@@ -3467,20 +3653,136 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           lines.push(`TICKETS DE SOPORTE DEL USUARIO:\n${tLines.join('\n')}`);
         }
 
-        if (userRefunds.length > 0) {
-          const rLines = userRefunds.map((rf) => {
+        if (userRefundsRes.rows.length > 0) {
+          const rLines = userRefundsRes.rows.map((rf) => {
             const est = rf.fields.estado?.stringValue || 'Pendiente';
             const monto = Number(rf.fields.monto_usd?.doubleValue ?? rf.fields.monto_usd?.integerValue ?? 0);
             return `- Reembolso $${monto.toFixed(2)}: Estado "${est}"`;
           });
           lines.push(`REEMBOLSOS DEL USUARIO:\n${rLines.join('\n')}`);
         }
+
+        const unreadNotifs = userNotifRes.rows.filter((n) => n.fields.leida?.booleanValue !== true).length;
+        if (unreadNotifs > 0) {
+          lines.push(`NOTIFICACIONES SIN LEER EN FIRESTORE: ${unreadNotifs}`);
+        }
+
+        if (isAdminUser) {
+          const [pendingAccRes, pendingRifRes, pendingKycRes, pendingProdRes, pendingPayRes, openTicketsRes] =
+            await Promise.all([
+              runFirestoreQuery(
+                {
+                  from: [{ collectionId: 'solicitudes_cuentas' }],
+                  where: {
+                    fieldFilter: {
+                      field: { fieldPath: 'estado' },
+                      op: 'EQUAL',
+                      value: { stringValue: 'pending_review' },
+                    },
+                  },
+                  limit: 25,
+                },
+                headers
+              ),
+              runFirestoreQuery(
+                {
+                  from: [{ collectionId: 'verificaciones_rif_comercios' }],
+                  where: {
+                    fieldFilter: {
+                      field: { fieldPath: 'estado' },
+                      op: 'EQUAL',
+                      value: { stringValue: 'pending_review' },
+                    },
+                  },
+                  limit: 25,
+                },
+                headers
+              ),
+              runFirestoreQuery(
+                {
+                  from: [{ collectionId: 'biometria_verificaciones' }],
+                  where: {
+                    fieldFilter: {
+                      field: { fieldPath: 'estado' },
+                      op: 'EQUAL',
+                      value: { stringValue: 'pending_review' },
+                    },
+                  },
+                  limit: 25,
+                },
+                headers
+              ),
+              runFirestoreQuery(
+                {
+                  from: [{ collectionId: 'productos_alexpress' }],
+                  where: {
+                    fieldFilter: {
+                      field: { fieldPath: 'estado_aprobacion' },
+                      op: 'EQUAL',
+                      value: { stringValue: 'pending_review' },
+                    },
+                  },
+                  limit: 25,
+                },
+                headers
+              ),
+              runFirestoreQuery(
+                {
+                  from: [{ collectionId: 'subpedidos_alexpress' }],
+                  where: {
+                    fieldFilter: {
+                      field: { fieldPath: 'estado' },
+                      op: 'EQUAL',
+                      value: { stringValue: 'Comprobante enviado' },
+                    },
+                  },
+                  limit: 25,
+                },
+                headers
+              ),
+              runFirestoreQuery(
+                {
+                  from: [{ collectionId: 'tickets_soporte' }],
+                  where: {
+                    fieldFilter: {
+                      field: { fieldPath: 'estado' },
+                      op: 'EQUAL',
+                      value: { stringValue: 'abierto' },
+                    },
+                  },
+                  limit: 20,
+                },
+                headers
+              ),
+            ]);
+
+          stats.adminQueueCount =
+            pendingAccRes.rows.length +
+            pendingRifRes.rows.length +
+            pendingKycRes.rows.length +
+            pendingProdRes.rows.length +
+            pendingPayRes.rows.length +
+            openTicketsRes.rows.length;
+
+          lines.push(
+            `COLAS PENDIENTES EN CONSOLA DE ADMINISTRACIÓN (FIRESTORE EN VIVO):\n` +
+              `- Solicitudes de cuenta por aprobar: ${pendingAccRes.rows.length}\n` +
+              `- Verificaciones RIF/Cédula comercios por revisar: ${pendingRifRes.rows.length}\n` +
+              `- Verificaciones KYC biométricas por revisar: ${pendingKycRes.rows.length}\n` +
+              `- Productos nuevos esperando aprobación: ${pendingProdRes.rows.length}\n` +
+              `- Comprobantes de pago por verificar: ${pendingPayRes.rows.length}\n` +
+              `- Tickets de soporte abiertos: ${openTicketsRes.rows.length}`
+          );
+        }
       }
     } catch {
       // Non-blocking grounding lookup
     }
 
-    return lines.join('\n\n');
+    return {
+      summaryText: lines.join('\n\n'),
+      stats,
+    };
   }
 
   app.post('/api/help-ai', async (req, res) => {
@@ -3682,7 +3984,8 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           .join('\n')
       : '';
 
-    const groundedData = await buildGroundedCatalogContext(bearerToken, verifiedUid);
+    const grounded = await buildGroundedCatalogContext(bearerToken, verifiedUid, isAdminUser);
+    const groundedData = grounded.summaryText;
 
     const ctxLines = [
       `Módulo actual: ${
@@ -3699,7 +4002,11 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       hasUserMedia
         ? `MEDIOS ADJUNTOS (${parsedMediaItems.map((m) => `${m.kind}:${m.name}`).join(', ')}): Analízalos directamente.`
         : '',
-      `BASE DE DATOS FIRESTORE CONECTADA (${FIRESTORE_DATABASE_ID}): ${groundedData ? 'Datos en vivo cargados.' : 'Consulta pública activa.'}`,
+      `BASE DE DATOS FIRESTORE CONECTADA (${FIRESTORE_DATABASE_ID}): ${
+        grounded.stats.connected
+          ? `${grounded.stats.storesCount} tiendas, ${grounded.stats.productsCount} productos`
+          : 'Consulta pública activa'
+      }.`,
       isAdminUser ? 'ROL VERIFICADO: ADMINISTRADOR DEL SISTEMA.' : '',
     ]
       .filter(Boolean)
@@ -3811,6 +4118,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
                   reply: finalReply,
                   mode: plan.isMultimodal ? 'vision' : isAdminUser ? 'admin' : 'text',
                   isAdminMode: isAdminUser,
+                  dbGrounded: grounded.stats,
                 });
                 return;
               }
@@ -3945,6 +4253,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
               reply: rawReply,
               mode: groqImages.length > 0 || audioTranscripts.length > 0 ? 'vision' : isAdminUser ? 'admin' : 'text',
               isAdminMode: isAdminUser,
+              dbGrounded: grounded.stats,
             });
             return;
           }
@@ -3961,13 +4270,17 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     console.error('Error en /api/help-ai tras rotación de IAs:', combinedErr);
     const isRateLimited = /429|RESOURCE_EXHAUSTED|quota|rate/i.test(combinedErr);
     const isAuthProblem = /API_KEY_INVALID|ACCESS_TOKEN_TYPE_UNSUPPORTED|401|403|GROQ_AUTH/i.test(combinedErr);
+    const dbNote = grounded.stats.connected
+      ? `Base de datos Firestore conectada (${grounded.stats.storesCount} tiendas).`
+      : 'Base de datos Firestore lista.';
     res.status(isRateLimited ? 429 : 502).json({
       error: isRateLimited
-        ? 'Las IAs de ayuda alcanzaron temporalmente su límite de consultas. Espera unos segundos e intenta de nuevo.'
+        ? `Las IAs de ayuda alcanzaron temporalmente su límite de consultas. ${dbNote} Espera unos segundos e intenta de nuevo.`
         : isAuthProblem
-          ? 'La clave GEMINI_API_KEY en Settings > Secrets del servidor no es válida o no tiene permisos activos.'
-          : 'No se pudo obtener respuesta de las IAs de ayuda en este momento.',
+          ? `La clave GEMINI_API_KEY en Settings > Secrets del servidor fue rechazada por Google (401/403). Verifica que sea una clave API válida de Google AI Studio (AIza...). ${dbNote}`
+          : `No se pudo obtener respuesta de las IAs de ayuda en este momento. ${dbNote}`,
       detail: sanitizeAiErrorMessage(combinedErr),
+      dbGrounded: grounded.stats,
     });
   });
 
@@ -5130,7 +5443,28 @@ Responde únicamente un JSON array con 7 objetos: [{"title": "Nombre comercial e
   });
 
   const distDir = path.resolve(__dirname, 'dist');
+  const publicDir = path.resolve(__dirname, 'public');
   const isProd = process.env.NODE_ENV === 'production';
+
+  const sendFaviconAsset = (fileName: string, contentType: string) => (_req: Request, res: Response) => {
+    const candidates = [
+      path.join(publicDir, fileName),
+      path.join(distDir, fileName),
+    ];
+    const target = candidates.find((p) => fs.existsSync(p));
+    if (!target) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(target);
+  };
+
+  app.get(['/favicon.ico', '*/favicon.ico'], sendFaviconAsset('favicon.ico', 'image/x-icon'));
+  app.get(['/favicon-32x32.png', '*/favicon-32x32.png'], sendFaviconAsset('favicon-32x32.png', 'image/png'));
+  app.get(['/favicon-192x192.png', '*/favicon-192x192.png'], sendFaviconAsset('favicon-192x192.png', 'image/png'));
+  app.get(['/apple-touch-icon.png', '*/apple-touch-icon.png'], sendFaviconAsset('apple-touch-icon.png', 'image/png'));
 
   if (isProd) {
     app.use(express.static(distDir));

@@ -642,8 +642,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       openAppPermissionsPrompt({
         focusPermission: 'camera',
         title: 'Habilitar cámara para escanear QR',
-        description:
-          'Al pulsar "Habilitar", abriremos Ajustes → Aplicaciones → AlExpressVE para activar el permiso de cámara.',
       });
     }
   };

@@ -720,8 +720,6 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                     openAppPermissionsPrompt({
                       focusPermission: 'camera',
                       title: 'Habilitar cámara para código de barras',
-                      description:
-                        'Al pulsar "Habilitar", abriremos Ajustes → Aplicaciones → AlExpressVE para activar el permiso de cámara.',
                     })
                   }
                   className="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-extrabold cursor-pointer"

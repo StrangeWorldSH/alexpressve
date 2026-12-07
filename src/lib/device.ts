@@ -77,10 +77,13 @@ export type AppPermissionStatus =
 
 export type AppPermissionsSnapshot = Record<AppPermissionKey, AppPermissionStatus>;
 
+export type RuntimePlatformKind = 'apk' | 'exe' | 'web';
+
 export interface OpenAppSettingsResult {
   openedNativeSettings: boolean;
   packageName: string;
-  targetScreen: 'application_details' | 'app_permissions' | 'web_guide';
+  targetScreen: 'application_details' | 'app_permissions' | 'system_privacy' | 'web_guide';
+  requestedPermission?: AppPermissionKey;
   message: string;
 }
 
@@ -92,6 +95,35 @@ export interface AppPermissionsModalRequest {
 }
 
 const ALEXPRESS_ANDROID_PACKAGE = 'com.alexpressve.app';
+
+interface ElectronDesktopBridge {
+  isElectron?: boolean;
+  platform?: string;
+  module?: string;
+  apiBaseUrl?: string;
+  requestDesktopPermission?: (permission: AppPermissionKey) => Promise<{ granted?: boolean; platform?: string }>;
+  openSystemPrivacySettings?: (permission?: AppPermissionKey) => Promise<{ opened?: boolean; uri?: string }>;
+}
+
+function getElectronDesktopBridge(): ElectronDesktopBridge | null {
+  if (typeof window === 'undefined') return null;
+  return (window as unknown as { __ALEXPRESS_DESKTOP__?: ElectronDesktopBridge }).__ALEXPRESS_DESKTOP__ || null;
+}
+
+export function isElectronDesktopApp(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (getElectronDesktopBridge()?.isElectron || getElectronDesktopBridge()?.platform) {
+    return true;
+  }
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  return /Electron/i.test(ua);
+}
+
+export function getRuntimePlatformKind(): RuntimePlatformKind {
+  if (isCapacitorNativeApp()) return 'apk';
+  if (isElectronDesktopApp()) return 'exe';
+  return 'web';
+}
 
 interface CapacitorGlobalLike {
   Plugins?: {
@@ -109,15 +141,17 @@ interface CapacitorGlobalLike {
       requestPermissions?: () => Promise<{ camera?: string; photos?: string }>;
     };
     AlExpressSettings?: {
-      openAppSettings?: () => Promise<{
+      openAppSettings?: (options?: { permission?: AppPermissionKey }) => Promise<{
         opened?: boolean;
         screen?: string;
         packageName?: string;
+        permission?: string;
       }>;
-      openAppPermissions?: () => Promise<{
+      openAppPermissions?: (options?: { permission?: AppPermissionKey }) => Promise<{
         opened?: boolean;
         screen?: string;
         packageName?: string;
+        permission?: string;
       }>;
       checkAppPermissions?: () => Promise<Partial<Record<AppPermissionKey, string>>>;
     };
@@ -288,10 +322,30 @@ export async function checkAllAppPermissions(): Promise<AppPermissionsSnapshot> 
   return snapshot;
 }
 
+const PERMISSION_DISPLAY_LABELS: Record<AppPermissionKey, string> = {
+  location: 'Ubicación',
+  camera: 'Cámara',
+  notifications: 'Notificaciones',
+  microphone: 'Micrófono',
+  storage: 'Fotos y videos / Almacenamiento',
+};
+
 export async function requestSinglePermissionRuntime(
   key: AppPermissionKey
 ): Promise<AppPermissionStatus> {
   const cap = getCapacitorGlobal();
+  const desktopBridge = getElectronDesktopBridge();
+
+  if (desktopBridge?.requestDesktopPermission) {
+    try {
+      const desktopRes = await desktopBridge.requestDesktopPermission(key);
+      if (desktopRes && desktopRes.granted === false) {
+        return 'denied';
+      }
+    } catch {
+      // Continue to Chromium Web API request
+    }
+  }
 
   if (key === 'location') {
     if (cap?.Plugins?.Geolocation?.requestPermissions) {
@@ -367,19 +421,22 @@ export async function requestSinglePermissionRuntime(
 }
 
 export async function openAppSettingsForPermissions(
-  preferPermissionsScreen = false
+  preferPermissionsScreen = false,
+  focusPermission?: AppPermissionKey
 ): Promise<OpenAppSettingsResult> {
   const cap = getCapacitorGlobal();
   const plugin = cap?.Plugins?.AlExpressSettings;
+  const permLabel = focusPermission ? PERMISSION_DISPLAY_LABELS[focusPermission] : 'los permisos solicitados';
 
   if (plugin) {
     try {
+      const payload = focusPermission ? { permission: focusPermission } : undefined;
       const res =
         preferPermissionsScreen && plugin.openAppPermissions
-          ? await plugin.openAppPermissions()
+          ? await plugin.openAppPermissions(payload)
           : plugin.openAppSettings
-            ? await plugin.openAppSettings()
-            : await plugin.openAppPermissions?.();
+            ? await plugin.openAppSettings(payload)
+            : await plugin.openAppPermissions?.(payload);
 
       if (res?.opened) {
         return {
@@ -387,8 +444,8 @@ export async function openAppSettingsForPermissions(
           packageName: res.packageName || ALEXPRESS_ANDROID_PACKAGE,
           targetScreen:
             res.screen === 'app_permissions' ? 'app_permissions' : 'application_details',
-          message:
-            'Se abrió Ajustes → Aplicaciones → AlExpressVE en tu dispositivo Android. Activa los permisos necesarios y regresa a la app.',
+          requestedPermission: focusPermission,
+          message: `Se abrió Ajustes → Aplicaciones → AlExpressVE en tu dispositivo Android. Activa "${permLabel}" en Permisos y regresa a la app.`,
         };
       }
     } catch {
@@ -396,13 +453,36 @@ export async function openAppSettingsForPermissions(
     }
   }
 
+  const desktopBridge = getElectronDesktopBridge();
+  if (desktopBridge?.openSystemPrivacySettings) {
+    try {
+      const sysRes = await desktopBridge.openSystemPrivacySettings(focusPermission);
+      if (sysRes?.opened) {
+        return {
+          openedNativeSettings: true,
+          packageName: 'AlExpressVE.exe',
+          targetScreen: 'system_privacy',
+          requestedPermission: focusPermission,
+          message: `Se abrió la configuración de Privacidad del sistema para "${permLabel}". Actívalo y regresa a AlExpressVE.`,
+        };
+      }
+    } catch {
+      // Fall through to structured guidance
+    }
+  }
+
+  const kind = getRuntimePlatformKind();
   return {
     openedNativeSettings: false,
     packageName: ALEXPRESS_ANDROID_PACKAGE,
-    targetScreen: 'web_guide',
-    message: isCapacitorNativeApp()
-      ? 'Abre Ajustes → Aplicaciones → AlExpressVE → Permisos en tu teléfono para activarlos.'
-      : 'En versión APK Android este botón abre directamente Ajustes → Aplicaciones → AlExpressVE. En navegador web, activa los permisos desde el candado de la URL o usando la lista de abajo.',
+    targetScreen: kind === 'exe' ? 'system_privacy' : 'web_guide',
+    requestedPermission: focusPermission,
+    message:
+      kind === 'apk'
+        ? `Abre Ajustes → Aplicaciones → AlExpressVE → Permisos → ${permLabel} en tu teléfono para activarlo.`
+        : kind === 'exe'
+          ? `AlExpressVE (.exe) intentó activar "${permLabel}" directamente. Si Windows lo mantiene bloqueado, revisa Privacidad del sistema.`
+          : `Activa "${permLabel}" directamente en el aviso de tu navegador o desde el ícono de candado/configuración junto a la barra de direcciones.`,
   };
 }
 

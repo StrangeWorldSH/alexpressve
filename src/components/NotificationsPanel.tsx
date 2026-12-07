@@ -59,8 +59,6 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
       openAppPermissionsPrompt({
         focusPermission: 'notifications',
         title: 'Habilitar Notificaciones en AlExpressVE',
-        description:
-          'Al pulsar "Habilitar", abriremos Ajustes → Aplicaciones → AlExpressVE para que actives Notificaciones y veas los demás permisos.',
       });
       return;
     }
@@ -70,8 +68,6 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
       openAppPermissionsPrompt({
         focusPermission: 'notifications',
         title: 'Habilitar Notificaciones en AlExpressVE',
-        description:
-          'Si el navegador o APK bloqueó las alertas, pulsa "Habilitar" para abrir Ajustes → Aplicaciones → AlExpressVE y revisar los permisos.',
       });
     }
   };
