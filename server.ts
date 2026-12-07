@@ -3679,7 +3679,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           fallbackImages: [],
         });
       } else {
-        const loadedExternal = await loadImagePartForGemini(rawImageInput);
+        const loadedExternal = await loadImagePartForAi(rawImageInput);
         if (loadedExternal.part) {
           parsedImage = {
             mimeType: loadedExternal.part.inlineData.mimeType,
@@ -3846,37 +3846,10 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
 4. En AlExpressVE existen pagos por adelantado (Pago Móvil y Transferencia a cuentas de AlExpressVE a tasa BCV) y la opción de Fiado en tiendas con delivery habilitado (que llega a Despensa → Fiados del comercio). NO existen apartados/reservas de productos, NO existe Stripe ni Cashea, ni acceso con Google. Todo comprador es 18+ y verificado por Administración.
 5. Si el usuario necesita atención de un administrador humano, puede usar "Hablar con soporte humano" o abrir un ticket desde el Centro de Ayuda.`;
 
-    const buildGeminiParts = (opts: {
-      preferVideoKeyframes: boolean;
-      includeUserMedia: boolean;
-    }): Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> => {
-      const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [];
-      if (opts.includeUserMedia) {
-        for (const item of parsedMediaItems) {
-          if (opts.preferVideoKeyframes && item.kind === 'video' && item.fallbackImages.length > 0) {
-            parts.push({ text: `[FOTOGRAMAS DE VIDEO ADJUNTO: ${item.name}]` });
-            for (const frame of item.fallbackImages) {
-              parts.push({ inlineData: { mimeType: frame.mimeType, data: frame.data } });
-            }
-          } else if (item.data) {
-            parts.push({ text: `[MEDIO ADJUNTO DEL USUARIO - ${item.kind.toUpperCase()}: ${item.name}]` });
-            parts.push({ inlineData: { mimeType: item.mimeType, data: item.data } });
-          } else if (item.fallbackImages.length > 0) {
-            parts.push({ text: `[FOTOGRAMAS DE VIDEO ADJUNTO: ${item.name}]` });
-            for (const frame of item.fallbackImages) {
-              parts.push({ inlineData: { mimeType: frame.mimeType, data: frame.data } });
-            }
-          }
-        }
-      }
-      parts.push({ text: prompt });
-      return parts;
-    };
-
     const providerErrors: string[] = [];
     for (const provider of orderedProviders) {
       try {
-        } else if (provider === 'groq') {
+        if (provider === 'groq') {
           const groqImages: string[] = [];
           const audioTranscripts: string[] = [];
           const unparsedMediaNotes: string[] = [];
@@ -4030,7 +4003,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
 
   const moderateRateLimit = new Map<string, { count: number; resetAt: number }>();
 
-  async function loadImagePartForGemini(rawImageUrl: string): Promise<{
+  async function loadImagePartForAi(rawImageUrl: string): Promise<{
     part: { inlineData: { mimeType: string; data: string } } | null;
     isSvgPlaceholder: boolean;
     note: string;
@@ -4950,10 +4923,10 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         return results;
       })();
 
-      const [aiSuggestions, catalogImages] = await Promise.all([geminiPromise, webImageSearchPromise]);
+      const [aiSuggestions, catalogImages] = await Promise.all([aiSuggestionsPromise, webImageSearchPromise]);
 
       const scrapedFromGoogle = await Promise.all(
-        (geminiData.candidates || []).slice(0, 8).map(async (c) => {
+        (aiSuggestions.candidates || []).slice(0, 8).map(async (c) => {
           const extracted = await extractOgImageFromPage(c.url);
           if (!extracted) return null;
           const ok = await verifyImageReachable(extracted.imageUrl);
@@ -5013,10 +4986,10 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         });
       }
 
-      const textCandidates = geminiData.parsedList || [];
+      const textCandidates = aiSuggestions.parsedList || [];
       let fallbackIdx = 0;
       while (options.length < 7) {
-        const meta = textCandidates[fallbackIdx] || geminiData.candidates[fallbackIdx];
+        const meta = textCandidates[fallbackIdx] || aiSuggestions.candidates[fallbackIdx];
         const title = meta?.title || `${cleanQuery} — Opción ${options.length + 1}`;
         const subtitle = meta?.subtitle || 'Catálogo estándar AlExpressVE';
         const sourceUrl =
