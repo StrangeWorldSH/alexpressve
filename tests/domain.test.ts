@@ -354,16 +354,18 @@ test('Firestore catalog/category queries comply with firestore.rules list restri
   assert.equal(mapPickerCode.includes("setMapMode('google')"), true);
 });
 
-test('AI vision endpoints prioritize vision-capable models and handle non-typed image uploads', () => {
+test('AI vision endpoints prioritize Groq vision-capable models with zero Gemini keys', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('getVisionProviderOrder'), true);
-  assert.equal(serverCode.includes('callGroqChat'), true);
+  assert.equal(serverCode.includes('GEMINI_API_KEY'), false);
+  assert.equal(serverCode.includes('@google/genai'), false);
   assert.equal(serverCode.includes('SIN OBSERVACIÓN DE PANTALLA'), true);
-  assert.equal(serverCode.includes('loadImagePartForAi(rawImageInput)'), true);
+  assert.equal(serverCode.includes('loadImageBase64ForVision(rawImageInput)'), true);
 
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes('attachingImage'), true);
   assert.equal(helpCode.includes('Vista previa'), true);
+  assert.equal(helpCode.includes('GEMINI_API_KEY'), false);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('e?.status === 503'), false);
@@ -503,10 +505,16 @@ test('RIF verifications and account creations route to Admin Console with strict
 test('Help AI connects directly to Firestore runQuery grounding and App splits bundles with boot timeout for GitHub Pages', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('isAiVisionSafeImageMime'), true);
-  assert.equal(serverCode.includes('buildGroqMessages'), true);
+  assert.equal(serverCode.includes('callGroqChat'), true);
   assert.equal(serverCode.includes('runFirestoreQuery'), true);
   assert.equal(serverCode.includes(':runQuery'), true);
+  assert.equal(serverCode.includes("fieldPath: 'target_uid'"), true);
+  assert.equal(serverCode.includes("fieldPath: 'destino_uid'"), false);
   assert.equal(serverCode.includes('ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702'), true);
+
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rulesCode.includes('match /test/{docId}'), true);
+  assert.equal(rulesCode.includes("allow get: if docId == 'connection';"), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('buildTimeoutSignal'), true);
@@ -742,21 +750,24 @@ test('Web and Windows EXE request permissions directly while Android APK opens A
   assert.equal(psScript.includes('call.getString("permission", "")'), true);
 });
 
-test('Help AI grounds responses and diagnostics in live Firestore DB status', () => {
+test('Help AI uses Groq exclusively and grounds diagnostics in live Firestore DB status', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('dbConnected'), true);
   assert.equal(serverCode.includes('dbGrounded'), true);
-  assert.equal(serverCode.includes('GROQ_API_KEYS'), true);
   assert.equal(serverCode.includes('groqStatusCounts'), true);
+  assert.equal(serverCode.includes('groqErrorMessage'), true);
+  assert.equal(serverCode.includes('GEMINI_API_KEY'), false);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('await persistenceReady;'), true);
   assert.equal(apiCode.includes('dbConnected?: boolean;'), true);
+  assert.equal(apiCode.includes('geminiConfigured'), false);
 
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes('BD Firestore en vivo'), true);
   assert.equal(helpCode.includes('res.dbGrounded'), true);
   assert.equal(helpCode.includes('GROQ_API_KEYS'), true);
+  assert.equal(helpCode.includes('GEMINI_API_KEY'), false);
 });
 
 

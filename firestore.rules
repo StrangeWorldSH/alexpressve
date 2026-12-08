@@ -623,6 +623,12 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(categoryId);
     }
 
+    // 0d. Startup connectivity probe document (read-only get for Firebase client verification)
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
     // 1. Buyers Private Profiles (owner + admin only; never public)
     match /compradores_alexpress/{buyerId} {
       allow get: if (isOwner(buyerId) || isAdmin()) && isValidId(buyerId);

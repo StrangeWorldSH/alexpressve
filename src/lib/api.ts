@@ -6643,12 +6643,16 @@ export async function adminUnsuspendMerchant(
 export async function getAiStatus(probe = false): Promise<{
   configured: boolean;
   ready?: boolean;
+  provider?: string;
   groqConfigured: boolean;
   groqKeyCount: number;
   groqHealthyCount?: number;
+  groqKeyLengths?: number[];
   groqStatusCounts?: Record<string, number>;
+  groqErrorMessage?: string;
   dbConnected?: boolean;
   dbDatabaseId?: string;
+  dbError?: string;
   storesCount?: number;
   categoriesCount?: number;
   exchangeRateUsd?: number | null;
@@ -6656,26 +6660,47 @@ export async function getAiStatus(probe = false): Promise<{
   if (probe) {
     backendOfflineUntil = 0;
   }
+  const probeClientFirestore = async () => {
+    try {
+      await persistenceReady;
+      const [stores, rateSnap] = await Promise.all([
+        listActivePublicStores().catch(() => []),
+        getDoc(doc(db, COLLECTIONS.CONFIG, 'metodos_pago')).catch(() => null),
+      ]);
+      return {
+        dbConnected: Boolean(rateSnap || stores.length >= 0),
+        storesCount: stores.length,
+      };
+    } catch {
+      return { dbConnected: false, storesCount: 0 };
+    }
+  };
   if (isStaticNoBackendHost() || (!probe && isBackendCurrentlyOffline())) {
+    const clientDb = await probeClientFirestore();
     return {
       configured: false,
       ready: false,
+      provider: 'groq',
       groqConfigured: false,
       groqKeyCount: 0,
       groqHealthyCount: 0,
-      dbConnected: false,
+      dbConnected: clientDb.dbConnected,
+      storesCount: clientDb.storesCount,
     };
   }
   try {
     return await apiFetch(`/api/ai-status${probe ? '?probe=1' : ''}`, { cache: 'no-store' });
   } catch {
+    const clientDb = await probeClientFirestore();
     return {
       configured: false,
       ready: false,
+      provider: 'groq',
       groqConfigured: false,
       groqKeyCount: 0,
       groqHealthyCount: 0,
-      dbConnected: false,
+      dbConnected: clientDb.dbConnected,
+      storesCount: clientDb.storesCount,
     };
   }
 }

@@ -641,7 +641,7 @@ export interface GeoAddressAnalysis {
   sector: string;
   city: string;
   state: string;
-  source: 'gemini_osm' | 'google_geocode_v4' | 'osm_fallback' | 've_coords_fallback';
+  source: 'groq_osm' | 'google_geocode_v4' | 'osm_fallback' | 've_coords_fallback';
 }
 
 export interface GeoSearchResult {

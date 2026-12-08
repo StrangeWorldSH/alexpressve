@@ -170,7 +170,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   const [messages, setMessages] = useState<Array<HelpChatMessage & { isSystem?: boolean }>>([
     {
       role: 'model',
-      text: '¡Hola! Soy el asistente Groq de AlExpressVE. Estoy conectado en tiempo real a la base de datos de tiendas, productos, tasa BCV y tus pedidos, y también puedo analizar audios, videos o documentos (PDF/TXT/CSV) que adjuntes.',
+      text: '¡Hola! Soy el asistente IA de AlExpressVE. Estoy conectado en tiempo real a la base de datos de tiendas, productos, tasa BCV y tus pedidos, y también puedo analizar audios, videos o documentos (PDF/TXT/CSV) que adjuntes.',
       createdAt: new Date().toISOString(),
     },
   ]);
@@ -358,18 +358,31 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                   .map(([code, count]) => `${code}×${count}`)
                   .join(', ')
               : '';
-            setAiStatusHint(
-              groqSummary
-                ? `Groq no está disponible temporalmente (estado: ${groqSummary}). Verifica las claves GROQ_API_KEYS en los secretos del backend. Soporte humano y Tickets siguen activos.`
-                : 'No hay claves Groq válidas configuradas en los secretos del backend (GROQ_API_KEYS). Soporte humano y Tickets siguen activos.'
-            );
+            const dbSummary = s.dbConnected
+              ? `Base de datos Firestore conectada${typeof s.storesCount === 'number' ? ` (${s.storesCount} tiendas)` : ''}`
+              : s.dbError
+                ? `Error de conexión Firestore (${s.dbError})`
+                : 'Base de datos Firestore sin respuesta';
+            if (!s.groqConfigured || s.groqKeyCount === 0) {
+              setAiStatusHint(
+                `${dbSummary}, pero falta configurar GROQ_API_KEYS o GROQ_API_KEY en Settings > Secrets. Soporte humano y Tickets están activos.`
+              );
+            } else if (/401|403/i.test(groqSummary)) {
+              setAiStatusHint(
+                `${dbSummary}, pero Groq devolvió ${groqSummary}${s.groqErrorMessage ? ` (${s.groqErrorMessage})` : ''}. Revisa que tus claves gsk_... en GROQ_API_KEYS / GROQ_API_KEY estén activas en console.groq.com. Soporte humano y Tickets están activos.`
+              );
+            } else {
+              setAiStatusHint(
+                `${dbSummary}. Asistente Groq temporalmente no disponible${groqSummary ? ` (${groqSummary})` : ''}. Usa "Soporte humano" o "Tickets".`
+              );
+            }
           } else {
             setAiStatusHint(null);
           }
         })
         .catch(() => {
           setAiOnline(false);
-          setAiStatusHint('No se pudo verificar el estado de la IA. Soporte humano y Tickets siguen activos.');
+          setAiStatusHint('No se pudo verificar el estado de Groq IA. Soporte humano y Tickets siguen activos.');
         });
     }
   }, [open, isAuthenticated]);
@@ -739,7 +752,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
             setOpen(true);
           }}
           title="Arrastra para mover o pulsa para abrir"
-          aria-label="Abrir Asistente Groq ¿Necesitas ayuda?"
+          aria-label="Abrir Asistente IA ¿Necesitas ayuda?"
           style={{
             transition: isDragging
               ? 'none'
@@ -757,14 +770,14 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
             ) : (
               <svg viewBox="0 0 24 24" className="w-3.5 h-3.5" aria-hidden="true">
                 <defs>
-                  <linearGradient id="aev-groq-btn-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-                    <stop offset="0%" stopColor="#4285F4" />
-                    <stop offset="50%" stopColor="#9B72CB" />
-                    <stop offset="100%" stopColor="#D96570" />
+                  <linearGradient id="aev-ai-btn-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                    <stop offset="0%" stopColor="#F59E0B" />
+                    <stop offset="50%" stopColor="#F97316" />
+                    <stop offset="100%" stopColor="#FACC15" />
                   </linearGradient>
                 </defs>
                 <path
-                  fill="url(#aev-groq-btn-grad)"
+                  fill="url(#aev-ai-btn-grad)"
                   d="M12 1.5C12 7.2 16.8 12 22.5 12C16.8 12 12 16.8 12 22.5C12 16.8 7.2 12 1.5 12C7.2 12 12 7.2 12 1.5Z"
                 />
               </svg>
@@ -792,7 +805,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
               </span>
               <div className="min-w-0">
                 <h3 className="font-display text-sm font-bold truncate">
-                  {aiDisconnected ? 'Soporte Humano · AlExpressVE' : 'Centro de Ayuda · Groq IA'}
+                  {aiDisconnected ? 'Soporte Humano · AlExpressVE' : 'Centro de Ayuda · IA AlExpressVE'}
                 </h3>
                 <p className="text-[11px] text-amber-300 truncate">
                   {aiDisconnected

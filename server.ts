@@ -115,10 +115,18 @@ function parseFlexibleMediaDataUrl(rawUrl: string): {
   };
 }
 
-// Groq is the only supported AI provider.
+function cleanEnvSecretValue(raw: string | undefined): string {
+  const trimmed = (raw || '').trim().replace(/^["']+|["']+$/g, '').trim();
+  if (!trimmed || /^MY_[A-Z0-9_]+$/i.test(trimmed) || /^YOUR_[A-Z0-9_]+$/i.test(trimmed)) {
+    return '';
+  }
+  return trimmed;
+}
+
 function sanitizeAiErrorMessage(msg: string): string {
   return msg
     .replace(/gsk_[A-Za-z0-9_-]+/g, '[GROQ_KEY]')
+    .replace(/AIza[A-Za-z0-9_-]+/g, '[KEY]')
     .replace(/Bearer\s+[^\s"']+/gi, 'Bearer [REDACTED]')
     .slice(0, 220);
 }
@@ -138,28 +146,34 @@ function getConfiguredGroqKeys(): string[] {
     }
   }
 
-  const combined = groqEnvValues.join('\n');
   const seen = new Set<string>();
   const keys: string[] = [];
-
-  // Extract valid Groq key tokens even if wrapped in quotes, JSON arrays, or mixed with notes
-  const gskMatches = combined.match(/gsk_[A-Za-z0-9_-]{12,}/g) || [];
-  for (const token of gskMatches) {
-    if (!seen.has(token)) {
-      seen.add(token);
-      keys.push(token);
-    }
-  }
-
-  if (keys.length > 0) {
-    return keys;
-  }
-
-  for (const part of combined.split(/[\s,;]+/)) {
-    const clean = part.trim().replace(/^['"\[\(]+|['"\]\)]+$/g, '');
+  const pushKey = (raw: string) => {
+    const clean = cleanEnvSecretValue(raw).replace(/[.,;:'"\])]+$/g, '');
     if (clean.length >= 16 && !seen.has(clean)) {
       seen.add(clean);
       keys.push(clean);
+    }
+  };
+
+  for (const val of groqEnvValues) {
+    for (const chunk of val.split(/[\s,;'"\[\]\(\)|]+/)) {
+      const part = chunk.trim();
+      if (!part) continue;
+      const prefixMatches = part.match(/gsk_/g) || [];
+      if (prefixMatches.length > 1) {
+        for (const sub of part.split(/(?=gsk_)/)) {
+          const m = sub.match(/gsk_[A-Za-z0-9_-]{12,}/);
+          if (m?.[0]) pushKey(m[0]);
+        }
+      } else {
+        const m = part.match(/gsk_[A-Za-z0-9_-]{12,}/);
+        if (m?.[0]) {
+          pushKey(m[0]);
+        } else {
+          pushKey(part);
+        }
+      }
     }
   }
   return keys;
@@ -227,10 +241,10 @@ function isVisionCapableGroqModel(id: string): boolean {
 async function getGroqModelsForKey(
   key: string,
   timeoutMs: number
-): Promise<{ ok: boolean; status?: number; models: string[] }> {
+): Promise<{ ok: boolean; status?: number; errorMessage?: string; models: string[] }> {
   const cached = groqModelsCache.get(key);
   if (cached && cached.expiresAt > Date.now() && cached.models.length > 0) {
-    return { ok: true, models: cached.models };
+    return { ok: true, status: 200, models: cached.models };
   }
   try {
     const resp = await fetch('https://api.groq.com/openai/v1/models', {
@@ -238,35 +252,49 @@ async function getGroqModelsForKey(
         Authorization: `Bearer ${key}`,
         'User-Agent': 'AlExpressVE/1.0',
       },
-      signal: AbortSignal.timeout(Math.min(3200, timeoutMs)),
+      signal: AbortSignal.timeout(Math.min(3500, timeoutMs)),
     });
-    if (resp.status === 401) {
-      groqAuthFailedUntil.set(key, Date.now() + 5 * 60_000);
-      groqCooldownUntil.set(key, Date.now() + 5 * 60_000);
-      return { ok: false, status: resp.status, models: [] };
-    }
-    if (resp.status === 403) {
-      groqAuthFailedUntil.set(key, Date.now() + 2 * 60_000);
-      groqCooldownUntil.set(key, Date.now() + 2 * 60_000);
-      return { ok: false, status: resp.status, models: [] };
-    }
-    if (resp.status === 429) {
-      groqCooldownUntil.set(key, Date.now() + 60_000);
-      return { ok: false, status: 429, models: [] };
-    }
     if (!resp.ok) {
-      return { ok: false, status: resp.status, models: [] };
+      let errorDetail = '';
+      try {
+        const errJson = (await resp.json()) as { error?: { message?: string; code?: string } };
+        errorDetail = [errJson?.error?.code, errJson?.error?.message].filter(Boolean).join(': ');
+      } catch {
+        errorDetail = '';
+      }
+      if (resp.status === 401) {
+        groqAuthFailedUntil.set(key, Date.now() + 5 * 60_000);
+        groqCooldownUntil.set(key, Date.now() + 5 * 60_000);
+      } else if (resp.status === 403) {
+        groqAuthFailedUntil.set(key, Date.now() + 2 * 60_000);
+        groqCooldownUntil.set(key, Date.now() + 2 * 60_000);
+      } else if (resp.status === 429) {
+        groqCooldownUntil.set(key, Date.now() + 60_000);
+      }
+      return {
+        ok: false,
+        status: resp.status,
+        ...(errorDetail ? { errorMessage: sanitizeAiErrorMessage(errorDetail) } : {}),
+        models: [],
+      };
     }
     const data = (await resp.json()) as { data?: Array<{ id?: string }> };
     const ids = (data.data || [])
       .map((m) => (m?.id || '').trim())
       .filter((id) => Boolean(id) && isChatCapableGroqModel(id));
+    groqAuthFailedUntil.delete(key);
+    groqCooldownUntil.delete(key);
     if (ids.length > 0) {
       groqModelsCache.set(key, { models: ids, expiresAt: Date.now() + 10 * 60_000 });
     }
     return { ok: true, status: 200, models: ids };
-  } catch {
-    return { ok: false, status: 0, models: [] };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      errorMessage: sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err)),
+      models: [],
+    };
   }
 }
 
@@ -812,8 +840,6 @@ async function verifyDocumentWithSeniat(
         message: `RIF verificado directamente en el portal del SENIAT: ${portalResult.taxpayerName}.`,
       };
     }
-
-
 
     return {
       valid: true,
@@ -2283,47 +2309,14 @@ async function createApp() {
   app.get('/api/ai-status', async (req, res) => {
     const groqKeys = getConfiguredGroqKeys();
     const shouldProbe = req.query.probe === '1';
-    // Persist only non-secret Groq metadata. The actual API keys remain in backend secrets.
-    if (shouldProbe) {
-      const authorization = String(req.headers.authorization || '');
-      const idToken = authorization.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
-      if (idToken) {
-        try {
-          const claims = await getFirebaseTokenClaims(idToken);
-          if (claims && (await verifyMerchantIsAdminFromToken(idToken, claims.uid))) {
-            const configUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/IA/Apis/groq`;
-            const configWrite = await fetch(configUrl, {
-              method: 'PATCH',
-              headers: {
-                Authorization: `Bearer ${idToken}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                fields: {
-                  provider: { stringValue: 'groq' },
-                  enabled: { booleanValue: groqKeys.length > 0 },
-                  key_count: { integerValue: String(groqKeys.length) },
-                  key_source: { stringValue: 'server_environment' },
-                  updated_at: { timestampValue: new Date().toISOString() },
-                  updated_by: { stringValue: claims.uid },
-                },
-              }),
-              signal: AbortSignal.timeout(4000),
-            });
-            if (!configWrite.ok) {
-              console.warn('No se pudieron sincronizar los metadatos Groq en Firestore:', configWrite.status);
-            }
-          }
-        } catch (error) {
-          console.warn('No se pudo verificar la sesión administrativa para sincronizar IA Groq.');
-        }
-      }
-    }
-
 
     let groqHealthyCount = groqKeys.length;
     const groqStatusCounts: Record<string, number> = {};
+    const groqKeyLengths = groqKeys.map((k) => k.length);
+    let groqErrorMessage: string | undefined;
+
     let dbConnected = false;
+    let dbError: string | undefined;
     let storesCount = 0;
     let categoriesCount = 0;
     let exchangeRateUsd: number | null = null;
@@ -2331,7 +2324,7 @@ async function createApp() {
     if (shouldProbe) {
       const dbProbePromise = (async () => {
         try {
-          const [rateRes, storesResp, catsResp] = await Promise.all([
+          const [rateRes, storesResp, catsResp, paymentCfgResp] = await Promise.all([
             fetchExchangeRate(false).catch(() => null),
             fetch(
               `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:runQuery`,
@@ -2365,7 +2358,7 @@ async function createApp() {
                     limit: 25,
                   },
                 }),
-                signal: AbortSignal.timeout(4000),
+                signal: AbortSignal.timeout(4500),
               }
             ).catch(() => null),
             fetch(
@@ -2386,8 +2379,12 @@ async function createApp() {
                     limit: 30,
                   },
                 }),
-                signal: AbortSignal.timeout(4000),
+                signal: AbortSignal.timeout(4500),
               }
+            ).catch(() => null),
+            fetch(
+              `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/metodos_pago`,
+              { signal: AbortSignal.timeout(3500) }
             ).catch(() => null),
           ]);
 
@@ -2398,21 +2395,29 @@ async function createApp() {
             dbConnected = true;
             const sRows = (await storesResp.json()) as Array<{ document?: unknown }>;
             storesCount = sRows.filter((r) => Boolean(r.document)).length;
+          } else if (storesResp) {
+            dbError = `tiendas_publicas HTTP ${storesResp.status}`;
           }
           if (catsResp?.ok) {
             dbConnected = true;
             const cRows = (await catsResp.json()) as Array<{ document?: unknown }>;
             categoriesCount = cRows.filter((r) => Boolean(r.document)).length;
+          } else if (catsResp && !dbError) {
+            dbError = `categorias_alexpress HTTP ${catsResp.status}`;
           }
-        } catch {
+          if (paymentCfgResp?.ok) {
+            dbConnected = true;
+          }
+        } catch (err) {
           dbConnected = false;
+          dbError = sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err));
         }
       })();
 
       const groqProbePromise = (async () => {
         if (groqKeys.length === 0) return;
         const probeResults = await Promise.allSettled(
-          groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3200))
+          groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3500))
         );
         groqHealthyCount = 0;
         for (const r of probeResults) {
@@ -2421,6 +2426,8 @@ async function createApp() {
             groqStatusCounts[codeKey] = (groqStatusCounts[codeKey] || 0) + 1;
             if (r.value.ok && r.value.models.length > 0) {
               groqHealthyCount += 1;
+            } else if (!groqErrorMessage && r.value.errorMessage) {
+              groqErrorMessage = r.value.errorMessage;
             }
           } else {
             groqStatusCounts.rejected = (groqStatusCounts.rejected || 0) + 1;
@@ -2436,13 +2443,17 @@ async function createApp() {
     res.json({
       configured: groqKeys.length > 0,
       ready,
+      provider: 'groq',
       groqConfigured: groqKeys.length > 0,
       groqKeyCount: groqKeys.length,
       groqHealthyCount,
+      groqKeyLengths,
       ...(Object.keys(groqStatusCounts).length > 0 ? { groqStatusCounts } : {}),
+      ...(groqErrorMessage && groqHealthyCount === 0 ? { groqErrorMessage } : {}),
       groqModelsPreferred: GROQ_TEXT_PREFERRED.slice(0, 4),
       dbConnected,
       dbDatabaseId: FIRESTORE_DATABASE_ID,
+      ...(dbError ? { dbError } : {}),
       storesCount,
       categoriesCount,
       exchangeRateUsd,
@@ -2994,7 +3005,8 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
           });
           return;
         }
-      } catch (err) {
+      } catch {
+        // Fallback to OSM below
       }
     }
 
@@ -3024,7 +3036,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
   async function runFirestoreQuery(
     structuredQuery: Record<string, unknown>,
     headers: Record<string, string>
-  ): Promise<{ ok: boolean; rows: Array<{ id: string; fields: Record<string, any> }> }> {
+  ): Promise<{ ok: boolean; status?: number; errorMessage?: string; rows: Array<{ id: string; fields: Record<string, any> }> }> {
     const runQueryUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:runQuery`;
     try {
       const resp = await fetch(runQueryUrl, {
@@ -3034,12 +3046,15 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         signal: AbortSignal.timeout(4500),
       });
       if (!resp.ok) {
-        console.warn(`[Firestore REST runQuery ${resp.status}]`);
-        return { ok: false, rows: [] };
+        const errText = await resp.text().catch(() => '');
+        const cleanErr = sanitizeAiErrorMessage(`HTTP ${resp.status}: ${errText}`);
+        console.warn(`[Firestore REST runQuery ${cleanErr}]`);
+        return { ok: false, status: resp.status, errorMessage: cleanErr, rows: [] };
       }
       const rows = (await resp.json()) as Array<{ document?: { name?: string; fields?: Record<string, any> } }>;
       return {
         ok: true,
+        status: 200,
         rows: rows
           .filter((r) => Boolean(r.document?.fields))
           .map((r) => ({
@@ -3047,8 +3062,13 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
             fields: r.document!.fields!,
           })),
       };
-    } catch {
-      return { ok: false, rows: [] };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        errorMessage: sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err)),
+        rows: [],
+      };
     }
   }
 
@@ -3076,6 +3096,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     stats: {
       connected: boolean;
       databaseId: string;
+      dbError?: string;
       storesCount: number;
       productsCount: number;
       categoriesCount: number;
@@ -3088,13 +3109,25 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
   }> {
     const headers: Record<string, string> = idToken ? { Authorization: `Bearer ${idToken}` } : {};
     const lines: string[] = [];
-    const stats = {
+    const stats: {
+      connected: boolean;
+      databaseId: string;
+      dbError?: string;
+      storesCount: number;
+      productsCount: number;
+      categoriesCount: number;
+      exchangeRateUsd: number | null;
+      userOrdersCount: number;
+      despensaCount: number;
+      ticketsCount: number;
+      adminQueueCount: number;
+    } = {
       connected: false,
       databaseId: FIRESTORE_DATABASE_ID,
       storesCount: 0,
       productsCount: 0,
       categoriesCount: 0,
-      exchangeRateUsd: null as number | null,
+      exchangeRateUsd: null,
       userOrdersCount: 0,
       despensaCount: 0,
       ticketsCount: 0,
@@ -3150,6 +3183,11 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       ]);
 
       stats.connected = Boolean(paymentFields || storeQueryRes.ok || categoryQueryRes.ok);
+      if (!storeQueryRes.ok && storeQueryRes.errorMessage) {
+        stats.dbError = storeQueryRes.errorMessage;
+      } else if (!categoryQueryRes.ok && categoryQueryRes.errorMessage) {
+        stats.dbError = categoryQueryRes.errorMessage;
+      }
 
       if (rateInfo && rateInfo.rate > 0) {
         stats.exchangeRateUsd = rateInfo.rate;
@@ -3370,7 +3408,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               from: [{ collectionId: 'notificaciones_alexpress' }],
               where: {
                 fieldFilter: {
-                  field: { fieldPath: 'destino_uid' },
+                  field: { fieldPath: 'target_uid' },
                   op: 'EQUAL',
                   value: { stringValue: uid },
                 },
@@ -3669,12 +3707,12 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           fallbackImages: [],
         });
       } else {
-        const loadedExternal = await loadImagePartForAi(rawImageInput);
+        const loadedExternal = await loadImageBase64ForVision(rawImageInput);
         if (loadedExternal.part) {
           parsedImage = {
-            mimeType: loadedExternal.part.inlineData.mimeType,
-            data: loadedExternal.part.inlineData.data,
-            fullUrl: `data:${loadedExternal.part.inlineData.mimeType};base64,${loadedExternal.part.inlineData.data}`,
+            mimeType: loadedExternal.part.mimeType,
+            data: loadedExternal.part.data,
+            fullUrl: `data:${loadedExternal.part.mimeType};base64,${loadedExternal.part.data}`,
           };
         }
       }
@@ -3754,11 +3792,14 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       'Analiza detalladamente los medios adjuntos (audio, video o documento) usando los datos oficiales de la base de datos.';
 
     const hasUserMedia = parsedMediaItems.length > 0;
-    let orderedProviders = hasUserMedia ? getVisionProviderOrder() : getProviderOrder();
+    const orderedProviders = hasUserMedia ? getVisionProviderOrder() : getProviderOrder();
     if (orderedProviders.length === 0) {
+      const totalConfiguredGroq = getConfiguredGroqKeys().length;
       res.status(503).json({
         error:
-          'La IA de ayuda requiere al menos una clave GROQ_API_KEY válida configurada en los secretos del servidor.',
+          totalConfiguredGroq > 0
+            ? `Las ${totalConfiguredGroq} claves de Groq configuradas en Settings > Secrets fueron rechazadas por Groq (401 Invalid API Key). Genera una clave gsk_... activa en console.groq.com y guárdala en GROQ_API_KEYS.`
+            : 'La IA de ayuda requiere claves GROQ_API_KEYS o GROQ_API_KEY válidas configuradas en Settings > Secrets del servidor.',
       });
       return;
     }
@@ -3808,14 +3849,6 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       .filter((m) => m.textContent)
       .map((m) => `[ARCHIVO DE TEXTO "${m.name}"]:\n${m.textContent}`)
       .join('\n\n');
-
-    const prompt = `${safeHistory ? `Historial reciente:\n${safeHistory}\n\n` : ''}${
-      groundedData ? `DATOS REALES EN VIVO DE FIRESTORE (${FIRESTORE_DATABASE_ID}):\n${groundedData}\n\n` : ''
-    }${textDocsNotes ? `${textDocsNotes}\n\n` : ''}Contexto del usuario: ${ctxLines}\n${
-      hasUserMedia
-        ? 'IMPORTANTE: Tienes medios adjuntos enviados explícitamente por el usuario. Examínalos directamente y responde basándote en ellos y en la base de datos.\n'
-        : ''
-    }Solicitud actual: ${effectiveMessage}`;
 
     const baseRules = isAdminUser
       ? `Eres la IA de ayuda de AlExpressVE hablando con un ADMINISTRADOR VERIFICADO en el Centro de Ayuda.
@@ -3882,7 +3915,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
               }
             }
 
-            const groqGroundedText = `${
+            const groqGroundedText = `${safeHistory ? `Historial reciente:\n${safeHistory}\n\n` : ''}${
               groundedData
                 ? `DATOS REALES EN VIVO DE FIRESTORE (${FIRESTORE_DATABASE_ID}):\n${groundedData}\n\n`
                 : ''
@@ -3967,18 +4000,18 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     }
 
     const combinedErr = providerErrors.join(' | ');
-    console.error('Error en /api/help-ai tras rotación de IAs:', combinedErr);
+    console.error('Error en /api/help-ai con Groq:', combinedErr);
     const isRateLimited = /429|RESOURCE_EXHAUSTED|quota|rate/i.test(combinedErr);
-    const isAuthProblem = /API_KEY_INVALID|ACCESS_TOKEN_TYPE_UNSUPPORTED|401|403|GROQ_AUTH/i.test(combinedErr);
+    const isAuthProblem = /401|403|GROQ_AUTH|key_status_401|key_status_403/i.test(combinedErr);
     const dbNote = grounded.stats.connected
       ? `Base de datos Firestore conectada (${grounded.stats.storesCount} tiendas).`
       : 'Base de datos Firestore lista.';
     res.status(isRateLimited ? 429 : 502).json({
       error: isRateLimited
-        ? `Las IAs de ayuda alcanzaron temporalmente su límite de consultas. ${dbNote} Espera unos segundos e intenta de nuevo.`
+        ? `Las claves de Groq alcanzaron temporalmente su límite de consultas. ${dbNote} Espera unos segundos e intenta de nuevo.`
         : isAuthProblem
-          ? `Las claves GROQ_API_KEYS configuradas en los secretos del servidor fueron rechazadas (401/403). Verifica tus claves en Groq Console. ${dbNote}`
-          : `No se pudo obtener respuesta de las IAs de ayuda en este momento. ${dbNote}`,
+          ? `Las claves de Groq (GROQ_API_KEYS / GROQ_API_KEY) en Settings > Secrets del servidor fueron rechazadas (401/403). Verifica tus claves gsk_... activas en console.groq.com. ${dbNote}`
+          : `No se pudo obtener respuesta de Groq en este momento. ${dbNote}`,
       detail: sanitizeAiErrorMessage(combinedErr),
       dbGrounded: grounded.stats,
     });
@@ -3989,8 +4022,8 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
 
   const moderateRateLimit = new Map<string, { count: number; resetAt: number }>();
 
-  async function loadImagePartForAi(rawImageUrl: string): Promise<{
-    part: { inlineData: { mimeType: string; data: string } } | null;
+  async function loadImageBase64ForVision(rawImageUrl: string): Promise<{
+    part: { mimeType: string; data: string } | null;
     isSvgPlaceholder: boolean;
     note: string;
   }> {
@@ -4007,7 +4040,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     const parsedData = parseFlexibleImageDataUrl(rawImageUrl);
     if (parsedData) {
       return {
-        part: { inlineData: { mimeType: parsedData.mimeType, data: parsedData.data } },
+        part: { mimeType: parsedData.mimeType, data: parsedData.data },
         isSvgPlaceholder: false,
         note: 'Imagen adjuntada directamente desde el dispositivo del usuario.',
       };
@@ -4036,7 +4069,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
             if (mimeType) {
               const buf = fs.readFileSync(resolvedPath);
               return {
-                part: { inlineData: { mimeType, data: buf.toString('base64') } },
+                part: { mimeType, data: buf.toString('base64') },
                 isSvgPlaceholder: false,
                 note: 'Recurso gráfico local inspeccionado visualmente.',
               };
@@ -4105,10 +4138,8 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       }
       return {
         part: {
-          inlineData: {
-            mimeType: rawCt === 'image/jpg' ? 'image/jpeg' : rawCt,
-            data: buf.toString('base64'),
-          },
+          mimeType: rawCt === 'image/jpg' ? 'image/jpeg' : rawCt,
+          data: buf.toString('base64'),
         },
         isSvgPlaceholder: false,
         note: 'Imagen externa descargada e inspeccionada visualmente.',
@@ -4686,43 +4717,39 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       const options: GoogleImageOption[] = [];
       const seenImages = new Set<string>();
 
-      const aiSuggestionsPromise = (async () => {
-        const suggestWithGroq = async () => {
-          let groqList: { title: string; subtitle: string; url: string }[] = [];
-          try {
-            if (getConfiguredGroqKeys().length > 0) {
-              const raw = await callGroqChat({
-                model: 'llama-3.3-70b-versatile',
-                jsonMode: true,
-                timeoutMs: 4500,
-                messages: [
-                  {
-                    role: 'system',
-                    content:
-                      'Sugiere variantes comerciales reales de productos en Venezuela. Responde JSON {"items":[{"title":"...","subtitle":"..."}]}.',
-                  },
-                  {
-                    role: 'user',
-                    content: `Lista 6 variantes o presentaciones comerciales reales en Venezuela para "${cleanQuery}".`,
-                  },
-                ],
-              });
-              const parsed = parseJsonFromAiText<{ items?: Array<{ title?: string; subtitle?: string }> }>(raw);
-              groqList = (parsed?.items || [])
-                .filter((i) => i?.title)
-                .map((i) => ({
-                  title: String(i.title).slice(0, 90),
-                  subtitle: String(i.subtitle || cleanQuery).slice(0, 60),
-                  url: '',
-                }));
-            }
-          } catch {
-            // ignore
+      const groqSuggestPromise = (async () => {
+        let groqList: { title: string; subtitle: string; url: string }[] = [];
+        try {
+          if (getConfiguredGroqKeys().length > 0) {
+            const raw = await callGroqChat({
+              model: 'llama-3.3-70b-versatile',
+              jsonMode: true,
+              timeoutMs: 4500,
+              messages: [
+                {
+                  role: 'system',
+                  content:
+                    'Sugiere variantes comerciales reales de productos en Venezuela. Responde JSON {"items":[{"title":"...","subtitle":"..."}]}.',
+                },
+                {
+                  role: 'user',
+                  content: `Lista 6 variantes o presentaciones comerciales reales en Venezuela para "${cleanQuery}".`,
+                },
+              ],
+            });
+            const parsed = parseJsonFromAiText<{ items?: Array<{ title?: string; subtitle?: string }> }>(raw);
+            groqList = (parsed?.items || [])
+              .filter((i) => i?.title)
+              .map((i) => ({
+                title: String(i.title).slice(0, 90),
+                subtitle: String(i.subtitle || cleanQuery).slice(0, 60),
+                url: '',
+              }));
           }
-          return { candidates: [] as { title: string; subtitle: string; url: string }[], parsedList: groqList };
-        };
-
-        return await suggestWithGroq();
+        } catch {
+          // ignore
+        }
+        return { candidates: [] as { title: string; subtitle: string; url: string }[], parsedList: groqList };
       })();
 
       const webImageSearchPromise = (async () => {
@@ -4909,10 +4936,10 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         return results;
       })();
 
-      const [aiSuggestions, catalogImages] = await Promise.all([aiSuggestionsPromise, webImageSearchPromise]);
+      const [groqData, catalogImages] = await Promise.all([groqSuggestPromise, webImageSearchPromise]);
 
       const scrapedFromGoogle = await Promise.all(
-        (aiSuggestions.candidates || []).slice(0, 8).map(async (c) => {
+        (groqData.candidates || []).slice(0, 8).map(async (c) => {
           const extracted = await extractOgImageFromPage(c.url);
           if (!extracted) return null;
           const ok = await verifyImageReachable(extracted.imageUrl);
@@ -4972,10 +4999,10 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         });
       }
 
-      const textCandidates = aiSuggestions.parsedList || [];
+      const textCandidates = groqData.parsedList || [];
       let fallbackIdx = 0;
       while (options.length < 7) {
-        const meta = textCandidates[fallbackIdx] || aiSuggestions.candidates[fallbackIdx];
+        const meta = textCandidates[fallbackIdx] || groqData.candidates[fallbackIdx];
         const title = meta?.title || `${cleanQuery} — Opción ${options.length + 1}`;
         const subtitle = meta?.subtitle || 'Catálogo estándar AlExpressVE';
         const sourceUrl =
@@ -5005,7 +5032,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       res.json({
         query: cleanQuery,
         options: options.slice(0, 7),
-        groundedWithGroq: getReadyGroqKeys(true).length > 0,
+        groundedWithGroq: getConfiguredGroqKeys().length > 0,
       });
     } catch (err) {
       console.error('Error en búsqueda de producto:', err);
