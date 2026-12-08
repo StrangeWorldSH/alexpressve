@@ -140,7 +140,7 @@ function getConfiguredGroqKeys(): string[] {
       envVal &&
       envName !== 'GROQ_API_KEYS' &&
       envName !== 'GROQ_API_KEY' &&
-      /^GROQ.*KEY/i.test(envName)
+      /^GROQ_(?:API_)?KEYS?(?:_\d+)?$/i.test(envName)
     ) {
       groqEnvValues.push(envVal);
     }
@@ -150,28 +150,26 @@ function getConfiguredGroqKeys(): string[] {
   const keys: string[] = [];
   const pushKey = (raw: string) => {
     const clean = cleanEnvSecretValue(raw).replace(/[.,;:'"\])]+$/g, '');
-    if (clean.length >= 16 && !seen.has(clean)) {
+    if (/^gsk_[A-Za-z0-9_-]{16,}$/.test(clean) && !seen.has(clean)) {
       seen.add(clean);
       keys.push(clean);
     }
   };
 
   for (const val of groqEnvValues) {
-    for (const chunk of val.split(/[\s,;'"\[\]\(\)|]+/)) {
+    for (const chunk of val.split(/[\s,;'"\[\]\(\)|=]+/)) {
       const part = chunk.trim();
       if (!part) continue;
       const prefixMatches = part.match(/gsk_/g) || [];
       if (prefixMatches.length > 1) {
         for (const sub of part.split(/(?=gsk_)/)) {
-          const m = sub.match(/gsk_[A-Za-z0-9_-]{12,}/);
+          const m = sub.match(/gsk_[A-Za-z0-9_-]{16,}/);
           if (m?.[0]) pushKey(m[0]);
         }
       } else {
-        const m = part.match(/gsk_[A-Za-z0-9_-]{12,}/);
+        const m = part.match(/gsk_[A-Za-z0-9_-]{16,}/);
         if (m?.[0]) {
           pushKey(m[0]);
-        } else {
-          pushKey(part);
         }
       }
     }
@@ -263,11 +261,11 @@ async function getGroqModelsForKey(
         errorDetail = '';
       }
       if (resp.status === 401) {
-        groqAuthFailedUntil.set(key, Date.now() + 5 * 60_000);
-        groqCooldownUntil.set(key, Date.now() + 5 * 60_000);
+        groqAuthFailedUntil.set(key, Date.now() + 60_000);
+        groqCooldownUntil.set(key, Date.now() + 60_000);
       } else if (resp.status === 403) {
-        groqAuthFailedUntil.set(key, Date.now() + 2 * 60_000);
-        groqCooldownUntil.set(key, Date.now() + 2 * 60_000);
+        groqAuthFailedUntil.set(key, Date.now() + 60_000);
+        groqCooldownUntil.set(key, Date.now() + 60_000);
       } else if (resp.status === 429) {
         groqCooldownUntil.set(key, Date.now() + 60_000);
       }
@@ -423,8 +421,8 @@ async function callGroqChat(params: {
             break;
           }
           if (resp.status === 401 || resp.status === 403) {
-            groqAuthFailedUntil.set(key, Date.now() + 30 * 60_000);
-            groqCooldownUntil.set(key, Date.now() + 30 * 60_000);
+            groqAuthFailedUntil.set(key, Date.now() + 60_000);
+            groqCooldownUntil.set(key, Date.now() + 60_000);
             lastErr = new Error(`GROQ_AUTH_${resp.status}`);
             collectedErrors.push(`auth_${resp.status}`);
             keyFailedAuthOrRate = true;
@@ -526,8 +524,8 @@ async function transcribeAudioWithGroq(mimeType: string, base64Data: string): Pr
         signal: AbortSignal.timeout(14000),
       });
       if (resp.status === 401 || resp.status === 403) {
-        groqAuthFailedUntil.set(key, Date.now() + 30 * 60_000);
-        groqCooldownUntil.set(key, Date.now() + 30 * 60_000);
+        groqAuthFailedUntil.set(key, Date.now() + 60_000);
+        groqCooldownUntil.set(key, Date.now() + 60_000);
         continue;
       }
       if (resp.status === 429) {

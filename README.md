@@ -22,8 +22,8 @@ Crea un archivo `.env` en la raíz (basado en `.env.example`) sin subir secretos
 
 | Variable | Uso | Obligatoria |
 |---|---|---|
-| `GEMINI_API_KEY` | Moderación de catálogo, asistente IA y pre-chequeo KYC | Recomendada |
-| `GROQ_API_KEYS` | Respaldo IA multi-llave (opcional) | Opcional |
+| `GROQ_API_KEYS` | Claves IA de Groq separadas por coma (`gsk_...`) para `¿Necesitas ayuda?` y búsqueda inteligente | Recomendada |
+| `GROQ_API_KEY` | Clave individual de Groq (`gsk_...`) si usas una sola llave | Opcional |
 | `VITE_GOOGLE_MAPS_API_KEY` | Selector de mapa Google Maps en Venezuela | Recomendada |
 | `GOOGLE_MAPS_API_KEY` | Validación geocercas/direcciones del servidor | Opcional |
 | `KYC_PROVIDER_NAME`, `KYC_PROVIDER_API_URL`, `KYC_PROVIDER_API_KEY`, `KYC_WEBHOOK_SECRET` | Proveedor externo especializado de KYC facial y documental | Opcional (sin esto opera en modo `assisted_precheck_human_review`) |
@@ -36,7 +36,7 @@ Crea un archivo `.env` en la raíz (basado en `.env.example`) sin subir secretos
 
 GitHub Pages solo aloja archivos estáticos (`dist/`). Para que el chat IA, verificación facial KYC, búsqueda SENIAT y API geográfica funcionen desde `https://<tu-usuario>.github.io/alexpressve/`:
 
-1. Despliega el servidor backend (`server.ts` + `Dockerfile`) en Google Cloud Run (workflow `.github/workflows/deploy-backend.yml` o `gcloud run deploy`), Render o Railway con tus secretos del servidor: `GEMINI_API_KEY`, `GROQ_API_KEYS`, `GOOGLE_MAPS_API_KEY` y `ADMIN_PAYMENT_ACCESS_KEY` (y opcionalmente `GCP_SA_KEY` para despliegue automático desde GitHub Actions).
+1. Despliega el servidor backend (`server.ts` + `Dockerfile`) en Google Cloud Run (workflow `.github/workflows/deploy-backend.yml` o `gcloud run deploy`), Render o Railway con tus secretos del servidor: `GROQ_API_KEYS`, `GROQ_API_KEY`, `GOOGLE_MAPS_API_KEY` y `ADMIN_PAYMENT_ACCESS_KEY` (y opcionalmente `GCP_SA_KEY` para despliegue automático desde GitHub Actions).
 2. En **GitHub → Settings → Secrets and variables → Actions**, configura:
    - `VITE_API_BASE_URL`: la URL pública `https://...` de tu backend desplegado (o de tu app publicada en AI Studio).
    - `VITE_GOOGLE_MAPS_API_KEY`: tu clave pública restringida de Google Maps.
