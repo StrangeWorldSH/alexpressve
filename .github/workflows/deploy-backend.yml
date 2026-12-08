@@ -46,6 +46,23 @@ jobs:
         env:
           GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_API_KEYS: ${{ secrets.GEMINI_API_KEYS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENROUTER_API_KEYS: ${{ secrets.OPENROUTER_API_KEYS }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          MISTRAL_API_KEYS: ${{ secrets.MISTRAL_API_KEYS }}
+          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+          NVIDIA_API_KEYS: ${{ secrets.NVIDIA_API_KEYS }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          CEREBRAS_API_KEYS: ${{ secrets.CEREBRAS_API_KEYS }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          SAMBANOVA_API_KEYS: ${{ secrets.SAMBANOVA_API_KEYS }}
+          SAMBANOVA_API_KEY: ${{ secrets.SAMBANOVA_API_KEY }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_KEYS: ${{ secrets.CLOUDFLARE_API_KEYS }}
+          CLOUDFLARE_API_KEY: ${{ secrets.CLOUDFLARE_API_KEY }}
+          COHERE_API_KEYS: ${{ secrets.COHERE_API_KEYS }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
           GOOGLE_MAPS_API_KEY: ${{ secrets.GOOGLE_MAPS_API_KEY }}
           ADMIN_PAYMENT_ACCESS_KEY: ${{ secrets.ADMIN_PAYMENT_ACCESS_KEY }}
           AL_CAMBIO_API_URL: ${{ secrets.AL_CAMBIO_API_URL }}
@@ -62,8 +79,12 @@ jobs:
           node -e "
             const fs = require('fs');
             const keys = [
-              'GROQ_API_KEYS','GROQ_API_KEY','GOOGLE_MAPS_API_KEY',
-              'ADMIN_PAYMENT_ACCESS_KEY','AL_CAMBIO_API_URL','AL_CAMBIO_API_TOKEN',
+              'GROQ_API_KEYS','GROQ_API_KEY','GEMINI_API_KEYS','GEMINI_API_KEY',
+              'OPENROUTER_API_KEYS','OPENROUTER_API_KEY','MISTRAL_API_KEYS','MISTRAL_API_KEY',
+              'NVIDIA_API_KEYS','NVIDIA_API_KEY','CEREBRAS_API_KEYS','CEREBRAS_API_KEY',
+              'SAMBANOVA_API_KEYS','SAMBANOVA_API_KEY','CLOUDFLARE_ACCOUNT_ID',
+              'CLOUDFLARE_API_KEYS','CLOUDFLARE_API_KEY','COHERE_API_KEYS','COHERE_API_KEY',
+              'GOOGLE_MAPS_API_KEY','ADMIN_PAYMENT_ACCESS_KEY','AL_CAMBIO_API_URL','AL_CAMBIO_API_TOKEN',
               'KYC_PROVIDER_NAME','KYC_PROVIDER_API_URL','KYC_PROVIDER_API_KEY',
               'KYC_WEBHOOK_SECRET','ALLOWED_ORIGINS','VITE_API_BASE_URL',
               'VITE_GOOGLE_MAPS_API_KEY','VITE_WEB_PUSH_VAPID_PUBLIC_KEY'

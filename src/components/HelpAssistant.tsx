@@ -350,31 +350,65 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
             storesCount: s.storesCount,
             exchangeRateUsd: s.exchangeRateUsd,
           });
-          const isReady = Boolean(s.ready ?? ((s.groqHealthyCount ?? 0) > 0));
+          const groqHealthy = s.groqHealthyCount ?? 0;
+          const geminiHealthy = s.geminiHealthyCount ?? 0;
+          const providerList = Object.values(s.aiProviders || {});
+          const anyProviderHealthy = providerList.some((p) => (p?.healthyCount ?? 0) > 0);
+          const isReady = Boolean(s.ready ?? (groqHealthy > 0 || geminiHealthy > 0 || anyProviderHealthy));
           setAiOnline(isReady);
           if (!isReady) {
-            const groqSummary = s.groqStatusCounts
-              ? Object.entries(s.groqStatusCounts)
-                  .map(([code, count]) => `${code}×${count}`)
-                  .join(', ')
-              : '';
             const dbSummary = s.dbConnected
               ? `Base de datos Firestore conectada${typeof s.storesCount === 'number' ? ` (${s.storesCount} tiendas)` : ''}`
               : s.dbError
                 ? `Error de conexión Firestore (${s.dbError})`
                 : 'Base de datos Firestore sin respuesta';
-            if (!s.groqConfigured || s.groqKeyCount === 0) {
+
+            const configuredProviders = providerList.filter((p) => p && (p.keyCount > 0 || p.configured));
+            if (configuredProviders.length > 0) {
+              const parts = configuredProviders.map((p) => {
+                const statusTxt = p.statusCounts
+                  ? Object.entries(p.statusCounts)
+                      .map(([code, count]) => `${code}×${count}`)
+                      .join(', ')
+                  : '';
+                return `${p.label || p.id}: ${statusTxt || 'sin respuesta'}${p.errorMessage ? ` (${p.errorMessage})` : ''}`;
+              });
               setAiStatusHint(
-                `${dbSummary}, pero falta configurar GROQ_API_KEYS o GROQ_API_KEY en Settings > Secrets. Soporte humano y Tickets están activos.`
-              );
-            } else if (/401|403/i.test(groqSummary)) {
-              setAiStatusHint(
-                `${dbSummary}, pero Groq devolvió ${groqSummary}${s.groqErrorMessage ? ` (${s.groqErrorMessage})` : ''}. Revisa que tus claves gsk_... en GROQ_API_KEYS / GROQ_API_KEY estén activas en console.groq.com. Soporte humano y Tickets están activos.`
+                `${dbSummary}. ${parts.join(' · ')}. Revisa tus claves en Settings > Secrets o Admin → API Keys. Soporte humano y Tickets están activos.`
               );
             } else {
-              setAiStatusHint(
-                `${dbSummary}. Asistente Groq temporalmente no disponible${groqSummary ? ` (${groqSummary})` : ''}. Usa "Soporte humano" o "Tickets".`
-              );
+              const noGroq = !s.groqConfigured || s.groqKeyCount === 0;
+              const noGemini = !s.geminiConfigured || (s.geminiKeyCount ?? 0) === 0;
+              if (noGroq && noGemini) {
+                setAiStatusHint(
+                  `${dbSummary}, pero falta configurar al menos un proveedor de IA (Groq, Gemini, OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare o Cohere) en Secrets o Consola Admin → API Keys. Soporte humano y Tickets están activos.`
+                );
+              } else {
+                const parts: string[] = [];
+                if (!noGroq) {
+                  const groqSummary = s.groqStatusCounts
+                    ? Object.entries(s.groqStatusCounts)
+                        .map(([code, count]) => `${code}×${count}`)
+                        .join(', ')
+                    : '';
+                  parts.push(
+                    `Groq: ${groqSummary || 'sin respuesta'}${s.groqErrorMessage ? ` (${s.groqErrorMessage})` : ''}`
+                  );
+                }
+                if (!noGemini) {
+                  const geminiSummary = s.geminiStatusCounts
+                    ? Object.entries(s.geminiStatusCounts)
+                        .map(([code, count]) => `${code}×${count}`)
+                        .join(', ')
+                    : '';
+                  parts.push(
+                    `Gemini AI respaldo: ${geminiSummary || 'sin respuesta'}${s.geminiErrorMessage ? ` (${s.geminiErrorMessage})` : ''}`
+                  );
+                }
+                setAiStatusHint(
+                  `${dbSummary}. ${parts.join(' · ')}. Revisa tus claves en Settings > Secrets o Admin → API Keys. Soporte humano y Tickets están activos.`
+                );
+              }
             }
           } else {
             setAiStatusHint(null);
@@ -382,7 +416,9 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         })
         .catch(() => {
           setAiOnline(false);
-          setAiStatusHint('No se pudo verificar el estado de Groq IA. Soporte humano y Tickets siguen activos.');
+          setAiStatusHint(
+            'No se pudo verificar el estado de los proveedores de IA. Soporte humano y Tickets siguen activos.'
+          );
         });
     }
   }, [open, isAuthenticated]);

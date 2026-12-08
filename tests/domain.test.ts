@@ -244,9 +244,21 @@ test('GitHub workflows forward required frontend/backend secrets and Dockerfile 
   assert.equal(pagesWf.includes('VITE_WEB_PUSH_VAPID_PUBLIC_KEY'), true);
 
   const backendWf = fs.readFileSync('.github/workflows/deploy-backend.yml', 'utf8');
-  assert.equal(backendWf.includes('GEMINI_API_KEY'), false);
-  assert.equal(backendWf.includes('GROQ_API_KEYS'), true);
-  assert.equal(backendWf.includes('GOOGLE_MAPS_API_KEY'), true);
+  for (const secretName of [
+    'GEMINI_API_KEY',
+    'GROQ_API_KEYS',
+    'OPENROUTER_API_KEY',
+    'MISTRAL_API_KEY',
+    'NVIDIA_API_KEY',
+    'CEREBRAS_API_KEY',
+    'SAMBANOVA_API_KEY',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_API_KEY',
+    'COHERE_API_KEY',
+    'GOOGLE_MAPS_API_KEY',
+  ]) {
+    assert.equal(backendWf.includes(secretName), true, `deploy-backend.yml missing ${secretName}`);
+  }
   assert.ok(fs.existsSync('Dockerfile'));
 });
 
@@ -354,18 +366,19 @@ test('Firestore catalog/category queries comply with firestore.rules list restri
   assert.equal(mapPickerCode.includes("setMapMode('google')"), true);
 });
 
-test('AI vision endpoints prioritize Groq vision-capable models with zero Gemini keys', () => {
+test('AI vision endpoints prioritize Groq with automatic Gemini AI fallback on server', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('getVisionProviderOrder'), true);
-  assert.equal(serverCode.includes('GEMINI_API_KEY'), false);
-  assert.equal(serverCode.includes('@google/genai'), false);
+  assert.equal(serverCode.includes('GEMINI_API_KEY'), true);
+  assert.equal(serverCode.includes('@google/genai'), true);
+  assert.equal(serverCode.includes('gemini-4-hydrogen'), true);
   assert.equal(serverCode.includes('SIN OBSERVACIÓN DE PANTALLA'), true);
   assert.equal(serverCode.includes('loadImageBase64ForVision(rawImageInput)'), true);
 
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes('attachingImage'), true);
   assert.equal(helpCode.includes('Vista previa'), true);
-  assert.equal(helpCode.includes('GEMINI_API_KEY'), false);
+  assert.equal(helpCode.includes('s.aiProviders'), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('e?.status === 503'), false);
@@ -750,37 +763,82 @@ test('Web and Windows EXE request permissions directly while Android APK opens A
   assert.equal(psScript.includes('call.getString("permission", "")'), true);
 });
 
-test('Help AI uses Groq exclusively and grounds diagnostics in live Firestore DB status', () => {
+test('Help AI cascades through Groq, Gemini, OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare, and Cohere with live Firestore grounding', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('dbConnected'), true);
   assert.equal(serverCode.includes('dbGrounded'), true);
   assert.equal(serverCode.includes('groqStatusCounts'), true);
-  assert.equal(serverCode.includes('groqErrorMessage'), true);
-  assert.equal(serverCode.includes('GEMINI_API_KEY'), false);
+  assert.equal(serverCode.includes('geminiStatusCounts'), true);
+  assert.equal(serverCode.includes('callGeminiChat'), true);
+  assert.equal(serverCode.includes('callOpenAiCompatibleProviderChat'), true);
+  assert.equal(serverCode.includes('callCohereChat'), true);
+  assert.equal(serverCode.includes('probeAllAiProvidersStatus'), true);
+  assert.equal(serverCode.includes('https://openrouter.ai/api/v1/chat/completions'), true);
+  assert.equal(serverCode.includes('https://api.mistral.ai/v1/chat/completions'), true);
+  assert.equal(serverCode.includes('https://integrate.api.nvidia.com/v1/chat/completions'), true);
+  assert.equal(serverCode.includes('https://api.cerebras.ai/v1/chat/completions'), true);
+  assert.equal(serverCode.includes('https://api.sambanova.ai/v1/chat/completions'), true);
+  assert.equal(serverCode.includes('https://api.cloudflare.com/client/v4/accounts/'), true);
+  assert.equal(serverCode.includes('https://api.cohere.com/v2/chat'), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('await persistenceReady;'), true);
   assert.equal(apiCode.includes('dbConnected?: boolean;'), true);
-  assert.equal(apiCode.includes('geminiConfigured'), false);
+  assert.equal(apiCode.includes('geminiConfigured?: boolean;'), true);
+  assert.equal(apiCode.includes('aiProviders?: Partial<Record<AiProviderId, AiProviderRuntimeSummary>>;'), true);
 
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes('BD Firestore en vivo'), true);
   assert.equal(helpCode.includes('res.dbGrounded'), true);
-  assert.equal(helpCode.includes('GROQ_API_KEYS'), true);
-  assert.equal(helpCode.includes('GEMINI_API_KEY'), false);
+  assert.equal(helpCode.includes('OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare o Cohere'), true);
 });
 
-test('Configuracion API Keys subcollection stores database, groq, and google_maps under admin-only Firestore rules and syncs with backend', () => {
+test('Configuracion API Keys subcollection stores all 11 infrastructure and AI providers under admin-only Firestore rules and syncs with backend', () => {
   const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
-    entities: Record<string, unknown>;
+    entities: {
+      PlatformApiKeyEntry?: {
+        properties?: {
+          provider?: { enum?: string[] };
+          account_id?: unknown;
+        };
+      };
+    };
     firestore: Record<string, unknown>;
   };
   assert.ok(blueprint.entities.PlatformApiKeyEntry);
+  assert.ok(blueprint.entities.PlatformApiKeyEntry.properties?.account_id);
+  assert.deepEqual(blueprint.entities.PlatformApiKeyEntry.properties?.provider?.enum, [
+    'database',
+    'groq',
+    'gemini',
+    'openrouter',
+    'mistral',
+    'nvidia',
+    'cerebras',
+    'sambanova',
+    'cloudflare',
+    'cohere',
+    'google_maps',
+  ]);
   assert.ok(blueprint.firestore['/configuracion_alexpress/{configId}/API Keys/{apiKeyId}']);
 
   const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
   assert.equal(rulesCode.includes("apiKeysCol == 'API Keys'"), true);
-  assert.equal(rulesCode.includes("apiKeyId in ['database', 'groq', 'google_maps']"), true);
+  for (const id of [
+    'database',
+    'groq',
+    'gemini',
+    'openrouter',
+    'mistral',
+    'nvidia',
+    'cerebras',
+    'sambanova',
+    'cloudflare',
+    'cohere',
+    'google_maps',
+  ]) {
+    assert.equal(rulesCode.includes(`'${id}'`), true, `firestore.rules missing ${id}`);
+  }
   assert.equal(rulesCode.includes('isValidPlatformApiKeyEntry(incoming(), apiKeyId)'), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
@@ -788,20 +846,52 @@ test('Configuracion API Keys subcollection stores database, groq, and google_map
   assert.equal(apiCode.includes('export async function loadAdminConfigApiKeys'), true);
   assert.equal(apiCode.includes('export async function saveAdminConfigApiKeys'), true);
   assert.equal(apiCode.includes('export async function syncAdminApiKeysToBackend'), true);
+  for (const id of ['openrouter', 'mistral', 'nvidia', 'cerebras', 'sambanova', 'cloudflare', 'cohere']) {
+    assert.equal(apiCode.includes(`readKeyDoc('${id}')`), true, `api.ts missing readKeyDoc('${id}')`);
+  }
 
   const panelCode = fs.readFileSync('src/components/ApiKeysSettingsPanel.tsx', 'utf8');
-  assert.equal(panelCode.includes('API de Base de Datos'), true);
-  assert.equal(panelCode.includes('API de Groq'), true);
-  assert.equal(panelCode.includes('API de Google Maps'), true);
+  for (const label of [
+    'API de Base de Datos',
+    'API de Groq',
+    'API de Gemini AI',
+    'API de OpenRouter',
+    'API de Mistral AI',
+    'API de NVIDIA',
+    'API de Cerebras',
+    'API de SambaNova',
+    'API de Cloudflare Workers AI',
+    'Cloudflare Account ID',
+    'API de Cohere',
+    'API de Google Maps',
+  ]) {
+    assert.equal(panelCode.includes(label), true, `ApiKeysSettingsPanel missing ${label}`);
+  }
 
   const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
   assert.equal(adminCode.includes('<ApiKeysSettingsPanel'), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('syncPlatformApiKeysFromFirestore'), true);
+  assert.equal(serverCode.includes('EXTRA_PROVIDER_IDS.map((id) => fetchKeyDoc(id))'), true);
   assert.equal(serverCode.includes("'/api/admin/api-keys/sync'"), true);
   assert.equal(serverCode.includes("'/api/admin/api-keys/runtime-status'"), true);
+
+  const envEx = fs.readFileSync('.env.example', 'utf8');
+  for (const envVar of [
+    'OPENROUTER_API_KEY',
+    'MISTRAL_API_KEY',
+    'NVIDIA_API_KEY',
+    'CEREBRAS_API_KEY',
+    'SAMBANOVA_API_KEY',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_API_KEY',
+    'COHERE_API_KEY',
+  ]) {
+    assert.equal(envEx.includes(envVar), true, `.env.example missing ${envVar}`);
+  }
 });
+
 
 
 

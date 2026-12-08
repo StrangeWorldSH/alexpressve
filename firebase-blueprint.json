@@ -345,13 +345,29 @@
     },
     "PlatformApiKeyEntry": {
       "title": "PlatformApiKeyEntry",
-      "description": "Admin-restricted API key credentials for Database (Firebase/Firestore), Groq AI, and Google Maps stored under configuracion_alexpress/plataforma/API Keys.",
+      "description": "Admin-restricted API key credentials for Database (Firebase/Firestore), Google Maps, Groq, Gemini AI, OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare Workers AI, and Cohere stored under configuracion_alexpress/plataforma/API Keys.",
       "type": "object",
       "properties": {
-        "provider": { "type": "string", "enum": ["database", "groq", "google_maps"] },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "database",
+            "groq",
+            "gemini",
+            "openrouter",
+            "mistral",
+            "nvidia",
+            "cerebras",
+            "sambanova",
+            "cloudflare",
+            "cohere",
+            "google_maps"
+          ]
+        },
         "label": { "type": "string", "minLength": 2, "maxLength": 120 },
         "api_key": { "type": "string", "maxLength": 2000 },
         "api_keys": { "type": "string", "maxLength": 4000 },
+        "account_id": { "type": "string", "maxLength": 160 },
         "database_id": { "type": "string", "maxLength": 160 },
         "project_id": { "type": "string", "maxLength": 120 },
         "auth_domain": { "type": "string", "maxLength": 160 },
@@ -427,7 +443,7 @@
     "/admins_alexpress/{uid}": { "schema": { "$ref": "#/entities/AdminUser" }, "description": "Admin and super_admin roles." },
     "/administradores/{docId}": { "schema": { "$ref": "#/entities/AdminAuthorizedDevice" }, "description": "Authorized admin console devices per admin (maximum 3 devices)." },
     "/configuracion_alexpress/{configId}": { "schema": { "$ref": "#/entities/PlatformConfig" }, "description": "Platform configuration and restricted admin payment vault." },
-    "/configuracion_alexpress/{configId}/API Keys/{apiKeyId}": { "schema": { "$ref": "#/entities/PlatformApiKeyEntry" }, "description": "Admin-restricted API Keys subcollection storing Database, Groq, and Google Maps keys." },
+    "/configuracion_alexpress/{configId}/API Keys/{apiKeyId}": { "schema": { "$ref": "#/entities/PlatformApiKeyEntry" }, "description": "Admin-restricted API Keys subcollection storing Database, Google Maps, Groq, Gemini AI, OpenRouter, Mistral, NVIDIA, Cerebras, SambaNova, Cloudflare Workers AI, and Cohere keys." },
     "/compradores_alexpress/{buyerId}": { "schema": { "$ref": "#/entities/Buyer" }, "description": "Private buyer profiles." },
     "/identificadores_compradores/{hashId}": { "schema": { "$ref": "#/entities/BuyerIdentifierIndex" }, "description": "Zero-PII SHA-256 buyer existence lookup." },
     "/biometria_verificaciones/{sessionId}": { "schema": { "$ref": "#/entities/BiometricSession" }, "description": "Biometric KYC sessions." },

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Bot,
   CheckCircle2,
   Database,
   KeyRound,
@@ -10,15 +11,127 @@ import {
   Sparkles,
 } from 'lucide-react';
 import {
+  AI_PROVIDER_IDS,
   loadAdminConfigApiKeys,
   saveAdminConfigApiKeys,
   syncAdminApiKeysToBackend,
+  type AiProviderSaveInput,
 } from '../lib/api';
-import type { PlatformApiKeysRuntimeStatus } from '../types';
+import type { AiProviderId, PlatformApiKeysRuntimeStatus } from '../types';
 import { PasswordInput } from './PasswordInput';
 
 interface ApiKeysSettingsPanelProps {
   onNotify?: (type: 'success' | 'error', text: string) => void;
+}
+
+interface AiProviderCardMeta {
+  id: AiProviderId;
+  title: string;
+  keyLabel: string;
+  placeholder: string;
+  backupPlaceholder: string;
+  accentClass: string;
+  roleLabel: string;
+  needsAccountId?: boolean;
+}
+
+const AI_PROVIDER_META: AiProviderCardMeta[] = [
+  {
+    id: 'groq',
+    title: 'API de Groq (Principal)',
+    keyLabel: 'Clave principal Groq (gsk_...)',
+    placeholder: 'gsk_...',
+    backupPlaceholder: 'gsk_..., gsk_...',
+    accentClass: 'text-amber-600',
+    roleLabel: 'Prioridad #1 (Principal)',
+  },
+  {
+    id: 'gemini',
+    title: 'API de Gemini AI (Respaldo)',
+    keyLabel: 'Clave principal Gemini AI (AIza...)',
+    placeholder: 'AIza...',
+    backupPlaceholder: 'AIza..., AIza...',
+    accentClass: 'text-indigo-600',
+    roleLabel: 'Respaldo #2',
+  },
+  {
+    id: 'openrouter',
+    title: 'API de OpenRouter',
+    keyLabel: 'Clave principal OpenRouter (sk-or-v1-...)',
+    placeholder: 'sk-or-v1-...',
+    backupPlaceholder: 'sk-or-v1-..., sk-or-v1-...',
+    accentClass: 'text-violet-600',
+    roleLabel: 'Respaldo #3',
+  },
+  {
+    id: 'mistral',
+    title: 'API de Mistral AI',
+    keyLabel: 'Clave principal Mistral',
+    placeholder: 'mistral_...',
+    backupPlaceholder: 'clave_1, clave_2',
+    accentClass: 'text-orange-600',
+    roleLabel: 'Respaldo #4',
+  },
+  {
+    id: 'nvidia',
+    title: 'API de NVIDIA (API Catalog / NIM)',
+    keyLabel: 'Clave principal NVIDIA NIM (nvapi-...)',
+    placeholder: 'nvapi-...',
+    backupPlaceholder: 'nvapi-..., nvapi-...',
+    accentClass: 'text-lime-700',
+    roleLabel: 'Respaldo #5',
+  },
+  {
+    id: 'cerebras',
+    title: 'API de Cerebras',
+    keyLabel: 'Clave principal Cerebras (csk-...)',
+    placeholder: 'csk-...',
+    backupPlaceholder: 'csk-..., csk-...',
+    accentClass: 'text-cyan-700',
+    roleLabel: 'Respaldo #6',
+  },
+  {
+    id: 'sambanova',
+    title: 'API de SambaNova',
+    keyLabel: 'Clave principal SambaNova',
+    placeholder: 'sn_...',
+    backupPlaceholder: 'clave_1, clave_2',
+    accentClass: 'text-rose-600',
+    roleLabel: 'Respaldo #7',
+  },
+  {
+    id: 'cloudflare',
+    title: 'API de Cloudflare Workers AI',
+    keyLabel: 'API Token de Cloudflare Workers AI',
+    placeholder: 'Token de Cloudflare AI...',
+    backupPlaceholder: 'token_1, token_2',
+    accentClass: 'text-amber-700',
+    roleLabel: 'Respaldo #8',
+    needsAccountId: true,
+  },
+  {
+    id: 'cohere',
+    title: 'API de Cohere',
+    keyLabel: 'Clave principal Cohere',
+    placeholder: 'cohere_...',
+    backupPlaceholder: 'clave_1, clave_2',
+    accentClass: 'text-teal-700',
+    roleLabel: 'Respaldo #9',
+  },
+];
+
+function createEmptyAiProviderState(): Record<AiProviderId, AiProviderSaveInput & { savedInDb: boolean }> {
+  return {
+    groq: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
+    gemini: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
+    openrouter: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
+    mistral: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
+    nvidia: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
+    cerebras: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
+    sambanova: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
+    cloudflare: { apiKey: '', apiKeys: '', accountId: '', active: true, savedInDb: false },
+    cohere: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
+  };
 }
 
 export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNotify }) => {
@@ -35,10 +148,7 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
   const [databaseActive, setDatabaseActive] = useState(true);
   const [databaseSavedInDb, setDatabaseSavedInDb] = useState(false);
 
-  const [groqApiKey, setGroqApiKey] = useState('');
-  const [groqApiKeys, setGroqApiKeys] = useState('');
-  const [groqActive, setGroqActive] = useState(true);
-  const [groqSavedInDb, setGroqSavedInDb] = useState(false);
+  const [aiProviders, setAiProviders] = useState(createEmptyAiProviderState);
 
   const [googleMapsApiKey, setGoogleMapsApiKey] = useState('');
   const [googleMapsActive, setGoogleMapsActive] = useState(true);
@@ -60,10 +170,18 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
       setDatabaseActive(bundle.database.active);
       setDatabaseSavedInDb(bundle.database.existsInFirestore);
 
-      setGroqApiKey(bundle.groq.apiKey);
-      setGroqApiKeys(bundle.groq.apiKeys || '');
-      setGroqActive(bundle.groq.active);
-      setGroqSavedInDb(bundle.groq.existsInFirestore);
+      const nextAi = createEmptyAiProviderState();
+      for (const id of AI_PROVIDER_IDS) {
+        const rec = bundle[id];
+        nextAi[id] = {
+          apiKey: rec.apiKey,
+          apiKeys: rec.apiKeys || '',
+          ...(id === 'cloudflare' ? { accountId: rec.accountId || '' } : {}),
+          active: rec.active,
+          savedInDb: rec.existsInFirestore,
+        };
+      }
+      setAiProviders(nextAi);
 
       setGoogleMapsApiKey(bundle.google_maps.apiKey);
       setGoogleMapsActive(bundle.google_maps.active);
@@ -82,12 +200,99 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
     void refreshAll();
   }, [refreshAll]);
 
+  const updateProviderField = (
+    id: AiProviderId,
+    patch: Partial<AiProviderSaveInput>
+  ) => {
+    setAiProviders((prev) => ({
+      ...prev,
+      [id]: {
+        ...prev[id],
+        ...patch,
+      },
+    }));
+  };
+
+  const getRuntimeProviderSummary = (
+    rt: PlatformApiKeysRuntimeStatus | undefined,
+    id: AiProviderId
+  ) => {
+    if (!rt) return null;
+    if (rt.aiProviders && rt.aiProviders[id]) {
+      return rt.aiProviders[id];
+    }
+    if (id === 'groq') {
+      return {
+        id: 'groq' as AiProviderId,
+        label: 'Groq',
+        configured: rt.groqKeyCount > 0,
+        keyCount: rt.groqKeyCount,
+        healthyCount: rt.groqHealthyCount,
+        statusCounts: rt.groqStatusCounts,
+        errorMessage: rt.groqErrorMessage,
+      };
+    }
+    if (id === 'gemini') {
+      return {
+        id: 'gemini' as AiProviderId,
+        label: 'Gemini AI',
+        configured: rt.geminiKeyCount > 0,
+        keyCount: rt.geminiKeyCount,
+        healthyCount: rt.geminiHealthyCount,
+        statusCounts: rt.geminiStatusCounts,
+        errorMessage: rt.geminiErrorMessage,
+      };
+    }
+    return null;
+  };
+
+  const summarizeAiRuntime = (rt: PlatformApiKeysRuntimeStatus, prefix: string): { ok: boolean; text: string } => {
+    const activeSummaries: string[] = [];
+    const failedSummaries: string[] = [];
+
+    for (const meta of AI_PROVIDER_META) {
+      const summary = getRuntimeProviderSummary(rt, meta.id);
+      if (!summary) continue;
+      if (summary.healthyCount > 0) {
+        activeSummaries.push(`${meta.id} (${summary.healthyCount}/${summary.keyCount})`);
+      } else if (summary.keyCount > 0) {
+        failedSummaries.push(`${meta.id}: ${summary.errorMessage || 'clave inválida'}`);
+      }
+    }
+
+    if (activeSummaries.length > 0) {
+      return {
+        ok: true,
+        text: `${prefix} Proveedores de IA activos: ${activeSummaries.join(', ')}.`,
+      };
+    }
+    if (failedSummaries.length > 0) {
+      return {
+        ok: false,
+        text: `${prefix} Firestore conectado, pero los proveedores configurados reportan: ${failedSummaries.join(' · ')}.`,
+      };
+    }
+    return {
+      ok: false,
+      text: `${prefix} Firestore conectado, pero no hay proveedores de IA configurados todavía (Groq, Gemini, OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare o Cohere).`,
+    };
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saving) return;
     setSaving(true);
     setStatusNote(null);
     try {
+      const aiPayload = {} as Record<AiProviderId, AiProviderSaveInput>;
+      for (const id of AI_PROVIDER_IDS) {
+        aiPayload[id] = {
+          apiKey: aiProviders[id].apiKey,
+          apiKeys: aiProviders[id].apiKeys,
+          ...(id === 'cloudflare' ? { accountId: aiProviders[id].accountId || '' } : {}),
+          active: aiProviders[id].active,
+        };
+      }
       const res = await saveAdminConfigApiKeys({
         databaseApiKey,
         databaseId,
@@ -96,27 +301,27 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
         appId,
         storageBucket,
         databaseActive,
-        groqApiKey,
-        groqApiKeys,
-        groqActive,
+        aiProviders: aiPayload,
         googleMapsApiKey,
         googleMapsActive,
       });
       setDatabaseSavedInDb(true);
-      setGroqSavedInDb(true);
+      setAiProviders((prev) => {
+        const updated = { ...prev };
+        for (const id of AI_PROVIDER_IDS) {
+          updated[id] = { ...updated[id], savedInDb: true };
+        }
+        return updated;
+      });
       setMapsSavedInDb(true);
       if (res.runtime) {
         setRuntime(res.runtime);
-        const groqOk = res.runtime.groqHealthyCount > 0;
-        const msg = groqOk
-          ? `API Keys guardadas en configuracion_alexpress/plataforma/API Keys. Groq activo (${res.runtime.groqHealthyCount}/${res.runtime.groqKeyCount} claves válidas).`
-          : `API Keys guardadas en Firestore. ${
-              res.runtime.groqKeyCount > 0
-                ? `Groq devolvió ${res.runtime.groqErrorMessage || 'error de clave'}; revisa que tu clave gsk_... esté activa en console.groq.com.`
-                : 'Agrega una clave Groq gsk_... para activar el asistente.'
-            }`;
-        setStatusNote({ kind: groqOk ? 'success' : 'info', text: msg });
-        onNotify?.(groqOk ? 'success' : 'error', msg);
+        const summary = summarizeAiRuntime(
+          res.runtime,
+          'API Keys guardadas en configuracion_alexpress/plataforma/API Keys.'
+        );
+        setStatusNote({ kind: summary.ok ? 'success' : 'info', text: summary.text });
+        onNotify?.(summary.ok ? 'success' : 'error', summary.text);
       } else {
         const msg = res.syncError || 'API Keys guardadas en Firestore.';
         setStatusNote({ kind: 'info', text: msg });
@@ -138,16 +343,9 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
     try {
       const res = await syncAdminApiKeysToBackend();
       setRuntime(res);
-      const msg =
-        res.groqHealthyCount > 0
-          ? `Sincronizado con el servidor: Firestore conectado y Groq activo (${res.groqHealthyCount}/${res.groqKeyCount}).`
-          : `Sincronizado. Firestore conectado${
-              res.groqKeyCount > 0
-                ? `, pero Groq reporta: ${res.groqErrorMessage || 'clave inválida'}.`
-                : ', sin claves Groq válidas configuradas.'
-            }`;
-      setStatusNote({ kind: res.groqHealthyCount > 0 ? 'success' : 'info', text: msg });
-      onNotify?.(res.groqHealthyCount > 0 ? 'success' : 'error', msg);
+      const summary = summarizeAiRuntime(res, 'Sincronizado con el servidor.');
+      setStatusNote({ kind: summary.ok ? 'success' : 'info', text: summary.text });
+      onNotify?.(summary.ok ? 'success' : 'error', summary.text);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'No se pudo sincronizar con el servidor.';
       setStatusNote({ kind: 'error', text: msg });
@@ -170,8 +368,12 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
             <span className="font-mono font-semibold text-slate-800">
               configuracion_alexpress / plataforma / API Keys
             </span>{' '}
-            (documentos <span className="font-mono">database</span>,{' '}
-            <span className="font-mono">groq</span> y <span className="font-mono">google_maps</span>, protegidos solo para Administradores).
+            (infraestructura: <span className="font-mono">database</span>, <span className="font-mono">google_maps</span>;
+            proveedores IA en cascada:{' '}
+            <span className="font-mono">
+              groq, gemini, openrouter, mistral, nvidia, cerebras, sambanova, cloudflare, cohere
+            </span>{' '}
+            — protegidos solo para Administradores).
           </p>
         </div>
 
@@ -206,9 +408,9 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
           <span>Cargando documentos de configuracion_alexpress/plataforma/API Keys...</span>
         </div>
       ) : (
-        <form onSubmit={handleSave} className="space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            {/* 1. API de Base de Datos */}
+        <form onSubmit={handleSave} className="space-y-5">
+          {/* Infraestructura Base: Base de Datos y Google Maps */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -272,64 +474,6 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
               </div>
             </div>
 
-            {/* 2. API de Groq */}
-            <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Sparkles className="w-4 h-4 text-amber-600" />
-                  <h4 className="font-bold text-sm text-slate-950">API de Groq</h4>
-                </div>
-                <span className="text-[11px] font-mono text-slate-600">
-                  {groqSavedInDb ? 'En Firestore' : 'Pendiente guardar'}
-                </span>
-              </div>
-
-              <div className="space-y-2 text-xs">
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">Clave principal Groq (gsk_...)</label>
-                  <PasswordInput
-                    value={groqApiKey}
-                    onChange={(e) => setGroqApiKey(e.target.value)}
-                    placeholder="gsk_..."
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block font-semibold text-slate-700 mb-1">
-                    Claves de respaldo (opcional, separadas por coma)
-                  </label>
-                  <textarea
-                    rows={2}
-                    value={groqApiKeys}
-                    onChange={(e) => setGroqApiKeys(e.target.value)}
-                    placeholder="gsk_..., gsk_..."
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-[11px]"
-                  />
-                </div>
-                {runtime && (
-                  <p className="text-[11px] text-slate-700">
-                    Estado en servidor:{' '}
-                    <span className="font-semibold">
-                      {runtime.groqHealthyCount}/{runtime.groqKeyCount} claves activas
-                    </span>
-                    {runtime.groqErrorMessage && runtime.groqHealthyCount === 0
-                      ? ` (${runtime.groqErrorMessage})`
-                      : ''}
-                  </p>
-                )}
-                <label className="inline-flex items-center gap-2 pt-1 font-semibold text-slate-800 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={groqActive}
-                    onChange={(e) => setGroqActive(e.target.checked)}
-                    className="rounded border-slate-300"
-                  />
-                  Groq IA activo
-                </label>
-              </div>
-            </div>
-
-            {/* 3. API de Google Maps */}
             <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -376,9 +520,114 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
             </div>
           </div>
 
+          {/* Proveedores de IA en Cascada */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-extrabold uppercase tracking-wide text-slate-700 flex items-center gap-1.5">
+                <Bot className="w-4 h-4 text-amber-600" />
+                Proveedores de IA en Cascada (Groq + 8 Respaldos Automáticos)
+              </h4>
+              {runtime && typeof runtime.totalHealthyAiProviders === 'number' && (
+                <span className="text-[11px] font-semibold text-slate-700">
+                  {runtime.totalHealthyAiProviders}/9 proveedores con clave activa
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+              {AI_PROVIDER_META.map((meta) => {
+                const entry = aiProviders[meta.id];
+                const rtSummary = getRuntimeProviderSummary(runtime, meta.id);
+                return (
+                  <div key={meta.id} className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {meta.id === 'groq' ? (
+                          <Sparkles className={`w-4 h-4 shrink-0 ${meta.accentClass}`} />
+                        ) : (
+                          <Bot className={`w-4 h-4 shrink-0 ${meta.accentClass}`} />
+                        )}
+                        <div className="min-w-0">
+                          <h5 className="font-bold text-sm text-slate-950 truncate">{meta.title}</h5>
+                          <span className="text-[10px] font-mono text-slate-500">{meta.roleLabel}</span>
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-mono text-slate-600 shrink-0">
+                        {entry.savedInDb ? 'En Firestore' : 'Pendiente'}
+                      </span>
+                    </div>
+
+                    <div className="space-y-2 text-xs">
+                      {meta.needsAccountId && (
+                        <div>
+                          <label className="block font-semibold text-slate-700 mb-1">
+                            Cloudflare Account ID
+                          </label>
+                          <input
+                            type="text"
+                            value={entry.accountId || ''}
+                            onChange={(e) => updateProviderField(meta.id, { accountId: e.target.value })}
+                            placeholder="a1b2c3d4e5f6..."
+                            className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-mono text-xs"
+                          />
+                        </div>
+                      )}
+
+                      <div>
+                        <label className="block font-semibold text-slate-700 mb-1">{meta.keyLabel}</label>
+                        <PasswordInput
+                          value={entry.apiKey}
+                          onChange={(e) => updateProviderField(meta.id, { apiKey: e.target.value })}
+                          placeholder={meta.placeholder}
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block font-semibold text-slate-700 mb-1">
+                          Claves de respaldo (opcional, separadas por coma)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={entry.apiKeys}
+                          onChange={(e) => updateProviderField(meta.id, { apiKeys: e.target.value })}
+                          placeholder={meta.backupPlaceholder}
+                          className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-mono text-[11px]"
+                        />
+                      </div>
+
+                      {rtSummary && (
+                        <p className="text-[11px] text-slate-700">
+                          Servidor:{' '}
+                          <span className="font-semibold">
+                            {rtSummary.healthyCount}/{rtSummary.keyCount} activas
+                          </span>
+                          {rtSummary.errorMessage && rtSummary.healthyCount === 0
+                            ? ` (${rtSummary.errorMessage})`
+                            : ''}
+                        </p>
+                      )}
+
+                      <label className="inline-flex items-center gap-2 pt-0.5 font-semibold text-slate-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={entry.active}
+                          onChange={(e) => updateProviderField(meta.id, { active: e.target.checked })}
+                          className="rounded border-slate-300"
+                        />
+                        Proveedor activo
+                      </label>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <p className="text-[11px] text-slate-500">
-              Las 3 API Keys se guardan en <span className="font-mono">configuracion_alexpress/plataforma/API Keys</span> y se sincronizan con el backend para los módulos autorizados.
+              Todas las API Keys se guardan en{' '}
+              <span className="font-mono">configuracion_alexpress/plataforma/API Keys</span> y se sincronizan con el backend (cascada Groq → Gemini → OpenRouter → Mistral → NVIDIA NIM → Cerebras → SambaNova → Cloudflare → Cohere).
             </p>
             <button
               type="submit"

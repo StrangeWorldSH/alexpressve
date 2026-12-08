@@ -69,6 +69,8 @@ import type {
   AdminDeviceLockStatus,
   AdminUserRecord,
   AiMediaAttachment,
+  AiProviderId,
+  AiProviderRuntimeSummary,
   AiQuestionLog,
   AuditLogEntry,
   BuyerAccount,
@@ -3809,6 +3811,8 @@ export async function searchGoogleProductImages(queryText: string): Promise<{
   query: string;
   options: GoogleImageOption[];
   groundedWithGroq: boolean;
+  groundedWithGemini?: boolean;
+  groundedWithAi?: boolean;
 }> {
   if (!isStaticNoBackendHost()) {
     try {
@@ -3861,7 +3865,13 @@ export async function searchGoogleProductImages(queryText: string): Promise<{
     } catch {
       // ignore
     }
-    return { query: clean, options: collected.slice(0, 7), groundedWithGroq: false };
+    return {
+      query: clean,
+      options: collected.slice(0, 7),
+      groundedWithGroq: false,
+      groundedWithGemini: false,
+      groundedWithAi: false,
+    };
   }
 }
 
@@ -6655,6 +6665,13 @@ export async function getAiStatus(probe = false): Promise<{
   groqKeyLengths?: number[];
   groqStatusCounts?: Record<string, number>;
   groqErrorMessage?: string;
+  geminiConfigured?: boolean;
+  geminiKeyCount?: number;
+  geminiHealthyCount?: number;
+  geminiStatusCounts?: Record<string, number>;
+  geminiErrorMessage?: string;
+  aiProviders?: Partial<Record<AiProviderId, AiProviderRuntimeSummary>>;
+  totalHealthyAiProviders?: number;
   dbConnected?: boolean;
   dbDatabaseId?: string;
   dbError?: string;
@@ -6689,6 +6706,10 @@ export async function getAiStatus(probe = false): Promise<{
       groqConfigured: false,
       groqKeyCount: 0,
       groqHealthyCount: 0,
+      geminiConfigured: false,
+      geminiKeyCount: 0,
+      geminiHealthyCount: 0,
+      totalHealthyAiProviders: 0,
       dbConnected: clientDb.dbConnected,
       storesCount: clientDb.storesCount,
     };
@@ -6704,6 +6725,10 @@ export async function getAiStatus(probe = false): Promise<{
       groqConfigured: false,
       groqKeyCount: 0,
       groqHealthyCount: 0,
+      geminiConfigured: false,
+      geminiKeyCount: 0,
+      geminiHealthyCount: 0,
+      totalHealthyAiProviders: 0,
       dbConnected: clientDb.dbConnected,
       storesCount: clientDb.storesCount,
     };
@@ -8235,6 +8260,34 @@ export async function deleteUnverifiedDespensaSale(saleId: string): Promise<void
 export const CONFIG_PLATFORM_DOC_ID = 'plataforma';
 export const CONFIG_API_KEYS_SUBCOLLECTION = 'API Keys';
 
+export const AI_PROVIDER_IDS: AiProviderId[] = [
+  'groq',
+  'gemini',
+  'openrouter',
+  'mistral',
+  'nvidia',
+  'cerebras',
+  'sambanova',
+  'cloudflare',
+  'cohere',
+];
+
+export const AI_PROVIDER_DEFAULT_LABELS: Record<AiProviderId, string> = {
+  groq: 'API de Groq IA (Principal)',
+  gemini: 'API de Gemini AI (Respaldo)',
+  openrouter: 'API de OpenRouter',
+  mistral: 'API de Mistral AI',
+  nvidia: 'API de NVIDIA (API Catalog / NIM)',
+  cerebras: 'API de Cerebras',
+  sambanova: 'API de SambaNova',
+  cloudflare: 'API de Cloudflare Workers AI',
+  cohere: 'API de Cohere',
+};
+
+function isAiProviderId(id: PlatformApiKeyId): id is AiProviderId {
+  return (AI_PROVIDER_IDS as string[]).includes(id);
+}
+
 function buildDefaultPlatformApiKeyRecord(id: PlatformApiKeyId): PlatformApiKeyRecord {
   if (id === 'database') {
     return {
@@ -8252,13 +8305,14 @@ function buildDefaultPlatformApiKeyRecord(id: PlatformApiKeyId): PlatformApiKeyR
       existsInFirestore: false,
     };
   }
-  if (id === 'groq') {
+  if (isAiProviderId(id)) {
     return {
-      id: 'groq',
-      provider: 'groq',
-      label: 'API de Groq IA',
+      id,
+      provider: id,
+      label: AI_PROVIDER_DEFAULT_LABELS[id],
       apiKey: '',
       apiKeys: '',
+      ...(id === 'cloudflare' ? { accountId: '' } : {}),
       active: true,
       origin: 'admin_panel',
       existsInFirestore: false,
@@ -8289,6 +8343,9 @@ function mapPlatformApiKeyDoc(
     apiKey: String(data.api_key ?? defaults.apiKey),
     ...(typeof data.api_keys === 'string' || defaults.apiKeys !== undefined
       ? { apiKeys: String(data.api_keys ?? defaults.apiKeys ?? '') }
+      : {}),
+    ...(typeof data.account_id === 'string' || defaults.accountId !== undefined
+      ? { accountId: String(data.account_id ?? defaults.accountId ?? '') }
       : {}),
     ...(typeof data.database_id === 'string' || defaults.databaseId !== undefined
       ? { databaseId: String(data.database_id ?? defaults.databaseId ?? '') }
@@ -8330,9 +8387,30 @@ export async function loadAdminConfigApiKeys(): Promise<PlatformApiKeysBundle> {
     }
   };
 
-  const [database, groq, googleMaps, runtime] = await Promise.all([
+  const [
+    database,
+    groq,
+    gemini,
+    openrouter,
+    mistral,
+    nvidia,
+    cerebras,
+    sambanova,
+    cloudflare,
+    cohere,
+    googleMaps,
+    runtime,
+  ] = await Promise.all([
     readKeyDoc('database'),
     readKeyDoc('groq'),
+    readKeyDoc('gemini'),
+    readKeyDoc('openrouter'),
+    readKeyDoc('mistral'),
+    readKeyDoc('nvidia'),
+    readKeyDoc('cerebras'),
+    readKeyDoc('sambanova'),
+    readKeyDoc('cloudflare'),
+    readKeyDoc('cohere'),
     readKeyDoc('google_maps'),
     apiFetch<PlatformApiKeysRuntimeStatus>('/api/admin/api-keys/runtime-status').catch(() => undefined),
   ]);
@@ -8348,6 +8426,14 @@ export async function loadAdminConfigApiKeys(): Promise<PlatformApiKeysBundle> {
   return {
     database,
     groq,
+    gemini,
+    openrouter,
+    mistral,
+    nvidia,
+    cerebras,
+    sambanova,
+    cloudflare,
+    cohere,
     google_maps: googleMaps,
     runtime,
   };
@@ -8359,6 +8445,13 @@ export async function syncAdminApiKeysToBackend(): Promise<
   return await apiFetch('/api/admin/api-keys/sync', { method: 'POST' });
 }
 
+export interface AiProviderSaveInput {
+  apiKey: string;
+  apiKeys: string;
+  accountId?: string;
+  active: boolean;
+}
+
 export async function saveAdminConfigApiKeys(input: {
   databaseApiKey: string;
   databaseId: string;
@@ -8367,9 +8460,7 @@ export async function saveAdminConfigApiKeys(input: {
   appId: string;
   storageBucket: string;
   databaseActive: boolean;
-  groqApiKey: string;
-  groqApiKeys: string;
-  groqActive: boolean;
+  aiProviders: Record<AiProviderId, AiProviderSaveInput>;
   googleMapsApiKey: string;
   googleMapsActive: boolean;
 }): Promise<{
@@ -8409,19 +8500,26 @@ export async function saveAdminConfigApiKeys(input: {
     }
   );
 
-  batch.set(
-    doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID, CONFIG_API_KEYS_SUBCOLLECTION, 'groq'),
-    {
-      provider: 'groq',
-      label: 'API de Groq IA',
-      api_key: input.groqApiKey.trim().slice(0, 2000),
-      api_keys: input.groqApiKeys.trim().slice(0, 4000),
-      activa: Boolean(input.groqActive),
+  for (const providerId of AI_PROVIDER_IDS) {
+    const entry = input.aiProviders[providerId] || { apiKey: '', apiKeys: '', active: true };
+    const docData: Record<string, unknown> = {
+      provider: providerId,
+      label: AI_PROVIDER_DEFAULT_LABELS[providerId],
+      api_key: entry.apiKey.trim().slice(0, 2000),
+      api_keys: entry.apiKeys.trim().slice(0, 4000),
+      activa: Boolean(entry.active),
       origen: 'admin_panel',
       updated_by: user.uid,
       updated_at: serverTimestamp(),
+    };
+    if (providerId === 'cloudflare' && entry.accountId !== undefined) {
+      docData.account_id = entry.accountId.trim().slice(0, 160);
     }
-  );
+    batch.set(
+      doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID, CONFIG_API_KEYS_SUBCOLLECTION, providerId),
+      docData
+    );
+  }
 
   batch.set(
     doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID, CONFIG_API_KEYS_SUBCOLLECTION, 'google_maps'),
@@ -8458,5 +8556,6 @@ export async function saveAdminConfigApiKeys(input: {
     };
   }
 }
+
 
 

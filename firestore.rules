@@ -619,6 +619,7 @@ service cloud.firestore {
           'label',
           'api_key',
           'api_keys',
+          'account_id',
           'database_id',
           'project_id',
           'auth_domain',
@@ -629,11 +630,24 @@ service cloud.firestore {
           'updated_at',
           'updated_by'
         ])
-        && data.provider in ['database', 'groq', 'google_maps']
+        && data.provider in [
+          'database',
+          'groq',
+          'gemini',
+          'openrouter',
+          'mistral',
+          'nvidia',
+          'cerebras',
+          'sambanova',
+          'cloudflare',
+          'cohere',
+          'google_maps'
+        ]
         && data.provider == apiKeyId
         && data.label is string && data.label.size() >= 2 && data.label.size() <= 120
         && data.api_key is string && data.api_key.size() <= 2000
         && (!('api_keys' in data) || (data.api_keys is string && data.api_keys.size() <= 4000))
+        && (!('account_id' in data) || (data.account_id is string && data.account_id.size() <= 160))
         && (!('database_id' in data) || (data.database_id is string && data.database_id.size() <= 160))
         && (!('project_id' in data) || (data.project_id is string && data.project_id.size() <= 120))
         && (!('auth_domain' in data) || (data.auth_domain is string && data.auth_domain.size() <= 160))
@@ -645,7 +659,7 @@ service cloud.firestore {
         && data.updated_at == request.time;
     }
 
-    // Admin-only API Keys subcollection storing Database, Groq, and Google Maps API keys under configuracion_alexpress/plataforma/API Keys
+    // Admin-only API Keys subcollection storing Database, Google Maps, and AI providers under configuracion_alexpress/plataforma/API Keys
     match /configuracion_alexpress/{configId}/{apiKeysCol}/{apiKeyId} {
       allow get, list: if configId == 'plataforma'
         && apiKeysCol == 'API Keys'
@@ -653,13 +667,37 @@ service cloud.firestore {
       allow create: if configId == 'plataforma'
         && apiKeysCol == 'API Keys'
         && isValidId(apiKeyId)
-        && apiKeyId in ['database', 'groq', 'google_maps']
+        && apiKeyId in [
+          'database',
+          'groq',
+          'gemini',
+          'openrouter',
+          'mistral',
+          'nvidia',
+          'cerebras',
+          'sambanova',
+          'cloudflare',
+          'cohere',
+          'google_maps'
+        ]
         && isAdmin()
         && isValidPlatformApiKeyEntry(incoming(), apiKeyId);
       allow update: if configId == 'plataforma'
         && apiKeysCol == 'API Keys'
         && isValidId(apiKeyId)
-        && apiKeyId in ['database', 'groq', 'google_maps']
+        && apiKeyId in [
+          'database',
+          'groq',
+          'gemini',
+          'openrouter',
+          'mistral',
+          'nvidia',
+          'cerebras',
+          'sambanova',
+          'cloudflare',
+          'cohere',
+          'google_maps'
+        ]
         && isAdmin()
         && isValidPlatformApiKeyEntry(incoming(), apiKeyId)
         && incoming().provider == existing().provider;

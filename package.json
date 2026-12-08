@@ -45,6 +45,7 @@
   },
   "dependencies": {
     "@emailjs/browser": "^5.0.3",
+    "@google/genai": "^3.8.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/leaflet": "^1.9.23",
     "@types/qrcode": "^1.5.6",

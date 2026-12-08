@@ -1,3 +1,4 @@
+import { GoogleGenAI } from '@google/genai';
 import crypto from 'crypto';
 import dns from 'dns/promises';
 import dotenv from 'dotenv';
@@ -15,6 +16,8 @@ import {
 } from './src/lib/commission.ts';
 import { isInsideVenezuela } from './src/lib/venezuela.ts';
 import type {
+  AiProviderId,
+  AiProviderRuntimeSummary,
   DocType,
   ExchangeRateInfo,
   GoogleImageOption,
@@ -127,12 +130,61 @@ function sanitizeAiErrorMessage(msg: string): string {
   return msg
     .replace(/gsk_[A-Za-z0-9_-]+/g, '[GROQ_KEY]')
     .replace(/AIza[A-Za-z0-9_-]+/g, '[KEY]')
+    .replace(/sk-or-(?:v1-)?[A-Za-z0-9_-]+/g, '[OPENROUTER_KEY]')
+    .replace(/nvapi-[A-Za-z0-9_-]+/g, '[NVIDIA_KEY]')
+    .replace(/csk-[A-Za-z0-9_-]+/g, '[CEREBRAS_KEY]')
+    .replace(/key=[A-Za-z0-9_-]+/gi, 'key=[REDACTED]')
     .replace(/Bearer\s+[^\s"']+/gi, 'Bearer [REDACTED]')
     .slice(0, 220);
 }
 
+type ExtraOpenAiProviderId =
+  | 'openrouter'
+  | 'mistral'
+  | 'nvidia'
+  | 'cerebras'
+  | 'sambanova'
+  | 'cloudflare';
+
+type ExtraProviderId = ExtraOpenAiProviderId | 'cohere';
+
+const ALL_AI_PROVIDER_ORDER: AiProviderId[] = [
+  'groq',
+  'gemini',
+  'openrouter',
+  'mistral',
+  'nvidia',
+  'cerebras',
+  'sambanova',
+  'cloudflare',
+  'cohere',
+];
+
+const EXTRA_PROVIDER_IDS: ExtraProviderId[] = [
+  'openrouter',
+  'mistral',
+  'nvidia',
+  'cerebras',
+  'sambanova',
+  'cloudflare',
+  'cohere',
+];
+
+const EXTRA_PROVIDER_LABELS: Record<ExtraProviderId, string> = {
+  openrouter: 'OpenRouter',
+  mistral: 'Mistral AI',
+  nvidia: 'NVIDIA NIM',
+  cerebras: 'Cerebras',
+  sambanova: 'SambaNova',
+  cloudflare: 'Cloudflare Workers AI',
+  cohere: 'Cohere',
+};
+
 let runtimeAdminGroqKeys: string[] = [];
+let runtimeAdminGeminiKeys: string[] = [];
 let runtimeAdminGoogleMapsKey = '';
+let runtimeAdminCloudflareAccountId = '';
+const runtimeAdminExtraProviderKeys = new Map<ExtraProviderId, string[]>();
 let runtimeAdminDatabaseConfig: {
   apiKey?: string;
   databaseId?: string;
@@ -210,6 +262,267 @@ function getReadyGroqKeys(includeRateLimitedFallback = true): string[] {
 
 function getRotatedGroqKeys(): string[] {
   return getReadyGroqKeys(true);
+}
+
+const GEMINI_FALLBACK_MODEL = 'gemini-4-hydrogen';
+let geminiRotationIdx = 0;
+const geminiCooldownUntil = new Map<string, number>();
+const geminiAuthFailedUntil = new Map<string, number>();
+const geminiHealthCache = new Map<string, { ok: boolean; status: number; errorMessage?: string; expiresAt: number }>();
+
+function extractGeminiKeysFromValues(values: string[]): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  const pushKey = (raw: string) => {
+    const clean = cleanEnvSecretValue(raw).replace(/[.,;:'"\])]+$/g, '');
+    if (
+      clean.length >= 20 &&
+      !/^gsk_/i.test(clean) &&
+      /^[A-Za-z0-9_-]+$/.test(clean) &&
+      !seen.has(clean)
+    ) {
+      seen.add(clean);
+      keys.push(clean);
+    }
+  };
+
+  for (const val of values) {
+    if (!val) continue;
+    for (const chunk of val.split(/[\s,;'"\[\]\(\)|]+/)) {
+      const part = chunk.trim();
+      if (!part) continue;
+      if (part.includes('AIza')) {
+        const prefixMatches = part.match(/AIza/g) || [];
+        if (prefixMatches.length > 1) {
+          for (const sub of part.split(/(?=AIza)/)) {
+            const m = sub.match(/AIza[A-Za-z0-9_-]{20,}/);
+            if (m?.[0]) pushKey(m[0]);
+          }
+          continue;
+        }
+      }
+      pushKey(part);
+    }
+  }
+  return keys;
+}
+
+function getConfiguredGeminiKeys(): string[] {
+  const geminiValues: string[] = [...runtimeAdminGeminiKeys];
+  if (process.env.GEMINI_API_KEYS) geminiValues.push(process.env.GEMINI_API_KEYS);
+  if (process.env.GEMINI_API_KEY) geminiValues.push(process.env.GEMINI_API_KEY);
+  if (process.env.GOOGLE_API_KEY) geminiValues.push(process.env.GOOGLE_API_KEY);
+  for (const [envName, envVal] of Object.entries(process.env)) {
+    if (
+      envVal &&
+      envName !== 'GEMINI_API_KEYS' &&
+      envName !== 'GEMINI_API_KEY' &&
+      envName !== 'GOOGLE_API_KEY' &&
+      /^GEMINI_(?:API_)?KEYS?(?:_\d+)?$/i.test(envName)
+    ) {
+      geminiValues.push(envVal);
+    }
+  }
+  return extractGeminiKeysFromValues(geminiValues);
+}
+
+function getReadyGeminiKeys(includeRateLimitedFallback = true): string[] {
+  const all = getConfiguredGeminiKeys();
+  if (all.length === 0) return [];
+  const start = geminiRotationIdx % all.length;
+  geminiRotationIdx = (geminiRotationIdx + 1) % all.length;
+  const ordered = [...all.slice(start), ...all.slice(0, start)];
+  const now = Date.now();
+  const nonAuthFailed = ordered.filter((k) => (geminiAuthFailedUntil.get(k) || 0) <= now);
+  if (nonAuthFailed.length === 0) return [];
+  const ready = nonAuthFailed.filter((k) => (geminiCooldownUntil.get(k) || 0) <= now);
+  if (ready.length > 0) return ready;
+  return includeRateLimitedFallback ? nonAuthFailed : [];
+}
+
+function createGeminiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function parseGeminiErrorDetails(err: unknown): { status: number; message: string } {
+  const e = err as { status?: number; code?: number; message?: string };
+  const rawMsg = typeof e?.message === 'string' ? e.message : String(err || '');
+  let status = typeof e?.status === 'number' ? e.status : typeof e?.code === 'number' ? e.code : 0;
+  let cleanMsg = rawMsg;
+
+  try {
+    const jsonMatch = rawMsg.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      const parsed = JSON.parse(jsonMatch[0]) as {
+        error?: { code?: number; status?: string; message?: string };
+      };
+      if (parsed?.error) {
+        if (!status && typeof parsed.error.code === 'number') {
+          status = parsed.error.code;
+        }
+        const detail = [parsed.error.status, parsed.error.message].filter(Boolean).join(': ');
+        if (detail) cleanMsg = detail;
+      }
+    }
+  } catch {
+    // ignore JSON parse errors
+  }
+
+  if (!status) {
+    const m = cleanMsg.match(/\b(400|401|403|404|429|500|502|503|504)\b/);
+    if (m?.[1]) status = Number(m[1]);
+  }
+  if (/API_KEY_INVALID|API key not valid|invalid api key/i.test(cleanMsg) && !status) {
+    status = 400;
+  }
+  return { status, message: sanitizeAiErrorMessage(cleanMsg) };
+}
+
+async function probeGeminiKey(
+  key: string,
+  timeoutMs = 3500
+): Promise<{ ok: boolean; status: number; errorMessage?: string }> {
+  const cached = geminiHealthCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) {
+    return { ok: cached.ok, status: cached.status, ...(cached.errorMessage ? { errorMessage: cached.errorMessage } : {}) };
+  }
+  try {
+    const ai = createGeminiClient(key);
+    await Promise.race([
+      ai.models.get({ model: GEMINI_FALLBACK_MODEL }),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('GEMINI_PROBE_TIMEOUT')), Math.min(4000, timeoutMs))
+      ),
+    ]);
+    geminiAuthFailedUntil.delete(key);
+    geminiCooldownUntil.delete(key);
+    geminiHealthCache.set(key, { ok: true, status: 200, expiresAt: Date.now() + 3 * 60_000 });
+    return { ok: true, status: 200 };
+  } catch (err) {
+    const parsed = parseGeminiErrorDetails(err);
+    const isAuthErr =
+      parsed.status === 401 ||
+      parsed.status === 403 ||
+      (parsed.status === 400 && /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(parsed.message));
+    if (isAuthErr) {
+      geminiAuthFailedUntil.set(key, Date.now() + 60_000);
+      geminiCooldownUntil.set(key, Date.now() + 60_000);
+    } else if (parsed.status === 429) {
+      geminiCooldownUntil.set(key, Date.now() + 60_000);
+    }
+    const result = { ok: false, status: parsed.status || 0, errorMessage: parsed.message };
+    geminiHealthCache.set(key, { ...result, expiresAt: Date.now() + 30_000 });
+    return result;
+  }
+}
+
+async function probeGeminiKeysSummary(keys: string[], timeoutMs = 3500): Promise<{
+  geminiKeyCount: number;
+  geminiHealthyCount: number;
+  geminiStatusCounts: Record<string, number>;
+  geminiErrorMessage?: string;
+}> {
+  if (keys.length === 0) {
+    return { geminiKeyCount: 0, geminiHealthyCount: 0, geminiStatusCounts: {} };
+  }
+  const results = await Promise.allSettled(keys.slice(0, 8).map((k) => probeGeminiKey(k, timeoutMs)));
+  let geminiHealthyCount = 0;
+  const geminiStatusCounts: Record<string, number> = {};
+  let geminiErrorMessage: string | undefined;
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      const codeKey = String(r.value.status || (r.value.ok ? 200 : 'err'));
+      geminiStatusCounts[codeKey] = (geminiStatusCounts[codeKey] || 0) + 1;
+      if (r.value.ok) {
+        geminiHealthyCount += 1;
+      } else if (!geminiErrorMessage && r.value.errorMessage) {
+        geminiErrorMessage = r.value.errorMessage;
+      }
+    } else {
+      geminiStatusCounts.rejected = (geminiStatusCounts.rejected || 0) + 1;
+    }
+  }
+  return {
+    geminiKeyCount: keys.length,
+    geminiHealthyCount,
+    geminiStatusCounts,
+    ...(geminiErrorMessage && geminiHealthyCount === 0 ? { geminiErrorMessage } : {}),
+  };
+}
+
+type GeminiInputPart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } };
+
+interface GeminiContentTurn {
+  role: 'user' | 'model';
+  parts: GeminiInputPart[];
+}
+
+async function callGeminiChat(params: {
+  systemInstruction?: string;
+  contents: string | GeminiContentTurn[];
+  jsonMode?: boolean;
+  timeoutMs?: number;
+}): Promise<string> {
+  const keys = getReadyGeminiKeys(true);
+  if (keys.length === 0) {
+    throw new Error('NO_GEMINI_KEYS');
+  }
+  const timeoutMs = params.timeoutMs ?? 15000;
+  let lastErr: unknown = null;
+
+  for (const key of keys) {
+    if ((geminiAuthFailedUntil.get(key) || 0) > Date.now()) continue;
+    try {
+      const ai = createGeminiClient(key);
+      const config: Record<string, unknown> = {};
+      if (params.systemInstruction) {
+        config.systemInstruction = params.systemInstruction;
+      }
+      if (params.jsonMode) {
+        config.responseMimeType = 'application/json';
+      }
+      const resp = await Promise.race([
+        ai.models.generateContent({
+          model: GEMINI_FALLBACK_MODEL,
+          contents: params.contents as never,
+          ...(Object.keys(config).length > 0 ? { config: config as never } : {}),
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('GEMINI_TIMEOUT')), timeoutMs)
+        ),
+      ]);
+      const text = (resp.text || '').trim();
+      if (!text) {
+        lastErr = new Error('GEMINI_EMPTY');
+        continue;
+      }
+      geminiAuthFailedUntil.delete(key);
+      geminiCooldownUntil.delete(key);
+      geminiHealthCache.set(key, { ok: true, status: 200, expiresAt: Date.now() + 3 * 60_000 });
+      return text;
+    } catch (err) {
+      const parsed = parseGeminiErrorDetails(err);
+      const isAuthErr =
+        parsed.status === 401 ||
+        parsed.status === 403 ||
+        (parsed.status === 400 && /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(parsed.message));
+      if (isAuthErr) {
+        geminiAuthFailedUntil.set(key, Date.now() + 60_000);
+        geminiCooldownUntil.set(key, Date.now() + 60_000);
+        geminiHealthCache.delete(key);
+      } else if (parsed.status === 429) {
+        geminiCooldownUntil.set(key, Date.now() + 60_000);
+      }
+      lastErr = new Error(`GEMINI_${parsed.status || 'ERR'}: ${parsed.message}`);
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error('GEMINI_UNAVAILABLE');
 }
 
 type GroqContentPart =
@@ -575,12 +888,609 @@ function parseJsonFromAiText<T>(rawText: string): T | null {
   }
 }
 
-function getProviderOrder(): Array<'groq'> {
-  return getReadyGroqKeys(true).length > 0 ? ['groq'] : [];
+const EXTRA_OPENAI_COMPAT_CONFIG: Record<
+  ExtraOpenAiProviderId,
+  {
+    chatUrl: (accountId?: string) => string;
+    probeUrl: (accountId?: string) => string;
+    textModels: string[];
+    visionModels: string[];
+    extraHeaders?: Record<string, string>;
+  }
+> = {
+  openrouter: {
+    chatUrl: () => 'https://openrouter.ai/api/v1/chat/completions',
+    probeUrl: () => 'https://openrouter.ai/api/v1/auth/key',
+    textModels: [
+      'openai/gpt-4o-mini',
+      'meta-llama/llama-3.3-70b-instruct:free',
+      'google/gemini-2.0-flash-exp:free',
+    ],
+    visionModels: [
+      'openai/gpt-4o-mini',
+      'meta-llama/llama-3.2-11b-vision-instruct:free',
+    ],
+    extraHeaders: {
+      'HTTP-Referer': 'https://alexpressve.app',
+      'X-Title': 'AlExpressVE',
+    },
+  },
+  mistral: {
+    chatUrl: () => 'https://api.mistral.ai/v1/chat/completions',
+    probeUrl: () => 'https://api.mistral.ai/v1/models',
+    textModels: ['mistral-small-latest', 'mistral-large-latest', 'open-mistral-nemo'],
+    visionModels: ['pixtral-12b-2409', 'pixtral-large-latest'],
+  },
+  nvidia: {
+    chatUrl: () => 'https://integrate.api.nvidia.com/v1/chat/completions',
+    probeUrl: () => 'https://integrate.api.nvidia.com/v1/models',
+    textModels: [
+      'meta/llama-3.3-70b-instruct',
+      'meta/llama-3.1-70b-instruct',
+      'nvidia/llama-3.1-nemotron-70b-instruct',
+    ],
+    visionModels: ['meta/llama-3.2-11b-vision-instruct', 'meta/llama-3.2-90b-vision-instruct'],
+  },
+  cerebras: {
+    chatUrl: () => 'https://api.cerebras.ai/v1/chat/completions',
+    probeUrl: () => 'https://api.cerebras.ai/v1/models',
+    textModels: ['llama-3.3-70b', 'llama3.1-8b'],
+    visionModels: [],
+  },
+  sambanova: {
+    chatUrl: () => 'https://api.sambanova.ai/v1/chat/completions',
+    probeUrl: () => 'https://api.sambanova.ai/v1/models',
+    textModels: ['Meta-Llama-3.3-70B-Instruct', 'Meta-Llama-3.1-70B-Instruct'],
+    visionModels: ['Llama-3.2-11B-Vision-Instruct', 'Llama-3.2-90B-Vision-Instruct'],
+  },
+  cloudflare: {
+    chatUrl: (accountId = '') =>
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`,
+    probeUrl: (accountId = '') =>
+      `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/models/search?per_page=1`,
+    textModels: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/meta/llama-3.1-8b-instruct'],
+    visionModels: [],
+  },
+};
+
+const COHERE_TEXT_MODELS = ['command-a-03-2025', 'command-r-plus-08-2024', 'command-r-08-2024'];
+
+const extraRotationIdx = new Map<ExtraProviderId, number>();
+const extraCooldownUntil = new Map<string, number>();
+const extraAuthFailedUntil = new Map<string, number>();
+const extraHealthCache = new Map<
+  string,
+  { ok: boolean; status: number; errorMessage?: string; expiresAt: number }
+>();
+
+function getValidatedCloudflareAccountId(): string {
+  const candidate = (runtimeAdminCloudflareAccountId || process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+  if (!candidate || /^MY_[A-Z0-9_]+$/i.test(candidate) || /^YOUR_[A-Z0-9_]+$/i.test(candidate)) {
+    return '';
+  }
+  return /^[a-zA-Z0-9_-]{8,64}$/.test(candidate) ? candidate : '';
 }
 
-function getVisionProviderOrder(): Array<'groq'> {
-  return getReadyGroqKeys(true).length > 0 ? ['groq'] : [];
+function extractGenericKeysFromValues(values: string[]): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const val of values) {
+    if (!val) continue;
+    for (const chunk of val.split(/[\s,;'"\[\]\(\)|]+/)) {
+      const clean = cleanEnvSecretValue(chunk).replace(/[.,;:'"\])]+$/g, '');
+      if (
+        clean.length >= 16 &&
+        !/^gsk_/i.test(clean) &&
+        /^[A-Za-z0-9._-]+$/.test(clean) &&
+        !seen.has(clean)
+      ) {
+        seen.add(clean);
+        keys.push(clean);
+      }
+    }
+  }
+  return keys;
+}
+
+function getConfiguredExtraProviderKeys(id: ExtraProviderId): string[] {
+  const values: string[] = [...(runtimeAdminExtraProviderKeys.get(id) || [])];
+  const envNameMap: Record<ExtraProviderId, string[]> = {
+    openrouter: ['OPENROUTER_API_KEYS', 'OPENROUTER_API_KEY'],
+    mistral: ['MISTRAL_API_KEYS', 'MISTRAL_API_KEY'],
+    nvidia: ['NVIDIA_API_KEYS', 'NVIDIA_API_KEY', 'NVIDIA_NIM_API_KEY'],
+    cerebras: ['CEREBRAS_API_KEYS', 'CEREBRAS_API_KEY'],
+    sambanova: ['SAMBANOVA_API_KEYS', 'SAMBANOVA_API_KEY'],
+    cloudflare: ['CLOUDFLARE_API_KEYS', 'CLOUDFLARE_API_KEY', 'CLOUDFLARE_AI_API_TOKEN'],
+    cohere: ['COHERE_API_KEYS', 'COHERE_API_KEY'],
+  };
+  for (const name of envNameMap[id]) {
+    if (process.env[name]) values.push(process.env[name]!);
+  }
+  const upperPrefix = id.toUpperCase();
+  const prefixRegex = new RegExp(`^${upperPrefix}_(?:API_)?(?:KEYS?|TOKENS?)(?:_\\d+)?$`, 'i');
+  for (const [envName, envVal] of Object.entries(process.env)) {
+    if (envVal && !envNameMap[id].includes(envName) && prefixRegex.test(envName)) {
+      values.push(envVal);
+    }
+  }
+  return extractGenericKeysFromValues(values);
+}
+
+function getReadyExtraProviderKeys(id: ExtraProviderId, includeRateLimitedFallback = true): string[] {
+  const all = getConfiguredExtraProviderKeys(id);
+  if (all.length === 0) return [];
+  if (id === 'cloudflare' && !getValidatedCloudflareAccountId()) {
+    return [];
+  }
+  const curIdx = extraRotationIdx.get(id) || 0;
+  const start = curIdx % all.length;
+  extraRotationIdx.set(id, (start + 1) % all.length);
+  const ordered = [...all.slice(start), ...all.slice(0, start)];
+  const now = Date.now();
+  const nonAuthFailed = ordered.filter((k) => (extraAuthFailedUntil.get(`${id}:${k}`) || 0) <= now);
+  if (nonAuthFailed.length === 0) return [];
+  const ready = nonAuthFailed.filter((k) => (extraCooldownUntil.get(`${id}:${k}`) || 0) <= now);
+  if (ready.length > 0) return ready;
+  return includeRateLimitedFallback ? nonAuthFailed : [];
+}
+
+async function probeExtraProviderKey(
+  id: ExtraProviderId,
+  key: string,
+  timeoutMs = 3500
+): Promise<{ ok: boolean; status: number; errorMessage?: string }> {
+  if (id === 'cloudflare' && !getValidatedCloudflareAccountId()) {
+    return {
+      ok: false,
+      status: 400,
+      errorMessage: 'Falta CLOUDFLARE_ACCOUNT_ID válido para Workers AI.',
+    };
+  }
+  const cacheKey = `${id}:${key}:${id === 'cloudflare' ? getValidatedCloudflareAccountId() : ''}`;
+  const cached = extraHealthCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return {
+      ok: cached.ok,
+      status: cached.status,
+      ...(cached.errorMessage ? { errorMessage: cached.errorMessage } : {}),
+    };
+  }
+  const probeUrl =
+    id === 'cohere'
+      ? 'https://api.cohere.com/v1/models?page_size=5'
+      : EXTRA_OPENAI_COMPAT_CONFIG[id].probeUrl(
+          id === 'cloudflare' ? getValidatedCloudflareAccountId() : undefined
+        );
+  try {
+    const resp = await fetch(probeUrl, {
+      headers: {
+        Authorization: `Bearer ${key}`,
+        'User-Agent': 'AlExpressVE/1.0',
+        ...(id !== 'cohere' && EXTRA_OPENAI_COMPAT_CONFIG[id].extraHeaders
+          ? EXTRA_OPENAI_COMPAT_CONFIG[id].extraHeaders
+          : {}),
+      },
+      signal: AbortSignal.timeout(Math.min(4000, timeoutMs)),
+    });
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const body = (await resp.json()) as {
+          error?: { message?: string } | string;
+          message?: string;
+          errors?: Array<{ message?: string }>;
+        };
+        const msg =
+          (typeof body.error === 'string' ? body.error : body.error?.message) ||
+          body.message ||
+          body.errors?.[0]?.message ||
+          '';
+        if (msg) detail = `${detail}: ${msg}`;
+      } catch {
+        // ignore parse failure
+      }
+      if (resp.status === 401 || resp.status === 403) {
+        extraAuthFailedUntil.set(`${id}:${key}`, Date.now() + 60_000);
+        extraCooldownUntil.set(`${id}:${key}`, Date.now() + 60_000);
+      } else if (resp.status === 429) {
+        extraCooldownUntil.set(`${id}:${key}`, Date.now() + 60_000);
+      }
+      const resObj = { ok: false, status: resp.status, errorMessage: sanitizeAiErrorMessage(detail) };
+      extraHealthCache.set(cacheKey, { ...resObj, expiresAt: Date.now() + 30_000 });
+      return resObj;
+    }
+    extraAuthFailedUntil.delete(`${id}:${key}`);
+    extraCooldownUntil.delete(`${id}:${key}`);
+    extraHealthCache.set(cacheKey, { ok: true, status: 200, expiresAt: Date.now() + 3 * 60_000 });
+    return { ok: true, status: 200 };
+  } catch (err) {
+    const resObj = {
+      ok: false,
+      status: 0,
+      errorMessage: sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err)),
+    };
+    extraHealthCache.set(cacheKey, { ...resObj, expiresAt: Date.now() + 20_000 });
+    return resObj;
+  }
+}
+
+async function probeExtraProviderSummary(
+  id: ExtraProviderId,
+  timeoutMs = 3500
+): Promise<AiProviderRuntimeSummary> {
+  const keys = getConfiguredExtraProviderKeys(id);
+  const label = EXTRA_PROVIDER_LABELS[id];
+  if (keys.length === 0) {
+    return {
+      id,
+      label,
+      configured: false,
+      keyCount: 0,
+      healthyCount: 0,
+      statusCounts: {},
+    };
+  }
+  const results = await Promise.allSettled(
+    keys.slice(0, 6).map((k) => probeExtraProviderKey(id, k, timeoutMs))
+  );
+  let healthyCount = 0;
+  const statusCounts: Record<string, number> = {};
+  let errorMessage: string | undefined;
+  for (const r of results) {
+    if (r.status === 'fulfilled') {
+      const codeKey = String(r.value.status || (r.value.ok ? 200 : 'err'));
+      statusCounts[codeKey] = (statusCounts[codeKey] || 0) + 1;
+      if (r.value.ok) {
+        healthyCount += 1;
+      } else if (!errorMessage && r.value.errorMessage) {
+        errorMessage = r.value.errorMessage;
+      }
+    } else {
+      statusCounts.rejected = (statusCounts.rejected || 0) + 1;
+    }
+  }
+  return {
+    id,
+    label,
+    configured: true,
+    keyCount: keys.length,
+    healthyCount,
+    statusCounts,
+    ...(errorMessage && healthyCount === 0 ? { errorMessage } : {}),
+  };
+}
+
+async function callOpenAiCompatibleProviderChat(
+  id: ExtraOpenAiProviderId,
+  params: {
+    messages: GroqMessage[];
+    jsonMode?: boolean;
+    temperature?: number;
+    maxTokens?: number;
+    timeoutMs?: number;
+  }
+): Promise<string> {
+  const keys = getReadyExtraProviderKeys(id, true);
+  if (keys.length === 0) {
+    if (id === 'cloudflare' && getConfiguredExtraProviderKeys('cloudflare').length > 0 && !getValidatedCloudflareAccountId()) {
+      throw new Error('CLOUDFLARE_MISSING_ACCOUNT_ID');
+    }
+    throw new Error(`NO_${id.toUpperCase()}_KEYS`);
+  }
+  const cfg = EXTRA_OPENAI_COMPAT_CONFIG[id];
+  const accountId = id === 'cloudflare' ? getValidatedCloudflareAccountId() : undefined;
+  const chatUrl = cfg.chatUrl(accountId);
+  const isVision = params.messages.some(
+    (m) => Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url')
+  );
+  const candidateModels = isVision
+    ? cfg.visionModels.length > 0
+      ? cfg.visionModels
+      : []
+    : cfg.textModels;
+
+  if (candidateModels.length === 0) {
+    throw new Error(`${id.toUpperCase()}_NO_VISION_MODELS`);
+  }
+
+  const timeoutMs = params.timeoutMs ?? 12000;
+  let lastErr: unknown = null;
+
+  for (const key of keys) {
+    if ((extraAuthFailedUntil.get(`${id}:${key}`) || 0) > Date.now()) continue;
+    let keyAuthOrRate = false;
+    for (const model of candidateModels) {
+      let useJsonMode = Boolean(params.jsonMode);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const resp = await fetch(chatUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${key}`,
+              'Content-Type': 'application/json',
+              'User-Agent': 'AlExpressVE/1.0',
+              ...(cfg.extraHeaders || {}),
+            },
+            body: JSON.stringify({
+              model,
+              messages: params.messages,
+              temperature: params.temperature ?? 0.2,
+              max_tokens: params.maxTokens ?? 900,
+              ...(useJsonMode ? { response_format: { type: 'json_object' } } : {}),
+            }),
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          if (resp.status === 401 || resp.status === 403) {
+            extraAuthFailedUntil.set(`${id}:${key}`, Date.now() + 60_000);
+            extraCooldownUntil.set(`${id}:${key}`, Date.now() + 60_000);
+            lastErr = new Error(`${id.toUpperCase()}_AUTH_${resp.status}`);
+            keyAuthOrRate = true;
+            break;
+          }
+          if (resp.status === 429) {
+            extraCooldownUntil.set(`${id}:${key}`, Date.now() + 60_000);
+            lastErr = new Error(`${id.toUpperCase()}_429(${model})`);
+            keyAuthOrRate = true;
+            break;
+          }
+          if (resp.status === 400 && useJsonMode && attempt === 0) {
+            useJsonMode = false;
+            continue;
+          }
+          if (!resp.ok) {
+            const errBody = await resp.text().catch(() => '');
+            lastErr = new Error(sanitizeAiErrorMessage(`${id.toUpperCase()}_${resp.status}(${model}): ${errBody}`));
+            break;
+          }
+          const json = (await resp.json()) as {
+            choices?: Array<{ message?: { content?: string | Array<{ text?: string }> | null } }>;
+          };
+          const rawContent = json.choices?.[0]?.message?.content;
+          const content =
+            typeof rawContent === 'string'
+              ? rawContent.trim()
+              : Array.isArray(rawContent)
+                ? rawContent.map((p) => p?.text || '').join('').trim()
+                : '';
+          if (!content) {
+            lastErr = new Error(`${id.toUpperCase()}_EMPTY(${model})`);
+            break;
+          }
+          extraAuthFailedUntil.delete(`${id}:${key}`);
+          extraCooldownUntil.delete(`${id}:${key}`);
+          return content;
+        } catch (err) {
+          lastErr = err;
+          break;
+        }
+      }
+      if (keyAuthOrRate) break;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(`${id.toUpperCase()}_UNAVAILABLE`);
+}
+
+async function callCohereChat(params: {
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
+  jsonMode?: boolean;
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+}): Promise<string> {
+  const keys = getReadyExtraProviderKeys('cohere', true);
+  if (keys.length === 0) {
+    throw new Error('NO_COHERE_KEYS');
+  }
+  const timeoutMs = params.timeoutMs ?? 12000;
+  let lastErr: unknown = null;
+
+  for (const key of keys) {
+    if ((extraAuthFailedUntil.get(`cohere:${key}`) || 0) > Date.now()) continue;
+    let keyAuthOrRate = false;
+    for (const model of COHERE_TEXT_MODELS) {
+      let useJsonMode = Boolean(params.jsonMode);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const resp = await fetch('https://api.cohere.com/v2/chat', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${key}`,
+              'Content-Type': 'application/json',
+              'User-Agent': 'AlExpressVE/1.0',
+            },
+            body: JSON.stringify({
+              model,
+              messages: params.messages,
+              temperature: params.temperature ?? 0.2,
+              max_tokens: params.maxTokens ?? 900,
+              ...(useJsonMode ? { response_format: { type: 'json_object' } } : {}),
+            }),
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          if (resp.status === 401 || resp.status === 403) {
+            extraAuthFailedUntil.set(`cohere:${key}`, Date.now() + 60_000);
+            extraCooldownUntil.set(`cohere:${key}`, Date.now() + 60_000);
+            lastErr = new Error(`COHERE_AUTH_${resp.status}`);
+            keyAuthOrRate = true;
+            break;
+          }
+          if (resp.status === 429) {
+            extraCooldownUntil.set(`cohere:${key}`, Date.now() + 60_000);
+            lastErr = new Error(`COHERE_429(${model})`);
+            keyAuthOrRate = true;
+            break;
+          }
+          if (resp.status === 400 && useJsonMode && attempt === 0) {
+            useJsonMode = false;
+            continue;
+          }
+          if (!resp.ok) {
+            const errBody = await resp.text().catch(() => '');
+            lastErr = new Error(sanitizeAiErrorMessage(`COHERE_${resp.status}(${model}): ${errBody}`));
+            break;
+          }
+          const json = (await resp.json()) as {
+            message?: { content?: Array<{ type?: string; text?: string }> };
+            text?: string;
+          };
+          const content =
+            (json.message?.content || []).map((c) => c?.text || '').join('').trim() ||
+            (json.text || '').trim();
+          if (!content) {
+            lastErr = new Error(`COHERE_EMPTY(${model})`);
+            break;
+          }
+          extraAuthFailedUntil.delete(`cohere:${key}`);
+          extraCooldownUntil.delete(`cohere:${key}`);
+          return content;
+        } catch (err) {
+          lastErr = err;
+          break;
+        }
+      }
+      if (keyAuthOrRate) break;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('COHERE_UNAVAILABLE');
+}
+
+function getProviderOrder(): AiProviderId[] {
+  const providers: AiProviderId[] = [];
+  if (getReadyGroqKeys(true).length > 0) providers.push('groq');
+  if (getReadyGeminiKeys(true).length > 0) providers.push('gemini');
+  for (const extraId of EXTRA_PROVIDER_IDS) {
+    if (getReadyExtraProviderKeys(extraId, true).length > 0) {
+      providers.push(extraId);
+    }
+  }
+  return providers;
+}
+
+function getVisionProviderOrder(): AiProviderId[] {
+  const providers: AiProviderId[] = [];
+  if (getReadyGroqKeys(true).length > 0) providers.push('groq');
+  if (getReadyGeminiKeys(true).length > 0) providers.push('gemini');
+  const visionExtras: ExtraProviderId[] = ['openrouter', 'mistral', 'nvidia', 'sambanova'];
+  const textFallbackOnly: ExtraProviderId[] = ['cerebras', 'cloudflare', 'cohere'];
+  for (const id of visionExtras) {
+    if (getReadyExtraProviderKeys(id, true).length > 0) providers.push(id);
+  }
+  for (const id of textFallbackOnly) {
+    if (getReadyExtraProviderKeys(id, true).length > 0) providers.push(id);
+  }
+  return providers;
+}
+
+async function probeAllAiProvidersStatus(shouldProbe: boolean): Promise<{
+  groqKeys: string[];
+  groqHealthyCount: number;
+  groqStatusCounts: Record<string, number>;
+  groqErrorMessage?: string;
+  geminiKeys: string[];
+  geminiHealthyCount: number;
+  geminiStatusCounts: Record<string, number>;
+  geminiErrorMessage?: string;
+  aiProviders: Record<AiProviderId, AiProviderRuntimeSummary>;
+  totalHealthyAiProviders: number;
+}> {
+  const groqKeys = getConfiguredGroqKeys();
+  const geminiKeys = getConfiguredGeminiKeys();
+
+  let groqHealthyCount = groqKeys.length;
+  const groqStatusCounts: Record<string, number> = {};
+  let groqErrorMessage: string | undefined;
+
+  let geminiHealthyCount = geminiKeys.length;
+  let geminiStatusCounts: Record<string, number> = {};
+  let geminiErrorMessage: string | undefined;
+
+  const aiProviders = {} as Record<AiProviderId, AiProviderRuntimeSummary>;
+
+  if (shouldProbe) {
+    const [groqResults, geminiSummary, extraSummaries] = await Promise.all([
+      Promise.allSettled(groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3500))),
+      probeGeminiKeysSummary(geminiKeys, 3500),
+      Promise.all(EXTRA_PROVIDER_IDS.map((id) => probeExtraProviderSummary(id, 3500))),
+    ]);
+
+    groqHealthyCount = 0;
+    for (const r of groqResults) {
+      if (r.status === 'fulfilled') {
+        const codeKey = String(r.value.status ?? (r.value.ok ? 200 : 'err'));
+        groqStatusCounts[codeKey] = (groqStatusCounts[codeKey] || 0) + 1;
+        if (r.value.ok && r.value.models.length > 0) {
+          groqHealthyCount += 1;
+        } else if (!groqErrorMessage && r.value.errorMessage) {
+          groqErrorMessage = r.value.errorMessage;
+        }
+      } else {
+        groqStatusCounts.rejected = (groqStatusCounts.rejected || 0) + 1;
+      }
+    }
+
+    geminiHealthyCount = geminiSummary.geminiHealthyCount;
+    geminiStatusCounts = geminiSummary.geminiStatusCounts;
+    geminiErrorMessage = geminiSummary.geminiErrorMessage;
+
+    for (const summary of extraSummaries) {
+      aiProviders[summary.id] = summary;
+    }
+  } else {
+    for (const extraId of EXTRA_PROVIDER_IDS) {
+      const k = getConfiguredExtraProviderKeys(extraId);
+      const cfMissingAccount = extraId === 'cloudflare' && k.length > 0 && !getValidatedCloudflareAccountId();
+      aiProviders[extraId] = {
+        id: extraId,
+        label: EXTRA_PROVIDER_LABELS[extraId],
+        configured: k.length > 0,
+        keyCount: k.length,
+        healthyCount: cfMissingAccount ? 0 : k.length,
+        ...(cfMissingAccount ? { errorMessage: 'Falta CLOUDFLARE_ACCOUNT_ID' } : {}),
+      };
+    }
+  }
+
+  aiProviders.groq = {
+    id: 'groq',
+    label: 'Groq',
+    configured: groqKeys.length > 0,
+    keyCount: groqKeys.length,
+    healthyCount: groqHealthyCount,
+    ...(Object.keys(groqStatusCounts).length > 0 ? { statusCounts: groqStatusCounts } : {}),
+    ...(groqErrorMessage && groqHealthyCount === 0 ? { errorMessage: groqErrorMessage } : {}),
+  };
+
+  aiProviders.gemini = {
+    id: 'gemini',
+    label: 'Gemini AI',
+    configured: geminiKeys.length > 0,
+    keyCount: geminiKeys.length,
+    healthyCount: geminiHealthyCount,
+    ...(Object.keys(geminiStatusCounts).length > 0 ? { statusCounts: geminiStatusCounts } : {}),
+    ...(geminiErrorMessage && geminiHealthyCount === 0 ? { errorMessage: geminiErrorMessage } : {}),
+  };
+
+  const orderedAiProviders = {} as Record<AiProviderId, AiProviderRuntimeSummary>;
+  let totalHealthyAiProviders = 0;
+  for (const id of ALL_AI_PROVIDER_ORDER) {
+    orderedAiProviders[id] = aiProviders[id];
+    if (aiProviders[id].healthyCount > 0) {
+      totalHealthyAiProviders += 1;
+    }
+  }
+
+  return {
+    groqKeys,
+    groqHealthyCount,
+    groqStatusCounts,
+    groqErrorMessage,
+    geminiKeys,
+    geminiHealthyCount,
+    geminiStatusCounts,
+    geminiErrorMessage,
+    aiProviders: orderedAiProviders,
+    totalHealthyAiProviders,
+  };
 }
 
 // Cache Google's Firebase public x509 certificates for ID token verification
@@ -2307,6 +3217,7 @@ async function createApp() {
   async function syncPlatformApiKeysFromFirestore(idToken: string): Promise<{
     loadedFromFirestore: boolean;
     groqSyncedCount: number;
+    geminiSyncedCount: number;
     googleMapsConfigured: boolean;
     databaseConfigured: boolean;
   }> {
@@ -2327,10 +3238,12 @@ async function createApp() {
       }
     };
 
-    const [dbFields, groqFields, mapsFields] = await Promise.all([
+    const [dbFields, groqFields, geminiFields, mapsFields, ...extraFieldsList] = await Promise.all([
       fetchKeyDoc('database'),
       fetchKeyDoc('groq'),
+      fetchKeyDoc('gemini'),
       fetchKeyDoc('google_maps'),
+      ...EXTRA_PROVIDER_IDS.map((id) => fetchKeyDoc(id)),
     ]);
 
     let loadedFromFirestore = false;
@@ -2363,6 +3276,54 @@ async function createApp() {
       }
     }
 
+    if (geminiFields) {
+      loadedFromFirestore = true;
+      const isActive = geminiFields.activa?.booleanValue !== false;
+      if (isActive) {
+        const synced = extractGeminiKeysFromValues([
+          geminiFields.api_key?.stringValue || '',
+          geminiFields.api_keys?.stringValue || '',
+        ]);
+        runtimeAdminGeminiKeys = synced;
+        for (const k of synced) {
+          geminiAuthFailedUntil.delete(k);
+          geminiCooldownUntil.delete(k);
+          geminiHealthCache.delete(k);
+        }
+      } else {
+        runtimeAdminGeminiKeys = [];
+      }
+    }
+
+    EXTRA_PROVIDER_IDS.forEach((providerId, idx) => {
+      const f = extraFieldsList[idx];
+      if (!f) return;
+      loadedFromFirestore = true;
+      const isActive = f.activa?.booleanValue !== false;
+      if (providerId === 'cloudflare') {
+        const acct = (f.account_id?.stringValue || '').trim();
+        runtimeAdminCloudflareAccountId = isActive && /^[a-zA-Z0-9_-]{8,64}$/.test(acct) ? acct : '';
+      }
+      if (isActive) {
+        const synced = extractGenericKeysFromValues([
+          f.api_key?.stringValue || '',
+          f.api_keys?.stringValue || '',
+        ]);
+        runtimeAdminExtraProviderKeys.set(providerId, synced);
+        for (const k of synced) {
+          extraAuthFailedUntil.delete(`${providerId}:${k}`);
+          extraCooldownUntil.delete(`${providerId}:${k}`);
+        }
+        for (const cacheKey of Array.from(extraHealthCache.keys())) {
+          if (cacheKey.startsWith(`${providerId}:`)) {
+            extraHealthCache.delete(cacheKey);
+          }
+        }
+      } else {
+        runtimeAdminExtraProviderKeys.set(providerId, []);
+      }
+    });
+
     if (mapsFields) {
       loadedFromFirestore = true;
       const isActive = mapsFields.activa?.booleanValue !== false;
@@ -2373,6 +3334,7 @@ async function createApp() {
     return {
       loadedFromFirestore,
       groqSyncedCount: runtimeAdminGroqKeys.length,
+      geminiSyncedCount: runtimeAdminGeminiKeys.length,
       googleMapsConfigured: Boolean(getServerGoogleMapsApiKey()),
       databaseConfigured: Boolean(runtimeAdminDatabaseConfig?.apiKey || FIREBASE_WEB_API_KEY),
     };
@@ -2412,31 +3374,22 @@ async function createApp() {
     }
 
     await syncPlatformApiKeysFromFirestore(idToken);
-    const groqKeys = getConfiguredGroqKeys();
-    const probeResults = await Promise.allSettled(
-      groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3500))
-    );
-    let groqHealthyCount = 0;
-    const groqStatusCounts: Record<string, number> = {};
-    let groqErrorMessage: string | undefined;
-    for (const r of probeResults) {
-      if (r.status === 'fulfilled') {
-        const codeKey = String(r.value.status ?? (r.value.ok ? 200 : 'err'));
-        groqStatusCounts[codeKey] = (groqStatusCounts[codeKey] || 0) + 1;
-        if (r.value.ok && r.value.models.length > 0) {
-          groqHealthyCount += 1;
-        } else if (!groqErrorMessage && r.value.errorMessage) {
-          groqErrorMessage = r.value.errorMessage;
-        }
-      }
-    }
+    const probe = await probeAllAiProvidersStatus(true);
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      groqKeyCount: groqKeys.length,
-      groqHealthyCount,
-      groqStatusCounts,
-      ...(groqErrorMessage && groqHealthyCount === 0 ? { groqErrorMessage } : {}),
+      groqKeyCount: probe.groqKeys.length,
+      groqHealthyCount: probe.groqHealthyCount,
+      groqStatusCounts: probe.groqStatusCounts,
+      ...(probe.groqErrorMessage && probe.groqHealthyCount === 0 ? { groqErrorMessage: probe.groqErrorMessage } : {}),
+      geminiKeyCount: probe.geminiKeys.length,
+      geminiHealthyCount: probe.geminiHealthyCount,
+      geminiStatusCounts: probe.geminiStatusCounts,
+      ...(probe.geminiErrorMessage && probe.geminiHealthyCount === 0
+        ? { geminiErrorMessage: probe.geminiErrorMessage }
+        : {}),
+      aiProviders: probe.aiProviders,
+      totalHealthyAiProviders: probe.totalHealthyAiProviders,
       googleMapsConfigured: Boolean(getServerGoogleMapsApiKey()),
       databaseConnected: true,
       databaseId: FIRESTORE_DATABASE_ID,
@@ -2471,33 +3424,24 @@ async function createApp() {
     }
 
     const syncResult = await syncPlatformApiKeysFromFirestore(idToken);
-    const groqKeys = getConfiguredGroqKeys();
-    const probeResults = await Promise.allSettled(
-      groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3500))
-    );
-    let groqHealthyCount = 0;
-    const groqStatusCounts: Record<string, number> = {};
-    let groqErrorMessage: string | undefined;
-    for (const r of probeResults) {
-      if (r.status === 'fulfilled') {
-        const codeKey = String(r.value.status ?? (r.value.ok ? 200 : 'err'));
-        groqStatusCounts[codeKey] = (groqStatusCounts[codeKey] || 0) + 1;
-        if (r.value.ok && r.value.models.length > 0) {
-          groqHealthyCount += 1;
-        } else if (!groqErrorMessage && r.value.errorMessage) {
-          groqErrorMessage = r.value.errorMessage;
-        }
-      }
-    }
+    const probe = await probeAllAiProvidersStatus(true);
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
       loadedFromFirestore: syncResult.loadedFromFirestore,
-      groqKeyCount: groqKeys.length,
-      groqHealthyCount,
-      groqStatusCounts,
-      ...(groqErrorMessage && groqHealthyCount === 0 ? { groqErrorMessage } : {}),
+      groqKeyCount: probe.groqKeys.length,
+      groqHealthyCount: probe.groqHealthyCount,
+      groqStatusCounts: probe.groqStatusCounts,
+      ...(probe.groqErrorMessage && probe.groqHealthyCount === 0 ? { groqErrorMessage: probe.groqErrorMessage } : {}),
+      geminiKeyCount: probe.geminiKeys.length,
+      geminiHealthyCount: probe.geminiHealthyCount,
+      geminiStatusCounts: probe.geminiStatusCounts,
+      ...(probe.geminiErrorMessage && probe.geminiHealthyCount === 0
+        ? { geminiErrorMessage: probe.geminiErrorMessage }
+        : {}),
+      aiProviders: probe.aiProviders,
+      totalHealthyAiProviders: probe.totalHealthyAiProviders,
       googleMapsConfigured: Boolean(getServerGoogleMapsApiKey()),
       databaseConnected: true,
       databaseId: FIRESTORE_DATABASE_ID,
@@ -2524,13 +3468,7 @@ async function createApp() {
         }
       }
     }
-    const groqKeys = getConfiguredGroqKeys();
     const shouldProbe = req.query.probe === '1';
-
-    let groqHealthyCount = groqKeys.length;
-    const groqStatusCounts: Record<string, number> = {};
-    const groqKeyLengths = groqKeys.map((k) => k.length);
-    let groqErrorMessage: string | undefined;
 
     let dbConnected = false;
     let dbError: string | undefined;
@@ -2538,136 +3476,135 @@ async function createApp() {
     let categoriesCount = 0;
     let exchangeRateUsd: number | null = null;
 
-    if (shouldProbe) {
-      const dbProbePromise = (async () => {
-        try {
-          const [rateRes, storesResp, catsResp, paymentCfgResp] = await Promise.all([
-            fetchExchangeRate(false).catch(() => null),
-            fetch(
-              `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:runQuery`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  structuredQuery: {
-                    from: [{ collectionId: 'tiendas_publicas' }],
-                    where: {
-                      compositeFilter: {
-                        op: 'AND',
-                        filters: [
-                          {
-                            fieldFilter: {
-                              field: { fieldPath: 'cuenta_suspendida' },
-                              op: 'EQUAL',
-                              value: { booleanValue: false },
+    const dbProbePromise = shouldProbe
+      ? (async () => {
+          try {
+            const [rateRes, storesResp, catsResp, paymentCfgResp] = await Promise.all([
+              fetchExchangeRate(false).catch(() => null),
+              fetch(
+                `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:runQuery`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    structuredQuery: {
+                      from: [{ collectionId: 'tiendas_publicas' }],
+                      where: {
+                        compositeFilter: {
+                          op: 'AND',
+                          filters: [
+                            {
+                              fieldFilter: {
+                                field: { fieldPath: 'cuenta_suspendida' },
+                                op: 'EQUAL',
+                                value: { booleanValue: false },
+                              },
                             },
-                          },
-                          {
-                            fieldFilter: {
-                              field: { fieldPath: 'pais' },
-                              op: 'EQUAL',
-                              value: { stringValue: 'VE' },
+                            {
+                              fieldFilter: {
+                                field: { fieldPath: 'pais' },
+                                op: 'EQUAL',
+                                value: { stringValue: 'VE' },
+                              },
                             },
-                          },
-                        ],
+                          ],
+                        },
                       },
+                      limit: 25,
                     },
-                    limit: 25,
-                  },
-                }),
-                signal: AbortSignal.timeout(4500),
-              }
-            ).catch(() => null),
-            fetch(
-              `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:runQuery`,
-              {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  structuredQuery: {
-                    from: [{ collectionId: 'categorias_alexpress' }],
-                    where: {
-                      fieldFilter: {
-                        field: { fieldPath: 'activa' },
-                        op: 'EQUAL',
-                        value: { booleanValue: true },
+                  }),
+                  signal: AbortSignal.timeout(4500),
+                }
+              ).catch(() => null),
+              fetch(
+                `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:runQuery`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    structuredQuery: {
+                      from: [{ collectionId: 'categorias_alexpress' }],
+                      where: {
+                        fieldFilter: {
+                          field: { fieldPath: 'activa' },
+                          op: 'EQUAL',
+                          value: { booleanValue: true },
+                        },
                       },
+                      limit: 30,
                     },
-                    limit: 30,
-                  },
-                }),
-                signal: AbortSignal.timeout(4500),
-              }
-            ).catch(() => null),
-            fetch(
-              `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/metodos_pago`,
-              { signal: AbortSignal.timeout(3500) }
-            ).catch(() => null),
-          ]);
+                  }),
+                  signal: AbortSignal.timeout(4500),
+                }
+              ).catch(() => null),
+              fetch(
+                `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/metodos_pago`,
+                { signal: AbortSignal.timeout(3500) }
+              ).catch(() => null),
+            ]);
 
-          if (rateRes && rateRes.rate > 0) {
-            exchangeRateUsd = rateRes.rate;
-          }
-          if (storesResp?.ok) {
-            dbConnected = true;
-            const sRows = (await storesResp.json()) as Array<{ document?: unknown }>;
-            storesCount = sRows.filter((r) => Boolean(r.document)).length;
-          } else if (storesResp) {
-            dbError = `tiendas_publicas HTTP ${storesResp.status}`;
-          }
-          if (catsResp?.ok) {
-            dbConnected = true;
-            const cRows = (await catsResp.json()) as Array<{ document?: unknown }>;
-            categoriesCount = cRows.filter((r) => Boolean(r.document)).length;
-          } else if (catsResp && !dbError) {
-            dbError = `categorias_alexpress HTTP ${catsResp.status}`;
-          }
-          if (paymentCfgResp?.ok) {
-            dbConnected = true;
-          }
-        } catch (err) {
-          dbConnected = false;
-          dbError = sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err));
-        }
-      })();
-
-      const groqProbePromise = (async () => {
-        if (groqKeys.length === 0) return;
-        const probeResults = await Promise.allSettled(
-          groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3500))
-        );
-        groqHealthyCount = 0;
-        for (const r of probeResults) {
-          if (r.status === 'fulfilled') {
-            const codeKey = String(r.value.status ?? (r.value.ok ? 200 : 'err'));
-            groqStatusCounts[codeKey] = (groqStatusCounts[codeKey] || 0) + 1;
-            if (r.value.ok && r.value.models.length > 0) {
-              groqHealthyCount += 1;
-            } else if (!groqErrorMessage && r.value.errorMessage) {
-              groqErrorMessage = r.value.errorMessage;
+            if (rateRes && rateRes.rate > 0) {
+              exchangeRateUsd = rateRes.rate;
             }
-          } else {
-            groqStatusCounts.rejected = (groqStatusCounts.rejected || 0) + 1;
+            if (storesResp?.ok) {
+              dbConnected = true;
+              const sRows = (await storesResp.json()) as Array<{ document?: unknown }>;
+              storesCount = sRows.filter((r) => Boolean(r.document)).length;
+            } else if (storesResp) {
+              dbError = `tiendas_publicas HTTP ${storesResp.status}`;
+            }
+            if (catsResp?.ok) {
+              dbConnected = true;
+              const cRows = (await catsResp.json()) as Array<{ document?: unknown }>;
+              categoriesCount = cRows.filter((r) => Boolean(r.document)).length;
+            } else if (catsResp && !dbError) {
+              dbError = `categorias_alexpress HTTP ${catsResp.status}`;
+            }
+            if (paymentCfgResp?.ok) {
+              dbConnected = true;
+            }
+          } catch (err) {
+            dbConnected = false;
+            dbError = sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err));
           }
-        }
-      })();
+        })()
+      : Promise.resolve();
 
-      await Promise.all([dbProbePromise, groqProbePromise]);
-    }
+    const [, aiProbe] = await Promise.all([dbProbePromise, probeAllAiProvidersStatus(shouldProbe)]);
 
-    const ready = groqHealthyCount > 0;
+    const firstHealthyProvider = ALL_AI_PROVIDER_ORDER.find(
+      (id) => (aiProbe.aiProviders[id]?.healthyCount ?? 0) > 0
+    );
+    const anyConfigured = ALL_AI_PROVIDER_ORDER.some((id) => aiProbe.aiProviders[id]?.configured);
+    const ready = aiProbe.totalHealthyAiProviders > 0;
+    const activeProvider = firstHealthyProvider || 'groq';
+
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      configured: groqKeys.length > 0,
+      configured: anyConfigured,
       ready,
-      provider: 'groq',
-      groqConfigured: groqKeys.length > 0,
-      groqKeyCount: groqKeys.length,
-      groqHealthyCount,
-      groqKeyLengths,
-      ...(Object.keys(groqStatusCounts).length > 0 ? { groqStatusCounts } : {}),
-      ...(groqErrorMessage && groqHealthyCount === 0 ? { groqErrorMessage } : {}),
+      provider: activeProvider,
+      groqConfigured: aiProbe.groqKeys.length > 0,
+      groqKeyCount: aiProbe.groqKeys.length,
+      groqHealthyCount: aiProbe.groqHealthyCount,
+      groqKeyLengths: aiProbe.groqKeys.map((k) => k.length),
+      ...(Object.keys(aiProbe.groqStatusCounts).length > 0 ? { groqStatusCounts: aiProbe.groqStatusCounts } : {}),
+      ...(aiProbe.groqErrorMessage && aiProbe.groqHealthyCount === 0
+        ? { groqErrorMessage: aiProbe.groqErrorMessage }
+        : {}),
       groqModelsPreferred: GROQ_TEXT_PREFERRED.slice(0, 4),
+      geminiConfigured: aiProbe.geminiKeys.length > 0,
+      geminiKeyCount: aiProbe.geminiKeys.length,
+      geminiHealthyCount: aiProbe.geminiHealthyCount,
+      ...(Object.keys(aiProbe.geminiStatusCounts).length > 0
+        ? { geminiStatusCounts: aiProbe.geminiStatusCounts }
+        : {}),
+      ...(aiProbe.geminiErrorMessage && aiProbe.geminiHealthyCount === 0
+        ? { geminiErrorMessage: aiProbe.geminiErrorMessage }
+        : {}),
+      geminiFallbackModel: GEMINI_FALLBACK_MODEL,
+      aiProviders: aiProbe.aiProviders,
+      totalHealthyAiProviders: aiProbe.totalHealthyAiProviders,
       dbConnected,
       dbDatabaseId: FIRESTORE_DATABASE_ID,
       ...(dbError ? { dbError } : {}),
@@ -3191,6 +4128,19 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     for (const provider of providers) {
       try {
         let parsed: ParsedGeo | null = null;
+        const usedSource = `${provider}_osm` as
+          | 'groq_osm'
+          | 'gemini_osm'
+          | 'openrouter_osm'
+          | 'mistral_osm'
+          | 'nvidia_osm'
+          | 'cerebras_osm'
+          | 'sambanova_osm'
+          | 'cloudflare_osm'
+          | 'cohere_osm';
+
+        const geoSystem =
+          'Eres un geocodificador experto en direcciones comerciales de Venezuela. Responde únicamente un objeto JSON válido.';
 
         if (provider === 'groq') {
           const text = await callGroqChat({
@@ -3198,13 +4148,37 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
             jsonMode: true,
             timeoutMs: 7000,
             messages: [
-              {
-                role: 'system',
-                content:
-                  'Eres un geocodificador experto en direcciones comerciales de Venezuela. Responde únicamente un objeto JSON válido.',
-              },
+              { role: 'system', content: geoSystem },
               { role: 'user', content: addressPrompt },
             ],
+          });
+          parsed = parseJsonFromAiText<ParsedGeo>(text);
+        } else if (provider === 'gemini') {
+          const text = await callGeminiChat({
+            systemInstruction: geoSystem,
+            contents: addressPrompt,
+            jsonMode: true,
+            timeoutMs: 8000,
+          });
+          parsed = parseJsonFromAiText<ParsedGeo>(text);
+        } else if (provider === 'cohere') {
+          const text = await callCohereChat({
+            messages: [
+              { role: 'system', content: geoSystem },
+              { role: 'user', content: addressPrompt },
+            ],
+            jsonMode: true,
+            timeoutMs: 8000,
+          });
+          parsed = parseJsonFromAiText<ParsedGeo>(text);
+        } else {
+          const text = await callOpenAiCompatibleProviderChat(provider, {
+            messages: [
+              { role: 'system', content: geoSystem },
+              { role: 'user', content: addressPrompt },
+            ],
+            jsonMode: true,
+            timeoutMs: 8000,
           });
           parsed = parseJsonFromAiText<ParsedGeo>(text);
         }
@@ -3218,12 +4192,12 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
             sector: (parsed?.sector || osmSuburb || 'Centro').trim().slice(0, 80),
             city: (parsed?.city || osmCity || 'Venezuela').trim().slice(0, 80),
             state: (parsed?.state || osmState || 'Venezuela').trim().slice(0, 80),
-            source: 'groq_osm' as const,
+            source: usedSource,
           });
           return;
         }
       } catch {
-        // Fallback to OSM below
+        // Fallback to next provider or OSM below
       }
     }
 
@@ -4011,12 +4985,15 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     const hasUserMedia = parsedMediaItems.length > 0;
     const orderedProviders = hasUserMedia ? getVisionProviderOrder() : getProviderOrder();
     if (orderedProviders.length === 0) {
-      const totalConfiguredGroq = getConfiguredGroqKeys().length;
+      const totalConfiguredAll =
+        getConfiguredGroqKeys().length +
+        getConfiguredGeminiKeys().length +
+        EXTRA_PROVIDER_IDS.reduce((acc, id) => acc + getConfiguredExtraProviderKeys(id).length, 0);
       res.status(503).json({
         error:
-          totalConfiguredGroq > 0
-            ? `Las ${totalConfiguredGroq} claves de Groq configuradas en Settings > Secrets fueron rechazadas por Groq (401 Invalid API Key). Genera una clave gsk_... activa en console.groq.com y guárdala en GROQ_API_KEYS.`
-            : 'La IA de ayuda requiere claves GROQ_API_KEYS o GROQ_API_KEY válidas configuradas en Settings > Secrets del servidor.',
+          totalConfiguredAll > 0
+            ? 'Las claves de IA configuradas fueron rechazadas, están suspendidas temporalmente o les falta Account ID (Cloudflare). Verifica tus claves activas en Consola Admin → API Keys o Settings > Secrets.'
+            : 'La IA de ayuda requiere configurar al menos un proveedor (Groq, Gemini, OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare o Cohere) en Consola Admin → API Keys o Secrets.',
       });
       return;
     }
@@ -4204,11 +5181,204 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
               reply: rawReply,
               mode: groqImages.length > 0 || audioTranscripts.length > 0 ? 'vision' : isAdminUser ? 'admin' : 'text',
               isAdminMode: isAdminUser,
+              provider: 'groq',
               dbGrounded: grounded.stats,
             });
             return;
           }
           providerErrors.push('groq: EMPTY_RESPONSE');
+        } else if (provider === 'gemini') {
+          const geminiMediaParts: GeminiInputPart[] = [];
+          for (const item of parsedMediaItems) {
+            if (item.kind === 'image' && item.data && isAiVisionSafeImageMime(item.mimeType) && geminiMediaParts.length < 4) {
+              geminiMediaParts.push({ inlineData: { mimeType: item.mimeType, data: item.data } });
+            } else if (item.kind === 'audio' && item.data && geminiMediaParts.length < 4) {
+              geminiMediaParts.push({ inlineData: { mimeType: item.mimeType, data: item.data } });
+            } else if (item.kind === 'document' && item.data && item.mimeType === 'application/pdf' && geminiMediaParts.length < 4) {
+              geminiMediaParts.push({ inlineData: { mimeType: 'application/pdf', data: item.data } });
+            } else if (item.kind === 'video') {
+              if (item.data && geminiMediaParts.length < 4) {
+                geminiMediaParts.push({ inlineData: { mimeType: item.mimeType, data: item.data } });
+              } else {
+                for (const frame of item.fallbackImages) {
+                  if (geminiMediaParts.length < 4 && isAiVisionSafeImageMime(frame.mimeType)) {
+                    geminiMediaParts.push({ inlineData: { mimeType: frame.mimeType, data: frame.data } });
+                  }
+                }
+              }
+            }
+          }
+
+          const geminiGroundedPrompt = `${
+            groundedData
+              ? `DATOS REALES EN VIVO DE FIRESTORE (${FIRESTORE_DATABASE_ID}):\n${groundedData}\n\n`
+              : ''
+          }${textDocsNotes ? `${textDocsNotes}\n\n` : ''}Contexto del usuario: ${ctxLines}\n${
+            geminiMediaParts.length > 0
+              ? 'IMPORTANTE: Analiza los medios adjuntos del usuario junto con los datos de Firestore.\n'
+              : ''
+          }Solicitud actual: ${effectiveMessage}`;
+
+          const geminiTurns: GeminiContentTurn[] = [];
+          if (Array.isArray(history)) {
+            for (const h of history.slice(-6)) {
+              if (
+                (h?.role === 'user' || h?.role === 'assistant' || h?.role === 'model') &&
+                typeof h.text === 'string' &&
+                h.text.trim()
+              ) {
+                geminiTurns.push({
+                  role: h.role === 'user' ? 'user' : 'model',
+                  parts: [{ text: h.text.trim().slice(0, 400) }],
+                });
+              }
+            }
+          }
+          geminiTurns.push({
+            role: 'user',
+            parts: [{ text: geminiGroundedPrompt }, ...geminiMediaParts],
+          });
+
+          const rawReply = await callGeminiChat({
+            systemInstruction: baseRules,
+            contents: geminiTurns,
+            jsonMode: false,
+            timeoutMs: geminiMediaParts.length > 0 ? 22000 : 15000,
+          });
+
+          if (rawReply) {
+            res.json({
+              reply: rawReply,
+              mode: geminiMediaParts.length > 0 ? 'vision' : isAdminUser ? 'admin' : 'text',
+              isAdminMode: isAdminUser,
+              provider: 'gemini',
+              dbGrounded: grounded.stats,
+            });
+            return;
+          }
+          providerErrors.push('gemini: EMPTY_RESPONSE');
+        } else if (provider === 'cohere') {
+          const cohereMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
+            { role: 'system', content: baseRules },
+          ];
+          if (Array.isArray(history)) {
+            for (const h of history.slice(-6)) {
+              if (
+                (h?.role === 'user' || h?.role === 'assistant' || h?.role === 'model') &&
+                typeof h.text === 'string' &&
+                h.text.trim()
+              ) {
+                cohereMessages.push({
+                  role: h.role === 'user' ? 'user' : 'assistant',
+                  content: h.text.trim().slice(0, 400),
+                });
+              }
+            }
+          }
+          const coherePrompt = `${safeHistory ? `Historial reciente:\n${safeHistory}\n\n` : ''}${
+            groundedData
+              ? `DATOS REALES EN VIVO DE FIRESTORE (${FIRESTORE_DATABASE_ID}):\n${groundedData}\n\n`
+              : ''
+          }${textDocsNotes ? `${textDocsNotes}\n\n` : ''}Contexto del usuario: ${ctxLines}\nSolicitud actual: ${effectiveMessage}`;
+          cohereMessages.push({ role: 'user', content: coherePrompt });
+
+          const rawReply = await callCohereChat({
+            messages: cohereMessages,
+            jsonMode: false,
+            maxTokens: 900,
+            timeoutMs: 14000,
+          });
+          if (rawReply) {
+            res.json({
+              reply: rawReply,
+              mode: isAdminUser ? 'admin' : 'text',
+              isAdminMode: isAdminUser,
+              provider: 'cohere',
+              dbGrounded: grounded.stats,
+            });
+            return;
+          }
+          providerErrors.push('cohere: EMPTY_RESPONSE');
+        } else {
+          const compatImages: string[] = [];
+          const compatVisionCapable =
+            EXTRA_OPENAI_COMPAT_CONFIG[provider].visionModels.length > 0;
+          if (compatVisionCapable) {
+            for (const item of parsedMediaItems) {
+              if (
+                item.kind === 'image' &&
+                item.fullUrl &&
+                isAiVisionSafeImageMime(item.mimeType) &&
+                compatImages.length < 2
+              ) {
+                compatImages.push(item.fullUrl);
+              } else if (item.kind === 'video') {
+                for (const frame of item.fallbackImages) {
+                  if (compatImages.length < 2 && isAiVisionSafeImageMime(frame.mimeType)) {
+                    compatImages.push(frame.fullUrl);
+                  }
+                }
+              }
+            }
+          }
+
+          const compatMessages: GroqMessage[] = [{ role: 'system', content: baseRules }];
+          if (Array.isArray(history)) {
+            for (const h of history.slice(-6)) {
+              if (
+                (h?.role === 'user' || h?.role === 'assistant' || h?.role === 'model') &&
+                typeof h.text === 'string' &&
+                h.text.trim()
+              ) {
+                compatMessages.push({
+                  role: h.role === 'user' ? 'user' : 'assistant',
+                  content: h.text.trim().slice(0, 400),
+                });
+              }
+            }
+          }
+          const compatGroundedText = `${safeHistory ? `Historial reciente:\n${safeHistory}\n\n` : ''}${
+            groundedData
+              ? `DATOS REALES EN VIVO DE FIRESTORE (${FIRESTORE_DATABASE_ID}):\n${groundedData}\n\n`
+              : ''
+          }${textDocsNotes ? `${textDocsNotes}\n\n` : ''}Contexto del usuario: ${ctxLines}\n${
+            compatImages.length > 0
+              ? 'IMPORTANTE: Analiza los medios adjuntos del usuario junto con los datos de Firestore.\n'
+              : ''
+          }Solicitud actual: ${effectiveMessage}`;
+
+          if (compatImages.length > 0) {
+            compatMessages.push({
+              role: 'user',
+              content: [
+                { type: 'text', text: compatGroundedText },
+                ...compatImages.map((imgUrl) => ({
+                  type: 'image_url' as const,
+                  image_url: { url: imgUrl },
+                })),
+              ],
+            });
+          } else {
+            compatMessages.push({ role: 'user', content: compatGroundedText });
+          }
+
+          const rawReply = await callOpenAiCompatibleProviderChat(provider, {
+            messages: compatMessages,
+            jsonMode: false,
+            maxTokens: 900,
+            timeoutMs: compatImages.length > 0 ? 18000 : 14000,
+          });
+          if (rawReply) {
+            res.json({
+              reply: rawReply,
+              mode: compatImages.length > 0 ? 'vision' : isAdminUser ? 'admin' : 'text',
+              isAdminMode: isAdminUser,
+              provider,
+              dbGrounded: grounded.stats,
+            });
+            return;
+          }
+          providerErrors.push(`${provider}: EMPTY_RESPONSE`);
         }
       } catch (err) {
         const msg = sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err));
@@ -4217,18 +5387,19 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     }
 
     const combinedErr = providerErrors.join(' | ');
-    console.error('Error en /api/help-ai con Groq:', combinedErr);
+    console.error('Error en /api/help-ai (multi-proveedor):', combinedErr);
     const isRateLimited = /429|RESOURCE_EXHAUSTED|quota|rate/i.test(combinedErr);
-    const isAuthProblem = /401|403|GROQ_AUTH|key_status_401|key_status_403/i.test(combinedErr);
+    const isAuthProblem =
+      /401|403|GROQ_AUTH|key_status_401|key_status_403|API_KEY_INVALID|_AUTH_401|_AUTH_403/i.test(combinedErr);
     const dbNote = grounded.stats.connected
       ? `Base de datos Firestore conectada (${grounded.stats.storesCount} tiendas).`
       : 'Base de datos Firestore lista.';
     res.status(isRateLimited ? 429 : 502).json({
       error: isRateLimited
-        ? `Las claves de Groq alcanzaron temporalmente su límite de consultas. ${dbNote} Espera unos segundos e intenta de nuevo.`
+        ? `Los proveedores de IA alcanzaron temporalmente su límite de consultas. ${dbNote} Espera unos segundos e intenta de nuevo.`
         : isAuthProblem
-          ? `Las claves de Groq (GROQ_API_KEYS / GROQ_API_KEY) en Settings > Secrets del servidor fueron rechazadas (401/403). Verifica tus claves gsk_... activas en console.groq.com. ${dbNote}`
-          : `No se pudo obtener respuesta de Groq en este momento. ${dbNote}`,
+          ? `Las claves de IA configuradas en el servidor fueron rechazadas. Verifica tus claves activas en Consola Admin → API Keys o Settings > Secrets. ${dbNote}`
+          : `No se pudo obtener respuesta de ningún proveedor de IA configurado en este momento. ${dbNote}`,
       detail: sanitizeAiErrorMessage(combinedErr),
       dbGrounded: grounded.stats,
     });
@@ -4935,38 +6106,63 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       const seenImages = new Set<string>();
 
       const groqSuggestPromise = (async () => {
-        let groqList: { title: string; subtitle: string; url: string }[] = [];
-        try {
-          if (getConfiguredGroqKeys().length > 0) {
-            const raw = await callGroqChat({
-              model: 'llama-3.3-70b-versatile',
-              jsonMode: true,
-              timeoutMs: 4500,
-              messages: [
-                {
-                  role: 'system',
-                  content:
-                    'Sugiere variantes comerciales reales de productos en Venezuela. Responde JSON {"items":[{"title":"...","subtitle":"..."}]}.',
-                },
-                {
-                  role: 'user',
-                  content: `Lista 6 variantes o presentaciones comerciales reales en Venezuela para "${cleanQuery}".`,
-                },
-              ],
-            });
+        let suggestedList: { title: string; subtitle: string; url: string }[] = [];
+        const suggestSystem =
+          'Sugiere variantes comerciales reales de productos en Venezuela. Responde JSON {"items":[{"title":"...","subtitle":"..."}]}.';
+        const suggestPrompt = `Lista 6 variantes o presentaciones comerciales reales en Venezuela para "${cleanQuery}".`;
+        for (const provider of getProviderOrder()) {
+          try {
+            let raw = '';
+            if (provider === 'groq') {
+              raw = await callGroqChat({
+                model: 'llama-3.3-70b-versatile',
+                jsonMode: true,
+                timeoutMs: 4500,
+                messages: [
+                  { role: 'system', content: suggestSystem },
+                  { role: 'user', content: suggestPrompt },
+                ],
+              });
+            } else if (provider === 'gemini') {
+              raw = await callGeminiChat({
+                systemInstruction: suggestSystem,
+                contents: suggestPrompt,
+                jsonMode: true,
+                timeoutMs: 5500,
+              });
+            } else if (provider === 'cohere') {
+              raw = await callCohereChat({
+                messages: [
+                  { role: 'system', content: suggestSystem },
+                  { role: 'user', content: suggestPrompt },
+                ],
+                jsonMode: true,
+                timeoutMs: 5500,
+              });
+            } else {
+              raw = await callOpenAiCompatibleProviderChat(provider, {
+                messages: [
+                  { role: 'system', content: suggestSystem },
+                  { role: 'user', content: suggestPrompt },
+                ],
+                jsonMode: true,
+                timeoutMs: 5500,
+              });
+            }
             const parsed = parseJsonFromAiText<{ items?: Array<{ title?: string; subtitle?: string }> }>(raw);
-            groqList = (parsed?.items || [])
+            suggestedList = (parsed?.items || [])
               .filter((i) => i?.title)
               .map((i) => ({
                 title: String(i.title).slice(0, 90),
                 subtitle: String(i.subtitle || cleanQuery).slice(0, 60),
                 url: '',
               }));
+            if (suggestedList.length > 0) break;
+          } catch {
+            // Cascade to next AI provider
           }
-        } catch {
-          // ignore
         }
-        return { candidates: [] as { title: string; subtitle: string; url: string }[], parsedList: groqList };
+        return { candidates: [] as { title: string; subtitle: string; url: string }[], parsedList: suggestedList };
       })();
 
       const webImageSearchPromise = (async () => {
@@ -5250,6 +6446,8 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         query: cleanQuery,
         options: options.slice(0, 7),
         groundedWithGroq: getConfiguredGroqKeys().length > 0,
+        groundedWithGemini: getConfiguredGeminiKeys().length > 0,
+        groundedWithAi: getProviderOrder().length > 0,
       });
     } catch (err) {
       console.error('Error en búsqueda de producto:', err);

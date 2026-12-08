@@ -22,8 +22,15 @@ Crea un archivo `.env` en la raíz (basado en `.env.example`) sin subir secretos
 
 | Variable | Uso | Obligatoria |
 |---|---|---|
-| `GROQ_API_KEYS` | Claves IA de Groq separadas por coma (`gsk_...`) para `¿Necesitas ayuda?` y búsqueda inteligente | Recomendada |
-| `GROQ_API_KEY` | Clave individual de Groq (`gsk_...`) si usas una sola llave | Opcional |
+| `GROQ_API_KEYS` / `GROQ_API_KEY` | Claves IA de Groq (`gsk_...`, proveedor principal) para `¿Necesitas ayuda?` y búsqueda inteligente | Recomendada |
+| `GEMINI_API_KEYS` / `GEMINI_API_KEY` | Claves Gemini AI (`@google/genai`, `gemini-4-hydrogen`) como respaldo si falla Groq | Opcional (Respaldo) |
+| `OPENROUTER_API_KEYS` / `OPENROUTER_API_KEY` | Claves OpenRouter (`sk-or-v1-...`) como respaldo en cascada | Opcional (Respaldo) |
+| `MISTRAL_API_KEYS` / `MISTRAL_API_KEY` | Claves Mistral AI como respaldo en cascada | Opcional (Respaldo) |
+| `NVIDIA_API_KEYS` / `NVIDIA_API_KEY` | Claves NVIDIA API Catalog / NIM (`nvapi-...`) como respaldo en cascada | Opcional (Respaldo) |
+| `CEREBRAS_API_KEYS` / `CEREBRAS_API_KEY` | Claves Cerebras (`csk-...`) como respaldo en cascada | Opcional (Respaldo) |
+| `SAMBANOVA_API_KEYS` / `SAMBANOVA_API_KEY` | Claves SambaNova como respaldo en cascada | Opcional (Respaldo) |
+| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_KEYS` | Account ID y token(s) de Cloudflare Workers AI como respaldo | Opcional (Respaldo) |
+| `COHERE_API_KEYS` / `COHERE_API_KEY` | Claves Cohere como respaldo en cascada | Opcional (Respaldo) |
 | `VITE_GOOGLE_MAPS_API_KEY` | Selector de mapa Google Maps en Venezuela | Recomendada |
 | `GOOGLE_MAPS_API_KEY` | Validación geocercas/direcciones del servidor | Opcional |
 | `KYC_PROVIDER_NAME`, `KYC_PROVIDER_API_URL`, `KYC_PROVIDER_API_KEY`, `KYC_WEBHOOK_SECRET` | Proveedor externo especializado de KYC facial y documental | Opcional (sin esto opera en modo `assisted_precheck_human_review`) |
@@ -36,7 +43,7 @@ Crea un archivo `.env` en la raíz (basado en `.env.example`) sin subir secretos
 
 GitHub Pages solo aloja archivos estáticos (`dist/`). Para que el chat IA, verificación facial KYC, búsqueda SENIAT y API geográfica funcionen desde `https://<tu-usuario>.github.io/alexpressve/`:
 
-1. Despliega el servidor backend (`server.ts` + `Dockerfile`) en Google Cloud Run (workflow `.github/workflows/deploy-backend.yml` o `gcloud run deploy`), Render o Railway con tus secretos del servidor: `GROQ_API_KEYS`, `GROQ_API_KEY`, `GOOGLE_MAPS_API_KEY` y `ADMIN_PAYMENT_ACCESS_KEY` (y opcionalmente `GCP_SA_KEY` para despliegue automático desde GitHub Actions).
+1. Despliega el servidor backend (`server.ts` + `Dockerfile`) en Google Cloud Run (workflow `.github/workflows/deploy-backend.yml` o `gcloud run deploy`), Render o Railway con tus secretos del servidor: `GROQ_API_KEYS`, `GROQ_API_KEY`, `GEMINI_API_KEYS`, `GEMINI_API_KEY`, `GOOGLE_MAPS_API_KEY` y `ADMIN_PAYMENT_ACCESS_KEY` (y opcionalmente `GCP_SA_KEY` para despliegue automático desde GitHub Actions).
 2. En **GitHub → Settings → Secrets and variables → Actions**, configura:
    - `VITE_API_BASE_URL`: la URL pública `https://...` de tu backend desplegado (o de tu app publicada en AI Studio).
    - `VITE_GOOGLE_MAPS_API_KEY`: tu clave pública restringida de Google Maps.
@@ -144,8 +151,7 @@ npx electron-builder --win nsis portable
 3. `deliverables/alexpressve-comercios.zip`: Código listo configurado por defecto para el módulo **AlExpressVE Comercios** (`VITE_DEFAULT_MODULE=comercios`) + soporte Capacitor Android / Electron Windows.
 
 
-## Configuración de IA (Groq exclusivo)
+## Configuración de IA Multi-Proveedor en Cascada y API Keys
 
-AlExpressVE utiliza Groq como único proveedor activo de IA. Configura una o varias claves en los secretos del backend mediante `GROQ_API_KEY` o `GROQ_API_KEYS`. No configures claves en el cliente web, APK o EXE.
+AlExpressVE utiliza **Groq** como proveedor principal de IA y una cascada automática de respaldo con **Gemini AI** (`@google/genai`, `gemini-4-hydrogen`), **OpenRouter**, **Mistral AI**, **NVIDIA (API Catalog / NIM)**, **Cerebras**, **SambaNova**, **Cloudflare Workers AI** y **Cohere** si alguno falla o alcanza su límite. Configura tus claves en los secretos del backend o desde **Consola Admin → Configuración → API Keys**, donde se guardan exclusivamente para administradores en `configuracion_alexpress/plataforma/API Keys` (`database`, `groq`, `gemini`, `openrouter`, `mistral`, `nvidia`, `cerebras`, `sambanova`, `cloudflare`, `cohere`, `google_maps`). Nunca expongas claves secretas de IA en el cliente público.
 
-Al consultar el estado de IA desde una sesión administrativa, el backend sincroniza metadatos del proveedor en `configuracion_alexpress/IA/Apis/groq` (proveedor, estado, cantidad de claves y origen de secretos). **Las claves secretas no se guardan en Firestore**: permanecen en los secretos del servidor para evitar que puedan filtrarse mediante lecturas del cliente. La configuración de Firestore es únicamente metadato operativo.

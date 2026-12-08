@@ -641,7 +641,19 @@ export interface GeoAddressAnalysis {
   sector: string;
   city: string;
   state: string;
-  source: 'groq_osm' | 'google_geocode_v4' | 'osm_fallback' | 've_coords_fallback';
+  source:
+    | 'groq_osm'
+    | 'gemini_osm'
+    | 'openrouter_osm'
+    | 'mistral_osm'
+    | 'nvidia_osm'
+    | 'cerebras_osm'
+    | 'sambanova_osm'
+    | 'cloudflare_osm'
+    | 'cohere_osm'
+    | 'google_geocode_v4'
+    | 'osm_fallback'
+    | 've_coords_fallback';
 }
 
 export interface GeoSearchResult {
@@ -901,7 +913,28 @@ export interface DespensaSaleRecord {
   updatedAt: string;
 }
 
-export type PlatformApiKeyId = 'database' | 'groq' | 'google_maps';
+export type AiProviderId =
+  | 'groq'
+  | 'gemini'
+  | 'openrouter'
+  | 'mistral'
+  | 'nvidia'
+  | 'cerebras'
+  | 'sambanova'
+  | 'cloudflare'
+  | 'cohere';
+
+export type PlatformApiKeyId = 'database' | 'google_maps' | AiProviderId;
+
+export interface AiProviderRuntimeSummary {
+  id: AiProviderId;
+  label: string;
+  configured: boolean;
+  keyCount: number;
+  healthyCount: number;
+  statusCounts?: Record<string, number>;
+  errorMessage?: string;
+}
 
 export interface PlatformApiKeyRecord {
   id: PlatformApiKeyId;
@@ -909,6 +942,7 @@ export interface PlatformApiKeyRecord {
   label: string;
   apiKey: string;
   apiKeys?: string;
+  accountId?: string;
   databaseId?: string;
   projectId?: string;
   authDomain?: string;
@@ -926,6 +960,12 @@ export interface PlatformApiKeysRuntimeStatus {
   groqHealthyCount: number;
   groqStatusCounts?: Record<string, number>;
   groqErrorMessage?: string;
+  geminiKeyCount: number;
+  geminiHealthyCount: number;
+  geminiStatusCounts?: Record<string, number>;
+  geminiErrorMessage?: string;
+  aiProviders?: Record<AiProviderId, AiProviderRuntimeSummary>;
+  totalHealthyAiProviders?: number;
   googleMapsConfigured: boolean;
   databaseConnected: boolean;
   databaseId: string;
@@ -934,6 +974,14 @@ export interface PlatformApiKeysRuntimeStatus {
 export interface PlatformApiKeysBundle {
   database: PlatformApiKeyRecord;
   groq: PlatformApiKeyRecord;
+  gemini: PlatformApiKeyRecord;
+  openrouter: PlatformApiKeyRecord;
+  mistral: PlatformApiKeyRecord;
+  nvidia: PlatformApiKeyRecord;
+  cerebras: PlatformApiKeyRecord;
+  sambanova: PlatformApiKeyRecord;
+  cloudflare: PlatformApiKeyRecord;
+  cohere: PlatformApiKeyRecord;
   google_maps: PlatformApiKeyRecord;
   runtime?: PlatformApiKeysRuntimeStatus;
 }
