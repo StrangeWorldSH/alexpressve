@@ -49,6 +49,15 @@ export const EMAILJS_CONFIG = {
   TEMPLATE_ID: 'template_m6xtrpp',
 } as const;
 
+export const FIREBASE_PUBLIC_CONFIG = {
+  projectId: String(firebaseConfig.projectId || ''),
+  appId: String(firebaseConfig.appId || ''),
+  apiKey: String(firebaseConfig.apiKey || ''),
+  authDomain: String(firebaseConfig.authDomain || ''),
+  firestoreDatabaseId: String(firebaseConfig.firestoreDatabaseId || ''),
+  storageBucket: String(firebaseConfig.storageBucket || ''),
+} as const;
+
 export const firebaseApp = initializeApp(firebaseConfig);
 export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(firebaseApp);

@@ -612,6 +612,60 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    function isValidPlatformApiKeyEntry(data, apiKeyId) {
+      return data.keys().hasAll(['provider', 'label', 'api_key', 'activa', 'origen', 'updated_at', 'updated_by'])
+        && data.keys().hasOnly([
+          'provider',
+          'label',
+          'api_key',
+          'api_keys',
+          'database_id',
+          'project_id',
+          'auth_domain',
+          'app_id',
+          'storage_bucket',
+          'activa',
+          'origen',
+          'updated_at',
+          'updated_by'
+        ])
+        && data.provider in ['database', 'groq', 'google_maps']
+        && data.provider == apiKeyId
+        && data.label is string && data.label.size() >= 2 && data.label.size() <= 120
+        && data.api_key is string && data.api_key.size() <= 2000
+        && (!('api_keys' in data) || (data.api_keys is string && data.api_keys.size() <= 4000))
+        && (!('database_id' in data) || (data.database_id is string && data.database_id.size() <= 160))
+        && (!('project_id' in data) || (data.project_id is string && data.project_id.size() <= 120))
+        && (!('auth_domain' in data) || (data.auth_domain is string && data.auth_domain.size() <= 160))
+        && (!('app_id' in data) || (data.app_id is string && data.app_id.size() <= 160))
+        && (!('storage_bucket' in data) || (data.storage_bucket is string && data.storage_bucket.size() <= 160))
+        && data.activa is bool
+        && data.origen in ['firebase_config', 'admin_panel', 'server_env']
+        && data.updated_by is string && data.updated_by == request.auth.uid
+        && data.updated_at == request.time;
+    }
+
+    // Admin-only API Keys subcollection storing Database, Groq, and Google Maps API keys under configuracion_alexpress/plataforma/API Keys
+    match /configuracion_alexpress/{configId}/{apiKeysCol}/{apiKeyId} {
+      allow get, list: if configId == 'plataforma'
+        && apiKeysCol == 'API Keys'
+        && isAdmin();
+      allow create: if configId == 'plataforma'
+        && apiKeysCol == 'API Keys'
+        && isValidId(apiKeyId)
+        && apiKeyId in ['database', 'groq', 'google_maps']
+        && isAdmin()
+        && isValidPlatformApiKeyEntry(incoming(), apiKeyId);
+      allow update: if configId == 'plataforma'
+        && apiKeysCol == 'API Keys'
+        && isValidId(apiKeyId)
+        && apiKeyId in ['database', 'groq', 'google_maps']
+        && isAdmin()
+        && isValidPlatformApiKeyEntry(incoming(), apiKeyId)
+        && incoming().provider == existing().provider;
+      allow delete: if false;
+    }
+
     // 0c. Marketplace Categories (public read, admin write)
     match /categorias_alexpress/{categoryId} {
       allow get: if isValidId(categoryId);

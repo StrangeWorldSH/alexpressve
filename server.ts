@@ -131,21 +131,16 @@ function sanitizeAiErrorMessage(msg: string): string {
     .slice(0, 220);
 }
 
-function getConfiguredGroqKeys(): string[] {
-  const groqEnvValues: string[] = [];
-  if (process.env.GROQ_API_KEYS) groqEnvValues.push(process.env.GROQ_API_KEYS);
-  if (process.env.GROQ_API_KEY) groqEnvValues.push(process.env.GROQ_API_KEY);
-  for (const [envName, envVal] of Object.entries(process.env)) {
-    if (
-      envVal &&
-      envName !== 'GROQ_API_KEYS' &&
-      envName !== 'GROQ_API_KEY' &&
-      /^GROQ_(?:API_)?KEYS?(?:_\d+)?$/i.test(envName)
-    ) {
-      groqEnvValues.push(envVal);
-    }
-  }
+let runtimeAdminGroqKeys: string[] = [];
+let runtimeAdminGoogleMapsKey = '';
+let runtimeAdminDatabaseConfig: {
+  apiKey?: string;
+  databaseId?: string;
+  projectId?: string;
+  active?: boolean;
+} | null = null;
 
+function extractGroqKeysFromValues(values: string[]): string[] {
   const seen = new Set<string>();
   const keys: string[] = [];
   const pushKey = (raw: string) => {
@@ -156,7 +151,8 @@ function getConfiguredGroqKeys(): string[] {
     }
   };
 
-  for (const val of groqEnvValues) {
+  for (const val of values) {
+    if (!val) continue;
     for (const chunk of val.split(/[\s,;'"\[\]\(\)|=]+/)) {
       const part = chunk.trim();
       if (!part) continue;
@@ -175,6 +171,23 @@ function getConfiguredGroqKeys(): string[] {
     }
   }
   return keys;
+}
+
+function getConfiguredGroqKeys(): string[] {
+  const groqValues: string[] = [...runtimeAdminGroqKeys];
+  if (process.env.GROQ_API_KEYS) groqValues.push(process.env.GROQ_API_KEYS);
+  if (process.env.GROQ_API_KEY) groqValues.push(process.env.GROQ_API_KEY);
+  for (const [envName, envVal] of Object.entries(process.env)) {
+    if (
+      envVal &&
+      envName !== 'GROQ_API_KEYS' &&
+      envName !== 'GROQ_API_KEY' &&
+      /^GROQ_(?:API_)?KEYS?(?:_\d+)?$/i.test(envName)
+    ) {
+      groqValues.push(envVal);
+    }
+  }
+  return extractGroqKeysFromValues(groqValues);
 }
 
 let groqRotationIdx = 0;
@@ -2286,13 +2299,209 @@ async function createApp() {
   });
 
   const getServerGoogleMapsApiKey = () => {
+    if (runtimeAdminGoogleMapsKey) return runtimeAdminGoogleMapsKey;
     const raw = (process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
     return raw && raw !== 'MY_GOOGLE_MAPS_API_KEY' ? raw : '';
   };
 
+  async function syncPlatformApiKeysFromFirestore(idToken: string): Promise<{
+    loadedFromFirestore: boolean;
+    groqSyncedCount: number;
+    googleMapsConfigured: boolean;
+    databaseConfigured: boolean;
+  }> {
+    const baseDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/plataforma/API%20Keys`;
+    const fetchKeyDoc = async (docId: string) => {
+      try {
+        const resp = await fetch(`${baseDocUrl}/${encodeURIComponent(docId)}`, {
+          headers: { Authorization: `Bearer ${idToken}` },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (!resp.ok) return null;
+        const json = (await resp.json()) as {
+          fields?: Record<string, { stringValue?: string; booleanValue?: boolean }>;
+        };
+        return json.fields || null;
+      } catch {
+        return null;
+      }
+    };
+
+    const [dbFields, groqFields, mapsFields] = await Promise.all([
+      fetchKeyDoc('database'),
+      fetchKeyDoc('groq'),
+      fetchKeyDoc('google_maps'),
+    ]);
+
+    let loadedFromFirestore = false;
+    if (dbFields) {
+      loadedFromFirestore = true;
+      runtimeAdminDatabaseConfig = {
+        apiKey: dbFields.api_key?.stringValue || undefined,
+        databaseId: dbFields.database_id?.stringValue || undefined,
+        projectId: dbFields.project_id?.stringValue || undefined,
+        active: dbFields.activa?.booleanValue !== false,
+      };
+    }
+
+    if (groqFields) {
+      loadedFromFirestore = true;
+      const isActive = groqFields.activa?.booleanValue !== false;
+      if (isActive) {
+        const synced = extractGroqKeysFromValues([
+          groqFields.api_key?.stringValue || '',
+          groqFields.api_keys?.stringValue || '',
+        ]);
+        runtimeAdminGroqKeys = synced;
+        for (const k of synced) {
+          groqAuthFailedUntil.delete(k);
+          groqCooldownUntil.delete(k);
+          groqModelsCache.delete(k);
+        }
+      } else {
+        runtimeAdminGroqKeys = [];
+      }
+    }
+
+    if (mapsFields) {
+      loadedFromFirestore = true;
+      const isActive = mapsFields.activa?.booleanValue !== false;
+      const rawMapsKey = (mapsFields.api_key?.stringValue || '').trim();
+      runtimeAdminGoogleMapsKey = isActive && rawMapsKey && rawMapsKey !== 'MY_GOOGLE_MAPS_API_KEY' ? rawMapsKey : '';
+    }
+
+    return {
+      loadedFromFirestore,
+      groqSyncedCount: runtimeAdminGroqKeys.length,
+      googleMapsConfigured: Boolean(getServerGoogleMapsApiKey()),
+      databaseConfigured: Boolean(runtimeAdminDatabaseConfig?.apiKey || FIREBASE_WEB_API_KEY),
+    };
+  }
+
   app.get('/api/maps-config', (_req, res) => {
     const apiKey = getServerGoogleMapsApiKey();
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ apiKey });
+  });
+
+  app.get('/api/admin/api-keys/runtime-status', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({ error: 'Solo administradores autorizados pueden consultar la configuración de API Keys.' });
+      return;
+    }
+
+    const callerDeviceId =
+      typeof req.headers['x-admin-device-id'] === 'string' ? req.headers['x-admin-device-id'].trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(callerDeviceId)) {
+      res.status(403).json({ error: 'Dispositivo de administrador no verificado.' });
+      return;
+    }
+    const callerAccess = await verifyAdminDeviceAccess({
+      req,
+      idToken,
+      uid,
+      deviceId: callerDeviceId,
+      bindIfMissing: false,
+    });
+    if (!callerAccess.allowed) {
+      res.status(403).json({ error: 'Solo un dispositivo autorizado puede consultar el estado de API Keys.' });
+      return;
+    }
+
+    await syncPlatformApiKeysFromFirestore(idToken);
+    const groqKeys = getConfiguredGroqKeys();
+    const probeResults = await Promise.allSettled(
+      groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3500))
+    );
+    let groqHealthyCount = 0;
+    const groqStatusCounts: Record<string, number> = {};
+    let groqErrorMessage: string | undefined;
+    for (const r of probeResults) {
+      if (r.status === 'fulfilled') {
+        const codeKey = String(r.value.status ?? (r.value.ok ? 200 : 'err'));
+        groqStatusCounts[codeKey] = (groqStatusCounts[codeKey] || 0) + 1;
+        if (r.value.ok && r.value.models.length > 0) {
+          groqHealthyCount += 1;
+        } else if (!groqErrorMessage && r.value.errorMessage) {
+          groqErrorMessage = r.value.errorMessage;
+        }
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      groqKeyCount: groqKeys.length,
+      groqHealthyCount,
+      groqStatusCounts,
+      ...(groqErrorMessage && groqHealthyCount === 0 ? { groqErrorMessage } : {}),
+      googleMapsConfigured: Boolean(getServerGoogleMapsApiKey()),
+      databaseConnected: true,
+      databaseId: FIRESTORE_DATABASE_ID,
+    });
+  });
+
+  app.post('/api/admin/api-keys/sync', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({ error: 'Solo administradores autorizados pueden sincronizar API Keys.' });
+      return;
+    }
+
+    const callerDeviceId =
+      typeof req.headers['x-admin-device-id'] === 'string' ? req.headers['x-admin-device-id'].trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(callerDeviceId)) {
+      res.status(403).json({ error: 'Dispositivo de administrador no verificado.' });
+      return;
+    }
+    const callerAccess = await verifyAdminDeviceAccess({
+      req,
+      idToken,
+      uid,
+      deviceId: callerDeviceId,
+      bindIfMissing: false,
+    });
+    if (!callerAccess.allowed) {
+      res.status(403).json({ error: 'Solo un dispositivo autorizado puede sincronizar API Keys.' });
+      return;
+    }
+
+    const syncResult = await syncPlatformApiKeysFromFirestore(idToken);
+    const groqKeys = getConfiguredGroqKeys();
+    const probeResults = await Promise.allSettled(
+      groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3500))
+    );
+    let groqHealthyCount = 0;
+    const groqStatusCounts: Record<string, number> = {};
+    let groqErrorMessage: string | undefined;
+    for (const r of probeResults) {
+      if (r.status === 'fulfilled') {
+        const codeKey = String(r.value.status ?? (r.value.ok ? 200 : 'err'));
+        groqStatusCounts[codeKey] = (groqStatusCounts[codeKey] || 0) + 1;
+        if (r.value.ok && r.value.models.length > 0) {
+          groqHealthyCount += 1;
+        } else if (!groqErrorMessage && r.value.errorMessage) {
+          groqErrorMessage = r.value.errorMessage;
+        }
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      loadedFromFirestore: syncResult.loadedFromFirestore,
+      groqKeyCount: groqKeys.length,
+      groqHealthyCount,
+      groqStatusCounts,
+      ...(groqErrorMessage && groqHealthyCount === 0 ? { groqErrorMessage } : {}),
+      googleMapsConfigured: Boolean(getServerGoogleMapsApiKey()),
+      databaseConnected: true,
+      databaseId: FIRESTORE_DATABASE_ID,
+    });
   });
 
   app.get('/api/health', (_req, res) => {
@@ -2305,6 +2514,16 @@ async function createApp() {
   });
 
   app.get('/api/ai-status', async (req, res) => {
+    const authToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    if (authToken) {
+      const uid = await verifyFirebaseIdToken(authToken);
+      if (uid) {
+        const role = await verifyAdminAndRole(authToken, uid);
+        if (role.isAdmin) {
+          await syncPlatformApiKeysFromFirestore(authToken).catch(() => null);
+        }
+      }
+    }
     const groqKeys = getConfiguredGroqKeys();
     const shouldProbe = req.query.probe === '1';
 

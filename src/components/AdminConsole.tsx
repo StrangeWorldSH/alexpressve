@@ -130,6 +130,7 @@ import type {
   SupportTicketMessage,
   TicketStatus,
 } from '../types';
+import { ApiKeysSettingsPanel } from './ApiKeysSettingsPanel';
 import { PaymentSettingsPanel } from './PaymentSettingsPanel';
 import { VerificationBadge } from './VerificationBadge';
 
@@ -2852,6 +2853,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           {/* 15. CONFIGURACIÓN, TASA BCV, ROLES ADMIN, AUDITORÍA Y ARCHIVO LEGAL */}
           {section === 'configuracion' && (
             <div className="space-y-6">
+              <ApiKeysSettingsPanel onNotify={showToast} />
               <PaymentSettingsPanel />
 
               {/* Tasa de cambio manual o automática */}

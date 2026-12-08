@@ -38,6 +38,7 @@ import {
   CLOUDINARY_CONFIG,
   COLLECTIONS,
   EMAILJS_CONFIG,
+  FIREBASE_PUBLIC_CONFIG,
   OperationType,
   auth,
   db,
@@ -101,6 +102,10 @@ import type {
   NotificationItem,
   NotificationPreferences,
   PagoMovilInfo,
+  PlatformApiKeyId,
+  PlatformApiKeyRecord,
+  PlatformApiKeysBundle,
+  PlatformApiKeysRuntimeStatus,
   PrimaryAdminDeviceRecord,
   Product,
   ProductApprovalStatus,
@@ -8226,4 +8231,232 @@ export async function deleteUnverifiedDespensaSale(saleId: string): Promise<void
     throw err;
   }
 }
+
+export const CONFIG_PLATFORM_DOC_ID = 'plataforma';
+export const CONFIG_API_KEYS_SUBCOLLECTION = 'API Keys';
+
+function buildDefaultPlatformApiKeyRecord(id: PlatformApiKeyId): PlatformApiKeyRecord {
+  if (id === 'database') {
+    return {
+      id: 'database',
+      provider: 'database',
+      label: 'API de Base de Datos (Firestore / Firebase)',
+      apiKey: FIREBASE_PUBLIC_CONFIG.apiKey,
+      databaseId: FIREBASE_PUBLIC_CONFIG.firestoreDatabaseId,
+      projectId: FIREBASE_PUBLIC_CONFIG.projectId,
+      authDomain: FIREBASE_PUBLIC_CONFIG.authDomain,
+      appId: FIREBASE_PUBLIC_CONFIG.appId,
+      storageBucket: FIREBASE_PUBLIC_CONFIG.storageBucket,
+      active: true,
+      origin: 'firebase_config',
+      existsInFirestore: false,
+    };
+  }
+  if (id === 'groq') {
+    return {
+      id: 'groq',
+      provider: 'groq',
+      label: 'API de Groq IA',
+      apiKey: '',
+      apiKeys: '',
+      active: true,
+      origin: 'admin_panel',
+      existsInFirestore: false,
+    };
+  }
+  const envMapsKey = ((import.meta.env?.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '').trim();
+  return {
+    id: 'google_maps',
+    provider: 'google_maps',
+    label: 'API de Google Maps',
+    apiKey: envMapsKey && envMapsKey !== 'MY_GOOGLE_MAPS_API_KEY' ? envMapsKey : '',
+    active: true,
+    origin: envMapsKey && envMapsKey !== 'MY_GOOGLE_MAPS_API_KEY' ? 'server_env' : 'admin_panel',
+    existsInFirestore: false,
+  };
+}
+
+function mapPlatformApiKeyDoc(
+  id: PlatformApiKeyId,
+  data: Record<string, unknown> | undefined
+): PlatformApiKeyRecord {
+  const defaults = buildDefaultPlatformApiKeyRecord(id);
+  if (!data) return defaults;
+  return {
+    id,
+    provider: id,
+    label: String(data.label || defaults.label),
+    apiKey: String(data.api_key ?? defaults.apiKey),
+    ...(typeof data.api_keys === 'string' || defaults.apiKeys !== undefined
+      ? { apiKeys: String(data.api_keys ?? defaults.apiKeys ?? '') }
+      : {}),
+    ...(typeof data.database_id === 'string' || defaults.databaseId !== undefined
+      ? { databaseId: String(data.database_id ?? defaults.databaseId ?? '') }
+      : {}),
+    ...(typeof data.project_id === 'string' || defaults.projectId !== undefined
+      ? { projectId: String(data.project_id ?? defaults.projectId ?? '') }
+      : {}),
+    ...(typeof data.auth_domain === 'string' || defaults.authDomain !== undefined
+      ? { authDomain: String(data.auth_domain ?? defaults.authDomain ?? '') }
+      : {}),
+    ...(typeof data.app_id === 'string' || defaults.appId !== undefined
+      ? { appId: String(data.app_id ?? defaults.appId ?? '') }
+      : {}),
+    ...(typeof data.storage_bucket === 'string' || defaults.storageBucket !== undefined
+      ? { storageBucket: String(data.storage_bucket ?? defaults.storageBucket ?? '') }
+      : {}),
+    active: data.activa !== false,
+    origin:
+      data.origen === 'firebase_config' || data.origen === 'server_env' ? data.origen : 'admin_panel',
+    existsInFirestore: true,
+    updatedAt: data.updated_at ? toIsoDate(data.updated_at) : undefined,
+    updatedBy: typeof data.updated_by === 'string' ? data.updated_by : undefined,
+  };
+}
+
+export async function loadAdminConfigApiKeys(): Promise<PlatformApiKeysBundle> {
+  const baseCol = `${COLLECTIONS.CONFIG}/${CONFIG_PLATFORM_DOC_ID}/${CONFIG_API_KEYS_SUBCOLLECTION}`;
+  const readKeyDoc = async (id: PlatformApiKeyId) => {
+    try {
+      const snap = await getDoc(
+        doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID, CONFIG_API_KEYS_SUBCOLLECTION, id)
+      );
+      return snap.exists() ? mapPlatformApiKeyDoc(id, snap.data() as Record<string, unknown>) : mapPlatformApiKeyDoc(id, undefined);
+    } catch (err) {
+      if (isPermissionDenied(err)) {
+        handleFirestoreError(err, OperationType.GET, `${baseCol}/${id}`);
+      }
+      return mapPlatformApiKeyDoc(id, undefined);
+    }
+  };
+
+  const [database, groq, googleMaps, runtime] = await Promise.all([
+    readKeyDoc('database'),
+    readKeyDoc('groq'),
+    readKeyDoc('google_maps'),
+    apiFetch<PlatformApiKeysRuntimeStatus>('/api/admin/api-keys/runtime-status').catch(() => undefined),
+  ]);
+
+  if (!googleMaps.apiKey && runtime?.googleMapsConfigured) {
+    const mapsCfg = await getMapsConfig().catch(() => ({ apiKey: '' }));
+    if (mapsCfg.apiKey) {
+      googleMaps.apiKey = mapsCfg.apiKey;
+      googleMaps.origin = 'server_env';
+    }
+  }
+
+  return {
+    database,
+    groq,
+    google_maps: googleMaps,
+    runtime,
+  };
+}
+
+export async function syncAdminApiKeysToBackend(): Promise<
+  PlatformApiKeysRuntimeStatus & { ok: boolean; loadedFromFirestore: boolean }
+> {
+  return await apiFetch('/api/admin/api-keys/sync', { method: 'POST' });
+}
+
+export async function saveAdminConfigApiKeys(input: {
+  databaseApiKey: string;
+  databaseId: string;
+  projectId: string;
+  authDomain: string;
+  appId: string;
+  storageBucket: string;
+  databaseActive: boolean;
+  groqApiKey: string;
+  groqApiKeys: string;
+  groqActive: boolean;
+  googleMapsApiKey: string;
+  googleMapsActive: boolean;
+}): Promise<{
+  runtime?: PlatformApiKeysRuntimeStatus & { ok: boolean; loadedFromFirestore: boolean };
+  syncError?: string;
+}> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sesión de administrador no activa.');
+
+  const batch = writeBatch(db);
+  const platformDocRef = doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID);
+  batch.set(
+    platformDocRef,
+    {
+      api_keys_subcollection: CONFIG_API_KEYS_SUBCOLLECTION,
+      updated_by: user.uid,
+      updated_at: serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  batch.set(
+    doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID, CONFIG_API_KEYS_SUBCOLLECTION, 'database'),
+    {
+      provider: 'database',
+      label: 'API de Base de Datos (Firestore / Firebase)',
+      api_key: input.databaseApiKey.trim().slice(0, 2000),
+      database_id: input.databaseId.trim().slice(0, 160),
+      project_id: input.projectId.trim().slice(0, 120),
+      auth_domain: input.authDomain.trim().slice(0, 160),
+      app_id: input.appId.trim().slice(0, 160),
+      storage_bucket: input.storageBucket.trim().slice(0, 160),
+      activa: Boolean(input.databaseActive),
+      origen: 'firebase_config',
+      updated_by: user.uid,
+      updated_at: serverTimestamp(),
+    }
+  );
+
+  batch.set(
+    doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID, CONFIG_API_KEYS_SUBCOLLECTION, 'groq'),
+    {
+      provider: 'groq',
+      label: 'API de Groq IA',
+      api_key: input.groqApiKey.trim().slice(0, 2000),
+      api_keys: input.groqApiKeys.trim().slice(0, 4000),
+      activa: Boolean(input.groqActive),
+      origen: 'admin_panel',
+      updated_by: user.uid,
+      updated_at: serverTimestamp(),
+    }
+  );
+
+  batch.set(
+    doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID, CONFIG_API_KEYS_SUBCOLLECTION, 'google_maps'),
+    {
+      provider: 'google_maps',
+      label: 'API de Google Maps',
+      api_key: input.googleMapsApiKey.trim().slice(0, 2000),
+      activa: Boolean(input.googleMapsActive),
+      origen: 'admin_panel',
+      updated_by: user.uid,
+      updated_at: serverTimestamp(),
+    }
+  );
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(
+        err,
+        OperationType.WRITE,
+        `${COLLECTIONS.CONFIG}/${CONFIG_PLATFORM_DOC_ID}/${CONFIG_API_KEYS_SUBCOLLECTION}`
+      );
+    }
+    throw err;
+  }
+
+  try {
+    const runtime = await syncAdminApiKeysToBackend();
+    return { runtime };
+  } catch (err) {
+    return {
+      syncError: err instanceof Error ? err.message : 'Guardado en Firestore, pero el servidor no respondió al sincronizar.',
+    };
+  }
+}
+
 

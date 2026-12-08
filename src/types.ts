@@ -901,4 +901,39 @@ export interface DespensaSaleRecord {
   updatedAt: string;
 }
 
+export type PlatformApiKeyId = 'database' | 'groq' | 'google_maps';
 
+export interface PlatformApiKeyRecord {
+  id: PlatformApiKeyId;
+  provider: PlatformApiKeyId;
+  label: string;
+  apiKey: string;
+  apiKeys?: string;
+  databaseId?: string;
+  projectId?: string;
+  authDomain?: string;
+  appId?: string;
+  storageBucket?: string;
+  active: boolean;
+  origin: 'firebase_config' | 'admin_panel' | 'server_env';
+  existsInFirestore: boolean;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface PlatformApiKeysRuntimeStatus {
+  groqKeyCount: number;
+  groqHealthyCount: number;
+  groqStatusCounts?: Record<string, number>;
+  groqErrorMessage?: string;
+  googleMapsConfigured: boolean;
+  databaseConnected: boolean;
+  databaseId: string;
+}
+
+export interface PlatformApiKeysBundle {
+  database: PlatformApiKeyRecord;
+  groq: PlatformApiKeyRecord;
+  google_maps: PlatformApiKeyRecord;
+  runtime?: PlatformApiKeysRuntimeStatus;
+}

@@ -770,6 +770,40 @@ test('Help AI uses Groq exclusively and grounds diagnostics in live Firestore DB
   assert.equal(helpCode.includes('GEMINI_API_KEY'), false);
 });
 
+test('Configuracion API Keys subcollection stores database, groq, and google_maps under admin-only Firestore rules and syncs with backend', () => {
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
+    entities: Record<string, unknown>;
+    firestore: Record<string, unknown>;
+  };
+  assert.ok(blueprint.entities.PlatformApiKeyEntry);
+  assert.ok(blueprint.firestore['/configuracion_alexpress/{configId}/API Keys/{apiKeyId}']);
+
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rulesCode.includes("apiKeysCol == 'API Keys'"), true);
+  assert.equal(rulesCode.includes("apiKeyId in ['database', 'groq', 'google_maps']"), true);
+  assert.equal(rulesCode.includes('isValidPlatformApiKeyEntry(incoming(), apiKeyId)'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes("CONFIG_API_KEYS_SUBCOLLECTION = 'API Keys'"), true);
+  assert.equal(apiCode.includes('export async function loadAdminConfigApiKeys'), true);
+  assert.equal(apiCode.includes('export async function saveAdminConfigApiKeys'), true);
+  assert.equal(apiCode.includes('export async function syncAdminApiKeysToBackend'), true);
+
+  const panelCode = fs.readFileSync('src/components/ApiKeysSettingsPanel.tsx', 'utf8');
+  assert.equal(panelCode.includes('API de Base de Datos'), true);
+  assert.equal(panelCode.includes('API de Groq'), true);
+  assert.equal(panelCode.includes('API de Google Maps'), true);
+
+  const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
+  assert.equal(adminCode.includes('<ApiKeysSettingsPanel'), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('syncPlatformApiKeysFromFirestore'), true);
+  assert.equal(serverCode.includes("'/api/admin/api-keys/sync'"), true);
+  assert.equal(serverCode.includes("'/api/admin/api-keys/runtime-status'"), true);
+});
+
+
 
 
 
