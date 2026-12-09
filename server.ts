@@ -20,7 +20,9 @@ import type {
   AiProviderRuntimeSummary,
   DocType,
   ExchangeRateInfo,
+  ExternalAiProviderId,
   GoogleImageOption,
+  LocalAiStateSummary,
   SeniatVerificationResult,
 } from './src/types.ts';
 
@@ -132,59 +134,51 @@ function sanitizeAiErrorMessage(msg: string): string {
     .replace(/AQ\.[A-Za-z0-9._-]+/g, '[GEMINI_KEY]')
     .replace(/AIza[A-Za-z0-9_-]+/g, '[KEY]')
     .replace(/sk-or-(?:v1-)?[A-Za-z0-9_-]+/g, '[OPENROUTER_KEY]')
-    .replace(/nvapi-[A-Za-z0-9_-]+/g, '[NVIDIA_KEY]')
     .replace(/csk-[A-Za-z0-9_-]+/g, '[CEREBRAS_KEY]')
     .replace(/key=[A-Za-z0-9._-]+/gi, 'key=[REDACTED]')
     .replace(/Bearer\s+[^\s"']+/gi, 'Bearer [REDACTED]')
     .slice(0, 220);
 }
 
-type ExtraOpenAiProviderId =
-  | 'openrouter'
-  | 'mistral'
-  | 'nvidia'
-  | 'cerebras'
-  | 'sambanova'
-  | 'cloudflare';
+type ExtraOpenAiProviderId = 'openrouter' | 'mistral' | 'cerebras';
+type ExtraProviderId = ExtraOpenAiProviderId;
 
-type ExtraProviderId = ExtraOpenAiProviderId | 'cohere';
-
-const ALL_AI_PROVIDER_ORDER: AiProviderId[] = [
+const EXTERNAL_AI_PROVIDER_ORDER: ExternalAiProviderId[] = [
   'groq',
   'gemini',
   'openrouter',
   'mistral',
-  'nvidia',
   'cerebras',
-  'sambanova',
-  'cloudflare',
-  'cohere',
+];
+
+const ALL_AI_PROVIDER_ORDER: AiProviderId[] = [
+  'ia_local',
+  ...EXTERNAL_AI_PROVIDER_ORDER,
 ];
 
 const EXTRA_PROVIDER_IDS: ExtraProviderId[] = [
   'openrouter',
   'mistral',
-  'nvidia',
   'cerebras',
-  'sambanova',
-  'cloudflare',
-  'cohere',
 ];
 
 const EXTRA_PROVIDER_LABELS: Record<ExtraProviderId, string> = {
   openrouter: 'OpenRouter',
   mistral: 'Mistral AI',
-  nvidia: 'NVIDIA NIM',
   cerebras: 'Cerebras',
-  sambanova: 'SambaNova',
-  cloudflare: 'Cloudflare Workers AI',
-  cohere: 'Cohere',
+};
+
+let runtimeLocalAiState: LocalAiStateSummary & { syncedAt: number } = {
+  enabled: false,
+  testedOk: false,
+  activePrimary: false,
+  mode: 'local_sin_api',
+  syncedAt: 0,
 };
 
 let runtimeAdminGroqKeys: string[] = [];
 let runtimeAdminGeminiKeys: string[] = [];
 let runtimeAdminGoogleMapsKey = '';
-let runtimeAdminCloudflareAccountId = '';
 const runtimeAdminExtraProviderKeys = new Map<ExtraProviderId, string[]>();
 let runtimeAdminDatabaseConfig: {
   apiKey?: string;
@@ -902,8 +896,8 @@ function parseJsonFromAiText<T>(rawText: string): T | null {
 const EXTRA_OPENAI_COMPAT_CONFIG: Record<
   ExtraOpenAiProviderId,
   {
-    chatUrl: (accountId?: string) => string;
-    probeUrl: (accountId?: string) => string;
+    chatUrl: () => string;
+    probeUrl: () => string;
     textModels: string[];
     visionModels: string[];
     extraHeaders?: Record<string, string>;
@@ -932,39 +926,13 @@ const EXTRA_OPENAI_COMPAT_CONFIG: Record<
     textModels: ['mistral-small-latest', 'mistral-large-latest', 'open-mistral-nemo'],
     visionModels: ['pixtral-12b-2409', 'pixtral-large-latest'],
   },
-  nvidia: {
-    chatUrl: () => 'https://integrate.api.nvidia.com/v1/chat/completions',
-    probeUrl: () => 'https://integrate.api.nvidia.com/v1/models',
-    textModels: [
-      'meta/llama-3.3-70b-instruct',
-      'meta/llama-3.1-70b-instruct',
-      'nvidia/llama-3.1-nemotron-70b-instruct',
-    ],
-    visionModels: ['meta/llama-3.2-11b-vision-instruct', 'meta/llama-3.2-90b-vision-instruct'],
-  },
   cerebras: {
     chatUrl: () => 'https://api.cerebras.ai/v1/chat/completions',
     probeUrl: () => 'https://api.cerebras.ai/v1/models',
     textModels: ['llama-3.3-70b', 'llama3.1-8b'],
     visionModels: [],
   },
-  sambanova: {
-    chatUrl: () => 'https://api.sambanova.ai/v1/chat/completions',
-    probeUrl: () => 'https://api.sambanova.ai/v1/models',
-    textModels: ['Meta-Llama-3.3-70B-Instruct', 'Meta-Llama-3.1-70B-Instruct'],
-    visionModels: ['Llama-3.2-11B-Vision-Instruct', 'Llama-3.2-90B-Vision-Instruct'],
-  },
-  cloudflare: {
-    chatUrl: (accountId = '') =>
-      `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/v1/chat/completions`,
-    probeUrl: (accountId = '') =>
-      `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/models/search?per_page=1`,
-    textModels: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/meta/llama-3.1-8b-instruct'],
-    visionModels: [],
-  },
 };
-
-const COHERE_TEXT_MODELS = ['command-a-03-2025', 'command-r-plus-08-2024', 'command-r-08-2024'];
 
 const extraRotationIdx = new Map<ExtraProviderId, number>();
 const extraCooldownUntil = new Map<string, number>();
@@ -973,14 +941,6 @@ const extraHealthCache = new Map<
   string,
   { ok: boolean; status: number; errorMessage?: string; expiresAt: number }
 >();
-
-function getValidatedCloudflareAccountId(): string {
-  const candidate = (runtimeAdminCloudflareAccountId || process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
-  if (!candidate || /^MY_[A-Z0-9_]+$/i.test(candidate) || /^YOUR_[A-Z0-9_]+$/i.test(candidate)) {
-    return '';
-  }
-  return /^[a-zA-Z0-9_-]{8,64}$/.test(candidate) ? candidate : '';
-}
 
 function extractGenericKeysFromValues(values: string[]): string[] {
   const seen = new Set<string>();
@@ -1008,11 +968,7 @@ function getConfiguredExtraProviderKeys(id: ExtraProviderId): string[] {
   const envNameMap: Record<ExtraProviderId, string[]> = {
     openrouter: ['OPENROUTER_API_KEYS', 'OPENROUTER_API_KEY'],
     mistral: ['MISTRAL_API_KEYS', 'MISTRAL_API_KEY'],
-    nvidia: ['NVIDIA_API_KEYS', 'NVIDIA_API_KEY', 'NVIDIA_NIM_API_KEY'],
     cerebras: ['CEREBRAS_API_KEYS', 'CEREBRAS_API_KEY'],
-    sambanova: ['SAMBANOVA_API_KEYS', 'SAMBANOVA_API_KEY'],
-    cloudflare: ['CLOUDFLARE_API_KEYS', 'CLOUDFLARE_API_KEY', 'CLOUDFLARE_AI_API_TOKEN'],
-    cohere: ['COHERE_API_KEYS', 'COHERE_API_KEY'],
   };
   for (const name of envNameMap[id]) {
     if (process.env[name]) values.push(process.env[name]!);
@@ -1030,9 +986,6 @@ function getConfiguredExtraProviderKeys(id: ExtraProviderId): string[] {
 function getReadyExtraProviderKeys(id: ExtraProviderId, includeRateLimitedFallback = true): string[] {
   const all = getConfiguredExtraProviderKeys(id);
   if (all.length === 0) return [];
-  if (id === 'cloudflare' && !getValidatedCloudflareAccountId()) {
-    return [];
-  }
   const curIdx = extraRotationIdx.get(id) || 0;
   const start = curIdx % all.length;
   extraRotationIdx.set(id, (start + 1) % all.length);
@@ -1050,14 +1003,7 @@ async function probeExtraProviderKey(
   key: string,
   timeoutMs = 3500
 ): Promise<{ ok: boolean; status: number; errorMessage?: string }> {
-  if (id === 'cloudflare' && !getValidatedCloudflareAccountId()) {
-    return {
-      ok: false,
-      status: 400,
-      errorMessage: 'Falta CLOUDFLARE_ACCOUNT_ID válido para Workers AI.',
-    };
-  }
-  const cacheKey = `${id}:${key}:${id === 'cloudflare' ? getValidatedCloudflareAccountId() : ''}`;
+  const cacheKey = `${id}:${key}`;
   const cached = extraHealthCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return {
@@ -1066,18 +1012,13 @@ async function probeExtraProviderKey(
       ...(cached.errorMessage ? { errorMessage: cached.errorMessage } : {}),
     };
   }
-  const probeUrl =
-    id === 'cohere'
-      ? 'https://api.cohere.com/v1/models?page_size=5'
-      : EXTRA_OPENAI_COMPAT_CONFIG[id].probeUrl(
-          id === 'cloudflare' ? getValidatedCloudflareAccountId() : undefined
-        );
+  const probeUrl = EXTRA_OPENAI_COMPAT_CONFIG[id].probeUrl();
   try {
     const resp = await fetch(probeUrl, {
       headers: {
         Authorization: `Bearer ${key}`,
         'User-Agent': 'AlExpressVE/1.0',
-        ...(id !== 'cohere' && EXTRA_OPENAI_COMPAT_CONFIG[id].extraHeaders
+        ...(EXTRA_OPENAI_COMPAT_CONFIG[id].extraHeaders
           ? EXTRA_OPENAI_COMPAT_CONFIG[id].extraHeaders
           : {}),
       },
@@ -1183,14 +1124,10 @@ async function callOpenAiCompatibleProviderChat(
 ): Promise<string> {
   const keys = getReadyExtraProviderKeys(id, true);
   if (keys.length === 0) {
-    if (id === 'cloudflare' && getConfiguredExtraProviderKeys('cloudflare').length > 0 && !getValidatedCloudflareAccountId()) {
-      throw new Error('CLOUDFLARE_MISSING_ACCOUNT_ID');
-    }
     throw new Error(`NO_${id.toUpperCase()}_KEYS`);
   }
   const cfg = EXTRA_OPENAI_COMPAT_CONFIG[id];
-  const accountId = id === 'cloudflare' ? getValidatedCloudflareAccountId() : undefined;
-  const chatUrl = cfg.chatUrl(accountId);
+  const chatUrl = cfg.chatUrl();
   const isVision = params.messages.some(
     (m) => Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url')
   );
@@ -1281,92 +1218,88 @@ async function callOpenAiCompatibleProviderChat(
   throw lastErr instanceof Error ? lastErr : new Error(`${id.toUpperCase()}_UNAVAILABLE`);
 }
 
-async function callCohereChat(params: {
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
-  jsonMode?: boolean;
-  temperature?: number;
-  maxTokens?: number;
-  timeoutMs?: number;
-}): Promise<string> {
-  const keys = getReadyExtraProviderKeys('cohere', true);
-  if (keys.length === 0) {
-    throw new Error('NO_COHERE_KEYS');
+async function getEffectiveLocalAiState(
+  forceRefresh = false,
+  idToken = ''
+): Promise<LocalAiStateSummary> {
+  if (!forceRefresh && runtimeLocalAiState.syncedAt > Date.now() - 25_000) {
+    return {
+      enabled: runtimeLocalAiState.enabled,
+      testedOk: runtimeLocalAiState.testedOk,
+      activePrimary: runtimeLocalAiState.activePrimary,
+      mode: 'local_sin_api',
+      ...(runtimeLocalAiState.lastTestedAt ? { lastTestedAt: runtimeLocalAiState.lastTestedAt } : {}),
+      ...(runtimeLocalAiState.lastSummary ? { lastSummary: runtimeLocalAiState.lastSummary } : {}),
+    };
   }
-  const timeoutMs = params.timeoutMs ?? 12000;
-  let lastErr: unknown = null;
 
-  for (const key of keys) {
-    if ((extraAuthFailedUntil.get(`cohere:${key}`) || 0) > Date.now()) continue;
-    let keyAuthOrRate = false;
-    for (const model of COHERE_TEXT_MODELS) {
-      let useJsonMode = Boolean(params.jsonMode);
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const resp = await fetch('https://api.cohere.com/v2/chat', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${key}`,
-              'Content-Type': 'application/json',
-              'User-Agent': 'AlExpressVE/1.0',
-            },
-            body: JSON.stringify({
-              model,
-              messages: params.messages,
-              temperature: params.temperature ?? 0.2,
-              max_tokens: params.maxTokens ?? 900,
-              ...(useJsonMode ? { response_format: { type: 'json_object' } } : {}),
-            }),
-            signal: AbortSignal.timeout(timeoutMs),
-          });
-          if (resp.status === 401 || resp.status === 403) {
-            extraAuthFailedUntil.set(`cohere:${key}`, Date.now() + 60_000);
-            extraCooldownUntil.set(`cohere:${key}`, Date.now() + 60_000);
-            lastErr = new Error(`COHERE_AUTH_${resp.status}`);
-            keyAuthOrRate = true;
-            break;
-          }
-          if (resp.status === 429) {
-            extraCooldownUntil.set(`cohere:${key}`, Date.now() + 60_000);
-            lastErr = new Error(`COHERE_429(${model})`);
-            keyAuthOrRate = true;
-            break;
-          }
-          if (resp.status === 400 && useJsonMode && attempt === 0) {
-            useJsonMode = false;
-            continue;
-          }
-          if (!resp.ok) {
-            const errBody = await resp.text().catch(() => '');
-            lastErr = new Error(sanitizeAiErrorMessage(`COHERE_${resp.status}(${model}): ${errBody}`));
-            break;
-          }
-          const json = (await resp.json()) as {
-            message?: { content?: Array<{ type?: string; text?: string }> };
-            text?: string;
-          };
-          const content =
-            (json.message?.content || []).map((c) => c?.text || '').join('').trim() ||
-            (json.text || '').trim();
-          if (!content) {
-            lastErr = new Error(`COHERE_EMPTY(${model})`);
-            break;
-          }
-          extraAuthFailedUntil.delete(`cohere:${key}`);
-          extraCooldownUntil.delete(`cohere:${key}`);
-          return content;
-        } catch (err) {
-          lastErr = err;
-          break;
-        }
-      }
-      if (keyAuthOrRate) break;
+  try {
+    const publicDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/ia_local`;
+    let fields: Record<string, { stringValue?: string; booleanValue?: boolean }> | null = null;
+    const resp = await fetch(publicDocUrl, {
+      ...(idToken ? { headers: { Authorization: `Bearer ${idToken}` } } : {}),
+      signal: AbortSignal.timeout(3500),
+    });
+    if (resp.ok) {
+      const json = (await resp.json()) as {
+        fields?: Record<string, { stringValue?: string; booleanValue?: boolean }>;
+      };
+      fields = json.fields || null;
     }
+
+    if (!fields && idToken) {
+      const adminSubDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/configuracion_alexpress/plataforma/API%20Keys/ia_local`;
+      const adminResp = await fetch(adminSubDocUrl, {
+        headers: { Authorization: `Bearer ${idToken}` },
+        signal: AbortSignal.timeout(3500),
+      });
+      if (adminResp.ok) {
+        const json = (await adminResp.json()) as {
+          fields?: Record<string, { stringValue?: string; booleanValue?: boolean }>;
+        };
+        fields = json.fields || null;
+      }
+    }
+
+    if (fields) {
+      const enabled =
+        fields.activa?.booleanValue === true && fields.habilitada_principal?.booleanValue === true;
+      const testedOk = fields.probada_ok?.booleanValue === true;
+      runtimeLocalAiState = {
+        enabled,
+        testedOk,
+        activePrimary: enabled && testedOk,
+        mode: 'local_sin_api',
+        lastTestedAt: fields.ultimo_test_at?.stringValue || undefined,
+        lastSummary: fields.ultimo_test_resumen?.stringValue || undefined,
+        syncedAt: Date.now(),
+      };
+    } else {
+      runtimeLocalAiState = {
+        ...runtimeLocalAiState,
+        syncedAt: Date.now(),
+      };
+    }
+  } catch {
+    runtimeLocalAiState = {
+      ...runtimeLocalAiState,
+      syncedAt: Date.now(),
+    };
   }
-  throw lastErr instanceof Error ? lastErr : new Error('COHERE_UNAVAILABLE');
+
+  return {
+    enabled: runtimeLocalAiState.enabled,
+    testedOk: runtimeLocalAiState.testedOk,
+    activePrimary: runtimeLocalAiState.activePrimary,
+    mode: 'local_sin_api',
+    ...(runtimeLocalAiState.lastTestedAt ? { lastTestedAt: runtimeLocalAiState.lastTestedAt } : {}),
+    ...(runtimeLocalAiState.lastSummary ? { lastSummary: runtimeLocalAiState.lastSummary } : {}),
+  };
 }
 
-function getProviderOrder(): AiProviderId[] {
+function getProviderOrder(includeLocalPrimary = runtimeLocalAiState.activePrimary): AiProviderId[] {
   const providers: AiProviderId[] = [];
+  if (includeLocalPrimary) providers.push('ia_local');
   if (getReadyGroqKeys(true).length > 0) providers.push('groq');
   if (getReadyGeminiKeys(true).length > 0) providers.push('gemini');
   for (const extraId of EXTRA_PROVIDER_IDS) {
@@ -1377,12 +1310,13 @@ function getProviderOrder(): AiProviderId[] {
   return providers;
 }
 
-function getVisionProviderOrder(): AiProviderId[] {
+function getVisionProviderOrder(includeLocalPrimary = runtimeLocalAiState.activePrimary): AiProviderId[] {
   const providers: AiProviderId[] = [];
+  if (includeLocalPrimary) providers.push('ia_local');
   if (getReadyGroqKeys(true).length > 0) providers.push('groq');
   if (getReadyGeminiKeys(true).length > 0) providers.push('gemini');
-  const visionExtras: ExtraProviderId[] = ['openrouter', 'mistral', 'nvidia', 'sambanova'];
-  const textFallbackOnly: ExtraProviderId[] = ['cerebras', 'cloudflare', 'cohere'];
+  const visionExtras: ExtraProviderId[] = ['openrouter', 'mistral'];
+  const textFallbackOnly: ExtraProviderId[] = ['cerebras'];
   for (const id of visionExtras) {
     if (getReadyExtraProviderKeys(id, true).length > 0) providers.push(id);
   }
@@ -1393,6 +1327,7 @@ function getVisionProviderOrder(): AiProviderId[] {
 }
 
 async function probeAllAiProvidersStatus(shouldProbe: boolean): Promise<{
+  localAi: LocalAiStateSummary;
   groqKeys: string[];
   groqHealthyCount: number;
   groqStatusCounts: Record<string, number>;
@@ -1404,6 +1339,7 @@ async function probeAllAiProvidersStatus(shouldProbe: boolean): Promise<{
   aiProviders: Record<AiProviderId, AiProviderRuntimeSummary>;
   totalHealthyAiProviders: number;
 }> {
+  const localAiPromise = getEffectiveLocalAiState(shouldProbe);
   const groqKeys = getConfiguredGroqKeys();
   const geminiKeys = getConfiguredGeminiKeys();
 
@@ -1418,7 +1354,8 @@ async function probeAllAiProvidersStatus(shouldProbe: boolean): Promise<{
   const aiProviders = {} as Record<AiProviderId, AiProviderRuntimeSummary>;
 
   if (shouldProbe) {
-    const [groqResults, geminiSummary, extraSummaries] = await Promise.all([
+    const [, groqResults, geminiSummary, extraSummaries] = await Promise.all([
+      localAiPromise,
       Promise.allSettled(groqKeys.slice(0, 8).map((k) => getGroqModelsForKey(k, 3500))),
       probeGeminiKeysSummary(geminiKeys, 3500),
       Promise.all(EXTRA_PROVIDER_IDS.map((id) => probeExtraProviderSummary(id, 3500))),
@@ -1447,19 +1384,28 @@ async function probeAllAiProvidersStatus(shouldProbe: boolean): Promise<{
       aiProviders[summary.id] = summary;
     }
   } else {
+    await localAiPromise;
     for (const extraId of EXTRA_PROVIDER_IDS) {
       const k = getConfiguredExtraProviderKeys(extraId);
-      const cfMissingAccount = extraId === 'cloudflare' && k.length > 0 && !getValidatedCloudflareAccountId();
       aiProviders[extraId] = {
         id: extraId,
         label: EXTRA_PROVIDER_LABELS[extraId],
         configured: k.length > 0,
         keyCount: k.length,
-        healthyCount: cfMissingAccount ? 0 : k.length,
-        ...(cfMissingAccount ? { errorMessage: 'Falta CLOUDFLARE_ACCOUNT_ID' } : {}),
+        healthyCount: k.length,
       };
     }
   }
+
+  const localAi = await localAiPromise;
+  aiProviders.ia_local = {
+    id: 'ia_local',
+    label: 'IA Local AlExpressVE (Firestore · Sin APIs)',
+    configured: localAi.testedOk || localAi.enabled,
+    keyCount: localAi.activePrimary ? 1 : 0,
+    healthyCount: localAi.activePrimary ? 1 : 0,
+    ...(localAi.activePrimary ? { statusCounts: { active: 1 } } : {}),
+  };
 
   aiProviders.groq = {
     id: 'groq',
@@ -1491,6 +1437,7 @@ async function probeAllAiProvidersStatus(shouldProbe: boolean): Promise<{
   }
 
   return {
+    localAi,
     groqKeys,
     groqHealthyCount,
     groqStatusCounts,
@@ -3249,13 +3196,15 @@ async function createApp() {
       }
     };
 
-    const [dbFields, groqFields, geminiFields, mapsFields, ...extraFieldsList] = await Promise.all([
-      fetchKeyDoc('database'),
-      fetchKeyDoc('groq'),
-      fetchKeyDoc('gemini'),
-      fetchKeyDoc('google_maps'),
-      ...EXTRA_PROVIDER_IDS.map((id) => fetchKeyDoc(id)),
-    ]);
+    const [dbFields, iaLocalFields, groqFields, geminiFields, mapsFields, ...extraFieldsList] =
+      await Promise.all([
+        fetchKeyDoc('database'),
+        fetchKeyDoc('ia_local'),
+        fetchKeyDoc('groq'),
+        fetchKeyDoc('gemini'),
+        fetchKeyDoc('google_maps'),
+        ...EXTRA_PROVIDER_IDS.map((id) => fetchKeyDoc(id)),
+      ]);
 
     let loadedFromFirestore = false;
     if (dbFields) {
@@ -3266,6 +3215,25 @@ async function createApp() {
         projectId: dbFields.project_id?.stringValue || undefined,
         active: dbFields.activa?.booleanValue !== false,
       };
+    }
+
+    if (iaLocalFields) {
+      loadedFromFirestore = true;
+      const enabled =
+        iaLocalFields.activa?.booleanValue === true &&
+        iaLocalFields.habilitada_principal?.booleanValue === true;
+      const testedOk = iaLocalFields.probada_ok?.booleanValue === true;
+      runtimeLocalAiState = {
+        enabled,
+        testedOk,
+        activePrimary: enabled && testedOk,
+        mode: 'local_sin_api',
+        lastTestedAt: iaLocalFields.ultimo_test_at?.stringValue || undefined,
+        lastSummary: iaLocalFields.ultimo_test_resumen?.stringValue || undefined,
+        syncedAt: Date.now(),
+      };
+    } else {
+      await getEffectiveLocalAiState(true, idToken);
     }
 
     if (groqFields) {
@@ -3311,10 +3279,6 @@ async function createApp() {
       if (!f) return;
       loadedFromFirestore = true;
       const isActive = f.activa?.booleanValue !== false;
-      if (providerId === 'cloudflare') {
-        const acct = (f.account_id?.stringValue || '').trim();
-        runtimeAdminCloudflareAccountId = isActive && /^[a-zA-Z0-9_-]{8,64}$/.test(acct) ? acct : '';
-      }
       if (isActive) {
         const synced = extractGenericKeysFromValues([
           f.api_key?.stringValue || '',
@@ -3389,6 +3353,7 @@ async function createApp() {
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
+      localAi: probe.localAi,
       groqKeyCount: probe.groqKeys.length,
       groqHealthyCount: probe.groqHealthyCount,
       groqStatusCounts: probe.groqStatusCounts,
@@ -3441,6 +3406,7 @@ async function createApp() {
     res.json({
       ok: true,
       loadedFromFirestore: syncResult.loadedFromFirestore,
+      localAi: probe.localAi,
       groqKeyCount: probe.groqKeys.length,
       groqHealthyCount: probe.groqHealthyCount,
       groqStatusCounts: probe.groqStatusCounts,
@@ -3456,6 +3422,208 @@ async function createApp() {
       googleMapsConfigured: Boolean(getServerGoogleMapsApiKey()),
       databaseConnected: true,
       databaseId: FIRESTORE_DATABASE_ID,
+    });
+  });
+
+  app.post('/api/admin/local-ai/test', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({ error: 'Solo administradores autorizados pueden probar la IA Local.' });
+      return;
+    }
+
+    const callerDeviceId =
+      typeof req.headers['x-admin-device-id'] === 'string' ? req.headers['x-admin-device-id'].trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(callerDeviceId)) {
+      res.status(403).json({ error: 'Dispositivo de administrador no verificado.' });
+      return;
+    }
+    const callerAccess = await verifyAdminDeviceAccess({
+      req,
+      idToken,
+      uid,
+      deviceId: callerDeviceId,
+      bindIfMissing: false,
+    });
+    if (!callerAccess.allowed) {
+      res.status(403).json({ error: 'Solo un dispositivo autorizado puede probar la IA Local.' });
+      return;
+    }
+
+    const startedAt = Date.now();
+    try {
+      const grounded = await buildGroundedCatalogContext(idToken, uid, true);
+      if (!grounded.stats.connected) {
+        res.json({
+          ok: false,
+          dbConnected: false,
+          databaseId: FIRESTORE_DATABASE_ID,
+          storesCount: grounded.stats.storesCount,
+          productsCount: grounded.stats.productsCount,
+          categoriesCount: grounded.stats.categoriesCount,
+          exchangeRateUsd: grounded.stats.exchangeRateUsd,
+          latencyMs: Date.now() - startedAt,
+          testedAt: new Date().toISOString(),
+          summary: `No se pudo conectar a Firestore (${grounded.stats.dbError || 'sin respuesta'}).`,
+          sampleQuery: '¿Qué tiendas y productos hay disponibles y cuál es la tasa BCV?',
+          sampleReply: '',
+          errorMessage: grounded.stats.dbError || 'Firestore no respondió al diagnóstico de IA Local.',
+        });
+        return;
+      }
+
+      const sampleQuery = '¿Qué tiendas y productos hay disponibles y cuál es la tasa BCV?';
+      const sampleReply = runLocalAiHelpQuery({
+        message: sampleQuery,
+        history: [],
+        grounded,
+        isAdminUser: true,
+        context: { screen: 'admin', userRole: 'admin', isAndroid: false, adminPanel: true },
+        parsedMediaItems: [],
+        textDocsNotes: '',
+      });
+      const adminQueueReply = runLocalAiHelpQuery({
+        message: 'Resumen de colas pendientes y regla de comisión 20% y fiado',
+        history: [],
+        grounded,
+        isAdminUser: true,
+        context: { screen: 'admin', userRole: 'admin', isAndroid: false, adminPanel: true },
+        parsedMediaItems: [],
+        textDocsNotes: '',
+      });
+
+      const ok = Boolean(sampleReply && sampleReply.length >= 25 && adminQueueReply && adminQueueReply.length >= 25);
+      const latencyMs = Date.now() - startedAt;
+      const testedAt = new Date().toISOString();
+      const summary = ok
+        ? `Motor local operativo sin APIs externas (${latencyMs} ms). Firestore conectado: ${grounded.stats.storesCount} tiendas, ${grounded.stats.productsCount} productos, ${grounded.stats.categoriesCount} categorías${
+            grounded.stats.exchangeRateUsd ? `, BCV Bs. ${grounded.stats.exchangeRateUsd.toFixed(2)}` : ''
+          }.`
+        : 'La IA Local devolvió una respuesta incompleta en la prueba.';
+
+      runtimeLocalAiState = {
+        ...runtimeLocalAiState,
+        testedOk: ok,
+        lastTestedAt: testedAt,
+        lastSummary: summary,
+        syncedAt: Date.now(),
+      };
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok,
+        dbConnected: grounded.stats.connected,
+        databaseId: FIRESTORE_DATABASE_ID,
+        storesCount: grounded.stats.storesCount,
+        productsCount: grounded.stats.productsCount,
+        categoriesCount: grounded.stats.categoriesCount,
+        exchangeRateUsd: grounded.stats.exchangeRateUsd,
+        latencyMs,
+        testedAt,
+        summary,
+        sampleQuery,
+        sampleReply,
+      });
+    } catch (err) {
+      const msg = sanitizeAiErrorMessage(err instanceof Error ? err.message : String(err));
+      res.status(500).json({
+        ok: false,
+        dbConnected: false,
+        databaseId: FIRESTORE_DATABASE_ID,
+        storesCount: 0,
+        productsCount: 0,
+        categoriesCount: 0,
+        exchangeRateUsd: null,
+        latencyMs: Date.now() - startedAt,
+        testedAt: new Date().toISOString(),
+        summary: `Error al probar IA Local: ${msg}`,
+        sampleQuery: '¿Qué tiendas y productos hay disponibles y cuál es la tasa BCV?',
+        sampleReply: '',
+        errorMessage: msg,
+      });
+    }
+  });
+
+  app.post('/api/admin/local-ai/establish', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({ error: 'Solo administradores autorizados pueden establecer la IA Local.' });
+      return;
+    }
+
+    const callerDeviceId =
+      typeof req.headers['x-admin-device-id'] === 'string' ? req.headers['x-admin-device-id'].trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(callerDeviceId)) {
+      res.status(403).json({ error: 'Dispositivo de administrador no verificado.' });
+      return;
+    }
+    const callerAccess = await verifyAdminDeviceAccess({
+      req,
+      idToken,
+      uid,
+      deviceId: callerDeviceId,
+      bindIfMissing: false,
+    });
+    if (!callerAccess.allowed) {
+      res.status(403).json({ error: 'Solo un dispositivo autorizado puede establecer cambios de IA Local.' });
+      return;
+    }
+
+    const { enabled, testedOk, testedSummary, testedAt } = req.body as {
+      enabled?: boolean;
+      testedOk?: boolean;
+      testedSummary?: string;
+      testedAt?: string;
+    };
+    const nextEnabled = Boolean(enabled);
+    const nextTestedOk = Boolean(testedOk || runtimeLocalAiState.testedOk || !nextEnabled);
+
+    if (nextEnabled && !nextTestedOk) {
+      res.status(400).json({ error: 'Debes probar primero la IA Local con éxito antes de establecer los cambios.' });
+      return;
+    }
+
+    runtimeLocalAiState = {
+      enabled: nextEnabled,
+      testedOk: nextTestedOk,
+      activePrimary: nextEnabled && nextTestedOk,
+      mode: 'local_sin_api',
+      lastTestedAt: (typeof testedAt === 'string' && testedAt.trim()) || runtimeLocalAiState.lastTestedAt,
+      lastSummary: (typeof testedSummary === 'string' && testedSummary.trim()) || runtimeLocalAiState.lastSummary,
+      syncedAt: Date.now(),
+    };
+
+    const probe = await probeAllAiProvidersStatus(true);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      localAi: runtimeLocalAiState,
+      runtime: {
+        ok: true,
+        loadedFromFirestore: true,
+        localAi: probe.localAi,
+        groqKeyCount: probe.groqKeys.length,
+        groqHealthyCount: probe.groqHealthyCount,
+        groqStatusCounts: probe.groqStatusCounts,
+        ...(probe.groqErrorMessage && probe.groqHealthyCount === 0
+          ? { groqErrorMessage: probe.groqErrorMessage }
+          : {}),
+        geminiKeyCount: probe.geminiKeys.length,
+        geminiHealthyCount: probe.geminiHealthyCount,
+        geminiStatusCounts: probe.geminiStatusCounts,
+        ...(probe.geminiErrorMessage && probe.geminiHealthyCount === 0
+          ? { geminiErrorMessage: probe.geminiErrorMessage }
+          : {}),
+        aiProviders: probe.aiProviders,
+        totalHealthyAiProviders: probe.totalHealthyAiProviders,
+        googleMapsConfigured: Boolean(getServerGoogleMapsApiKey()),
+        databaseConnected: true,
+        databaseId: FIRESTORE_DATABASE_ID,
+      },
     });
   });
 
@@ -3587,14 +3755,15 @@ async function createApp() {
       (id) => (aiProbe.aiProviders[id]?.healthyCount ?? 0) > 0
     );
     const anyConfigured = ALL_AI_PROVIDER_ORDER.some((id) => aiProbe.aiProviders[id]?.configured);
-    const ready = aiProbe.totalHealthyAiProviders > 0;
-    const activeProvider = firstHealthyProvider || 'groq';
+    const ready = Boolean(aiProbe.localAi.activePrimary || aiProbe.totalHealthyAiProviders > 0);
+    const activeProvider = aiProbe.localAi.activePrimary ? 'ia_local' : firstHealthyProvider || 'groq';
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       configured: anyConfigured,
       ready,
       provider: activeProvider,
+      localAi: aiProbe.localAi,
       groqConfigured: aiProbe.groqKeys.length > 0,
       groqKeyCount: aiProbe.groqKeys.length,
       groqHealthyCount: aiProbe.groqHealthyCount,
@@ -4105,7 +4274,8 @@ async function createApp() {
       };
     };
 
-    const providers = getProviderOrder();
+    const localAiState = await getEffectiveLocalAiState();
+    const providers = getProviderOrder(localAiState.activePrimary);
     if (providers.length === 0) {
       res.json(buildOsmFallback());
       return;
@@ -4140,20 +4310,27 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       try {
         let parsed: ParsedGeo | null = null;
         const usedSource = `${provider}_osm` as
+          | 'ia_local_osm'
           | 'groq_osm'
           | 'gemini_osm'
           | 'openrouter_osm'
           | 'mistral_osm'
-          | 'nvidia_osm'
-          | 'cerebras_osm'
-          | 'sambanova_osm'
-          | 'cloudflare_osm'
-          | 'cohere_osm';
+          | 'cerebras_osm';
 
         const geoSystem =
           'Eres un geocodificador experto en direcciones comerciales de Venezuela. Responde únicamente un objeto JSON válido.';
 
-        if (provider === 'groq') {
+        if (provider === 'ia_local') {
+          const fallbackGeo = buildOsmFallback();
+          if (fallbackGeo.streetAddress && fallbackGeo.streetAddress.length >= 4) {
+            res.json({
+              ...fallbackGeo,
+              source: 'ia_local_osm',
+            });
+            return;
+          }
+          continue;
+        } else if (provider === 'groq') {
           const text = await callGroqChat({
             model: 'llama-3.3-70b-versatile',
             jsonMode: true,
@@ -4168,16 +4345,6 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
           const text = await callGeminiChat({
             systemInstruction: geoSystem,
             contents: addressPrompt,
-            jsonMode: true,
-            timeoutMs: 8000,
-          });
-          parsed = parseJsonFromAiText<ParsedGeo>(text);
-        } else if (provider === 'cohere') {
-          const text = await callCohereChat({
-            messages: [
-              { role: 'system', content: geoSystem },
-              { role: 'user', content: addressPrompt },
-            ],
             jsonMode: true,
             timeoutMs: 8000,
           });
@@ -4289,6 +4456,58 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     }
   }
 
+  interface GroundedStructuredCatalog {
+    exchangeRate: { rate: number; source: string } | null;
+    payment: {
+      pagoMovilBank: string;
+      pagoMovilPhone: string;
+      pagoMovilDoc: string;
+      transferenciaBank: string;
+      transferenciaAccount: string;
+      transferenciaHolder: string;
+    };
+    categories: string[];
+    stores: Array<{
+      name: string;
+      verified: boolean;
+      deliveryEnabled: boolean;
+      address: string;
+    }>;
+    products: Array<{
+      name: string;
+      store: string;
+      category: string;
+      barcode: string;
+      priceUsd: number;
+      offerPriceUsd: number;
+      isOffer: boolean;
+      stock: number;
+      vesPrice: number | null;
+    }>;
+    buyerProfile: { name: string; kycStatus: string } | null;
+    merchantProfile: { storeName: string; verificationStatus: string; deliveryEnabled: boolean } | null;
+    userOrders: Array<{ id: string; store: string; status: string; totalUsd: number }>;
+    despensaSales: Array<{
+      id: string;
+      customer: string;
+      paymentType: string;
+      status: string;
+      deliveryStatus: string;
+      totalUsd: number;
+    }>;
+    tickets: Array<{ subject: string; status: string }>;
+    refunds: Array<{ amountUsd: number; status: string }>;
+    unreadNotifications: number;
+    adminQueues: {
+      accounts: number;
+      rif: number;
+      kyc: number;
+      products: number;
+      payments: number;
+      openTickets: number;
+    } | null;
+  }
+
   async function buildGroundedCatalogContext(
     idToken: string,
     uid: string | null,
@@ -4308,6 +4527,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       ticketsCount: number;
       adminQueueCount: number;
     };
+    structured: GroundedStructuredCatalog;
   }> {
     const headers: Record<string, string> = idToken ? { Authorization: `Bearer ${idToken}` } : {};
     const lines: string[] = [];
@@ -4334,6 +4554,29 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       despensaCount: 0,
       ticketsCount: 0,
       adminQueueCount: 0,
+    };
+
+    const structured: GroundedStructuredCatalog = {
+      exchangeRate: null,
+      payment: {
+        pagoMovilBank: '',
+        pagoMovilPhone: '',
+        pagoMovilDoc: '',
+        transferenciaBank: '',
+        transferenciaAccount: '',
+        transferenciaHolder: '',
+      },
+      categories: [],
+      stores: [],
+      products: [],
+      buyerProfile: null,
+      merchantProfile: null,
+      userOrders: [],
+      despensaSales: [],
+      tickets: [],
+      refunds: [],
+      unreadNotifications: 0,
+      adminQueues: null,
     };
 
     try {
@@ -4393,13 +4636,25 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
 
       if (rateInfo && rateInfo.rate > 0) {
         stats.exchangeRateUsd = rateInfo.rate;
+        structured.exchangeRate = { rate: rateInfo.rate, source: rateInfo.source };
         lines.push(`TASA BCV EN FIRESTORE/SERVIDOR: Bs. ${rateInfo.rate.toFixed(2)} / USD (${rateInfo.source})`);
       }
 
       if (paymentFields) {
         const pmBank = paymentFields.pago_movil_banco?.stringValue || paymentFields.banco_pago_movil?.stringValue || '';
         const pmPhone = paymentFields.pago_movil_telefono?.stringValue || paymentFields.telefono_pago_movil?.stringValue || '';
+        const pmDoc = paymentFields.pago_movil_documento?.stringValue || paymentFields.documento_pago_movil?.stringValue || '';
         const trBank = paymentFields.transferencia_banco?.stringValue || '';
+        const trAcct = paymentFields.transferencia_cuenta?.stringValue || '';
+        const trHolder = paymentFields.transferencia_titular?.stringValue || '';
+        structured.payment = {
+          pagoMovilBank: pmBank,
+          pagoMovilPhone: pmPhone,
+          pagoMovilDoc: pmDoc,
+          transferenciaBank: trBank,
+          transferenciaAccount: trAcct,
+          transferenciaHolder: trHolder,
+        };
         if (pmBank || pmPhone || trBank) {
           lines.push(
             `CUENTAS OFICIALES DE PAGO ALEXPRESSVE (BD): Pago Móvil ${pmBank || 'Banco VE'} (${pmPhone || 'en checkout'})${
@@ -4416,6 +4671,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           .map((c) => c.fields.nombre?.stringValue || '')
           .filter(Boolean)
           .slice(0, 20);
+        structured.categories = cats;
         if (cats.length > 0) {
           lines.push(`CATEGORÍAS ACTIVAS EN FIRESTORE: ${cats.join(', ')}`);
         }
@@ -4432,9 +4688,16 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           const name = f.nombre_tienda?.stringValue || 'Tienda';
           const ver = f.verificado?.booleanValue ? 'Verificada' : 'Sin check';
           const dir = f.direccion?.stringValue || '';
-          const deliv = f.delivery_habilitado?.booleanValue
+          const deliveryEnabled = Boolean(f.delivery_habilitado?.booleanValue);
+          const deliv = deliveryEnabled
             ? 'Con delivery'
             : 'Sin delivery (solo observación y calificaciones)';
+          structured.stores.push({
+            name,
+            verified: Boolean(f.verificado?.booleanValue),
+            deliveryEnabled,
+            address: dir,
+          });
           return `- ${name} (${ver}, ${deliv}${dir ? `, ${dir}` : ''})`;
         });
         lines.push(`TIENDAS ACTIVAS EN FIRESTORE (${activeStores.length}):\n${storesText.join('\n')}`);
@@ -4494,7 +4757,19 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               : 0;
             const stock = Number(f.stock?.integerValue ?? f.stock?.doubleValue ?? 0);
             const effectiveUsd = offer > 0 ? offer : usd;
-            const vesNote = liveRate > 0 ? ` (~Bs. ${(effectiveUsd * liveRate).toFixed(2)})` : '';
+            const vesPrice = liveRate > 0 ? Number((effectiveUsd * liveRate).toFixed(2)) : null;
+            structured.products.push({
+              name,
+              store,
+              category: cat,
+              barcode,
+              priceUsd: usd,
+              offerPriceUsd: offer,
+              isOffer: offer > 0,
+              stock,
+              vesPrice,
+            });
+            const vesNote = vesPrice !== null ? ` (~Bs. ${vesPrice.toFixed(2)})` : '';
             return `- ${name} | Tienda: ${store} | Cat: ${cat} | Precio: $${usd.toFixed(2)}${
               offer > 0 ? ` (OFERTA $${offer.toFixed(2)})` : ''
             }${vesNote} | Stock: ${stock}${barcode ? ` | Cód: ${barcode}` : ''}`;
@@ -4624,14 +4899,16 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         if (buyerDoc) {
           const bName = buyerDoc.nombre_completo?.stringValue || 'Comprador';
           const kyc = buyerDoc.kyc_estado?.stringValue || 'pending';
+          structured.buyerProfile = { name: bName, kycStatus: kyc };
           lines.push(`PERFIL COMPRADOR EN FIRESTORE: ${bName} | KYC: ${kyc}`);
         }
 
         if (merchantDoc) {
           const sName = merchantDoc.nombre_tienda?.stringValue || 'Comercio';
           const ver = merchantDoc.verificado?.booleanValue ? 'Verificado' : merchantDoc.verificacion_estado?.stringValue || 'Sin verificar';
-          const deliv = merchantDoc.delivery_habilitado?.booleanValue ? 'Delivery activo' : 'Delivery desactivado';
-          lines.push(`PERFIL COMERCIO EN FIRESTORE: ${sName} | Estado verificación: ${ver} | ${deliv}`);
+          const deliv = Boolean(merchantDoc.delivery_habilitado?.booleanValue);
+          structured.merchantProfile = { storeName: sName, verificationStatus: ver, deliveryEnabled: deliv };
+          lines.push(`PERFIL COMERCIO EN FIRESTORE: ${sName} | Estado verificación: ${ver} | ${deliv ? 'Delivery activo' : 'Delivery desactivado'}`);
         }
 
         const mergedOrders = [...buyerOrdersRes.rows, ...sellerOrdersRes.rows];
@@ -4654,6 +4931,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                 f.subtotal_productos_usd?.doubleValue ??
                 0
             );
+            structured.userOrders.push({ id: r.id, store, status: est, totalUsd: total });
             return `- Subpedido #${r.id.slice(0, 8)} (${store}): Estado "${est}", Total $${total.toFixed(2)}`;
           });
           lines.push(`PEDIDOS REALES DEL USUARIO EN FIRESTORE:\n${orders.join('\n')}`);
@@ -4675,6 +4953,14 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
             const est = f.estado?.stringValue || 'pendiente';
             const entrega = f.entrega_estado?.stringValue || '';
             const total = Number(f.total_usd?.doubleValue ?? f.total_usd?.integerValue ?? 0);
+            structured.despensaSales.push({
+              id: r.id,
+              customer: cliente,
+              paymentType: tipo,
+              status: est,
+              deliveryStatus: entrega,
+              totalUsd: total,
+            });
             return `- Venta Despensa #${r.id.slice(0, 8)} (${cliente}): ${tipo} | Estado "${est}"${
               entrega ? ` | Entrega "${entrega}"` : ''
             } | $${total.toFixed(2)}`;
@@ -4687,6 +4973,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           const tLines = userTicketsRes.rows.map((t) => {
             const subj = t.fields.asunto?.stringValue || 'Ticket';
             const est = t.fields.estado?.stringValue || 'abierto';
+            structured.tickets.push({ subject: subj, status: est });
             return `- Ticket "${subj}": Estado "${est}"`;
           });
           lines.push(`TICKETS DE SOPORTE DEL USUARIO:\n${tLines.join('\n')}`);
@@ -4696,12 +4983,14 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           const rLines = userRefundsRes.rows.map((rf) => {
             const est = rf.fields.estado?.stringValue || 'Pendiente';
             const monto = Number(rf.fields.monto_usd?.doubleValue ?? rf.fields.monto_usd?.integerValue ?? 0);
+            structured.refunds.push({ amountUsd: monto, status: est });
             return `- Reembolso $${monto.toFixed(2)}: Estado "${est}"`;
           });
           lines.push(`REEMBOLSOS DEL USUARIO:\n${rLines.join('\n')}`);
         }
 
         const unreadNotifs = userNotifRes.rows.filter((n) => n.fields.leida?.booleanValue !== true).length;
+        structured.unreadNotifications = unreadNotifs;
         if (unreadNotifs > 0) {
           lines.push(`NOTIFICACIONES SIN LEER EN FIRESTORE: ${unreadNotifs}`);
         }
@@ -4795,6 +5084,15 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               ),
             ]);
 
+          structured.adminQueues = {
+            accounts: pendingAccRes.rows.length,
+            rif: pendingRifRes.rows.length,
+            kyc: pendingKycRes.rows.length,
+            products: pendingProdRes.rows.length,
+            payments: pendingPayRes.rows.length,
+            openTickets: openTicketsRes.rows.length,
+          };
+
           stats.adminQueueCount =
             pendingAccRes.rows.length +
             pendingRifRes.rows.length +
@@ -4821,7 +5119,294 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     return {
       summaryText: lines.join('\n\n'),
       stats,
+      structured,
     };
+  }
+
+  function normalizeLocalAiText(input: string): string {
+    return input
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9\s.$]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function runLocalAiProductSuggest(cleanQuery: string): Array<{ title: string; subtitle: string; url: string }> {
+    const clean = cleanQuery.trim().slice(0, 60);
+    const variants = [
+      { title: clean, subtitle: 'Presentación estándar', url: '' },
+      { title: `${clean} · Empaque 1 Kg / Unidad`, subtitle: 'Formato comercial', url: '' },
+      { title: `${clean} · Presentación 500 g`, subtitle: 'Uso diario', url: '' },
+      { title: `${clean} · Pack Familiar x3`, subtitle: 'Ahorro familiar', url: '' },
+      { title: `${clean} · Edición Premium`, subtitle: 'Selección destacada', url: '' },
+      { title: `${clean} · Combo Mayorista`, subtitle: 'Abastecimiento', url: '' },
+    ];
+    return variants;
+  }
+
+  function runLocalAiHelpQuery(params: {
+    message: string;
+    history?: Array<{ role?: string; text?: string }>;
+    grounded: Awaited<ReturnType<typeof buildGroundedCatalogContext>>;
+    isAdminUser: boolean;
+    context?: {
+      screen?: string;
+      userRole?: 'comprador' | 'vendedor' | 'admin';
+      docType?: string;
+      isAndroid?: boolean;
+      adminPanel?: boolean;
+    };
+    parsedMediaItems: Array<{
+      kind: 'image' | 'video' | 'audio' | 'document';
+      name: string;
+      mimeType: string;
+      data?: string;
+      textContent?: string;
+    }>;
+    textDocsNotes: string;
+  }): string {
+    const { message, grounded, isAdminUser, parsedMediaItems, textDocsNotes } = params;
+
+    if (!grounded.stats.connected && grounded.stats.storesCount === 0 && grounded.stats.productsCount === 0) {
+      throw new Error('LOCAL_AI_DB_UNAVAILABLE');
+    }
+
+    const requiresCloudMedia = parsedMediaItems.some(
+      (item) =>
+        item.kind === 'audio' ||
+        item.kind === 'image' ||
+        item.kind === 'video' ||
+        (item.kind === 'document' && !item.textContent)
+    );
+    if (requiresCloudMedia) {
+      throw new Error('LOCAL_AI_MEDIA_NEEDS_CLOUD_AI');
+    }
+
+    const { structured, stats } = grounded;
+    const norm = normalizeLocalAiText(message);
+    const rate = structured.exchangeRate?.rate || stats.exchangeRateUsd || 0;
+    const responses: string[] = [];
+
+    if (textDocsNotes.trim()) {
+      const docChunks = parsedMediaItems
+        .filter((m) => m.textContent)
+        .map((m) => {
+          const preview = m.textContent!.replace(/\s+/g, ' ').trim().slice(0, 320);
+          return `Archivo "${m.name}": ${preview}${m.textContent!.length > 320 ? '...' : ''}`;
+        });
+      if (docChunks.length > 0) {
+        responses.push(`Lectura local de documento(s) adjunto(s):\n${docChunks.join('\n')}`);
+      }
+    }
+
+    if (
+      isAdminUser &&
+      structured.adminQueues &&
+      /(cola|pendiente|aprobar|revisar|admin|kyc|rif|solicitud|moderaci|resumen)/.test(norm)
+    ) {
+      const q = structured.adminQueues;
+      responses.push(
+        `Colas pendientes en Consola Admin (Firestore en vivo):\n` +
+          `• Solicitudes de cuenta: ${q.accounts}\n` +
+          `• Verificaciones RIF/Cédula: ${q.rif}\n` +
+          `• Verificaciones KYC biométricas: ${q.kyc}\n` +
+          `• Productos por aprobar: ${q.products}\n` +
+          `• Comprobantes de pago por verificar: ${q.payments}\n` +
+          `• Tickets abiertos: ${q.openTickets}`
+      );
+    }
+
+    if (/(tasa|bcv|dolar|cambio|bolivar|ves|cuanto\s+es\s+\d+|convertir)/.test(norm)) {
+      if (rate > 0) {
+        const usdMatch = message.match(/\$\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*(?:usd|d[oó]lares?)/i);
+        const bsMatch = message.match(/(\d+(?:[.,]\d+)?)\s*(?:bs\.?|bol[ií]vares?|ves)\b/i);
+        let convNote = '';
+        if (usdMatch) {
+          const num = Number((usdMatch[1] || usdMatch[2]).replace(',', '.'));
+          if (num > 0) convNote = ` Equivalencia directa: $${num.toFixed(2)} = Bs. ${(num * rate).toFixed(2)}.`;
+        } else if (bsMatch) {
+          const num = Number(bsMatch[1].replace(',', '.'));
+          if (num > 0) convNote = ` Equivalencia directa: Bs. ${num.toFixed(2)} = $${(num / rate).toFixed(2)}.`;
+        }
+        responses.push(
+          `La tasa BCV activa en el sistema es Bs. ${rate.toFixed(2)} / USD (${structured.exchangeRate?.source || 'BCV'}).${convNote}`
+        );
+      } else {
+        responses.push('La tasa BCV está siendo sincronizada con la base de datos en este momento.');
+      }
+    }
+
+    if (/(comisi|80%|20%|ganancia|liquidaci|disponible\s+para\s+transferencia|transferir\s+a\s+tienda)/.test(norm)) {
+      const amountMatch = message.match(/\$?\s*(\d+(?:[.,]\d+)?)/);
+      let example = 'Ejemplo: por $6.00 en productos, $4.80 (80%) son para la tienda y $1.20 (20%) para AlExpressVE.';
+      if (amountMatch) {
+        const val = Number(amountMatch[1].replace(',', '.'));
+        if (val > 0 && val <= 100_000) {
+          const fin = calculateSubOrderFinancials(val, 0, rate > 0 ? rate : 1);
+          example = `Cálculo sobre $${val.toFixed(2)}: Tienda recibe $${fin.storeNetProductsUsd.toFixed(2)} (80%) y comisión AlExpressVE $${fin.alExpressCommissionUsd.toFixed(2)} (20%).`;
+        }
+      }
+      responses.push(
+        `${example} El costo de delivery tiene 0% de comisión y va íntegro al comercio. Los fondos pasan a "Disponible para transferencia" cuando el comprador confirma recepción, y luego Administración liquida y marca "Pagado".`
+      );
+    }
+
+    if (/(fiado|credito|despensa|almacen|pos)/.test(norm)) {
+      let despensaLive = '';
+      if (structured.despensaSales.length > 0) {
+        const fiados = structured.despensaSales.filter((d) => d.paymentType === 'fiado' || /fiado/.test(d.status));
+        const list = structured.despensaSales
+          .slice(0, 5)
+          .map((d) => `• #${d.id.slice(0, 8)} (${d.customer}): ${d.paymentType} · ${d.status} · $${d.totalUsd.toFixed(2)}`)
+          .join('\n');
+        despensaLive = `\nRegistros en Despensa (${structured.despensaSales.length}, ${fiados.length} fiados):\n${list}`;
+      }
+      responses.push(
+        `En Fiado: cuando el cliente solicita fiado online, el comprador debe confirmar la solicitud; si el comercio registra fiado o se confirma la solicitud, el stock se descuenta de inmediato aunque el pago quede pendiente en Despensa → Fiados.${despensaLive}`
+      );
+    }
+
+    if (/(pago\s*movil|donde\s+pago|cuenta\s+oficial|transferencia|pagar|checkout|metodo\s+de\s+pago)/.test(norm)) {
+      const pm = structured.payment;
+      const pmTxt =
+        pm.pagoMovilBank || pm.pagoMovilPhone
+          ? `Pago Móvil: ${pm.pagoMovilBank || 'Banco'} · Tel: ${pm.pagoMovilPhone || 'ver en checkout'}${pm.pagoMovilDoc ? ` · Doc: ${pm.pagoMovilDoc}` : ''}`
+          : 'Pago Móvil disponible en el checkout';
+      const trTxt =
+        pm.transferenciaBank || pm.transferenciaAccount
+          ? ` | Transferencia: ${pm.transferenciaBank} · Cuenta: ${pm.transferenciaAccount}${pm.transferenciaHolder ? ` (${pm.transferenciaHolder})` : ''}`
+          : '';
+      responses.push(
+        `Cuentas oficiales de AlExpressVE en Firestore: ${pmTxt}${trTxt}. Los pagos por adelantado son verificados manualmente por Administración antes del despacho.`
+      );
+    }
+
+    if (/(pedido|subpedido|estado\s+de\s+mis|compra|reembolso|ticket|cancelar|notificaci)/.test(norm)) {
+      const parts: string[] = [];
+      if (structured.userOrders.length > 0) {
+        parts.push(
+          `Tus pedidos recientes (${structured.userOrders.length}):\n` +
+            structured.userOrders
+              .slice(0, 6)
+              .map((o) => `• #${o.id.slice(0, 8)} (${o.store}): ${o.status} · $${o.totalUsd.toFixed(2)}`)
+              .join('\n')
+        );
+      } else {
+        parts.push('No tienes subpedidos registrados en este momento.');
+      }
+      if (structured.refunds.length > 0) {
+        parts.push(
+          `Reembolsos (${structured.refunds.length}): ` +
+            structured.refunds.map((r) => `$${r.amountUsd.toFixed(2)} (${r.status})`).join(', ')
+        );
+      }
+      if (structured.tickets.length > 0) {
+        parts.push(
+          `Tickets (${structured.tickets.length}): ` +
+            structured.tickets.map((t) => `"${t.subject}" (${t.status})`).join(', ')
+        );
+      }
+      parts.push(
+        'Recuerda: puedes cancelar directamente si tu pedido aún está en "Pago pendiente", "Pago aprobado" o "Pedido recibido por la tienda".'
+      );
+      responses.push(parts.join('\n'));
+    }
+
+    if (/(kyc|identidad|cedula|rif|biometr|validar\s+producto|aprobar\s+producto|codigo\s+de\s+barra|barcode|camara|pantalla)/.test(norm)) {
+      responses.push(
+        'Reglas de seguridad y validación: ni la IA ni el entorno visual observan tu pantalla ni validan identidades o productos. Las revisiones de Cédula, RIF, biometría (+18) y aprobación de productos las realizan únicamente administradores humanos. Al subir un producto, es obligatorio registrar su código de barras mediante la cámara.'
+      );
+    }
+
+    if (/(permiso|apk|android|windows|exe|ubicacion|gps)/.test(norm)) {
+      responses.push(
+        'En Web y Windows (.exe) la app solicita los permisos (cámara y GPS) directamente en el sistema/navegador. En Android APK, si un permiso fue bloqueado, se abre Ajustes → Aplicaciones → AlExpressVE para activarlo.'
+      );
+    }
+
+    if (/(delivery|envio|zona|tarifa|carrito\s+multitienda)/.test(norm)) {
+      const withDeliv = structured.stores.filter((s) => s.deliveryEnabled).length;
+      const noDeliv = structured.stores.length - withDeliv;
+      responses.push(
+        `El carrito multitienda agrupa productos por tienda y calcula el delivery por separado según cada comercio (gratis, tarifa fija o por zonas). Actualmente hay ${withDeliv} tienda(s) con delivery activo y ${noDeliv} en modo solo observación/calificación.`
+      );
+    }
+
+    const stopWords = new Set([
+      'que', 'cual', 'cuales', 'como', 'donde', 'cuando', 'cuanto', 'cuesta', 'vale', 'hay',
+      'tiene', 'tienen', 'tienda', 'tiendas', 'producto', 'productos', 'disponible', 'disponibles',
+      'ahora', 'hoy', 'para', 'con', 'sin', 'por', 'del', 'las', 'los', 'una', 'uno', 'unos',
+      'unas', 'sobre', 'esta', 'estan', 'quiero', 'busco', 'buscar', 'necesito', 'hola', 'buenas',
+      'dias', 'tardes', 'noches', 'precio', 'precios', 'oferta', 'ofertas', 'dime', 'muestra',
+      'ver', 'alexpressve', 'base', 'datos', 'firestore', 'y', 'o', 'de', 'la', 'el', 'en', 'un',
+    ]);
+    const rawTokens = norm
+      .split(/\s+/)
+      .filter((t) => t.length >= 2 && !stopWords.has(t));
+    const wantsCatalogOverview =
+      /(tienda|producto|catalogo|disponible|oferta|descuento|categoria|comprar|vende)/.test(norm);
+    const barcodeMatch = message.match(/\b\d{6,14}\b/);
+
+    if (barcodeMatch || rawTokens.length > 0 || wantsCatalogOverview) {
+      let matchedProducts = structured.products;
+      if (barcodeMatch) {
+        const code = barcodeMatch[0];
+        matchedProducts = structured.products.filter((p) => p.barcode.includes(code));
+      } else if (/(oferta|descuento|promoci|barat)/.test(norm) && rawTokens.length <= 1) {
+        const offers = structured.products.filter((p) => p.isOffer);
+        if (offers.length > 0) matchedProducts = offers;
+      } else if (rawTokens.length > 0) {
+        const scored = structured.products
+          .map((p) => {
+            const hay = normalizeLocalAiText(`${p.name} ${p.category} ${p.store} ${p.barcode}`);
+            let score = 0;
+            for (const tok of rawTokens) {
+              if (hay.includes(tok)) score += tok.length >= 4 ? 2 : 1;
+            }
+            return { p, score };
+          })
+          .filter((item) => item.score > 0)
+          .sort((a, b) => b.score - a.score);
+        matchedProducts = scored.map((s) => s.p);
+      }
+
+      if (matchedProducts.length > 0 && (rawTokens.length > 0 || wantsCatalogOverview || barcodeMatch)) {
+        const topProds = matchedProducts.slice(0, 6).map((p) => {
+          const eff = p.isOffer && p.offerPriceUsd > 0 ? p.offerPriceUsd : p.priceUsd;
+          const bsTxt = p.vesPrice !== null ? ` (~Bs. ${p.vesPrice.toFixed(2)})` : '';
+          return `• ${p.name} (${p.store}): $${eff.toFixed(2)}${p.isOffer ? ' [OFERTA]' : ''}${bsTxt} · Stock: ${p.stock}`;
+        });
+        responses.push(`Productos encontrados en Firestore (${matchedProducts.length}):\n${topProds.join('\n')}`);
+      } else if (rawTokens.length > 0 && responses.length === 0 && wantsCatalogOverview) {
+        responses.push(
+          `No encontré "${rawTokens.join(' ')}" en los ${structured.products.length} productos activos con stock ahora mismo en Firestore.`
+        );
+      }
+
+      if (wantsCatalogOverview || /(tienda|comercio)/.test(norm)) {
+        if (structured.stores.length > 0) {
+          const topStores = structured.stores.slice(0, 6).map((s) => {
+            return `• ${s.name} (${s.verified ? 'Verificada' : 'Sin check'} · ${s.deliveryEnabled ? 'Con delivery' : 'Solo catálogo'})`;
+          });
+          responses.push(`Tiendas activas en Firestore (${structured.stores.length}):\n${topStores.join('\n')}`);
+        } else {
+          responses.push('Actualmente hay 0 tiendas activas visibles en Firestore.');
+        }
+      }
+    }
+
+    if (responses.length === 0) {
+      const ratePart = rate > 0 ? ` Tasa BCV: Bs. ${rate.toFixed(2)} / USD.` : '';
+      const catPart =
+        structured.categories.length > 0
+          ? ` Categorías activas: ${structured.categories.slice(0, 6).join(', ')}.`
+          : '';
+      return `IA Local AlExpressVE conectada a Firestore (${stats.storesCount} tiendas activas, ${stats.productsCount} productos con stock).${ratePart}${catPart} Pregúntame por productos, precios en $ o Bs., tiendas con delivery, tasa BCV, pagos, fiados, comisiones 80%/20% o el estado de tus pedidos.`;
+    }
+
+    return responses.join('\n\n');
   }
 
   app.post('/api/help-ai', async (req, res) => {
@@ -4994,7 +5579,10 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       'Analiza detalladamente los medios adjuntos (audio, video o documento) usando los datos oficiales de la base de datos.';
 
     const hasUserMedia = parsedMediaItems.length > 0;
-    const orderedProviders = hasUserMedia ? getVisionProviderOrder() : getProviderOrder();
+    const localAiState = await getEffectiveLocalAiState(false, bearerToken);
+    const orderedProviders = hasUserMedia
+      ? getVisionProviderOrder(localAiState.activePrimary)
+      : getProviderOrder(localAiState.activePrimary);
     if (orderedProviders.length === 0) {
       const totalConfiguredAll =
         getConfiguredGroqKeys().length +
@@ -5003,8 +5591,8 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       res.status(503).json({
         error:
           totalConfiguredAll > 0
-            ? 'Las claves de IA configuradas fueron rechazadas, están suspendidas temporalmente o les falta Account ID (Cloudflare). Verifica tus claves activas en Consola Admin → API Keys o Settings > Secrets.'
-            : 'La IA de ayuda requiere configurar al menos un proveedor (Groq, Gemini, OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare o Cohere) en Consola Admin → API Keys o Secrets.',
+            ? 'Las claves de IA configuradas fueron rechazadas o están suspendidas temporalmente. Prueba y establece la IA Local gratuita o verifica tus claves (Groq, Gemini, OpenRouter, Mistral, Cerebras) en Consola Admin → API Keys.'
+            : 'La IA de ayuda requiere activar la IA Local gratuita (Consola Admin → Probar IA Local → Establecer cambios) o configurar al menos un proveedor (Groq, Gemini, OpenRouter, Mistral o Cerebras).',
       });
       return;
     }
@@ -5073,7 +5661,28 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     const providerErrors: string[] = [];
     for (const provider of orderedProviders) {
       try {
-        if (provider === 'groq') {
+        if (provider === 'ia_local') {
+          const localReply = runLocalAiHelpQuery({
+            message: effectiveMessage,
+            history,
+            grounded,
+            isAdminUser,
+            context,
+            parsedMediaItems,
+            textDocsNotes,
+          });
+          if (localReply) {
+            res.json({
+              reply: localReply,
+              mode: isAdminUser ? 'admin' : 'text',
+              isAdminMode: isAdminUser,
+              provider: 'ia_local',
+              dbGrounded: grounded.stats,
+            });
+            return;
+          }
+          providerErrors.push('ia_local: EMPTY_RESPONSE');
+        } else if (provider === 'groq') {
           const groqImages: string[] = [];
           const audioTranscripts: string[] = [];
           const unparsedMediaNotes: string[] = [];
@@ -5268,48 +5877,6 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
             return;
           }
           providerErrors.push('gemini: EMPTY_RESPONSE');
-        } else if (provider === 'cohere') {
-          const cohereMessages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [
-            { role: 'system', content: baseRules },
-          ];
-          if (Array.isArray(history)) {
-            for (const h of history.slice(-6)) {
-              if (
-                (h?.role === 'user' || h?.role === 'assistant' || h?.role === 'model') &&
-                typeof h.text === 'string' &&
-                h.text.trim()
-              ) {
-                cohereMessages.push({
-                  role: h.role === 'user' ? 'user' : 'assistant',
-                  content: h.text.trim().slice(0, 400),
-                });
-              }
-            }
-          }
-          const coherePrompt = `${safeHistory ? `Historial reciente:\n${safeHistory}\n\n` : ''}${
-            groundedData
-              ? `DATOS REALES EN VIVO DE FIRESTORE (${FIRESTORE_DATABASE_ID}):\n${groundedData}\n\n`
-              : ''
-          }${textDocsNotes ? `${textDocsNotes}\n\n` : ''}Contexto del usuario: ${ctxLines}\nSolicitud actual: ${effectiveMessage}`;
-          cohereMessages.push({ role: 'user', content: coherePrompt });
-
-          const rawReply = await callCohereChat({
-            messages: cohereMessages,
-            jsonMode: false,
-            maxTokens: 900,
-            timeoutMs: 14000,
-          });
-          if (rawReply) {
-            res.json({
-              reply: rawReply,
-              mode: isAdminUser ? 'admin' : 'text',
-              isAdminMode: isAdminUser,
-              provider: 'cohere',
-              dbGrounded: grounded.stats,
-            });
-            return;
-          }
-          providerErrors.push('cohere: EMPTY_RESPONSE');
         } else {
           const compatImages: string[] = [];
           const compatVisionCapable =
@@ -6118,11 +6685,17 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
 
       const groqSuggestPromise = (async () => {
         let suggestedList: { title: string; subtitle: string; url: string }[] = [];
+        const localAi = await getEffectiveLocalAiState();
         const suggestSystem =
           'Sugiere variantes comerciales reales de productos en Venezuela. Responde JSON {"items":[{"title":"...","subtitle":"..."}]}.';
         const suggestPrompt = `Lista 6 variantes o presentaciones comerciales reales en Venezuela para "${cleanQuery}".`;
-        for (const provider of getProviderOrder()) {
+        for (const provider of getProviderOrder(localAi.activePrimary)) {
           try {
+            if (provider === 'ia_local') {
+              suggestedList = runLocalAiProductSuggest(cleanQuery);
+              if (suggestedList.length > 0) break;
+              continue;
+            }
             let raw = '';
             if (provider === 'groq') {
               raw = await callGroqChat({
@@ -6138,15 +6711,6 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
               raw = await callGeminiChat({
                 systemInstruction: suggestSystem,
                 contents: suggestPrompt,
-                jsonMode: true,
-                timeoutMs: 5500,
-              });
-            } else if (provider === 'cohere') {
-              raw = await callCohereChat({
-                messages: [
-                  { role: 'system', content: suggestSystem },
-                  { role: 'user', content: suggestPrompt },
-                ],
                 jsonMode: true,
                 timeoutMs: 5500,
               });

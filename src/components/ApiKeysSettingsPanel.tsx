@@ -2,22 +2,34 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Bot,
   CheckCircle2,
+  Cpu,
   Database,
   KeyRound,
   Loader2,
   MapPin,
+  Play,
+  PowerOff,
   RefreshCw,
   Save,
+  ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import {
   AI_PROVIDER_IDS,
+  establishLocalAiPrimary,
   loadAdminConfigApiKeys,
   saveAdminConfigApiKeys,
   syncAdminApiKeysToBackend,
+  testLocalAiEngine,
   type AiProviderSaveInput,
 } from '../lib/api';
-import type { AiProviderId, PlatformApiKeysRuntimeStatus } from '../types';
+import type {
+  ExternalAiProviderId,
+  LocalAiStateSummary,
+  LocalAiTestResult,
+  PlatformApiKeyRecord,
+  PlatformApiKeysRuntimeStatus,
+} from '../types';
 import { PasswordInput } from './PasswordInput';
 
 interface ApiKeysSettingsPanelProps {
@@ -25,29 +37,28 @@ interface ApiKeysSettingsPanelProps {
 }
 
 interface AiProviderCardMeta {
-  id: AiProviderId;
+  id: ExternalAiProviderId;
   title: string;
   keyLabel: string;
   placeholder: string;
   backupPlaceholder: string;
   accentClass: string;
   roleLabel: string;
-  needsAccountId?: boolean;
 }
 
 const AI_PROVIDER_META: AiProviderCardMeta[] = [
   {
     id: 'groq',
-    title: 'API de Groq (Principal)',
+    title: 'API de Groq',
     keyLabel: 'Clave principal Groq (gsk_...)',
     placeholder: 'gsk_...',
     backupPlaceholder: 'gsk_..., gsk_...',
     accentClass: 'text-amber-600',
-    roleLabel: 'Prioridad #1 (Principal)',
+    roleLabel: 'Respaldo #1 (o principal sin IA Local)',
   },
   {
     id: 'gemini',
-    title: 'API de Gemini AI (Respaldo)',
+    title: 'API de Gemini AI',
     keyLabel: 'Clave principal Gemini AI (AQ....)',
     placeholder: 'AQ....',
     backupPlaceholder: 'AQ...., AQ....',
@@ -73,64 +84,26 @@ const AI_PROVIDER_META: AiProviderCardMeta[] = [
     roleLabel: 'Respaldo #4',
   },
   {
-    id: 'nvidia',
-    title: 'API de NVIDIA (API Catalog / NIM)',
-    keyLabel: 'Clave principal NVIDIA NIM (nvapi-...)',
-    placeholder: 'nvapi-...',
-    backupPlaceholder: 'nvapi-..., nvapi-...',
-    accentClass: 'text-lime-700',
-    roleLabel: 'Respaldo #5',
-  },
-  {
     id: 'cerebras',
     title: 'API de Cerebras',
     keyLabel: 'Clave principal Cerebras (csk-...)',
     placeholder: 'csk-...',
     backupPlaceholder: 'csk-..., csk-...',
     accentClass: 'text-cyan-700',
-    roleLabel: 'Respaldo #6',
-  },
-  {
-    id: 'sambanova',
-    title: 'API de SambaNova',
-    keyLabel: 'Clave principal SambaNova',
-    placeholder: 'sn_...',
-    backupPlaceholder: 'clave_1, clave_2',
-    accentClass: 'text-rose-600',
-    roleLabel: 'Respaldo #7',
-  },
-  {
-    id: 'cloudflare',
-    title: 'API de Cloudflare Workers AI',
-    keyLabel: 'API Token de Cloudflare Workers AI',
-    placeholder: 'Token de Cloudflare AI...',
-    backupPlaceholder: 'token_1, token_2',
-    accentClass: 'text-amber-700',
-    roleLabel: 'Respaldo #8',
-    needsAccountId: true,
-  },
-  {
-    id: 'cohere',
-    title: 'API de Cohere',
-    keyLabel: 'Clave principal Cohere',
-    placeholder: 'cohere_...',
-    backupPlaceholder: 'clave_1, clave_2',
-    accentClass: 'text-teal-700',
-    roleLabel: 'Respaldo #9',
+    roleLabel: 'Respaldo #5',
   },
 ];
 
-function createEmptyAiProviderState(): Record<AiProviderId, AiProviderSaveInput & { savedInDb: boolean }> {
+function createEmptyAiProviderState(): Record<
+  ExternalAiProviderId,
+  AiProviderSaveInput & { savedInDb: boolean }
+> {
   return {
     groq: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
     gemini: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
     openrouter: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
     mistral: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
-    nvidia: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
     cerebras: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
-    sambanova: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
-    cloudflare: { apiKey: '', apiKeys: '', accountId: '', active: true, savedInDb: false },
-    cohere: { apiKey: '', apiKeys: '', active: true, savedInDb: false },
   };
 }
 
@@ -147,6 +120,17 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
   const [storageBucket, setStorageBucket] = useState('');
   const [databaseActive, setDatabaseActive] = useState(true);
   const [databaseSavedInDb, setDatabaseSavedInDb] = useState(false);
+
+  const [localAiState, setLocalAiState] = useState<LocalAiStateSummary>({
+    enabled: false,
+    testedOk: false,
+    activePrimary: false,
+    mode: 'local_sin_api',
+  });
+  const [localAiSavedInDb, setLocalAiSavedInDb] = useState(false);
+  const [testingLocalAi, setTestingLocalAi] = useState(false);
+  const [establishingLocalAi, setEstablishingLocalAi] = useState(false);
+  const [localAiTestResult, setLocalAiTestResult] = useState<LocalAiTestResult | null>(null);
 
   const [aiProviders, setAiProviders] = useState(createEmptyAiProviderState);
 
@@ -170,13 +154,32 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
       setDatabaseActive(bundle.database.active);
       setDatabaseSavedInDb(bundle.database.existsInFirestore);
 
+      setLocalAiSavedInDb(bundle.ia_local.existsInFirestore);
+      const rtLocal = bundle.runtime?.localAi;
+      setLocalAiState({
+        enabled: Boolean(rtLocal?.enabled ?? (bundle.ia_local.active && bundle.ia_local.habilitadaPrincipal)),
+        testedOk: Boolean(rtLocal?.testedOk ?? bundle.ia_local.probadaOk),
+        activePrimary: Boolean(
+          rtLocal?.activePrimary ?? (bundle.ia_local.active && bundle.ia_local.habilitadaPrincipal && bundle.ia_local.probadaOk)
+        ),
+        mode: 'local_sin_api',
+        lastTestedAt: rtLocal?.lastTestedAt || bundle.ia_local.ultimoTestAt || undefined,
+        lastSummary: rtLocal?.lastSummary || bundle.ia_local.ultimoTestResumen || undefined,
+      });
+
+      const bundleByAiId: Record<ExternalAiProviderId, PlatformApiKeyRecord> = {
+        groq: bundle.groq,
+        gemini: bundle.gemini,
+        openrouter: bundle.openrouter,
+        mistral: bundle.mistral,
+        cerebras: bundle.cerebras,
+      };
       const nextAi = createEmptyAiProviderState();
       for (const id of AI_PROVIDER_IDS) {
-        const rec = bundle[id];
+        const rec = bundleByAiId[id];
         nextAi[id] = {
           apiKey: rec.apiKey,
           apiKeys: rec.apiKeys || '',
-          ...(id === 'cloudflare' ? { accountId: rec.accountId || '' } : {}),
           active: rec.active,
           savedInDb: rec.existsInFirestore,
         };
@@ -201,7 +204,7 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
   }, [refreshAll]);
 
   const updateProviderField = (
-    id: AiProviderId,
+    id: ExternalAiProviderId,
     patch: Partial<AiProviderSaveInput>
   ) => {
     setAiProviders((prev) => ({
@@ -215,7 +218,7 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
 
   const getRuntimeProviderSummary = (
     rt: PlatformApiKeysRuntimeStatus | undefined,
-    id: AiProviderId
+    id: ExternalAiProviderId
   ) => {
     if (!rt) return null;
     if (rt.aiProviders && rt.aiProviders[id]) {
@@ -223,7 +226,7 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
     }
     if (id === 'groq') {
       return {
-        id: 'groq' as AiProviderId,
+        id: 'groq' as const,
         label: 'Groq',
         configured: rt.groqKeyCount > 0,
         keyCount: rt.groqKeyCount,
@@ -234,7 +237,7 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
     }
     if (id === 'gemini') {
       return {
-        id: 'gemini' as AiProviderId,
+        id: 'gemini' as const,
         label: 'Gemini AI',
         configured: rt.geminiKeyCount > 0,
         keyCount: rt.geminiKeyCount,
@@ -250,6 +253,10 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
     const activeSummaries: string[] = [];
     const failedSummaries: string[] = [];
 
+    if (rt.localAi?.activePrimary) {
+      activeSummaries.push('IA Local Firestore (Principal · Sin APIs)');
+    }
+
     for (const meta of AI_PROVIDER_META) {
       const summary = getRuntimeProviderSummary(rt, meta.id);
       if (!summary) continue;
@@ -263,19 +270,102 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
     if (activeSummaries.length > 0) {
       return {
         ok: true,
-        text: `${prefix} Proveedores de IA activos: ${activeSummaries.join(', ')}.`,
+        text: `${prefix} Motores de IA activos: ${activeSummaries.join(', ')}.`,
       };
     }
     if (failedSummaries.length > 0) {
       return {
         ok: false,
-        text: `${prefix} Firestore conectado, pero los proveedores configurados reportan: ${failedSummaries.join(' · ')}.`,
+        text: `${prefix} Firestore conectado, pero las APIs de respaldo reportan: ${failedSummaries.join(' · ')}. Puedes activar IA Local arriba sin usar APIs.`,
       };
     }
     return {
       ok: false,
-      text: `${prefix} Firestore conectado, pero no hay proveedores de IA configurados todavía (Groq, Gemini, OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare o Cohere).`,
+      text: `${prefix} Firestore conectado. Prueba y establece la IA Local gratuita o configura claves de Groq, Gemini, OpenRouter, Mistral o Cerebras.`,
     };
+  };
+
+  const handleTestLocalAi = async () => {
+    if (testingLocalAi) return;
+    setTestingLocalAi(true);
+    setStatusNote(null);
+    try {
+      const result = await testLocalAiEngine();
+      setLocalAiTestResult(result);
+      if (result.ok) {
+        const msg = `Prueba de IA Local exitosa (${result.latencyMs} ms · ${result.storesCount} tiendas, ${result.productsCount} productos). Pulsa "Establecer cambios" para activarla como IA principal.`;
+        setStatusNote({ kind: 'success', text: msg });
+        onNotify?.('success', msg);
+      } else {
+        const msg = result.errorMessage || result.summary || 'La prueba de IA Local falló.';
+        setStatusNote({ kind: 'error', text: msg });
+        onNotify?.('error', msg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo ejecutar la prueba de IA Local.';
+      setLocalAiTestResult({
+        ok: false,
+        dbConnected: false,
+        databaseId: databaseId || 'ai-studio-alexpressve',
+        storesCount: 0,
+        productsCount: 0,
+        categoriesCount: 0,
+        exchangeRateUsd: null,
+        latencyMs: 0,
+        testedAt: new Date().toISOString(),
+        summary: msg,
+        sampleQuery: '',
+        sampleReply: '',
+        errorMessage: msg,
+      });
+      setStatusNote({ kind: 'error', text: msg });
+      onNotify?.('error', msg);
+    } finally {
+      setTestingLocalAi(false);
+    }
+  };
+
+  const handleEstablishLocalAi = async (enable: boolean) => {
+    if (establishingLocalAi) return;
+    if (enable && !localAiTestResult?.ok) {
+      setStatusNote({
+        kind: 'error',
+        text: 'Primero pulsa "Probar IA Local" y verifica que la prueba termine en éxito.',
+      });
+      return;
+    }
+    setEstablishingLocalAi(true);
+    setStatusNote(null);
+    try {
+      const testedSummary =
+        localAiTestResult?.summary ||
+        localAiState.lastSummary ||
+        'IA Local AlExpressVE verificada en Firestore';
+      const testedAt =
+        localAiTestResult?.testedAt || localAiState.lastTestedAt || new Date().toISOString();
+
+      const res = await establishLocalAiPrimary({
+        enabled: enable,
+        testedSummary,
+        testedAt,
+      });
+      setLocalAiSavedInDb(true);
+      setLocalAiState(res.localAi);
+      if (res.runtime) {
+        setRuntime(res.runtime);
+      }
+      const msg = enable
+        ? 'IA Local establecida como IA Principal en Firebase y backend (sin APIs ni pagos). Si falla, respaldan automáticamente Groq, Gemini, OpenRouter, Mistral y Cerebras.'
+        : 'IA Local desactivada como principal. El sistema usará las APIs externas configuradas.';
+      setStatusNote({ kind: enable ? 'success' : 'info', text: msg });
+      onNotify?.('success', msg);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo establecer el cambio de IA Local.';
+      setStatusNote({ kind: 'error', text: msg });
+      onNotify?.('error', msg);
+    } finally {
+      setEstablishingLocalAi(false);
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -284,15 +374,33 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
     setSaving(true);
     setStatusNote(null);
     try {
-      const aiPayload = {} as Record<AiProviderId, AiProviderSaveInput>;
-      for (const id of AI_PROVIDER_IDS) {
-        aiPayload[id] = {
-          apiKey: aiProviders[id].apiKey,
-          apiKeys: aiProviders[id].apiKeys,
-          ...(id === 'cloudflare' ? { accountId: aiProviders[id].accountId || '' } : {}),
-          active: aiProviders[id].active,
-        };
-      }
+      const aiPayload: Record<ExternalAiProviderId, AiProviderSaveInput> = {
+        groq: {
+          apiKey: aiProviders.groq.apiKey,
+          apiKeys: aiProviders.groq.apiKeys,
+          active: aiProviders.groq.active,
+        },
+        gemini: {
+          apiKey: aiProviders.gemini.apiKey,
+          apiKeys: aiProviders.gemini.apiKeys,
+          active: aiProviders.gemini.active,
+        },
+        openrouter: {
+          apiKey: aiProviders.openrouter.apiKey,
+          apiKeys: aiProviders.openrouter.apiKeys,
+          active: aiProviders.openrouter.active,
+        },
+        mistral: {
+          apiKey: aiProviders.mistral.apiKey,
+          apiKeys: aiProviders.mistral.apiKeys,
+          active: aiProviders.mistral.active,
+        },
+        cerebras: {
+          apiKey: aiProviders.cerebras.apiKey,
+          apiKeys: aiProviders.cerebras.apiKeys,
+          active: aiProviders.cerebras.active,
+        },
+      };
       const res = await saveAdminConfigApiKeys({
         databaseApiKey,
         databaseId,
@@ -306,16 +414,19 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
         googleMapsActive,
       });
       setDatabaseSavedInDb(true);
-      setAiProviders((prev) => {
-        const updated = { ...prev };
-        for (const id of AI_PROVIDER_IDS) {
-          updated[id] = { ...updated[id], savedInDb: true };
-        }
-        return updated;
-      });
+      setAiProviders((prev) => ({
+        groq: { ...prev.groq, savedInDb: true },
+        gemini: { ...prev.gemini, savedInDb: true },
+        openrouter: { ...prev.openrouter, savedInDb: true },
+        mistral: { ...prev.mistral, savedInDb: true },
+        cerebras: { ...prev.cerebras, savedInDb: true },
+      }));
       setMapsSavedInDb(true);
       if (res.runtime) {
         setRuntime(res.runtime);
+        if (res.runtime.localAi) {
+          setLocalAiState(res.runtime.localAi);
+        }
         const summary = summarizeAiRuntime(
           res.runtime,
           'API Keys guardadas en configuracion_alexpress/plataforma/API Keys.'
@@ -343,6 +454,9 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
     try {
       const res = await syncAdminApiKeysToBackend();
       setRuntime(res);
+      if (res.localAi) {
+        setLocalAiState(res.localAi);
+      }
       const summary = summarizeAiRuntime(res, 'Sincronizado con el servidor.');
       setStatusNote({ kind: summary.ok ? 'success' : 'info', text: summary.text });
       onNotify?.(summary.ok ? 'success' : 'error', summary.text);
@@ -361,19 +475,16 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
         <div>
           <h3 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
             <KeyRound className="w-5 h-5 text-amber-600" />
-            Subcolección API Keys en Base de Datos
+            IA Local en Base de Datos y Subcolección API Keys
           </h3>
           <p className="text-xs text-slate-600 mt-1">
             Ruta en Firestore:{' '}
             <span className="font-mono font-semibold text-slate-800">
               configuracion_alexpress / plataforma / API Keys
             </span>{' '}
-            (infraestructura: <span className="font-mono">database</span>, <span className="font-mono">google_maps</span>;
-            proveedores IA en cascada:{' '}
-            <span className="font-mono">
-              groq, gemini, openrouter, mistral, nvidia, cerebras, sambanova, cloudflare, cohere
-            </span>{' '}
-            — protegidos solo para Administradores).
+            (<span className="font-mono">database</span>, <span className="font-mono">ia_local</span>,{' '}
+            <span className="font-mono">google_maps</span> y respaldo API:{' '}
+            <span className="font-mono">groq, gemini, openrouter, mistral, cerebras</span> — solo Administradores).
           </p>
         </div>
 
@@ -405,10 +516,134 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
       {loading ? (
         <div className="flex items-center gap-2 py-6 text-xs text-slate-600">
           <Loader2 className="w-4 h-4 animate-spin text-amber-600" />
-          <span>Cargando documentos de configuracion_alexpress/plataforma/API Keys...</span>
+          <span>Cargando configuracion de IA Local y API Keys desde Firestore...</span>
         </div>
       ) : (
         <form onSubmit={handleSave} className="space-y-5">
+          {/* IA Local en Firestore (Sin APIs ni pagos) */}
+          <div className="rounded-2xl border-2 border-emerald-300 bg-gradient-to-br from-emerald-50/90 to-slate-50 p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Cpu className="w-5 h-5 text-emerald-700" />
+                  <h4 className="font-display font-extrabold text-base text-slate-950">
+                    IA Local AlExpressVE (Sin APIs · Gratis · Firestore)
+                  </h4>
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                      localAiState.activePrimary
+                        ? 'bg-emerald-700 text-white'
+                        : 'bg-amber-100 text-amber-900 border border-amber-300'
+                    }`}
+                  >
+                    {localAiState.activePrimary ? 'Activa como IA Principal (#1)' : 'No establecida'}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-700">
+                  Motor local inteligente conectado directamente a la base de datos Firestore (tiendas, productos,
+                  tasa BCV, pagos, pedidos, fiados y colas admin) sin pagar APIs ni consumir tokens externos. Si la IA
+                  Local llega a fallar, las APIs de Groq, Gemini, OpenRouter, Mistral y Cerebras actúan automáticamente como respaldo.
+                </p>
+              </div>
+
+              <span className="text-[11px] font-mono text-slate-600">
+                {localAiSavedInDb ? 'Configurada en Firebase' : 'Sin guardar aún'}
+              </span>
+            </div>
+
+            {localAiState.lastSummary && (
+              <div className="rounded-xl bg-white/90 border border-emerald-200 px-3.5 py-2.5 text-xs text-slate-800">
+                <p className="font-bold text-emerald-900 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                  Estado guardado en Firestore ({localAiState.activePrimary ? 'Principal activa' : 'Solo probada'})
+                </p>
+                <p className="mt-1 text-slate-700">{localAiState.lastSummary}</p>
+                {localAiState.lastTestedAt && (
+                  <p className="mt-0.5 text-[10px] font-mono text-slate-500">
+                    Última verificación: {new Date(localAiState.lastTestedAt).toLocaleString()}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {localAiTestResult && (
+              <div
+                className={`rounded-xl border p-3.5 text-xs space-y-2 ${
+                  localAiTestResult.ok
+                    ? 'bg-white border-emerald-300 text-slate-900'
+                    : 'bg-rose-50 border-rose-300 text-rose-950'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold flex items-center gap-1.5">
+                    <CheckCircle2
+                      className={`w-4 h-4 ${localAiTestResult.ok ? 'text-emerald-600' : 'text-rose-600'}`}
+                    />
+                    {localAiTestResult.ok
+                      ? 'Resultado de Probar IA Local: TODO FUNCIONA CORRECTAMENTE'
+                      : 'Resultado de Probar IA Local: FALLO DETECTADO'}
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-600">
+                    {localAiTestResult.latencyMs} ms · DB: {localAiTestResult.storesCount} tiendas,{' '}
+                    {localAiTestResult.productsCount} productos
+                    {localAiTestResult.exchangeRateUsd
+                      ? ` · BCV Bs. ${localAiTestResult.exchangeRateUsd.toFixed(2)}`
+                      : ''}
+                  </span>
+                </div>
+                <p className="text-slate-700">{localAiTestResult.summary}</p>
+                {localAiTestResult.ok && localAiTestResult.sampleReply && (
+                  <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-[11px] text-slate-800 space-y-1">
+                    <p className="font-semibold text-slate-600">
+                      Respuesta de prueba ({localAiTestResult.sampleQuery}):
+                    </p>
+                    <p className="whitespace-pre-wrap">{localAiTestResult.sampleReply}</p>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => void handleTestLocalAi()}
+                disabled={testingLocalAi || establishingLocalAi}
+                className="px-4 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                {testingLocalAi ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 text-emerald-400" />}
+                Probar IA Local
+              </button>
+
+              {localAiTestResult?.ok && (
+                <button
+                  type="button"
+                  onClick={() => void handleEstablishLocalAi(true)}
+                  disabled={establishingLocalAi || testingLocalAi}
+                  className="px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold shadow-sm inline-flex items-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  {establishingLocalAi ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  )}
+                  Establecer cambios
+                </button>
+              )}
+
+              {localAiState.activePrimary && (
+                <button
+                  type="button"
+                  onClick={() => void handleEstablishLocalAi(false)}
+                  disabled={establishingLocalAi || testingLocalAi}
+                  className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-bold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                >
+                  <PowerOff className="w-3.5 h-3.5 text-slate-500" />
+                  Desactivar IA Local (usar solo APIs)
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* Infraestructura Base: Base de Datos y Google Maps */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
@@ -520,16 +755,16 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
             </div>
           </div>
 
-          {/* Proveedores de IA en Cascada */}
+          {/* APIs de IA de Respaldo (si falla la IA Local) */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <h4 className="text-xs font-extrabold uppercase tracking-wide text-slate-700 flex items-center gap-1.5">
                 <Bot className="w-4 h-4 text-amber-600" />
-                Proveedores de IA en Cascada (Groq + 8 Respaldos Automáticos)
+                APIs de IA en Cascada (Respaldo si falla IA Local: Groq → Gemini → OpenRouter → Mistral → Cerebras)
               </h4>
               {runtime && typeof runtime.totalHealthyAiProviders === 'number' && (
                 <span className="text-[11px] font-semibold text-slate-700">
-                  {runtime.totalHealthyAiProviders}/9 proveedores con clave activa
+                  {runtime.totalHealthyAiProviders}/6 motores de IA listos
                 </span>
               )}
             </div>
@@ -558,21 +793,6 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
                     </div>
 
                     <div className="space-y-2 text-xs">
-                      {meta.needsAccountId && (
-                        <div>
-                          <label className="block font-semibold text-slate-700 mb-1">
-                            Cloudflare Account ID
-                          </label>
-                          <input
-                            type="text"
-                            value={entry.accountId || ''}
-                            onChange={(e) => updateProviderField(meta.id, { accountId: e.target.value })}
-                            placeholder="a1b2c3d4e5f6..."
-                            className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl font-mono text-xs"
-                          />
-                        </div>
-                      )}
-
                       <div>
                         <label className="block font-semibold text-slate-700 mb-1">{meta.keyLabel}</label>
                         <PasswordInput
@@ -626,8 +846,9 @@ export const ApiKeysSettingsPanel: React.FC<ApiKeysSettingsPanelProps> = ({ onNo
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <p className="text-[11px] text-slate-500">
-              Todas las API Keys se guardan en{' '}
-              <span className="font-mono">configuracion_alexpress/plataforma/API Keys</span> y se sincronizan con el backend (cascada Groq → Gemini → OpenRouter → Mistral → NVIDIA NIM → Cerebras → SambaNova → Cloudflare → Cohere).
+              Las claves se guardan en{' '}
+              <span className="font-mono">configuracion_alexpress/plataforma/API Keys</span> y se sincronizan con el backend
+              (IA Local → Groq → Gemini → OpenRouter → Mistral → Cerebras).
             </p>
             <button
               type="submit"

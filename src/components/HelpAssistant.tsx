@@ -354,7 +354,8 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
           const geminiHealthy = s.geminiHealthyCount ?? 0;
           const providerList = Object.values(s.aiProviders || {});
           const anyProviderHealthy = providerList.some((p) => (p?.healthyCount ?? 0) > 0);
-          const isReady = Boolean(s.ready ?? (groqHealthy > 0 || geminiHealthy > 0 || anyProviderHealthy));
+          const localActive = Boolean(s.localAi?.activePrimary || (s.aiProviders?.ia_local?.healthyCount ?? 0) > 0);
+          const isReady = Boolean(s.ready ?? (localActive || groqHealthy > 0 || geminiHealthy > 0 || anyProviderHealthy));
           setAiOnline(isReady);
           if (!isReady) {
             const dbSummary = s.dbConnected
@@ -363,7 +364,9 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 ? `Error de conexión Firestore (${s.dbError})`
                 : 'Base de datos Firestore sin respuesta';
 
-            const configuredProviders = providerList.filter((p) => p && (p.keyCount > 0 || p.configured));
+            const configuredProviders = providerList.filter(
+              (p) => p && p.id !== 'ia_local' && (p.keyCount > 0 || p.configured)
+            );
             if (configuredProviders.length > 0) {
               const parts = configuredProviders.map((p) => {
                 const statusTxt = p.statusCounts
@@ -374,14 +377,14 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 return `${p.label || p.id}: ${statusTxt || 'sin respuesta'}${p.errorMessage ? ` (${p.errorMessage})` : ''}`;
               });
               setAiStatusHint(
-                `${dbSummary}. ${parts.join(' · ')}. Revisa tus claves en Settings > Secrets o Admin → API Keys. Soporte humano y Tickets están activos.`
+                `${dbSummary}. ${parts.join(' · ')}. Activa IA Local o revisa tus claves (Groq, Gemini, OpenRouter, Mistral, Cerebras) en Consola Admin → API Keys. Soporte humano y Tickets están activos.`
               );
             } else {
               const noGroq = !s.groqConfigured || s.groqKeyCount === 0;
               const noGemini = !s.geminiConfigured || (s.geminiKeyCount ?? 0) === 0;
               if (noGroq && noGemini) {
                 setAiStatusHint(
-                  `${dbSummary}, pero falta configurar al menos un proveedor de IA (Groq, Gemini, OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare o Cohere) en Secrets o Consola Admin → API Keys. Soporte humano y Tickets están activos.`
+                  `${dbSummary}, pero falta activar IA Local o configurar al menos un proveedor de IA (Groq, Gemini, OpenRouter, Mistral o Cerebras) en Secrets o Consola Admin → API Keys. Soporte humano y Tickets están activos.`
                 );
               } else {
                 const parts: string[] = [];
@@ -406,7 +409,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                   );
                 }
                 setAiStatusHint(
-                  `${dbSummary}. ${parts.join(' · ')}. Revisa tus claves en Settings > Secrets o Admin → API Keys. Soporte humano y Tickets están activos.`
+                  `${dbSummary}. ${parts.join(' · ')}. Activa IA Local o revisa tus claves en Settings > Secrets o Admin → API Keys. Soporte humano y Tickets están activos.`
                 );
               }
             }

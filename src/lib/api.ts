@@ -88,6 +88,7 @@ import type {
   DeviceRecord,
   DocType,
   ExchangeRateInfo,
+  ExternalAiProviderId,
   GeoAddressAnalysis,
   GeoCheckResult,
   GeoSearchResult,
@@ -96,6 +97,8 @@ import type {
   HelpChatMessage,
   IdentityVerificationResult,
   LegalAccountingRecord,
+  LocalAiStateSummary,
+  LocalAiTestResult,
   MasterPurchase,
   MerchantAccount,
   MerchantVerificationRequest,
@@ -6659,6 +6662,7 @@ export async function getAiStatus(probe = false): Promise<{
   configured: boolean;
   ready?: boolean;
   provider?: string;
+  localAi?: LocalAiStateSummary;
   groqConfigured: boolean;
   groqKeyCount: number;
   groqHealthyCount?: number;
@@ -8258,33 +8262,27 @@ export async function deleteUnverifiedDespensaSale(saleId: string): Promise<void
 }
 
 export const CONFIG_PLATFORM_DOC_ID = 'plataforma';
+export const CONFIG_LOCAL_AI_DOC_ID = 'ia_local';
 export const CONFIG_API_KEYS_SUBCOLLECTION = 'API Keys';
 
-export const AI_PROVIDER_IDS: AiProviderId[] = [
+export const AI_PROVIDER_IDS: ExternalAiProviderId[] = [
   'groq',
   'gemini',
   'openrouter',
   'mistral',
-  'nvidia',
   'cerebras',
-  'sambanova',
-  'cloudflare',
-  'cohere',
 ];
 
 export const AI_PROVIDER_DEFAULT_LABELS: Record<AiProviderId, string> = {
-  groq: 'API de Groq IA (Principal)',
-  gemini: 'API de Gemini AI (Respaldo)',
+  ia_local: 'IA Local AlExpressVE (Base de Datos Firestore · Sin APIs)',
+  groq: 'API de Groq IA (Respaldo #1)',
+  gemini: 'API de Gemini AI (Respaldo #2)',
   openrouter: 'API de OpenRouter',
   mistral: 'API de Mistral AI',
-  nvidia: 'API de NVIDIA (API Catalog / NIM)',
   cerebras: 'API de Cerebras',
-  sambanova: 'API de SambaNova',
-  cloudflare: 'API de Cloudflare Workers AI',
-  cohere: 'API de Cohere',
 };
 
-function isAiProviderId(id: PlatformApiKeyId): id is AiProviderId {
+function isExternalAiProviderId(id: PlatformApiKeyId): id is ExternalAiProviderId {
   return (AI_PROVIDER_IDS as string[]).includes(id);
 }
 
@@ -8305,14 +8303,29 @@ function buildDefaultPlatformApiKeyRecord(id: PlatformApiKeyId): PlatformApiKeyR
       existsInFirestore: false,
     };
   }
-  if (isAiProviderId(id)) {
+  if (id === 'ia_local') {
+    return {
+      id: 'ia_local',
+      provider: 'ia_local',
+      label: AI_PROVIDER_DEFAULT_LABELS.ia_local,
+      apiKey: 'local-engine-v1',
+      modo: 'local_sin_api',
+      habilitadaPrincipal: false,
+      probadaOk: false,
+      ultimoTestResumen: '',
+      ultimoTestAt: '',
+      active: false,
+      origin: 'admin_panel',
+      existsInFirestore: false,
+    };
+  }
+  if (isExternalAiProviderId(id)) {
     return {
       id,
       provider: id,
       label: AI_PROVIDER_DEFAULT_LABELS[id],
       apiKey: '',
       apiKeys: '',
-      ...(id === 'cloudflare' ? { accountId: '' } : {}),
       active: true,
       origin: 'admin_panel',
       existsInFirestore: false,
@@ -8344,9 +8357,6 @@ function mapPlatformApiKeyDoc(
     ...(typeof data.api_keys === 'string' || defaults.apiKeys !== undefined
       ? { apiKeys: String(data.api_keys ?? defaults.apiKeys ?? '') }
       : {}),
-    ...(typeof data.account_id === 'string' || defaults.accountId !== undefined
-      ? { accountId: String(data.account_id ?? defaults.accountId ?? '') }
-      : {}),
     ...(typeof data.database_id === 'string' || defaults.databaseId !== undefined
       ? { databaseId: String(data.database_id ?? defaults.databaseId ?? '') }
       : {}),
@@ -8361,6 +8371,21 @@ function mapPlatformApiKeyDoc(
       : {}),
     ...(typeof data.storage_bucket === 'string' || defaults.storageBucket !== undefined
       ? { storageBucket: String(data.storage_bucket ?? defaults.storageBucket ?? '') }
+      : {}),
+    ...(typeof data.modo === 'string' || defaults.modo !== undefined
+      ? { modo: String(data.modo ?? defaults.modo ?? '') }
+      : {}),
+    ...(typeof data.habilitada_principal === 'boolean' || defaults.habilitadaPrincipal !== undefined
+      ? { habilitadaPrincipal: Boolean(data.habilitada_principal ?? defaults.habilitadaPrincipal ?? false) }
+      : {}),
+    ...(typeof data.probada_ok === 'boolean' || defaults.probadaOk !== undefined
+      ? { probadaOk: Boolean(data.probada_ok ?? defaults.probadaOk ?? false) }
+      : {}),
+    ...(typeof data.ultimo_test_resumen === 'string' || defaults.ultimoTestResumen !== undefined
+      ? { ultimoTestResumen: String(data.ultimo_test_resumen ?? defaults.ultimoTestResumen ?? '') }
+      : {}),
+    ...(typeof data.ultimo_test_at === 'string' || defaults.ultimoTestAt !== undefined
+      ? { ultimoTestAt: String(data.ultimo_test_at ?? defaults.ultimoTestAt ?? '') }
       : {}),
     active: data.activa !== false,
     origin:
@@ -8389,31 +8414,43 @@ export async function loadAdminConfigApiKeys(): Promise<PlatformApiKeysBundle> {
 
   const [
     database,
+    iaLocalKeyDoc,
+    iaLocalConfigSnap,
     groq,
     gemini,
     openrouter,
     mistral,
-    nvidia,
     cerebras,
-    sambanova,
-    cloudflare,
-    cohere,
     googleMaps,
     runtime,
   ] = await Promise.all([
     readKeyDoc('database'),
+    readKeyDoc('ia_local'),
+    getDoc(doc(db, COLLECTIONS.CONFIG, CONFIG_LOCAL_AI_DOC_ID)).catch(() => null),
     readKeyDoc('groq'),
     readKeyDoc('gemini'),
     readKeyDoc('openrouter'),
     readKeyDoc('mistral'),
-    readKeyDoc('nvidia'),
     readKeyDoc('cerebras'),
-    readKeyDoc('sambanova'),
-    readKeyDoc('cloudflare'),
-    readKeyDoc('cohere'),
     readKeyDoc('google_maps'),
     apiFetch<PlatformApiKeysRuntimeStatus>('/api/admin/api-keys/runtime-status').catch(() => undefined),
   ]);
+
+  let iaLocal = iaLocalKeyDoc;
+  if (iaLocalConfigSnap && iaLocalConfigSnap.exists()) {
+    const cfgData = iaLocalConfigSnap.data() as Record<string, unknown>;
+    if (!iaLocal.existsInFirestore) {
+      iaLocal = {
+        ...iaLocal,
+        active: cfgData.activa === true,
+        habilitadaPrincipal: cfgData.habilitada_principal === true,
+        probadaOk: cfgData.probada_ok === true,
+        ultimoTestResumen: typeof cfgData.ultimo_test_resumen === 'string' ? cfgData.ultimo_test_resumen : '',
+        ultimoTestAt: typeof cfgData.ultimo_test_at === 'string' ? cfgData.ultimo_test_at : '',
+        existsInFirestore: true,
+      };
+    }
+  }
 
   if (!googleMaps.apiKey && runtime?.googleMapsConfigured) {
     const mapsCfg = await getMapsConfig().catch(() => ({ apiKey: '' }));
@@ -8425,15 +8462,12 @@ export async function loadAdminConfigApiKeys(): Promise<PlatformApiKeysBundle> {
 
   return {
     database,
+    ia_local: iaLocal,
     groq,
     gemini,
     openrouter,
     mistral,
-    nvidia,
     cerebras,
-    sambanova,
-    cloudflare,
-    cohere,
     google_maps: googleMaps,
     runtime,
   };
@@ -8445,10 +8479,92 @@ export async function syncAdminApiKeysToBackend(): Promise<
   return await apiFetch('/api/admin/api-keys/sync', { method: 'POST' });
 }
 
+export async function testLocalAiEngine(): Promise<LocalAiTestResult> {
+  return await apiFetch<LocalAiTestResult>('/api/admin/local-ai/test', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+}
+
+export async function establishLocalAiPrimary(input: {
+  enabled: boolean;
+  testedSummary: string;
+  testedAt: string;
+}): Promise<{
+  ok: boolean;
+  localAi: LocalAiStateSummary;
+  runtime?: PlatformApiKeysRuntimeStatus & { ok: boolean; loadedFromFirestore: boolean };
+}> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sesión de administrador no activa.');
+
+  const batch = writeBatch(db);
+  const summarySafe = input.testedSummary.trim().slice(0, 400);
+  const testedAtSafe = (input.testedAt || new Date().toISOString()).trim().slice(0, 60);
+
+  batch.set(
+    doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID),
+    {
+      api_keys_subcollection: CONFIG_API_KEYS_SUBCOLLECTION,
+      ia_local_activa: input.enabled,
+      updated_by: user.uid,
+      updated_at: serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  batch.set(doc(db, COLLECTIONS.CONFIG, CONFIG_LOCAL_AI_DOC_ID), {
+    modo: 'local_sin_api',
+    activa: input.enabled,
+    habilitada_principal: input.enabled,
+    probada_ok: true,
+    ultimo_test_resumen: summarySafe,
+    ultimo_test_at: testedAtSafe,
+    updated_by: user.uid,
+    updated_at: serverTimestamp(),
+  });
+
+  batch.set(
+    doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID, CONFIG_API_KEYS_SUBCOLLECTION, 'ia_local'),
+    {
+      provider: 'ia_local',
+      label: AI_PROVIDER_DEFAULT_LABELS.ia_local,
+      api_key: 'local-engine-v1',
+      modo: 'local_sin_api',
+      activa: input.enabled,
+      habilitada_principal: input.enabled,
+      probada_ok: true,
+      ultimo_test_resumen: summarySafe,
+      ultimo_test_at: testedAtSafe,
+      origen: 'admin_panel',
+      updated_by: user.uid,
+      updated_at: serverTimestamp(),
+    }
+  );
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.WRITE, `${COLLECTIONS.CONFIG}/${CONFIG_LOCAL_AI_DOC_ID}`);
+    }
+    throw err;
+  }
+
+  return await apiFetch('/api/admin/local-ai/establish', {
+    method: 'POST',
+    body: JSON.stringify({
+      enabled: input.enabled,
+      testedOk: true,
+      testedSummary: summarySafe,
+      testedAt: testedAtSafe,
+    }),
+  });
+}
+
 export interface AiProviderSaveInput {
   apiKey: string;
   apiKeys: string;
-  accountId?: string;
   active: boolean;
 }
 
@@ -8460,7 +8576,7 @@ export async function saveAdminConfigApiKeys(input: {
   appId: string;
   storageBucket: string;
   databaseActive: boolean;
-  aiProviders: Record<AiProviderId, AiProviderSaveInput>;
+  aiProviders: Record<ExternalAiProviderId, AiProviderSaveInput>;
   googleMapsApiKey: string;
   googleMapsActive: boolean;
 }): Promise<{
@@ -8512,9 +8628,6 @@ export async function saveAdminConfigApiKeys(input: {
       updated_by: user.uid,
       updated_at: serverTimestamp(),
     };
-    if (providerId === 'cloudflare' && entry.accountId !== undefined) {
-      docData.account_id = entry.accountId.trim().slice(0, 160);
-    }
     batch.set(
       doc(db, COLLECTIONS.CONFIG, CONFIG_PLATFORM_DOC_ID, CONFIG_API_KEYS_SUBCOLLECTION, providerId),
       docData

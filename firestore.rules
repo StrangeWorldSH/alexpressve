@@ -573,14 +573,41 @@ service cloud.firestore {
       allow delete: if isSuperAdmin() && isValidId(docId) && docId != request.auth.uid;
     }
 
+    function isValidLocalAiConfigDoc(data) {
+      return data.keys().hasAll(['modo', 'activa', 'habilitada_principal', 'probada_ok', 'updated_by', 'updated_at'])
+        && data.keys().hasOnly([
+          'modo',
+          'activa',
+          'habilitada_principal',
+          'probada_ok',
+          'ultimo_test_resumen',
+          'ultimo_test_at',
+          'updated_by',
+          'updated_at'
+        ])
+        && data.modo == 'local_sin_api'
+        && data.activa is bool
+        && data.habilitada_principal is bool
+        && data.probada_ok is bool
+        && (!data.habilitada_principal || (data.activa && data.probada_ok))
+        && (!('ultimo_test_resumen' in data) || (data.ultimo_test_resumen is string && data.ultimo_test_resumen.size() <= 400))
+        && (!('ultimo_test_at' in data) || (data.ultimo_test_at is string && data.ultimo_test_at.size() <= 60))
+        && data.updated_by is string && data.updated_by == request.auth.uid
+        && data.updated_at == request.time;
+    }
+
     // 0b. Platform Configuration (public safe config + restricted admin payment security vault)
     match /configuracion_alexpress/{configId} {
-      allow get: if configId in ['metodos_pago', 'tasa_cambio', 'plataforma']
+      allow get: if configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'ia_local']
         || (isSignedIn() && configId == 'soporte_estado')
         || isAdmin();
       allow list: if isAdmin();
       allow create, update: if isAdmin() && (
         (configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'soporte_estado'] && incoming().updated_at == request.time)
+        || (
+          configId == 'ia_local'
+          && isValidLocalAiConfigDoc(incoming())
+        )
         || (
           configId == 'seguridad_pagos'
           && incoming().keys().hasAll(['key_hash', 'key_salt', 'configured_by', 'updated_at'])
@@ -619,12 +646,16 @@ service cloud.firestore {
           'label',
           'api_key',
           'api_keys',
-          'account_id',
           'database_id',
           'project_id',
           'auth_domain',
           'app_id',
           'storage_bucket',
+          'modo',
+          'habilitada_principal',
+          'probada_ok',
+          'ultimo_test_resumen',
+          'ultimo_test_at',
           'activa',
           'origen',
           'updated_at',
@@ -632,34 +663,35 @@ service cloud.firestore {
         ])
         && data.provider in [
           'database',
+          'ia_local',
           'groq',
           'gemini',
           'openrouter',
           'mistral',
-          'nvidia',
           'cerebras',
-          'sambanova',
-          'cloudflare',
-          'cohere',
           'google_maps'
         ]
         && data.provider == apiKeyId
         && data.label is string && data.label.size() >= 2 && data.label.size() <= 120
         && data.api_key is string && data.api_key.size() <= 2000
         && (!('api_keys' in data) || (data.api_keys is string && data.api_keys.size() <= 4000))
-        && (!('account_id' in data) || (data.account_id is string && data.account_id.size() <= 160))
         && (!('database_id' in data) || (data.database_id is string && data.database_id.size() <= 160))
         && (!('project_id' in data) || (data.project_id is string && data.project_id.size() <= 120))
         && (!('auth_domain' in data) || (data.auth_domain is string && data.auth_domain.size() <= 160))
         && (!('app_id' in data) || (data.app_id is string && data.app_id.size() <= 160))
         && (!('storage_bucket' in data) || (data.storage_bucket is string && data.storage_bucket.size() <= 160))
+        && (!('modo' in data) || (data.modo is string && data.modo.size() <= 40))
+        && (!('habilitada_principal' in data) || data.habilitada_principal is bool)
+        && (!('probada_ok' in data) || data.probada_ok is bool)
+        && (!('ultimo_test_resumen' in data) || (data.ultimo_test_resumen is string && data.ultimo_test_resumen.size() <= 400))
+        && (!('ultimo_test_at' in data) || (data.ultimo_test_at is string && data.ultimo_test_at.size() <= 60))
         && data.activa is bool
         && data.origen in ['firebase_config', 'admin_panel', 'server_env']
         && data.updated_by is string && data.updated_by == request.auth.uid
         && data.updated_at == request.time;
     }
 
-    // Admin-only API Keys subcollection storing Database, Google Maps, and AI providers under configuracion_alexpress/plataforma/API Keys
+    // Admin-only API Keys subcollection storing Database, Local AI, Google Maps, and AI providers under configuracion_alexpress/plataforma/API Keys
     match /configuracion_alexpress/{configId}/{apiKeysCol}/{apiKeyId} {
       allow get, list: if configId == 'plataforma'
         && apiKeysCol == 'API Keys'
@@ -669,15 +701,12 @@ service cloud.firestore {
         && isValidId(apiKeyId)
         && apiKeyId in [
           'database',
+          'ia_local',
           'groq',
           'gemini',
           'openrouter',
           'mistral',
-          'nvidia',
           'cerebras',
-          'sambanova',
-          'cloudflare',
-          'cohere',
           'google_maps'
         ]
         && isAdmin()
@@ -687,15 +716,12 @@ service cloud.firestore {
         && isValidId(apiKeyId)
         && apiKeyId in [
           'database',
+          'ia_local',
           'groq',
           'gemini',
           'openrouter',
           'mistral',
-          'nvidia',
           'cerebras',
-          'sambanova',
-          'cloudflare',
-          'cohere',
           'google_maps'
         ]
         && isAdmin()

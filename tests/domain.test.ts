@@ -249,15 +249,19 @@ test('GitHub workflows forward required frontend/backend secrets and Dockerfile 
     'GROQ_API_KEYS',
     'OPENROUTER_API_KEY',
     'MISTRAL_API_KEY',
-    'NVIDIA_API_KEY',
     'CEREBRAS_API_KEY',
+    'GOOGLE_MAPS_API_KEY',
+  ]) {
+    assert.equal(backendWf.includes(secretName), true, `deploy-backend.yml missing ${secretName}`);
+  }
+  for (const removedSecret of [
+    'NVIDIA_API_KEY',
     'SAMBANOVA_API_KEY',
     'CLOUDFLARE_ACCOUNT_ID',
     'CLOUDFLARE_API_KEY',
     'COHERE_API_KEY',
-    'GOOGLE_MAPS_API_KEY',
   ]) {
-    assert.equal(backendWf.includes(secretName), true, `deploy-backend.yml missing ${secretName}`);
+    assert.equal(backendWf.includes(removedSecret), false, `deploy-backend.yml still includes ${removedSecret}`);
   }
   assert.ok(fs.existsSync('Dockerfile'));
 });
@@ -763,111 +767,139 @@ test('Web and Windows EXE request permissions directly while Android APK opens A
   assert.equal(psScript.includes('call.getString("permission", "")'), true);
 });
 
-test('Help AI cascades through Groq, Gemini, OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare, and Cohere with live Firestore grounding', () => {
+test('Local AI runs without paid APIs on Firestore and cascades to Groq, Gemini, OpenRouter, Mistral, and Cerebras with removed providers purged', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('dbConnected'), true);
   assert.equal(serverCode.includes('dbGrounded'), true);
+  assert.equal(serverCode.includes('runLocalAiHelpQuery'), true);
+  assert.equal(serverCode.includes('runLocalAiProductSuggest'), true);
+  assert.equal(serverCode.includes('getEffectiveLocalAiState'), true);
+  assert.equal(serverCode.includes("'/api/admin/local-ai/test'"), true);
+  assert.equal(serverCode.includes("'/api/admin/local-ai/establish'"), true);
   assert.equal(serverCode.includes('groqStatusCounts'), true);
   assert.equal(serverCode.includes('geminiStatusCounts'), true);
   assert.equal(serverCode.includes('callGeminiChat'), true);
   assert.equal(serverCode.includes('/AQ\\.[A-Za-z0-9._-]+/g'), true);
   assert.equal(serverCode.includes('/^[A-Za-z0-9._-]+$/.test(clean)'), true);
   assert.equal(serverCode.includes('callOpenAiCompatibleProviderChat'), true);
-  assert.equal(serverCode.includes('callCohereChat'), true);
   assert.equal(serverCode.includes('probeAllAiProvidersStatus'), true);
   assert.equal(serverCode.includes('https://openrouter.ai/api/v1/chat/completions'), true);
   assert.equal(serverCode.includes('https://api.mistral.ai/v1/chat/completions'), true);
-  assert.equal(serverCode.includes('https://integrate.api.nvidia.com/v1/chat/completions'), true);
   assert.equal(serverCode.includes('https://api.cerebras.ai/v1/chat/completions'), true);
-  assert.equal(serverCode.includes('https://api.sambanova.ai/v1/chat/completions'), true);
-  assert.equal(serverCode.includes('https://api.cloudflare.com/client/v4/accounts/'), true);
-  assert.equal(serverCode.includes('https://api.cohere.com/v2/chat'), true);
+
+  // Purged providers must not appear in server.ts
+  for (const removed of [
+    'callCohereChat',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'integrate.api.nvidia.com',
+    'api.sambanova.ai',
+    'api.cloudflare.com',
+    'api.cohere.com',
+  ]) {
+    assert.equal(serverCode.includes(removed), false, `server.ts still contains ${removed}`);
+  }
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('await persistenceReady;'), true);
   assert.equal(apiCode.includes('dbConnected?: boolean;'), true);
   assert.equal(apiCode.includes('geminiConfigured?: boolean;'), true);
   assert.equal(apiCode.includes('aiProviders?: Partial<Record<AiProviderId, AiProviderRuntimeSummary>>;'), true);
+  assert.equal(apiCode.includes('localAi?: LocalAiStateSummary;'), true);
+  assert.equal(apiCode.includes('export async function testLocalAiEngine'), true);
+  assert.equal(apiCode.includes('export async function establishLocalAiPrimary'), true);
 
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes('BD Firestore en vivo'), true);
   assert.equal(helpCode.includes('res.dbGrounded'), true);
-  assert.equal(helpCode.includes('OpenRouter, Mistral, NVIDIA NIM, Cerebras, SambaNova, Cloudflare o Cohere'), true);
+  assert.equal(helpCode.includes('OpenRouter, Mistral o Cerebras'), true);
+  for (const removedLabel of ['NVIDIA', 'SambaNova', 'Cloudflare', 'Cohere']) {
+    assert.equal(helpCode.includes(removedLabel), false, `HelpAssistant.tsx still mentions ${removedLabel}`);
+  }
 });
 
-test('Configuracion API Keys subcollection stores all 11 infrastructure and AI providers under admin-only Firestore rules and syncs with backend', () => {
+test('Configuracion API Keys subcollection and Local AI config store ia_local + 5 fallback AI APIs under admin-only Firestore rules', () => {
   const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
     entities: {
       PlatformApiKeyEntry?: {
         properties?: {
           provider?: { enum?: string[] };
           account_id?: unknown;
+          habilitada_principal?: unknown;
+          probada_ok?: unknown;
         };
       };
     };
     firestore: Record<string, unknown>;
   };
   assert.ok(blueprint.entities.PlatformApiKeyEntry);
-  assert.ok(blueprint.entities.PlatformApiKeyEntry.properties?.account_id);
+  assert.equal(blueprint.entities.PlatformApiKeyEntry.properties?.account_id, undefined);
+  assert.ok(blueprint.entities.PlatformApiKeyEntry.properties?.habilitada_principal);
+  assert.ok(blueprint.entities.PlatformApiKeyEntry.properties?.probada_ok);
   assert.deepEqual(blueprint.entities.PlatformApiKeyEntry.properties?.provider?.enum, [
     'database',
+    'ia_local',
     'groq',
     'gemini',
     'openrouter',
     'mistral',
-    'nvidia',
     'cerebras',
-    'sambanova',
-    'cloudflare',
-    'cohere',
     'google_maps',
   ]);
   assert.ok(blueprint.firestore['/configuracion_alexpress/{configId}/API Keys/{apiKeyId}']);
 
   const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
   assert.equal(rulesCode.includes("apiKeysCol == 'API Keys'"), true);
+  assert.equal(rulesCode.includes('isValidLocalAiConfigDoc'), true);
+  assert.equal(rulesCode.includes("configId == 'ia_local'"), true);
+  assert.equal(rulesCode.includes('(!data.habilitada_principal || (data.activa && data.probada_ok))'), true);
   for (const id of [
     'database',
+    'ia_local',
     'groq',
     'gemini',
     'openrouter',
     'mistral',
-    'nvidia',
     'cerebras',
-    'sambanova',
-    'cloudflare',
-    'cohere',
     'google_maps',
   ]) {
     assert.equal(rulesCode.includes(`'${id}'`), true, `firestore.rules missing ${id}`);
+  }
+  for (const removedId of ['nvidia', 'sambanova', 'cloudflare', 'cohere', 'account_id']) {
+    assert.equal(rulesCode.includes(`'${removedId}'`), false, `firestore.rules still includes ${removedId}`);
   }
   assert.equal(rulesCode.includes('isValidPlatformApiKeyEntry(incoming(), apiKeyId)'), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes("CONFIG_API_KEYS_SUBCOLLECTION = 'API Keys'"), true);
+  assert.equal(apiCode.includes("CONFIG_LOCAL_AI_DOC_ID = 'ia_local'"), true);
   assert.equal(apiCode.includes('export async function loadAdminConfigApiKeys'), true);
   assert.equal(apiCode.includes('export async function saveAdminConfigApiKeys'), true);
   assert.equal(apiCode.includes('export async function syncAdminApiKeysToBackend'), true);
-  for (const id of ['openrouter', 'mistral', 'nvidia', 'cerebras', 'sambanova', 'cloudflare', 'cohere']) {
+  for (const id of ['openrouter', 'mistral', 'cerebras']) {
     assert.equal(apiCode.includes(`readKeyDoc('${id}')`), true, `api.ts missing readKeyDoc('${id}')`);
+  }
+  for (const removedId of ['nvidia', 'sambanova', 'cloudflare', 'cohere']) {
+    assert.equal(apiCode.includes(`'${removedId}'`), false, `api.ts still references ${removedId}`);
   }
 
   const panelCode = fs.readFileSync('src/components/ApiKeysSettingsPanel.tsx', 'utf8');
   for (const label of [
+    'IA Local AlExpressVE',
+    'Probar IA Local',
+    'Establecer cambios',
     'API de Base de Datos',
     'API de Groq',
     'API de Gemini AI',
     'API de OpenRouter',
     'API de Mistral AI',
-    'API de NVIDIA',
     'API de Cerebras',
-    'API de SambaNova',
-    'API de Cloudflare Workers AI',
-    'Cloudflare Account ID',
-    'API de Cohere',
     'API de Google Maps',
   ]) {
     assert.equal(panelCode.includes(label), true, `ApiKeysSettingsPanel missing ${label}`);
+  }
+  assert.equal(panelCode.includes('{localAiTestResult?.ok && ('), true);
+  for (const removedLabel of ['NVIDIA', 'SambaNova', 'Cloudflare', 'Cohere']) {
+    assert.equal(panelCode.includes(removedLabel), false, `ApiKeysSettingsPanel still includes ${removedLabel}`);
   }
 
   const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
@@ -883,14 +915,18 @@ test('Configuracion API Keys subcollection stores all 11 infrastructure and AI p
   for (const envVar of [
     'OPENROUTER_API_KEY',
     'MISTRAL_API_KEY',
-    'NVIDIA_API_KEY',
     'CEREBRAS_API_KEY',
+  ]) {
+    assert.equal(envEx.includes(envVar), true, `.env.example missing ${envVar}`);
+  }
+  for (const removedEnv of [
+    'NVIDIA_API_KEY',
     'SAMBANOVA_API_KEY',
     'CLOUDFLARE_ACCOUNT_ID',
     'CLOUDFLARE_API_KEY',
     'COHERE_API_KEY',
   ]) {
-    assert.equal(envEx.includes(envVar), true, `.env.example missing ${envVar}`);
+    assert.equal(envEx.includes(removedEnv), false, `.env.example still includes ${removedEnv}`);
   }
 });
 

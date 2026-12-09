@@ -22,15 +22,12 @@ Crea un archivo `.env` en la raíz (basado en `.env.example`) sin subir secretos
 
 | Variable | Uso | Obligatoria |
 |---|---|---|
-| `GROQ_API_KEYS` / `GROQ_API_KEY` | Claves IA de Groq (`gsk_...`, proveedor principal) para `¿Necesitas ayuda?` y búsqueda inteligente | Recomendada |
-| `GEMINI_API_KEYS` / `GEMINI_API_KEY` | Claves Gemini AI (`AQ....`, `@google/genai`, `gemini-4-hydrogen`) como respaldo si falla Groq | Opcional (Respaldo) |
+| `IA Local (Firestore)` | Motor nativo sin APIs ni costo (`ia_local`) activable desde Consola Admin (`Probar IA Local` + `Establecer cambios`) | Integrada |
+| `GROQ_API_KEYS` / `GROQ_API_KEY` | Claves IA de Groq (`gsk_...`, respaldo en cascada si IA Local no está activa o falla) para `¿Necesitas ayuda?` y búsqueda inteligente | Opcional / Recomendada |
+| `GEMINI_API_KEYS` / `GEMINI_API_KEY` | Claves Gemini AI (`AQ....`, `@google/genai`, `gemini-4-hydrogen`) como respaldo en cascada | Opcional (Respaldo) |
 | `OPENROUTER_API_KEYS` / `OPENROUTER_API_KEY` | Claves OpenRouter (`sk-or-v1-...`) como respaldo en cascada | Opcional (Respaldo) |
 | `MISTRAL_API_KEYS` / `MISTRAL_API_KEY` | Claves Mistral AI como respaldo en cascada | Opcional (Respaldo) |
-| `NVIDIA_API_KEYS` / `NVIDIA_API_KEY` | Claves NVIDIA API Catalog / NIM (`nvapi-...`) como respaldo en cascada | Opcional (Respaldo) |
 | `CEREBRAS_API_KEYS` / `CEREBRAS_API_KEY` | Claves Cerebras (`csk-...`) como respaldo en cascada | Opcional (Respaldo) |
-| `SAMBANOVA_API_KEYS` / `SAMBANOVA_API_KEY` | Claves SambaNova como respaldo en cascada | Opcional (Respaldo) |
-| `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_KEYS` | Account ID y token(s) de Cloudflare Workers AI como respaldo | Opcional (Respaldo) |
-| `COHERE_API_KEYS` / `COHERE_API_KEY` | Claves Cohere como respaldo en cascada | Opcional (Respaldo) |
 | `VITE_GOOGLE_MAPS_API_KEY` | Selector de mapa Google Maps en Venezuela | Recomendada |
 | `GOOGLE_MAPS_API_KEY` | Validación geocercas/direcciones del servidor | Opcional |
 | `KYC_PROVIDER_NAME`, `KYC_PROVIDER_API_URL`, `KYC_PROVIDER_API_KEY`, `KYC_WEBHOOK_SECRET` | Proveedor externo especializado de KYC facial y documental | Opcional (sin esto opera en modo `assisted_precheck_human_review`) |
@@ -151,7 +148,7 @@ npx electron-builder --win nsis portable
 3. `deliverables/alexpressve-comercios.zip`: Código listo configurado por defecto para el módulo **AlExpressVE Comercios** (`VITE_DEFAULT_MODULE=comercios`) + soporte Capacitor Android / Electron Windows.
 
 
-## Configuración de IA Multi-Proveedor en Cascada y API Keys
+## Configuración de IA Local en Firestore y Respaldo Multi-Proveedor
 
-AlExpressVE utiliza **Groq** como proveedor principal de IA y una cascada automática de respaldo con **Gemini AI** (`@google/genai`, `gemini-4-hydrogen`), **OpenRouter**, **Mistral AI**, **NVIDIA (API Catalog / NIM)**, **Cerebras**, **SambaNova**, **Cloudflare Workers AI** y **Cohere** si alguno falla o alcanza su límite. Configura tus claves en los secretos del backend o desde **Consola Admin → Configuración → API Keys**, donde se guardan exclusivamente para administradores en `configuracion_alexpress/plataforma/API Keys` (`database`, `groq`, `gemini`, `openrouter`, `mistral`, `nvidia`, `cerebras`, `sambanova`, `cloudflare`, `cohere`, `google_maps`). Nunca expongas claves secretas de IA en el cliente público.
+AlExpressVE incluye una **IA Local AlExpressVE** conectada directamente a la base de datos Firestore (sin APIs externas ni costos por token), activable desde **Consola Admin → Configuración → API Keys** tras ejecutar **"Probar IA Local"** y pulsar **"Establecer cambios"**. Si la IA Local falla o no está activa, el sistema respalda automáticamente con **Groq**, **Gemini AI** (`@google/genai`, `gemini-4-hydrogen`), **OpenRouter**, **Mistral AI** y **Cerebras**. Todas las credenciales se guardan exclusivamente para administradores en `configuracion_alexpress/plataforma/API Keys` (`database`, `ia_local`, `groq`, `gemini`, `openrouter`, `mistral`, `cerebras`, `google_maps`). Nunca expongas claves secretas de IA en el cliente público.
 

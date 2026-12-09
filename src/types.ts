@@ -642,15 +642,12 @@ export interface GeoAddressAnalysis {
   city: string;
   state: string;
   source:
+    | 'ia_local_osm'
     | 'groq_osm'
     | 'gemini_osm'
     | 'openrouter_osm'
     | 'mistral_osm'
-    | 'nvidia_osm'
     | 'cerebras_osm'
-    | 'sambanova_osm'
-    | 'cloudflare_osm'
-    | 'cohere_osm'
     | 'google_geocode_v4'
     | 'osm_fallback'
     | 've_coords_fallback';
@@ -913,16 +910,14 @@ export interface DespensaSaleRecord {
   updatedAt: string;
 }
 
-export type AiProviderId =
+export type ExternalAiProviderId =
   | 'groq'
   | 'gemini'
   | 'openrouter'
   | 'mistral'
-  | 'nvidia'
-  | 'cerebras'
-  | 'sambanova'
-  | 'cloudflare'
-  | 'cohere';
+  | 'cerebras';
+
+export type AiProviderId = 'ia_local' | ExternalAiProviderId;
 
 export type PlatformApiKeyId = 'database' | 'google_maps' | AiProviderId;
 
@@ -936,18 +931,47 @@ export interface AiProviderRuntimeSummary {
   errorMessage?: string;
 }
 
+export interface LocalAiStateSummary {
+  enabled: boolean;
+  testedOk: boolean;
+  activePrimary: boolean;
+  mode: 'local_sin_api';
+  lastTestedAt?: string;
+  lastSummary?: string;
+}
+
+export interface LocalAiTestResult {
+  ok: boolean;
+  dbConnected: boolean;
+  databaseId: string;
+  storesCount: number;
+  productsCount: number;
+  categoriesCount: number;
+  exchangeRateUsd: number | null;
+  latencyMs: number;
+  testedAt: string;
+  summary: string;
+  sampleQuery: string;
+  sampleReply: string;
+  errorMessage?: string;
+}
+
 export interface PlatformApiKeyRecord {
   id: PlatformApiKeyId;
   provider: PlatformApiKeyId;
   label: string;
   apiKey: string;
   apiKeys?: string;
-  accountId?: string;
   databaseId?: string;
   projectId?: string;
   authDomain?: string;
   appId?: string;
   storageBucket?: string;
+  modo?: string;
+  habilitadaPrincipal?: boolean;
+  probadaOk?: boolean;
+  ultimoTestResumen?: string;
+  ultimoTestAt?: string;
   active: boolean;
   origin: 'firebase_config' | 'admin_panel' | 'server_env';
   existsInFirestore: boolean;
@@ -956,6 +980,7 @@ export interface PlatformApiKeyRecord {
 }
 
 export interface PlatformApiKeysRuntimeStatus {
+  localAi?: LocalAiStateSummary;
   groqKeyCount: number;
   groqHealthyCount: number;
   groqStatusCounts?: Record<string, number>;
@@ -973,15 +998,12 @@ export interface PlatformApiKeysRuntimeStatus {
 
 export interface PlatformApiKeysBundle {
   database: PlatformApiKeyRecord;
+  ia_local: PlatformApiKeyRecord;
   groq: PlatformApiKeyRecord;
   gemini: PlatformApiKeyRecord;
   openrouter: PlatformApiKeyRecord;
   mistral: PlatformApiKeyRecord;
-  nvidia: PlatformApiKeyRecord;
   cerebras: PlatformApiKeyRecord;
-  sambanova: PlatformApiKeyRecord;
-  cloudflare: PlatformApiKeyRecord;
-  cohere: PlatformApiKeyRecord;
   google_maps: PlatformApiKeyRecord;
   runtime?: PlatformApiKeysRuntimeStatus;
 }

@@ -25,27 +25,9 @@ services:
         sync: false
       - key: MISTRAL_API_KEY
         sync: false
-      - key: NVIDIA_API_KEYS
-        sync: false
-      - key: NVIDIA_API_KEY
-        sync: false
       - key: CEREBRAS_API_KEYS
         sync: false
       - key: CEREBRAS_API_KEY
-        sync: false
-      - key: SAMBANOVA_API_KEYS
-        sync: false
-      - key: SAMBANOVA_API_KEY
-        sync: false
-      - key: CLOUDFLARE_ACCOUNT_ID
-        sync: false
-      - key: CLOUDFLARE_API_KEYS
-        sync: false
-      - key: CLOUDFLARE_API_KEY
-        sync: false
-      - key: COHERE_API_KEYS
-        sync: false
-      - key: COHERE_API_KEY
         sync: false
       - key: GOOGLE_MAPS_API_KEY
         sync: false
