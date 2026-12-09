@@ -35,10 +35,11 @@ interface LocalAiConsoleEntry {
 }
 
 const QUICK_PROMPTS = [
-  'Resumen de colas pendientes',
-  '¿Qué tiendas y productos hay en Firestore?',
-  '¿Cuál es la tasa BCV actual?',
-  'Explica la regla de fiado y comisión 20%',
+  'Reporte general y métricas en vivo',
+  'Detalle completo de colas pendientes',
+  'Lista completa de tiendas y productos',
+  'Tasa BCV y cálculo 80%/20% sobre $25',
+  'Dime más detalles',
 ];
 
 export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNotify }) => {

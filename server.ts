@@ -4646,12 +4646,16 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       name: string;
       verified: boolean;
       deliveryEnabled: boolean;
+      deliveryMode: string;
+      rating: number;
+      reviewsCount: number;
       address: string;
     }>;
     products: Array<{
       name: string;
       store: string;
       category: string;
+      description: string;
       barcode: string;
       priceUsd: number;
       offerPriceUsd: number;
@@ -4680,6 +4684,28 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       products: number;
       payments: number;
       openTickets: number;
+      details: {
+        accounts: string[];
+        rif: string[];
+        kyc: string[];
+        products: string[];
+        payments: string[];
+        tickets: string[];
+      };
+    } | null;
+    adminMetrics: {
+      buyersCount: number;
+      buyersKycVerified: number;
+      ordersCount: number;
+      ordersGmvUsd: number;
+      ordersCommissionUsd: number;
+      ordersStoreNetUsd: number;
+      payoutReadyCount: number;
+      payoutReadyUsd: number;
+      refundsCount: number;
+      refundsPendingCount: number;
+      refundsPendingUsd: number;
+      recentOrders: Array<{ id: string; store: string; buyer: string; status: string; totalUsd: number }>;
     } | null;
   }
 
@@ -4752,6 +4778,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       refunds: [],
       unreadNotifications: 0,
       adminQueues: null,
+      adminMetrics: null,
     };
 
     try {
@@ -4864,6 +4891,9 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           const ver = f.verificado?.booleanValue ? 'Verificada' : 'Sin check';
           const dir = f.direccion?.stringValue || '';
           const deliveryEnabled = Boolean(f.delivery_habilitado?.booleanValue);
+          const deliveryMode = f.delivery_modo?.stringValue || (deliveryEnabled ? 'flat' : 'disabled');
+          const rating = Number(f.calificacion_promedio?.doubleValue ?? f.calificacion_promedio?.integerValue ?? 0);
+          const reviewsCount = Number(f.calificacion_total?.integerValue ?? f.calificacion_total?.doubleValue ?? 0);
           const deliv = deliveryEnabled
             ? 'Con delivery'
             : 'Sin delivery (solo observación y calificaciones)';
@@ -4871,6 +4901,9 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
             name,
             verified: Boolean(f.verificado?.booleanValue),
             deliveryEnabled,
+            deliveryMode,
+            rating,
+            reviewsCount,
             address: dir,
           });
           return `- ${name} (${ver}, ${deliv}${dir ? `, ${dir}` : ''})`;
@@ -4917,12 +4950,13 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               d.fields.aprobado_admin?.booleanValue !== false &&
               Number(d.fields.stock?.integerValue || d.fields.stock?.doubleValue || 0) > 0
           )
-          .slice(0, 40)
+          .slice(0, 80)
           .map((d) => {
             const f = d.fields;
             const name = f.nombre?.stringValue || 'Producto';
             const store = f.nombre_tienda?.stringValue || '';
             const cat = f.categoria?.stringValue || '';
+            const description = (f.descripcion?.stringValue || '').trim().slice(0, 140);
             const barcode = f.codigo_barras?.stringValue || '';
             const usd = Number(
               f.precio_usd?.doubleValue ?? f.precio_usd?.integerValue ?? f.precio?.doubleValue ?? 0
@@ -4937,6 +4971,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               name,
               store,
               category: cat,
+              description,
               barcode,
               priceUsd: usd,
               offerPriceUsd: offer,
@@ -5171,93 +5206,157 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         }
 
         if (isAdminUser) {
-          const [pendingAccRes, pendingRifRes, pendingKycRes, pendingProdRes, pendingPayRes, openTicketsRes] =
-            await Promise.all([
-              runFirestoreQuery(
-                {
-                  from: [{ collectionId: 'solicitudes_cuentas' }],
-                  where: {
-                    fieldFilter: {
-                      field: { fieldPath: 'estado' },
-                      op: 'EQUAL',
-                      value: { stringValue: 'pending_review' },
-                    },
+          const [
+            pendingAccRes,
+            pendingRifRes,
+            pendingKycRes,
+            pendingProdRes,
+            pendingPayRes,
+            openTicketsRes,
+            allBuyersRes,
+            allOrdersRes,
+            allRefundsRes,
+          ] = await Promise.all([
+            runFirestoreQuery(
+              {
+                from: [{ collectionId: 'solicitudes_cuentas' }],
+                where: {
+                  fieldFilter: {
+                    field: { fieldPath: 'estado' },
+                    op: 'EQUAL',
+                    value: { stringValue: 'pending_review' },
                   },
-                  limit: 25,
                 },
-                headers
-              ),
-              runFirestoreQuery(
-                {
-                  from: [{ collectionId: 'verificaciones_rif_comercios' }],
-                  where: {
-                    fieldFilter: {
-                      field: { fieldPath: 'estado' },
-                      op: 'EQUAL',
-                      value: { stringValue: 'pending_review' },
-                    },
+                limit: 25,
+              },
+              headers
+            ),
+            runFirestoreQuery(
+              {
+                from: [{ collectionId: 'verificaciones_rif_comercios' }],
+                where: {
+                  fieldFilter: {
+                    field: { fieldPath: 'estado' },
+                    op: 'EQUAL',
+                    value: { stringValue: 'pending_review' },
                   },
-                  limit: 25,
                 },
-                headers
-              ),
-              runFirestoreQuery(
-                {
-                  from: [{ collectionId: 'biometria_verificaciones' }],
-                  where: {
-                    fieldFilter: {
-                      field: { fieldPath: 'estado' },
-                      op: 'EQUAL',
-                      value: { stringValue: 'pending_review' },
-                    },
+                limit: 25,
+              },
+              headers
+            ),
+            runFirestoreQuery(
+              {
+                from: [{ collectionId: 'biometria_verificaciones' }],
+                where: {
+                  fieldFilter: {
+                    field: { fieldPath: 'estado' },
+                    op: 'EQUAL',
+                    value: { stringValue: 'pending_review' },
                   },
-                  limit: 25,
                 },
-                headers
-              ),
-              runFirestoreQuery(
-                {
-                  from: [{ collectionId: 'productos_alexpress' }],
-                  where: {
-                    fieldFilter: {
-                      field: { fieldPath: 'estado_aprobacion' },
-                      op: 'EQUAL',
-                      value: { stringValue: 'pending_review' },
-                    },
+                limit: 25,
+              },
+              headers
+            ),
+            runFirestoreQuery(
+              {
+                from: [{ collectionId: 'productos_alexpress' }],
+                where: {
+                  fieldFilter: {
+                    field: { fieldPath: 'estado_aprobacion' },
+                    op: 'EQUAL',
+                    value: { stringValue: 'pending_review' },
                   },
-                  limit: 25,
                 },
-                headers
-              ),
-              runFirestoreQuery(
-                {
-                  from: [{ collectionId: 'subpedidos_alexpress' }],
-                  where: {
-                    fieldFilter: {
-                      field: { fieldPath: 'estado' },
-                      op: 'EQUAL',
-                      value: { stringValue: 'Comprobante enviado' },
-                    },
+                limit: 25,
+              },
+              headers
+            ),
+            runFirestoreQuery(
+              {
+                from: [{ collectionId: 'subpedidos_alexpress' }],
+                where: {
+                  fieldFilter: {
+                    field: { fieldPath: 'estado' },
+                    op: 'EQUAL',
+                    value: { stringValue: 'Comprobante enviado' },
                   },
-                  limit: 25,
                 },
-                headers
-              ),
-              runFirestoreQuery(
-                {
-                  from: [{ collectionId: 'tickets_soporte' }],
-                  where: {
-                    fieldFilter: {
-                      field: { fieldPath: 'estado' },
-                      op: 'EQUAL',
-                      value: { stringValue: 'abierto' },
-                    },
+                limit: 25,
+              },
+              headers
+            ),
+            runFirestoreQuery(
+              {
+                from: [{ collectionId: 'tickets_soporte' }],
+                where: {
+                  fieldFilter: {
+                    field: { fieldPath: 'estado' },
+                    op: 'EQUAL',
+                    value: { stringValue: 'abierto' },
                   },
-                  limit: 20,
                 },
-                headers
-              ),
-            ]);
+                limit: 20,
+              },
+              headers
+            ),
+            runFirestoreQuery(
+              {
+                from: [{ collectionId: 'compradores_alexpress' }],
+                limit: 50,
+              },
+              headers
+            ),
+            runFirestoreQuery(
+              {
+                from: [{ collectionId: 'subpedidos_alexpress' }],
+                limit: 50,
+              },
+              headers
+            ),
+            runFirestoreQuery(
+              {
+                from: [{ collectionId: 'reembolsos_alexpress' }],
+                limit: 25,
+              },
+              headers
+            ),
+          ]);
+
+          const detailAccounts = pendingAccRes.rows.slice(0, 8).map((r) => {
+            const f = r.fields;
+            const who = f.nombre_tienda?.stringValue || f.nombre_completo?.stringValue || f.email?.stringValue || r.id;
+            const roleTag = f.rol?.stringValue || 'usuario';
+            return `${who} (${roleTag})`;
+          });
+          const detailRif = pendingRifRes.rows.slice(0, 8).map((r) => {
+            const f = r.fields;
+            const who = f.nombre_tienda?.stringValue || f.documento?.stringValue || r.id;
+            return `${who} (${f.documento?.stringValue || 'RIF/Cédula'})`;
+          });
+          const detailKyc = pendingKycRes.rows.slice(0, 8).map((r) => {
+            const f = r.fields;
+            return f.nombre_completo?.stringValue || f.comprador_nombre?.stringValue || `Sesión #${r.id.slice(0, 8)}`;
+          });
+          const detailProducts = pendingProdRes.rows.slice(0, 8).map((r) => {
+            const f = r.fields;
+            const pName = f.nombre?.stringValue || 'Producto';
+            const sName = f.nombre_tienda?.stringValue || '';
+            return sName ? `${pName} (${sName})` : pName;
+          });
+          const detailPayments = pendingPayRes.rows.slice(0, 8).map((r) => {
+            const f = r.fields;
+            const store = f.nombre_tienda?.stringValue || 'Tienda';
+            const amt = Number(f.total_cobro_usd?.doubleValue ?? f.total_cobro_usd?.integerValue ?? 0);
+            return `#${r.id.slice(0, 8)} ${store} ($${amt.toFixed(2)})`;
+          });
+          const detailTickets = openTicketsRes.rows.slice(0, 8).map((r) => {
+            const f = r.fields;
+            const subj = f.asunto?.stringValue || 'Soporte';
+            const prio = f.prioridad?.stringValue || 'normal';
+            return `"${subj}" [${prio}]`;
+          });
 
           structured.adminQueues = {
             accounts: pendingAccRes.rows.length,
@@ -5266,6 +5365,77 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
             products: pendingProdRes.rows.length,
             payments: pendingPayRes.rows.length,
             openTickets: openTicketsRes.rows.length,
+            details: {
+              accounts: detailAccounts,
+              rif: detailRif,
+              kyc: detailKyc,
+              products: detailProducts,
+              payments: detailPayments,
+              tickets: detailTickets,
+            },
+          };
+
+          const buyersKycVerified = allBuyersRes.rows.filter(
+            (b) => b.fields.kyc_estado?.stringValue === 'approved'
+          ).length;
+
+          let ordersGmvUsd = 0;
+          let ordersCommissionUsd = 0;
+          let ordersStoreNetUsd = 0;
+          let payoutReadyCount = 0;
+          let payoutReadyUsd = 0;
+          const recentOrders: Array<{ id: string; store: string; buyer: string; status: string; totalUsd: number }> = [];
+
+          for (const o of allOrdersRes.rows) {
+            const f = o.fields;
+            const total = Number(f.total_cobro_usd?.doubleValue ?? f.total_cobro_usd?.integerValue ?? f.subtotal_productos_usd?.doubleValue ?? 0);
+            const comm = Number(f.comision_alexpress_usd?.doubleValue ?? f.comision_alexpress_usd?.integerValue ?? 0);
+            const net = Number(f.neto_tienda_usd?.doubleValue ?? f.neto_tienda_usd?.integerValue ?? 0);
+            const deliv = Number(f.costo_delivery_usd?.doubleValue ?? f.costo_delivery_usd?.integerValue ?? 0);
+            const est = f.estado?.stringValue || 'Pago pendiente';
+            const payOutEst = f.estado_liquidacion?.stringValue || '';
+            ordersGmvUsd += total;
+            ordersCommissionUsd += comm;
+            ordersStoreNetUsd += net;
+            if (est === 'Disponible para transferencia' && payOutEst !== 'Pagado') {
+              payoutReadyCount += 1;
+              payoutReadyUsd += net + deliv;
+            }
+            if (recentOrders.length < 8) {
+              recentOrders.push({
+                id: o.id,
+                store: f.nombre_tienda?.stringValue || 'Tienda',
+                buyer: f.comprador_nombre?.stringValue || 'Comprador',
+                status: est,
+                totalUsd: total,
+              });
+            }
+          }
+
+          let refundsPendingCount = 0;
+          let refundsPendingUsd = 0;
+          for (const rf of allRefundsRes.rows) {
+            const est = rf.fields.estado?.stringValue || 'Pendiente';
+            const amt = Number(rf.fields.monto_usd?.doubleValue ?? rf.fields.monto_usd?.integerValue ?? 0);
+            if (est !== 'Reembolsado') {
+              refundsPendingCount += 1;
+              refundsPendingUsd += amt;
+            }
+          }
+
+          structured.adminMetrics = {
+            buyersCount: allBuyersRes.rows.length,
+            buyersKycVerified,
+            ordersCount: allOrdersRes.rows.length,
+            ordersGmvUsd: round2(ordersGmvUsd),
+            ordersCommissionUsd: round2(ordersCommissionUsd),
+            ordersStoreNetUsd: round2(ordersStoreNetUsd),
+            payoutReadyCount,
+            payoutReadyUsd: round2(payoutReadyUsd),
+            refundsCount: allRefundsRes.rows.length,
+            refundsPendingCount,
+            refundsPendingUsd: round2(refundsPendingUsd),
+            recentOrders,
           };
 
           stats.adminQueueCount =
@@ -5278,12 +5448,13 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
 
           lines.push(
             `COLAS PENDIENTES EN CONSOLA DE ADMINISTRACIÓN (FIRESTORE EN VIVO):\n` +
-              `- Solicitudes de cuenta por aprobar: ${pendingAccRes.rows.length}\n` +
-              `- Verificaciones RIF/Cédula comercios por revisar: ${pendingRifRes.rows.length}\n` +
-              `- Verificaciones KYC biométricas por revisar: ${pendingKycRes.rows.length}\n` +
-              `- Productos nuevos esperando aprobación: ${pendingProdRes.rows.length}\n` +
-              `- Comprobantes de pago por verificar: ${pendingPayRes.rows.length}\n` +
-              `- Tickets de soporte abiertos: ${openTicketsRes.rows.length}`
+              `- Solicitudes de cuenta por aprobar: ${pendingAccRes.rows.length}${detailAccounts.length ? ` [${detailAccounts.join(', ')}]` : ''}\n` +
+              `- Verificaciones RIF/Cédula comercios por revisar: ${pendingRifRes.rows.length}${detailRif.length ? ` [${detailRif.join(', ')}]` : ''}\n` +
+              `- Verificaciones KYC biométricas por revisar: ${pendingKycRes.rows.length}${detailKyc.length ? ` [${detailKyc.join(', ')}]` : ''}\n` +
+              `- Productos nuevos esperando aprobación: ${pendingProdRes.rows.length}${detailProducts.length ? ` [${detailProducts.join(', ')}]` : ''}\n` +
+              `- Comprobantes de pago por verificar: ${pendingPayRes.rows.length}${detailPayments.length ? ` [${detailPayments.join(', ')}]` : ''}\n` +
+              `- Tickets de soporte abiertos: ${openTicketsRes.rows.length}${detailTickets.length ? ` [${detailTickets.join(', ')}]` : ''}\n` +
+              `- Compradores registrados: ${allBuyersRes.rows.length} (KYC aprobado: ${buyersKycVerified}) | Pedidos totales muestreados: ${allOrdersRes.rows.length} (GMV $${ordersGmvUsd.toFixed(2)}, Comisión 20%: $${ordersCommissionUsd.toFixed(2)})`
           );
         }
       }
@@ -5321,6 +5492,33 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     return variants;
   }
 
+  function stemSpanishWord(token: string): string {
+    if (token.length <= 4) return token;
+    if (token.endsWith('es') && token.length > 5) return token.slice(0, -2);
+    if (token.endsWith('s') && token.length > 4) return token.slice(0, -1);
+    return token;
+  }
+
+  function computeLocalAiOverlap(a: string, b: string): number {
+    if (!a || !b) return 0;
+    const tokA = new Set(
+      normalizeLocalAiText(a)
+        .split(/\s+/)
+        .filter((t) => t.length >= 4)
+    );
+    const tokB = new Set(
+      normalizeLocalAiText(b)
+        .split(/\s+/)
+        .filter((t) => t.length >= 4)
+    );
+    if (tokA.size === 0 || tokB.size === 0) return 0;
+    let common = 0;
+    for (const t of tokA) {
+      if (tokB.has(t)) common += 1;
+    }
+    return common / Math.min(tokA.size, tokB.size);
+  }
+
   function runLocalAiHelpQuery(params: {
     message: string;
     history?: Array<{ role?: string; text?: string }>;
@@ -5342,7 +5540,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     }>;
     textDocsNotes: string;
   }): string {
-    const { message, grounded, isAdminUser, parsedMediaItems, textDocsNotes } = params;
+    const { message, history = [], grounded, isAdminUser, parsedMediaItems, textDocsNotes } = params;
 
     if (!grounded.stats.connected && grounded.stats.storesCount === 0 && grounded.stats.productsCount === 0) {
       throw new Error('LOCAL_AI_DB_UNAVAILABLE');
@@ -5360,185 +5558,439 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     }
 
     const { structured, stats } = grounded;
-    const norm = normalizeLocalAiText(message);
+    const rawClean = message.trim();
+    const norm = normalizeLocalAiText(rawClean);
     const rate = structured.exchangeRate?.rate || stats.exchangeRateUsd || 0;
+    const safeHistory = Array.isArray(history)
+      ? history.filter((h) => typeof h?.text === 'string' && h.text.trim().length > 0)
+      : [];
+    const lastAssistantMsg =
+      [...safeHistory].reverse().find((h) => h.role === 'assistant' || h.role === 'model')?.text || '';
+    const lastUserMsg = [...safeHistory].reverse().find((h) => h.role === 'user')?.text || '';
+    const prevContextNorm = normalizeLocalAiText(`${lastUserMsg} ${lastAssistantMsg}`);
+
+    const formatProductLine = (p: GroundedStructuredCatalog['products'][number], detailed = false): string => {
+      const eff = p.isOffer && p.offerPriceUsd > 0 ? p.offerPriceUsd : p.priceUsd;
+      const discountPct =
+        p.isOffer && p.priceUsd > 0 && p.offerPriceUsd > 0 && p.offerPriceUsd < p.priceUsd
+          ? Math.round(((p.priceUsd - p.offerPriceUsd) / p.priceUsd) * 100)
+          : 0;
+      const bsTxt = p.vesPrice !== null ? ` (~Bs. ${p.vesPrice.toFixed(2)})` : '';
+      const offerTag = p.isOffer
+        ? ` [OFERTA${discountPct > 0 ? ` -${discountPct}%` : ''}, antes $${p.priceUsd.toFixed(2)}]`
+        : '';
+      const base = `• ${p.name} — ${p.store || 'Tienda'}: $${eff.toFixed(2)}${bsTxt}${offerTag} | Stock: ${p.stock} uds`;
+      if (!detailed) return base;
+      const extraParts = [
+        p.category ? `Cat: ${p.category}` : '',
+        p.barcode ? `Cód. barras: ${p.barcode}` : '',
+        p.description ? p.description : '',
+      ].filter(Boolean);
+      return `${base}${extraParts.length > 0 ? `\n  ${extraParts.join(' · ')}` : ''}`;
+    };
+
+    const formatStoreLine = (s: GroundedStructuredCatalog['stores'][number], detailed = false): string => {
+      const prodCount = structured.products.filter(
+        (p) => normalizeLocalAiText(p.store) === normalizeLocalAiText(s.name)
+      ).length;
+      const ratingTxt = s.rating > 0 ? ` ★ ${s.rating.toFixed(1)} (${s.reviewsCount})` : '';
+      const delivTxt = s.deliveryEnabled ? `Delivery (${s.deliveryMode || 'activo'})` : 'Solo observación/catálogo';
+      const base = `• ${s.name} — ${s.verified ? 'Verificada' : 'Sin check'} · ${delivTxt}${ratingTxt} · ${prodCount} producto(s) activos`;
+      if (!detailed || !s.address) return base;
+      return `${base}\n  Dirección: ${s.address}`;
+    };
+
+    const buildAdminSnapshotBlock = (detailed = false): string => {
+      const q = structured.adminQueues;
+      const m = structured.adminMetrics;
+      const parts: string[] = [];
+
+      if (m) {
+        parts.push(
+          `Panorama General del Marketplace (Firestore en vivo):\n` +
+            `• Comercios visibles: ${structured.stores.length} (${structured.stores.filter((s) => s.verified).length} verificados, ${structured.stores.filter((s) => s.deliveryEnabled).length} con delivery)\n` +
+            `• Catálogo aprobado con stock: ${structured.products.length} productos (${structured.products.filter((p) => p.isOffer).length} en oferta, ${structured.products.reduce((s, p) => s + p.stock, 0)} unidades totales)\n` +
+            `• Compradores registrados (muestra): ${m.buyersCount} (${m.buyersKycVerified} con KYC aprobado)\n` +
+            `• Pedidos registrados (muestra ${m.ordersCount}): GMV $${m.ordersGmvUsd.toFixed(2)}${rate > 0 ? ` (~Bs. ${(m.ordersGmvUsd * rate).toFixed(2)})` : ''} · Neto comercios 80%: $${m.ordersStoreNetUsd.toFixed(2)} · Comisión AlExpressVE 20%: $${m.ordersCommissionUsd.toFixed(2)}\n` +
+            `• Liquidaciones listas para transferir: ${m.payoutReadyCount} ($${m.payoutReadyUsd.toFixed(2)})\n` +
+            `• Reembolsos pendientes: ${m.refundsPendingCount} ($${m.refundsPendingUsd.toFixed(2)})`
+        );
+      }
+
+      if (q) {
+        const totalPending = q.accounts + q.rif + q.kyc + q.products + q.payments + q.openTickets;
+        const linesQ: string[] = [
+          `Colas Administrativas Pendientes (${totalPending} elemento(s) por revisar):`,
+          `• Solicitudes de cuenta (4. Verificaciones): ${q.accounts}${detailed && q.details.accounts.length ? ` → ${q.details.accounts.join(', ')}` : ''}`,
+          `• Verificaciones RIF/Cédula (4. Verificaciones): ${q.rif}${detailed && q.details.rif.length ? ` → ${q.details.rif.join(', ')}` : ''}`,
+          `• Biometría KYC +18 (4. Verificaciones): ${q.kyc}${detailed && q.details.kyc.length ? ` → ${q.details.kyc.join(', ')}` : ''}`,
+          `• Productos nuevos con código de barras (5. Productos): ${q.products}${detailed && q.details.products.length ? ` → ${q.details.products.join(', ')}` : ''}`,
+          `• Comprobantes de pago por validar (8. Pagos): ${q.payments}${detailed && q.details.payments.length ? ` → ${q.details.payments.join(', ')}` : ''}`,
+          `• Tickets de soporte abiertos (12. Soporte y Tickets): ${q.openTickets}${detailed && q.details.tickets.length ? ` → ${q.details.tickets.join(', ')}` : ''}`,
+        ];
+        parts.push(linesQ.join('\n'));
+      }
+
+      if (detailed && m && m.recentOrders.length > 0) {
+        parts.push(
+          `Últimos pedidos en plataforma:\n` +
+            m.recentOrders
+              .slice(0, 6)
+              .map((o) => `• #${o.id.slice(0, 8)} · ${o.store} → ${o.buyer} · ${o.status} · $${o.totalUsd.toFixed(2)}`)
+              .join('\n')
+        );
+      }
+
+      return parts.join('\n\n');
+    };
+
+    const isGreetingOnly =
+      /^(hola+|buen[oa]s(\s+(dias|tardes|noches))?|saludos|hey|hi|alo|que\s+tal|como\s+estas|quien\s+eres|que\s+eres|que\s+haces|ayuda|menu|opciones)(\s|[!.?])*$/.test(
+        norm
+      );
+
+    const isFollowUpRequest =
+      !isGreetingOnly &&
+      (/(^(y\s+|pero\s+)?(dime\s+mas|mas\s+detalle|detalla|amplia|profundiza|explica(\s+mejor|\s+mas)?|cuales\s+son|lista(\s+completa|\s+todos)?|todos|muestra(\s+mas|\s+todos)?|sigue|continua|dame\s+ejemplos|otro|otra|por\s+que|como\s+funciona\s+eso|y\s+en\s+bolivares|en\s+bs|en\s+dolares)\b)/.test(
+        norm
+      ) ||
+        (norm.split(/\s+/).length <= 3 && /^(mas|detalles|ejemplos|todos|siguiente|resumen|como|donde)\??$/.test(norm)));
+
     const responses: string[] = [];
 
     if (textDocsNotes.trim()) {
       const docChunks = parsedMediaItems
         .filter((m) => m.textContent)
         .map((m) => {
-          const preview = m.textContent!.replace(/\s+/g, ' ').trim().slice(0, 320);
-          return `Archivo "${m.name}": ${preview}${m.textContent!.length > 320 ? '...' : ''}`;
+          const preview = m.textContent!.replace(/\s+/g, ' ').trim().slice(0, 500);
+          return `Archivo "${m.name}":\n${preview}${m.textContent!.length > 500 ? '...' : ''}`;
         });
       if (docChunks.length > 0) {
-        responses.push(`Lectura local de documento(s) adjunto(s):\n${docChunks.join('\n')}`);
+        responses.push(`Lectura local de documento(s) adjunto(s):\n${docChunks.join('\n\n')}`);
       }
     }
 
+    if (isGreetingOnly) {
+      const offerCount = structured.products.filter((p) => p.isOffer).length;
+      const delivCount = structured.stores.filter((s) => s.deliveryEnabled).length;
+      if (isAdminUser) {
+        const q = structured.adminQueues;
+        const pendingTotal = q
+          ? q.accounts + q.rif + q.kyc + q.products + q.payments + q.openTickets
+          : 0;
+        const snapshot = buildAdminSnapshotBlock(false);
+        return (
+          `¡Hola! Soy la IA Local de AlExpressVE operando en vivo sobre tu base de datos Firestore sin consumir APIs pagas.\n\n` +
+          `${snapshot ? `${snapshot}\n\n` : ''}` +
+          `Estado rápido: ${pendingTotal > 0 ? `Tienes ${pendingTotal} revisión(es) esperando atención humana en la Consola Admin.` : 'No hay revisiones críticas acumuladas ahora mismo.'} ${rate > 0 ? `Tasa BCV activa: Bs. ${rate.toFixed(2)}/USD.` : ''}\n\n` +
+          `Puedes escribirme cosas específicas como:\n` +
+          `• "Dame el detalle exacto de las colas pendientes"\n` +
+          `• "Lista completa de tiendas y productos en Firestore"\n` +
+          `• "Calcula la comisión de $45 y pásalo a bolívares"\n` +
+          `• "¿Cómo va la facturación, liquidaciones y reembolsos?"`
+        );
+      }
+      return (
+        `¡Hola! Soy la IA Local oficial de AlExpressVE conectada en vivo a Firestore.\n\n` +
+        `Ahora mismo tenemos ${structured.stores.length} tienda(s) activa(s) (${delivCount} con delivery), ${structured.products.length} producto(s) con stock${offerCount > 0 ? ` (${offerCount} en oferta)` : ''}${rate > 0 ? ` y tasa BCV oficial de Bs. ${rate.toFixed(2)} / USD` : ''}.\n\n` +
+        `Puedes preguntarme precios exactos en $ o bolívares, buscar un producto o código de barras, consultar tiendas con delivery, cuentas de Pago Móvil, cómo funciona el Fiado o el estado de tus pedidos.`
+      );
+    }
+
+    // Seguimiento inteligente sobre el turno anterior cuando el usuario pide ampliar/detallar
+    if (isFollowUpRequest && prevContextNorm) {
+      if (/(cola|pendiente|aprobar|revisar|kyc|rif|solicitud|reporte|balance|ventas|ingresos|gmv|comision)/.test(prevContextNorm) && isAdminUser) {
+        responses.push(`Ampliación detallada sobre la consulta anterior:\n\n${buildAdminSnapshotBlock(true)}`);
+      } else if (/(producto|catalogo|harina|oferta|precio|stock|tienda|comercio|categoria)/.test(prevContextNorm)) {
+        const extraProds = structured.products.slice(0, 18).map((p) => formatProductLine(p, true));
+        const extraStores = structured.stores.slice(0, 12).map((s) => formatStoreLine(s, true));
+        if (extraProds.length > 0) {
+          responses.push(`Listado ampliado del catálogo en Firestore (${structured.products.length} productos disponibles):\n${extraProds.join('\n')}`);
+        }
+        if (extraStores.length > 0) {
+          responses.push(`Detalle de tiendas registradas (${structured.stores.length}):\n${extraStores.join('\n')}`);
+        }
+      } else if (/(tasa|bcv|dolar|bolivar|ves|comision|80%|20%|liquidacion)/.test(prevContextNorm) && rate > 0) {
+        const tableRows = [1, 5, 10, 20, 50, 100].map((usd) => {
+          const fin = calculateSubOrderFinancials(usd, 0, rate);
+          return `• $${usd.toFixed(2)} = Bs. ${(usd * rate).toFixed(2)} → Tienda 80%: $${fin.storeNetProductsUsd.toFixed(2)} | Comisión AlExpressVE 20%: $${fin.alExpressCommissionUsd.toFixed(2)}`;
+        });
+        responses.push(
+          `Tabla de conversión y reparto 80%/20% a tasa BCV (Bs. ${rate.toFixed(2)} / USD):\n${tableRows.join('\n')}\nNota: el delivery se suma aparte con 0% de comisión para AlExpressVE.`
+        );
+      } else if (/(fiado|despensa|almacen|pago|pedido|reembolso|ticket)/.test(prevContextNorm)) {
+        responses.push(
+          `Detalle operativo paso a paso:\n` +
+            `1. Si un comprador solicita Fiado en línea desde una tienda con delivery activo, el pedido queda esperando confirmación del comprador antes de consolidarse.\n` +
+            `2. Al registrarse fiado en Despensa o confirmarse la solicitud de fiado, el stock de cada producto se descuenta atómicamente de inmediato en Firestore, incluso antes de marcar el pago como verificado.\n` +
+            `3. Cuando el cliente abona o paga después, el comercio verifica el pago en Almacén → Despensa/Fiados sin descontar stock por duplicado.\n` +
+            (structured.despensaSales.length > 0
+              ? `\nMovimientos recientes en Despensa (${structured.despensaSales.length}):\n` +
+                structured.despensaSales
+                  .slice(0, 8)
+                  .map((d) => `• #${d.id.slice(0, 8)} (${d.customer}): ${d.paymentType} · ${d.status} · $${d.totalUsd.toFixed(2)}`)
+                  .join('\n')
+              : '')
+        );
+      }
+    }
+
+    // Reporte ejecutivo / analítica / estado general del negocio (especialmente para Admin)
+    if (
+      isAdminUser &&
+      /(reporte|estadistica|metrica|balance|venta|ingreso|ganancia|gmv|auditoria|dashboard|como\s+va|estado\s+general|cuantos\s+(comprador|comercio|usuario|pedido|reembolso))/.test(
+        norm
+      )
+    ) {
+      responses.push(buildAdminSnapshotBlock(true));
+    }
+
+    // Colas pendientes detalladas para Admin
     if (
       isAdminUser &&
       structured.adminQueues &&
-      /(cola|pendiente|aprobar|revisar|admin|kyc|rif|solicitud|moderaci|resumen)/.test(norm)
+      /(cola|pendiente|aprobar|revisar|admin|kyc|rif|solicitud|moderaci|resumen|comprobante|por\s+validar)/.test(norm)
     ) {
       const q = structured.adminQueues;
+      const totalQ = q.accounts + q.rif + q.kyc + q.products + q.payments + q.openTickets;
       responses.push(
-        `Colas pendientes en Consola Admin (Firestore en vivo):\n` +
-          `• Solicitudes de cuenta: ${q.accounts}\n` +
-          `• Verificaciones RIF/Cédula: ${q.rif}\n` +
-          `• Verificaciones KYC biométricas: ${q.kyc}\n` +
-          `• Productos por aprobar: ${q.products}\n` +
-          `• Comprobantes de pago por verificar: ${q.payments}\n` +
-          `• Tickets abiertos: ${q.openTickets}`
+        `Colas pendientes en Consola Admin (${totalQ} por revisar en Firestore):\n` +
+          `• Solicitudes de cuenta: ${q.accounts}${q.details.accounts.length ? ` (${q.details.accounts.join(', ')})` : ''}\n` +
+          `• Verificaciones RIF/Cédula: ${q.rif}${q.details.rif.length ? ` (${q.details.rif.join(', ')})` : ''}\n` +
+          `• Verificaciones KYC biométricas (+18): ${q.kyc}${q.details.kyc.length ? ` (${q.details.kyc.join(', ')})` : ''}\n` +
+          `• Productos por aprobar: ${q.products}${q.details.products.length ? ` (${q.details.products.join(', ')})` : ''}\n` +
+          `• Comprobantes de pago por verificar: ${q.payments}${q.details.payments.length ? ` (${q.details.payments.join(', ')})` : ''}\n` +
+          `• Tickets de soporte abiertos: ${q.openTickets}${q.details.tickets.length ? ` (${q.details.tickets.join(', ')})` : ''}\n\n` +
+          `Todas las validaciones de cuentas, RIF, KYC y productos requieren aprobación manual humana desde la Consola Admin.`
       );
     }
 
-    if (/(tasa|bcv|dolar|cambio|bolivar|ves|cuanto\s+es\s+\d+|convertir)/.test(norm)) {
+    // Calculadora de tasa BCV y divisas
+    if (/(tasa|bcv|dolar|cambio|bolivar|ves|cuanto\s+(es|son)\s+\d+|convertir|tabla)/.test(norm)) {
       if (rate > 0) {
-        const usdMatch = message.match(/\$\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*(?:usd|d[oó]lares?)/i);
-        const bsMatch = message.match(/(\d+(?:[.,]\d+)?)\s*(?:bs\.?|bol[ií]vares?|ves)\b/i);
-        let convNote = '';
+        const usdMatch = rawClean.match(/\$\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*(?:usd|d[oó]lares?)/i);
+        const bsMatch = rawClean.match(/(\d+(?:[.,]\d+)?)\s*(?:bs\.?|bol[ií]vares?|ves)\b/i);
+        let convBlock = '';
         if (usdMatch) {
           const num = Number((usdMatch[1] || usdMatch[2]).replace(',', '.'));
-          if (num > 0) convNote = ` Equivalencia directa: $${num.toFixed(2)} = Bs. ${(num * rate).toFixed(2)}.`;
+          if (num > 0) {
+            const fin = calculateSubOrderFinancials(num, 0, rate);
+            convBlock =
+              `\nConversión exacta para $${num.toFixed(2)} USD:\n` +
+              `• Monto en bolívares: Bs. ${(num * rate).toFixed(2)}\n` +
+              `• Si corresponde a venta de productos: Comercio 80% = $${fin.storeNetProductsUsd.toFixed(2)} (Bs. ${(fin.storeNetProductsUsd * rate).toFixed(2)}) | AlExpressVE 20% = $${fin.alExpressCommissionUsd.toFixed(2)} (Bs. ${(fin.alExpressCommissionUsd * rate).toFixed(2)}).`;
+          }
         } else if (bsMatch) {
           const num = Number(bsMatch[1].replace(',', '.'));
-          if (num > 0) convNote = ` Equivalencia directa: Bs. ${num.toFixed(2)} = $${(num / rate).toFixed(2)}.`;
+          if (num > 0) {
+            convBlock = `\nConversión exacta: Bs. ${num.toFixed(2)} equivalen a $${(num / rate).toFixed(2)} USD a tasa BCV.`;
+          }
+        } else {
+          convBlock = `\nReferencias rápidas: $5 = Bs. ${(5 * rate).toFixed(2)} | $10 = Bs. ${(10 * rate).toFixed(2)} | $20 = Bs. ${(20 * rate).toFixed(2)} | $50 = Bs. ${(50 * rate).toFixed(2)}.`;
         }
         responses.push(
-          `La tasa BCV activa en el sistema es Bs. ${rate.toFixed(2)} / USD (${structured.exchangeRate?.source || 'BCV'}).${convNote}`
+          `Tasa de cambio BCV en vivo: Bs. ${rate.toFixed(2)} / USD (Fuente: ${structured.exchangeRate?.source || 'BCV'}).${convBlock}`
         );
       } else {
-        responses.push('La tasa BCV está siendo sincronizada con la base de datos en este momento.');
+        responses.push('La tasa BCV se encuentra en proceso de sincronización con Firestore. Puedes verificar o fijar una tasa manual desde 16. Config y Auditoría.');
       }
     }
 
-    if (/(comisi|80%|20%|ganancia|liquidaci|disponible\s+para\s+transferencia|transferir\s+a\s+tienda)/.test(norm)) {
-      const amountMatch = message.match(/\$?\s*(\d+(?:[.,]\d+)?)/);
-      let example = 'Ejemplo: por $6.00 en productos, $4.80 (80%) son para la tienda y $1.20 (20%) para AlExpressVE.';
-      if (amountMatch) {
-        const val = Number(amountMatch[1].replace(',', '.'));
-        if (val > 0 && val <= 100_000) {
-          const fin = calculateSubOrderFinancials(val, 0, rate > 0 ? rate : 1);
-          example = `Cálculo sobre $${val.toFixed(2)}: Tienda recibe $${fin.storeNetProductsUsd.toFixed(2)} (80%) y comisión AlExpressVE $${fin.alExpressCommissionUsd.toFixed(2)} (20%).`;
-        }
-      }
+    // Reglas financieras 80/20 + liquidaciones + calculadora explícita
+    if (/(comisi|80%|20%|reparto|porcentaje|liquidaci|disponible\s+para\s+transferencia|transferir\s+a\s+tienda|payout)/.test(norm)) {
+      const amountMatch = rawClean.match(/\$?\s*(\d+(?:[.,]\d+)?)/);
+      const val = amountMatch ? Number(amountMatch[1].replace(',', '.')) : 10;
+      const calcAmount = val > 0 && val <= 100_000 ? val : 10;
+      const fin = calculateSubOrderFinancials(calcAmount, 0, rate > 0 ? rate : 1);
+      const payoutNote =
+        isAdminUser && structured.adminMetrics
+          ? `\nEstado actual en plataforma: ${structured.adminMetrics.payoutReadyCount} liquidación(es) disponible(s) por transferir ($${structured.adminMetrics.payoutReadyUsd.toFixed(2)}).`
+          : '';
       responses.push(
-        `${example} El costo de delivery tiene 0% de comisión y va íntegro al comercio. Los fondos pasan a "Disponible para transferencia" cuando el comprador confirma recepción, y luego Administración liquida y marca "Pagado".`
+        `Modelo financiero AlExpressVE (cálculo sobre $${calcAmount.toFixed(2)} en productos):\n` +
+          `• Neto para la tienda (80%): $${fin.storeNetProductsUsd.toFixed(2)}${rate > 0 ? ` (~Bs. ${(fin.storeNetProductsUsd * rate).toFixed(2)})` : ''}\n` +
+          `• Comisión AlExpressVE (20%): $${fin.alExpressCommissionUsd.toFixed(2)}${rate > 0 ? ` (~Bs. ${(fin.alExpressCommissionUsd * rate).toFixed(2)})` : ''}\n` +
+          `• Delivery: 0% de comisión (100% íntegro para el comercio).\n` +
+          `Ciclo de liquidación: el monto pasa a "Disponible para transferencia" cuando el comprador confirma recepción, y luego Administración ejecuta la transferencia en 9. Transferencias marcando el pago como "Pagado".${payoutNote}`
       );
     }
 
-    if (/(fiado|credito|despensa|almacen|pos)/.test(norm)) {
+    // Fiado y Despensa POS
+    if (/(fiado|fiao|credito|despensa|almacen|pos)/.test(norm)) {
       let despensaLive = '';
       if (structured.despensaSales.length > 0) {
         const fiados = structured.despensaSales.filter((d) => d.paymentType === 'fiado' || /fiado/.test(d.status));
+        const totalFiadoUsd = fiados.reduce((acc, f) => acc + f.totalUsd, 0);
         const list = structured.despensaSales
-          .slice(0, 5)
-          .map((d) => `• #${d.id.slice(0, 8)} (${d.customer}): ${d.paymentType} · ${d.status} · $${d.totalUsd.toFixed(2)}`)
+          .slice(0, 6)
+          .map(
+            (d) =>
+              `• #${d.id.slice(0, 8)} (${d.customer}): ${d.paymentType} · Estado "${d.status}"${d.deliveryStatus ? ` · Entrega "${d.deliveryStatus}"` : ''} · $${d.totalUsd.toFixed(2)}`
+          )
           .join('\n');
-        despensaLive = `\nRegistros en Despensa (${structured.despensaSales.length}, ${fiados.length} fiados):\n${list}`;
+        despensaLive = `\n\nRegistros reales en Despensa (${structured.despensaSales.length} movimientos, ${fiados.length} fiado(s) por $${totalFiadoUsd.toFixed(2)}):\n${list}`;
       }
       responses.push(
-        `En Fiado: cuando el cliente solicita fiado online, el comprador debe confirmar la solicitud; si el comercio registra fiado o se confirma la solicitud, el stock se descuenta de inmediato aunque el pago quede pendiente en Despensa → Fiados.${despensaLive}`
+        `Flujo de Fiado y Despensa:\n` +
+          `• En pedidos de Fiado online, la opción solo se habilita si el comercio tiene delivery activo y requiere que el comprador confirme explícitamente la solicitud.\n` +
+          `• En cuanto el comercio registra el fiado o se confirma la solicitud de fiado, el stock se descuenta de inmediato en Firestore aunque el pago quede pendiente.\n` +
+          `• El comercio gestiona el cobro posterior desde Almacén → Despensa / Fiados (con selección múltiple "+", gráficas y exportación PDF).${despensaLive}`
       );
     }
 
+    // Cuentas oficiales y métodos de pago
     if (/(pago\s*movil|donde\s+pago|cuenta\s+oficial|transferencia|pagar|checkout|metodo\s+de\s+pago)/.test(norm)) {
       const pm = structured.payment;
-      const pmTxt =
-        pm.pagoMovilBank || pm.pagoMovilPhone
-          ? `Pago Móvil: ${pm.pagoMovilBank || 'Banco'} · Tel: ${pm.pagoMovilPhone || 'ver en checkout'}${pm.pagoMovilDoc ? ` · Doc: ${pm.pagoMovilDoc}` : ''}`
-          : 'Pago Móvil disponible en el checkout';
-      const trTxt =
-        pm.transferenciaBank || pm.transferenciaAccount
-          ? ` | Transferencia: ${pm.transferenciaBank} · Cuenta: ${pm.transferenciaAccount}${pm.transferenciaHolder ? ` (${pm.transferenciaHolder})` : ''}`
-          : '';
+      const linesPago: string[] = [];
+      if (pm.pagoMovilBank || pm.pagoMovilPhone) {
+        linesPago.push(
+          `• Pago Móvil: ${pm.pagoMovilBank || 'Banco'} · Teléfono: ${pm.pagoMovilPhone || 'Ver checkout'}${pm.pagoMovilDoc ? ` · Cédula/RIF: ${pm.pagoMovilDoc}` : ''}`
+        );
+      }
+      if (pm.transferenciaBank || pm.transferenciaAccount) {
+        linesPago.push(
+          `• Transferencia Bancaria: ${pm.transferenciaBank || 'Banco'} · Cuenta: ${pm.transferenciaAccount || 'Ver checkout'}${pm.transferenciaHolder ? ` · Titular: ${pm.transferenciaHolder}` : ''}`
+        );
+      }
       responses.push(
-        `Cuentas oficiales de AlExpressVE en Firestore: ${pmTxt}${trTxt}. Los pagos por adelantado son verificados manualmente por Administración antes del despacho.`
+        `Cuentas receptoras oficiales de AlExpressVE en Firestore:\n` +
+          `${linesPago.length > 0 ? linesPago.join('\n') : '• Configuradas en el panel de métodos de pago para el checkout.'}\n` +
+          `Los comprobantes enviados por compradores son verificados manualmente por un administrador en 8. Pagos antes de autorizar el despacho. No se usa Stripe ni Cashea.`
       );
     }
 
+    // Pedidos, reembolsos, cancelaciones, tickets y notificaciones
     if (/(pedido|subpedido|estado\s+de\s+mis|compra|reembolso|ticket|cancelar|notificaci)/.test(norm)) {
       const parts: string[] = [];
       if (structured.userOrders.length > 0) {
         parts.push(
-          `Tus pedidos recientes (${structured.userOrders.length}):\n` +
+          `Tus subpedidos recientes (${structured.userOrders.length}):\n` +
             structured.userOrders
-              .slice(0, 6)
+              .slice(0, 8)
               .map((o) => `• #${o.id.slice(0, 8)} (${o.store}): ${o.status} · $${o.totalUsd.toFixed(2)}`)
               .join('\n')
         );
+      } else if (isAdminUser && structured.adminMetrics && structured.adminMetrics.recentOrders.length > 0) {
+        parts.push(
+          `Últimos pedidos en la plataforma (${structured.adminMetrics.ordersCount} muestreados):\n` +
+            structured.adminMetrics.recentOrders
+              .map((o) => `• #${o.id.slice(0, 8)} (${o.store} → ${o.buyer}): ${o.status} · $${o.totalUsd.toFixed(2)}`)
+              .join('\n')
+        );
       } else {
-        parts.push('No tienes subpedidos registrados en este momento.');
+        parts.push('No hay subpedidos personales asociados a esta cuenta en Firestore en este momento.');
       }
+
       if (structured.refunds.length > 0) {
         parts.push(
-          `Reembolsos (${structured.refunds.length}): ` +
+          `Tus reembolsos (${structured.refunds.length}): ` +
             structured.refunds.map((r) => `$${r.amountUsd.toFixed(2)} (${r.status})`).join(', ')
         );
+      } else if (isAdminUser && structured.adminMetrics) {
+        parts.push(
+          `Reembolsos globales: ${structured.adminMetrics.refundsCount} total(es), ${structured.adminMetrics.refundsPendingCount} pendiente(s) por $${structured.adminMetrics.refundsPendingUsd.toFixed(2)}.`
+        );
       }
+
       if (structured.tickets.length > 0) {
         parts.push(
-          `Tickets (${structured.tickets.length}): ` +
+          `Tus tickets (${structured.tickets.length}): ` +
             structured.tickets.map((t) => `"${t.subject}" (${t.status})`).join(', ')
         );
       }
+
       parts.push(
-        'Recuerda: puedes cancelar directamente si tu pedido aún está en "Pago pendiente", "Pago aprobado" o "Pedido recibido por la tienda".'
+        'Regla de cancelación: el comprador puede cancelar directamente cuando el estado es "Pago pendiente", "Pago aprobado" o "Pedido recibido por la tienda"; en etapas posteriores pasa por solicitud de cancelación al administrador.'
       );
-      responses.push(parts.join('\n'));
+      responses.push(parts.join('\n\n'));
     }
 
-    if (/(kyc|identidad|cedula|rif|biometr|validar\s+producto|aprobar\s+producto|codigo\s+de\s+barra|barcode|camara|pantalla)/.test(norm)) {
+    // Seguridad, KYC, RIF, códigos de barras, cámara, pantalla
+    if (/(kyc|identidad|cedula|rif|biometr|validar\s+producto|aprobar\s+producto|codigo\s+de\s+barra|barcode|camara|pantalla|seguridad|regla)/.test(norm)) {
       responses.push(
-        'Reglas de seguridad y validación: ni la IA ni el entorno visual observan tu pantalla ni validan identidades o productos. Las revisiones de Cédula, RIF, biometría (+18) y aprobación de productos las realizan únicamente administradores humanos. Al subir un producto, es obligatorio registrar su código de barras mediante la cámara.'
+        `Políticas de Seguridad y Validación Humana:\n` +
+          `1. Privacidad visual: ni la IA ni el navegador observan la pantalla ni el entorno del usuario.\n` +
+          `2. Moderación exclusivamente humana: la verificación de Cédula (+18), biometría KYC, RIF SENIAT de comercios y aprobación de productos nuevos la realizan únicamente administradores humanos (nunca la IA).\n` +
+          `3. Código de barras obligatorio: todo producto nuevo exige escanear su código de barras abriendo la cámara antes de enviarse a revisión.`
       );
     }
 
-    if (/(permiso|apk|android|windows|exe|ubicacion|gps)/.test(norm)) {
+    // Permisos de cámara, ubicación, notificaciones y plataformas (Web / EXE / APK)
+    if (/(permiso|apk|android|windows|exe|ubicacion|gps|instal|capacitor|electron)/.test(norm)) {
       responses.push(
-        'En Web y Windows (.exe) la app solicita los permisos (cámara y GPS) directamente en el sistema/navegador. En Android APK, si un permiso fue bloqueado, se abre Ajustes → Aplicaciones → AlExpressVE para activarlo.'
+        `Gestión de Permisos por Plataforma:\n` +
+          `• Web y Escritorio Windows (.exe): la aplicación solicita los permisos (cámara, micrófono, ubicación GPS y notificaciones) directamente mediante los diálogos nativos del navegador o sistema operativo.\n` +
+          `• Android APK: cuando un permiso fue denegado o requiere activación manual, se abre directamente la pantalla de Ajustes → Aplicaciones → AlExpressVE enfocada en el permiso solicitado.`
       );
     }
 
+    // Configuración de IA Local, API Keys y dispositivos admin
+    if (/(api\s*key|ia\s*local|groq|gemini|openrouter|mistral|cerebras|maps|dispositivo|configuracion)/.test(norm)) {
+      responses.push(
+        `Arquitectura de IA y Seguridad de Consola:\n` +
+          `• IA Local (Firestore): funciona gratis sin APIs pagas leyendo datos en vivo desde Firestore (${FIRESTORE_DATABASE_ID}). Puedes probarla con "Probar IA Local" y activarla como principal (#1) con "Establecer cambios".\n` +
+          `• Respaldo en cascada: si IA Local falla (o se adjuntan audios/imágenes/videos), actúan automáticamente Groq → Gemini AI → OpenRouter → Mistral → Cerebras según las claves guardadas en configuracion_alexpress/plataforma/API Keys.\n` +
+          `• Control de dispositivos Admin: máximo 3 dispositivos autorizados por cuenta administrativa verificada.`
+      );
+    }
+
+    // Delivery y carrito multitienda
     if (/(delivery|envio|zona|tarifa|carrito\s+multitienda)/.test(norm)) {
-      const withDeliv = structured.stores.filter((s) => s.deliveryEnabled).length;
-      const noDeliv = structured.stores.length - withDeliv;
+      const withDeliv = structured.stores.filter((s) => s.deliveryEnabled);
+      const noDeliv = structured.stores.filter((s) => !s.deliveryEnabled);
       responses.push(
-        `El carrito multitienda agrupa productos por tienda y calcula el delivery por separado según cada comercio (gratis, tarifa fija o por zonas). Actualmente hay ${withDeliv} tienda(s) con delivery activo y ${noDeliv} en modo solo observación/calificación.`
+        `Delivery y Carrito Multitienda:\n` +
+          `• El carrito agrupa automáticamente los ítems por comercio y calcula el envío según la configuración de cada tienda (gratis, tarifa fija, gratis sobre mínimo o por zonas).\n` +
+          `• En vivo: ${withDeliv.length} tienda(s) con delivery activo${withDeliv.length ? ` (${withDeliv.slice(0, 5).map((s) => s.name).join(', ')})` : ''} y ${noDeliv.length} tienda(s) en modo solo observación/calificación.`
       );
     }
 
+    // Búsqueda inteligente de catálogo / tiendas / ofertas / categorías / código de barras
     const stopWords = new Set([
-      'que', 'cual', 'cuales', 'como', 'donde', 'cuando', 'cuanto', 'cuesta', 'vale', 'hay',
-      'tiene', 'tienen', 'tienda', 'tiendas', 'producto', 'productos', 'disponible', 'disponibles',
-      'ahora', 'hoy', 'para', 'con', 'sin', 'por', 'del', 'las', 'los', 'una', 'uno', 'unos',
-      'unas', 'sobre', 'esta', 'estan', 'quiero', 'busco', 'buscar', 'necesito', 'hola', 'buenas',
-      'dias', 'tardes', 'noches', 'precio', 'precios', 'oferta', 'ofertas', 'dime', 'muestra',
-      'ver', 'alexpressve', 'base', 'datos', 'firestore', 'y', 'o', 'de', 'la', 'el', 'en', 'un',
+      'que', 'cual', 'cuales', 'como', 'donde', 'cuando', 'cuanto', 'cuantos', 'cuantas', 'cuesta', 'vale', 'hay',
+      'tiene', 'tienen', 'tienda', 'tiendas', 'comercio', 'comercios', 'producto', 'productos', 'disponible', 'disponibles',
+      'ahora', 'hoy', 'para', 'con', 'sin', 'por', 'del', 'las', 'los', 'una', 'uno', 'unos', 'unas', 'sobre', 'esta',
+      'estan', 'quiero', 'busco', 'buscar', 'necesito', 'hola', 'buenas', 'dias', 'tardes', 'noches', 'precio', 'precios',
+      'oferta', 'ofertas', 'dime', 'muestra', 'ver', 'alexpressve', 'base', 'datos', 'firestore', 'y', 'o', 'de', 'la',
+      'el', 'en', 'un', 'dame', 'lista', 'todos', 'todas', 'completa', 'completo', 'mas', 'detalle', 'detalles', 'favor',
+      'puedes', 'puedo', 'decir', 'explica', 'explicame', 'acerca', 'info', 'informacion', 'cualquier', 'cosa',
     ]);
     const rawTokens = norm
       .split(/\s+/)
       .filter((t) => t.length >= 2 && !stopWords.has(t));
     const wantsCatalogOverview =
-      /(tienda|producto|catalogo|disponible|oferta|descuento|categoria|comprar|vende)/.test(norm);
-    const barcodeMatch = message.match(/\b\d{6,14}\b/);
+      /(tienda|comercio|producto|catalogo|disponible|oferta|descuento|categoria|comprar|vende|stock|inventario|articulo)/.test(
+        norm
+      );
+    const barcodeMatch = rawClean.match(/\b\d{6,14}\b/);
 
     if (barcodeMatch || rawTokens.length > 0 || wantsCatalogOverview) {
       let matchedProducts = structured.products;
+      let matchMode: 'barcode' | 'offers' | 'search' | 'overview' = 'overview';
+
       if (barcodeMatch) {
+        matchMode = 'barcode';
         const code = barcodeMatch[0];
         matchedProducts = structured.products.filter((p) => p.barcode.includes(code));
       } else if (/(oferta|descuento|promoci|barat)/.test(norm) && rawTokens.length <= 1) {
+        matchMode = 'offers';
         const offers = structured.products.filter((p) => p.isOffer);
         if (offers.length > 0) matchedProducts = offers;
       } else if (rawTokens.length > 0) {
+        matchMode = 'search';
+        const stemmedTokens = rawTokens.map(stemSpanishWord);
         const scored = structured.products
           .map((p) => {
-            const hay = normalizeLocalAiText(`${p.name} ${p.category} ${p.store} ${p.barcode}`);
+            const hay = normalizeLocalAiText(`${p.name} ${p.category} ${p.store} ${p.description} ${p.barcode}`);
             let score = 0;
-            for (const tok of rawTokens) {
-              if (hay.includes(tok)) score += tok.length >= 4 ? 2 : 1;
+            for (let idx = 0; idx < rawTokens.length; idx++) {
+              const tok = rawTokens[idx];
+              const stem = stemmedTokens[idx];
+              if (hay.includes(tok)) {
+                score += tok.length >= 4 ? 3 : 2;
+              } else if (stem.length >= 3 && hay.includes(stem)) {
+                score += 2;
+              }
             }
             return { p, score };
           })
@@ -5547,50 +5999,107 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         matchedProducts = scored.map((s) => s.p);
       }
 
-      if (matchedProducts.length > 0 && (rawTokens.length > 0 || wantsCatalogOverview || barcodeMatch)) {
-        const topProds = matchedProducts.slice(0, 6).map((p) => {
-          const eff = p.isOffer && p.offerPriceUsd > 0 ? p.offerPriceUsd : p.priceUsd;
-          const bsTxt = p.vesPrice !== null ? ` (~Bs. ${p.vesPrice.toFixed(2)})` : '';
-          return `• ${p.name} (${p.store}): $${eff.toFixed(2)}${p.isOffer ? ' [OFERTA]' : ''}${bsTxt} · Stock: ${p.stock}`;
-        });
-        responses.push(`Productos encontrados en Firestore (${matchedProducts.length}):\n${topProds.join('\n')}`);
-      } else if (rawTokens.length > 0 && responses.length === 0 && wantsCatalogOverview) {
+      if (matchedProducts.length > 0 && (matchMode === 'search' || matchMode === 'barcode' || matchMode === 'offers' || wantsCatalogOverview)) {
+        const limitCount = /(todos|todas|lista\s+completa|completo)/.test(norm) ? 18 : 8;
+        const topProds = matchedProducts.slice(0, limitCount).map((p) => formatProductLine(p, true));
+        const avgPrice =
+          matchedProducts.reduce((sum, p) => sum + (p.isOffer && p.offerPriceUsd > 0 ? p.offerPriceUsd : p.priceUsd), 0) /
+          matchedProducts.length;
+        const headerLabel =
+          matchMode === 'offers'
+            ? `Ofertas activas en Firestore (${matchedProducts.length})`
+            : matchMode === 'barcode'
+              ? `Coincidencias por código de barras (${matchedProducts.length})`
+              : matchMode === 'search'
+                ? `Resultados en catálogo para "${rawTokens.join(' ')}" (${matchedProducts.length})`
+                : `Productos activos en Firestore (${matchedProducts.length}, promedio $${avgPrice.toFixed(2)})`;
+        responses.push(`${headerLabel}:\n${topProds.join('\n')}`);
+      } else if (matchMode === 'search' && rawTokens.length > 0 && responses.length === 0) {
+        const suggestions = structured.products.slice(0, 4).map((p) => formatProductLine(p, false));
+        const catsText = structured.categories.length > 0 ? structured.categories.join(', ') : 'General';
         responses.push(
-          `No encontré "${rawTokens.join(' ')}" en los ${structured.products.length} productos activos con stock ahora mismo en Firestore.`
+          `No encontré coincidencias exactas para "${rawTokens.join(' ')}" entre los ${structured.products.length} productos aprobados con stock en Firestore.\n\n` +
+            `Categorías disponibles: ${catsText}.\n` +
+            (suggestions.length > 0 ? `Algunos productos activos que sí puedes consultar:\n${suggestions.join('\n')}` : '')
         );
       }
 
-      if (wantsCatalogOverview || /(tienda|comercio)/.test(norm)) {
+      if (wantsCatalogOverview || /(tienda|comercio|negocio)/.test(norm)) {
         if (structured.stores.length > 0) {
-          const topStores = structured.stores.slice(0, 6).map((s) => {
-            return `• ${s.name} (${s.verified ? 'Verificada' : 'Sin check'} · ${s.deliveryEnabled ? 'Con delivery' : 'Solo catálogo'})`;
-          });
+          const topStores = structured.stores.slice(0, 10).map((s) => formatStoreLine(s, true));
           responses.push(`Tiendas activas en Firestore (${structured.stores.length}):\n${topStores.join('\n')}`);
         } else {
           responses.push('Actualmente hay 0 tiendas activas visibles en Firestore.');
         }
       }
+
       if (/(categoria|categorias|rubro)/.test(norm)) {
         if (structured.categories.length > 0) {
           responses.push(
             `Categorías registradas en Firestore (${structured.categories.length}): ${structured.categories.join(', ')}.`
           );
         } else {
-          responses.push('Actualmente hay 0 categorías personalizadas en Firestore (puedes crearlas o cargar las predeterminadas en 6. Categorías).');
+          responses.push('Actualmente hay 0 categorías personalizadas activas en Firestore (puedes gestionarlas en 6. Categorías).');
         }
       }
     }
 
+    // Respuesta contextual enriquecida cuando no coincidió ningún bloque específico
     if (responses.length === 0) {
-      const ratePart = rate > 0 ? ` Tasa BCV: Bs. ${rate.toFixed(2)} / USD.` : '';
-      const catPart =
-        structured.categories.length > 0
-          ? ` Categorías activas: ${structured.categories.slice(0, 6).join(', ')}.`
-          : '';
-      return `IA Local AlExpressVE conectada a Firestore (${stats.storesCount} tiendas activas, ${stats.productsCount} productos con stock).${ratePart}${catPart} Pregúntame por productos, precios en $ o Bs., tiendas con delivery, tasa BCV, pagos, fiados, comisiones 80%/20% o el estado de tus pedidos.`;
+      const sampleProds = structured.products.slice(0, 5).map((p) => formatProductLine(p, false));
+      const sampleStores = structured.stores.slice(0, 4).map((s) => formatStoreLine(s, false));
+      const adminBlock = isAdminUser ? `\n\n${buildAdminSnapshotBlock(false)}` : '';
+      responses.push(
+        `Consulté Firestore en vivo para responder a "${rawClean.slice(0, 90)}" (${stats.storesCount} tiendas activas, ${stats.productsCount} productos aprobados${rate > 0 ? `, BCV Bs. ${rate.toFixed(2)}/USD` : ''}).` +
+          adminBlock +
+          (sampleStores.length > 0 ? `\n\nTiendas destacadas:\n${sampleStores.join('\n')}` : '') +
+          (sampleProds.length > 0 ? `\n\nMuestra de productos con stock:\n${sampleProds.join('\n')}` : '') +
+          `\n\nSi quieres profundizar en algo específico, indícame el nombre de un producto, tienda, monto en $ o Bs., o pide "detalle completo de colas pendientes" / "reporte general".`
+      );
     }
 
-    return responses.join('\n\n');
+    let finalReply = responses.join('\n\n');
+
+    // Guardia anti-repetición: evita devolver casi el mismo texto del turno inmediatamente anterior
+    if (lastAssistantMsg && computeLocalAiOverlap(finalReply, lastAssistantMsg) >= 0.72) {
+      const expansionBlocks: string[] = [];
+      if (isAdminUser && structured.adminQueues) {
+        const q = structured.adminQueues;
+        const pendingItems = [
+          ...q.details.accounts.map((x) => `Cuenta: ${x}`),
+          ...q.details.rif.map((x) => `RIF: ${x}`),
+          ...q.details.kyc.map((x) => `KYC: ${x}`),
+          ...q.details.products.map((x) => `Producto: ${x}`),
+          ...q.details.payments.map((x) => `Pago: ${x}`),
+          ...q.details.tickets.map((x) => `Ticket: ${x}`),
+        ];
+        if (pendingItems.length > 0) {
+          expansionBlocks.push(`Elementos concretos esperando acción:\n• ${pendingItems.slice(0, 10).join('\n• ')}`);
+        }
+      }
+      if (structured.products.length > 0) {
+        const offset = safeHistory.length % Math.max(1, structured.products.length);
+        const rotated = [
+          ...structured.products.slice(offset),
+          ...structured.products.slice(0, offset),
+        ].slice(0, 5);
+        expansionBlocks.push(
+          `Otros productos activos para revisar:\n${rotated.map((p) => formatProductLine(p, true)).join('\n')}`
+        );
+      }
+      if (rate > 0) {
+        const exUsd = 15 + ((safeHistory.length * 5) % 40);
+        const fin = calculateSubOrderFinancials(exUsd, 0, rate);
+        expansionBlocks.push(
+          `Referencia financiera adicional ($${exUsd.toFixed(2)} = Bs. ${(exUsd * rate).toFixed(2)}): tienda recibe $${fin.storeNetProductsUsd.toFixed(2)} (80%) y AlExpressVE $${fin.alExpressCommissionUsd.toFixed(2)} (20%).`
+        );
+      }
+      if (expansionBlocks.length > 0) {
+        finalReply = `${finalReply}\n\n---\nDatos adicionales para no repetir el mismo resumen:\n\n${expansionBlocks.join('\n\n')}`;
+      }
+    }
+
+    return finalReply;
   }
 
   app.post('/api/help-ai', async (req, res) => {

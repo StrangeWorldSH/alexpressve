@@ -774,6 +774,10 @@ test('Local AI runs without paid APIs on Firestore and cascades to Groq, Gemini,
   assert.equal(serverCode.includes('runLocalAiHelpQuery'), true);
   assert.equal(serverCode.includes('runLocalAiProductSuggest'), true);
   assert.equal(serverCode.includes('getEffectiveLocalAiState'), true);
+  assert.equal(serverCode.includes('computeLocalAiOverlap'), true);
+  assert.equal(serverCode.includes('stemSpanishWord'), true);
+  assert.equal(serverCode.includes('isFollowUpRequest'), true);
+  assert.equal(serverCode.includes('adminMetrics'), true);
   assert.equal(serverCode.includes("'/api/admin/local-ai/test'"), true);
   assert.equal(serverCode.includes("'/api/admin/local-ai/establish'"), true);
   assert.equal(serverCode.includes('groqStatusCounts'), true);
