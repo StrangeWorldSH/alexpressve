@@ -4663,6 +4663,12 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       stock: number;
       vesPrice: number | null;
     }>;
+    productStatusCounts: {
+      approvedInStock: number;
+      pendingApproval: number;
+      outOfStock: number;
+      totalRaw: number;
+    };
     buyerProfile: { name: string; kycStatus: string } | null;
     merchantProfile: { storeName: string; verificationStatus: string; deliveryEnabled: boolean } | null;
     userOrders: Array<{ id: string; store: string; status: string; totalUsd: number }>;
@@ -4770,6 +4776,12 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       categories: [],
       stores: [],
       products: [],
+      productStatusCounts: {
+        approvedInStock: 0,
+        pendingApproval: 0,
+        outOfStock: 0,
+        totalRaw: 0,
+      },
       buyerProfile: null,
       merchantProfile: null,
       userOrders: [],
@@ -4940,6 +4952,21 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
 
         const liveRate = rateInfo && rateInfo.rate > 0 ? rateInfo.rate : 0;
         const rawProducts = productChunks.flat();
+        let pendingApprovalCount = 0;
+        let outOfStockCount = 0;
+        for (const d of rawProducts) {
+          const approvalStatus = d.fields.estado_aprobacion?.stringValue || '';
+          const isRejected = approvalStatus === 'rejected';
+          const isPending =
+            !isRejected &&
+            (approvalStatus === 'pending_review' || d.fields.aprobado_admin?.booleanValue === false);
+          const st = Number(d.fields.stock?.integerValue || d.fields.stock?.doubleValue || 0);
+          if (isPending) {
+            pendingApprovalCount += 1;
+          } else if (!isRejected && st <= 0) {
+            outOfStockCount += 1;
+          }
+        }
         const products = rawProducts
           .filter(
             (d) =>
@@ -4984,11 +5011,20 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
               offer > 0 ? ` (OFERTA $${offer.toFixed(2)})` : ''
             }${vesNote} | Stock: ${stock}${barcode ? ` | Cód: ${barcode}` : ''}`;
           });
+        structured.productStatusCounts = {
+          approvedInStock: products.length,
+          pendingApproval: pendingApprovalCount,
+          outOfStock: outOfStockCount,
+          totalRaw: rawProducts.length,
+        };
         stats.productsCount = products.length;
         if (products.length > 0) {
           lines.push(`PRODUCTOS REALES EN FIRESTORE (${products.length}):\n${products.join('\n')}`);
         } else {
-          lines.push('PRODUCTOS EN FIRESTORE: Actualmente hay 0 productos aprobados con stock en las tiendas activas.');
+          lines.push(
+            `PRODUCTOS EN FIRESTORE: Actualmente hay 0 productos aprobados con stock en las tiendas activas` +
+              `${pendingApprovalCount > 0 || outOfStockCount > 0 ? ` (${pendingApprovalCount} pendiente(s) de aprobación, ${outOfStockCount} sin stock)` : ''}.`
+          );
         }
       }
 
@@ -5649,14 +5685,43 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         norm
       );
 
+    const isConfidentialityIntent =
+      /(confidencial|privad|privacidad|secreto|sensible|filtrar|filtra|exponer|expone|revelar|revela|divulgar|terceros|proteg|no\s+diras\s+nada|no\s+digas|callad|seguro\s+publicar|si\s+(te\s+|lo\s+|la\s+)?public|cuando\s+se\s+publique|quien\s+puede\s+ver|datos\s+personales|informacion\s+privada)/.test(
+        norm
+      ) ||
+      (/(publicar|publico|publica|produccion|salir\s+en\s+vivo)/.test(norm) &&
+        !/(producto|articulo|catalogo|tienda)/.test(norm));
+
+    const isMetaOrCapabilityIntent =
+      /(por\s+que\s+(dices|respondes|repites|haces|pones|sale|respondiste|dijiste)|no\s+(me\s+)?entend|repites|repetitiv|mensajes?\s+cortos|mejor(a|ar|ate)|que\s+(sabes|puedes)\s+hacer|como\s+funcionas|eres\s+(inteligente|real|ia|bot)|de\s+donde\s+sacas)/.test(
+        norm
+      );
+
+    const hasConcreteDomainAsk =
+      /(tasa|bcv|dolar|bolivar|comision|80%|20%|fiado|despensa|pago\s*movil|transferencia|pedido|reembolso|ticket|kyc|rif|barcode|codigo\s+de\s+barra|cola|pendiente|reporte|metrica|venta|producto|tienda|catalogo|oferta|precio|stock|categoria|delivery|api\s*key)/.test(
+        norm
+      );
+
+    const isAckOrPraiseIntent =
+      !hasConcreteDomainAsk &&
+      !isConfidentialityIntent &&
+      !isMetaOrCapabilityIntent &&
+      /(gracias|muchas\s+gracias|perfecto|excelente|genial|chevere|brutal|buen\s+trabajo|vamos\s+por\s+buen\s+camino|vas\s+bien|funciona(\s+bien)?|entendido|listo|de\s+acuerdo|me\s+parece|estupendo|super|^(ok|vale|bien|claro|si|sip|aja)(\s|[!.])*$)/.test(
+        norm
+      );
+
     const isFollowUpRequest =
       !isGreetingOnly &&
+      !isConfidentialityIntent &&
+      !isAckOrPraiseIntent &&
       (/(^(y\s+|pero\s+)?(dime\s+mas|mas\s+detalle|detalla|amplia|profundiza|explica(\s+mejor|\s+mas)?|cuales\s+son|lista(\s+completa|\s+todos)?|todos|muestra(\s+mas|\s+todos)?|sigue|continua|dame\s+ejemplos|otro|otra|por\s+que|como\s+funciona\s+eso|y\s+en\s+bolivares|en\s+bs|en\s+dolares)\b)/.test(
         norm
       ) ||
         (norm.split(/\s+/).length <= 3 && /^(mas|detalles|ejemplos|todos|siguiente|resumen|como|donde)\??$/.test(norm)));
 
     const responses: string[] = [];
+    const turnVariant = safeHistory.length % 3;
+    let skipAntiRepetitionSuffix = false;
 
     if (textDocsNotes.trim()) {
       const docChunks = parsedMediaItems
@@ -5694,6 +5759,55 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         `¡Hola! Soy la IA Local oficial de AlExpressVE conectada en vivo a Firestore.\n\n` +
         `Ahora mismo tenemos ${structured.stores.length} tienda(s) activa(s) (${delivCount} con delivery), ${structured.products.length} producto(s) con stock${offerCount > 0 ? ` (${offerCount} en oferta)` : ''}${rate > 0 ? ` y tasa BCV oficial de Bs. ${rate.toFixed(2)} / USD` : ''}.\n\n` +
         `Puedes preguntarme precios exactos en $ o bolívares, buscar un producto o código de barras, consultar tiendas con delivery, cuentas de Pago Móvil, cómo funciona el Fiado o el estado de tus pedidos.`
+      );
+    }
+
+    if (isConfidentialityIntent) {
+      skipAntiRepetitionSuffix = true;
+      const openings = [
+        'Tranquilo, puedes publicar con total confianza: nunca revelaré nada confidencial ni datos privados de la plataforma.',
+        'Sí, totalmente garantizado: al publicar la aplicación jamás expondré claves, métricas internas ni información confidencial.',
+        'Por supuesto, no diré ni filtraré ningún dato confidencial cuando la app salga publicada al público.',
+      ];
+      const adminPrivateNote = isAdminUser
+        ? '\n• Separación Admin vs. Público: aquí en la Consola Admin sí puedo mostrarte tus métricas y colas porque estás autenticado como administrador en un dispositivo autorizado; en la vista pública de compradores, esos datos ni siquiera se cargan en el contexto de la IA.'
+        : '\n• En esta sesión pública únicamente consulto información visible de catálogo (tiendas activas, productos aprobados, tasa BCV y cuentas oficiales de pago), sin acceso a datos de otros usuarios ni administración.';
+      responses.push(
+        `${openings[turnVariant]}\n\n` +
+          `Así funciona la protección real en AlExpressVE:\n` +
+          `• Bloqueo estricto por reglas (firestore.rules): las claves en API Keys, bóveda de seguridad de pagos, biometría KYC, cédulas, RIFs, tickets ajenos y auditorías están protegidos; ningún visitante ni consulta de chat puede leerlos o extraerlos.\n` +
+          `• Ejecución 100% local en tu servidor: mientras opere con IA Local, tus conversaciones no se envían a proveedores externos ni observo ni capturo la pantalla del usuario.${adminPrivateNote}`
+      );
+    }
+
+    if (isAckOrPraiseIntent) {
+      skipAntiRepetitionSuffix = true;
+      const praiseReplies = isAdminUser
+        ? [
+            `¡Excelente! Seguimos avanzando. La IA Local está conectada en vivo con ${structured.stores.length} tienda(s) y ${structured.products.length} producto(s) aprobados${rate > 0 ? ` (tasa BCV Bs. ${rate.toFixed(2)}/USD)` : ''}. ¿Qué quieres consultar o probar ahora?`,
+            `¡Me alegra mucho! Estoy lista en tiempo real sobre Firestore para ayudarte con colas de revisión, tiendas, cálculos en bolívares, pagos o dudas técnicas de la plataforma.`,
+            `¡Perfecto! Cuando quieras podemos revisar las solicitudes pendientes, probar un cálculo de comisión 80/20 o verificar el estado de los comercios.`,
+          ]
+        : [
+            `¡Con mucho gusto! Si necesitas consultar otro producto, revisar precios a tasa BCV o ver cómo funciona el Fiado o el delivery, aquí estoy para ayudarte.`,
+            `¡Perfecto! Estoy conectada en vivo al catálogo de AlExpressVE para responder cualquier duda que tengas.`,
+            `¡Genial! Escríbeme cuando quieras buscar alguna tienda, método de pago o revisar tus pedidos.`,
+          ];
+      return praiseReplies[turnVariant];
+    }
+
+    if (isMetaOrCapabilityIntent) {
+      skipAntiRepetitionSuffix = true;
+      const pCounts = structured.productStatusCounts;
+      const catalogSummaryNote =
+        pCounts.approvedInStock > 0
+          ? `${pCounts.approvedInStock} producto(s) aprobados con stock`
+          : `0 productos aprobados con stock${pCounts.pendingApproval > 0 ? ` (aunque hay ${pCounts.pendingApproval} esperando aprobación en 5. Productos)` : ''}${pCounts.outOfStock > 0 ? ` y ${pCounts.outOfStock} sin stock` : ''}`;
+      responses.push(
+        `Entendido — te explico cómo trabajo y en qué te puedo dar respuestas completas y naturales:\n\n` +
+          `• Opero directamente sobre tu servidor leyendo Firestore en vivo (ahora mismo veo ${structured.stores.length} tienda(s) activa(s) y ${catalogSummaryNote}${rate > 0 ? `, tasa BCV Bs. ${rate.toFixed(2)}/USD` : ''}), sin gastar créditos de APIs externas.\n` +
+          `• Puedo mantener conversaciones sobre privacidad, reglas de la app, permisos (Web / Windows / APK), flujos de Fiado y Despensa, cálculos exactos entre $ USD / Bs. y reparto 80%/20%${isAdminUser ? ', además de resumirte en detalle las colas pendientes, pedidos recientes, liquidaciones y reembolsos' : ''}.\n` +
+          `• Si detecto una frase conversacional ya no la confundo con una búsqueda de producto; solo busco en catálogo cuando me pides un artículo, código de barras, tienda o categoría concreta.`
       );
     }
 
@@ -5906,7 +6020,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     }
 
     // Seguridad, KYC, RIF, códigos de barras, cámara, pantalla
-    if (/(kyc|identidad|cedula|rif|biometr|validar\s+producto|aprobar\s+producto|codigo\s+de\s+barra|barcode|camara|pantalla|seguridad|regla)/.test(norm)) {
+    if (/(kyc|identidad|cedula|rif|biometr|validar\s+producto|aprobar\s+producto|publicar\s+(un\s+)?producto|codigo\s+de\s+barra|barcode|camara|pantalla|seguridad|regla)/.test(norm)) {
       responses.push(
         `Políticas de Seguridad y Validación Humana:\n` +
           `1. Privacidad visual: ni la IA ni el navegador observan la pantalla ni el entorno del usuario.\n` +
@@ -5946,6 +6060,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     }
 
     // Búsqueda inteligente de catálogo / tiendas / ofertas / categorías / código de barras
+    // Importante: palabras conversacionales NO deben convertirse en búsquedas fallidas de catálogo
     const stopWords = new Set([
       'que', 'cual', 'cuales', 'como', 'donde', 'cuando', 'cuanto', 'cuantos', 'cuantas', 'cuesta', 'vale', 'hay',
       'tiene', 'tienen', 'tienda', 'tiendas', 'comercio', 'comercios', 'producto', 'productos', 'disponible', 'disponibles',
@@ -5954,17 +6069,36 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       'oferta', 'ofertas', 'dime', 'muestra', 'ver', 'alexpressve', 'base', 'datos', 'firestore', 'y', 'o', 'de', 'la',
       'el', 'en', 'un', 'dame', 'lista', 'todos', 'todas', 'completa', 'completo', 'mas', 'detalle', 'detalles', 'favor',
       'puedes', 'puedo', 'decir', 'explica', 'explicame', 'acerca', 'info', 'informacion', 'cualquier', 'cosa',
+      'si', 'no', 'te', 'me', 'se', 'lo', 'le', 'les', 'nos', 'su', 'sus', 'tu', 'tus', 'mi', 'mis', 'es', 'son', 'fue',
+      'era', 'ser', 'estar', 'esto', 'eso', 'esa', 'ese', 'algo', 'nada', 'todo', 'muy', 'menos', 'pero', 'porque',
+      'aunque', 'hacer', 'hace', 'haces', 'dices', 'diras', 'digo', 'hablar', 'hablas', 'sabes', 'quieres', 'tengo',
+      'publico', 'publicar', 'publicas', 'confidencial', 'privado', 'secreto', 'seguro', 'pasa', 'creo', 'crees',
+      'bueno', 'malo', 'solo', 'solamente', 'tambien', 'aqui', 'alla', 'asi', 'ya', 'aun', 'todavia', 'bien', 'mal',
+      'favor', 'mejora', 'mejor', 'repites', 'gracias', 'ok', 'vale', 'claro', 'listo', 'perfecto', 'genial',
     ]);
     const rawTokens = norm
       .split(/\s+/)
       .filter((t) => t.length >= 2 && !stopWords.has(t));
     const wantsCatalogOverview =
-      /(tienda|comercio|producto|catalogo|disponible|oferta|descuento|categoria|comprar|vende|stock|inventario|articulo)/.test(
+      /(tienda|comercio|producto|catalogo|disponible|oferta|descuento|categoria|comprar|vende|stock|inventario|articulo|busco|buscar|tienen)/.test(
         norm
       );
     const barcodeMatch = rawClean.match(/\b\d{6,14}\b/);
+    const startsAsConversationalClause = /^(si|no|te|me|porque|por\s+que|como|cuando|crees|piensas|opinas|puedes|eres|dime\s+si)\b/.test(
+      norm
+    );
+    const looksLikeShortCatalogKeyword =
+      !isConfidentialityIntent &&
+      !isMetaOrCapabilityIntent &&
+      rawClean.split(/\s+/).length <= 3 &&
+      rawTokens.length >= 1 &&
+      !startsAsConversationalClause;
 
-    if (barcodeMatch || rawTokens.length > 0 || wantsCatalogOverview) {
+    if (
+      !isConfidentialityIntent &&
+      !isMetaOrCapabilityIntent &&
+      (barcodeMatch || rawTokens.length > 0 || wantsCatalogOverview)
+    ) {
       let matchedProducts = structured.products;
       let matchMode: 'barcode' | 'offers' | 'search' | 'overview' = 'overview';
 
@@ -5999,6 +6133,12 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
         matchedProducts = scored.map((s) => s.p);
       }
 
+      const isExplicitCatalogSearch =
+        Boolean(barcodeMatch) ||
+        matchedProducts.length > 0 ||
+        (wantsCatalogOverview && rawTokens.length > 0 && rawTokens.length <= 5) ||
+        looksLikeShortCatalogKeyword;
+
       if (matchedProducts.length > 0 && (matchMode === 'search' || matchMode === 'barcode' || matchMode === 'offers' || wantsCatalogOverview)) {
         const limitCount = /(todos|todas|lista\s+completa|completo)/.test(norm) ? 18 : 8;
         const topProds = matchedProducts.slice(0, limitCount).map((p) => formatProductLine(p, true));
@@ -6014,14 +6154,31 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
                 ? `Resultados en catálogo para "${rawTokens.join(' ')}" (${matchedProducts.length})`
                 : `Productos activos en Firestore (${matchedProducts.length}, promedio $${avgPrice.toFixed(2)})`;
         responses.push(`${headerLabel}:\n${topProds.join('\n')}`);
-      } else if (matchMode === 'search' && rawTokens.length > 0 && responses.length === 0) {
+      } else if (
+        (wantsCatalogOverview || (isExplicitCatalogSearch && matchMode === 'search')) &&
+        responses.length === 0
+      ) {
+        const pCounts = structured.productStatusCounts;
         const suggestions = structured.products.slice(0, 4).map((p) => formatProductLine(p, false));
         const catsText = structured.categories.length > 0 ? structured.categories.join(', ') : 'General';
-        responses.push(
-          `No encontré coincidencias exactas para "${rawTokens.join(' ')}" entre los ${structured.products.length} productos aprobados con stock en Firestore.\n\n` +
-            `Categorías disponibles: ${catsText}.\n` +
-            (suggestions.length > 0 ? `Algunos productos activos que sí puedes consultar:\n${suggestions.join('\n')}` : '')
-        );
+        if (structured.products.length === 0) {
+          const pendingHint =
+            pCounts.pendingApproval > 0
+              ? ` Hay ${pCounts.pendingApproval} producto(s) esperando aprobación humana en 5. Productos.`
+              : pCounts.outOfStock > 0
+                ? ` Hay ${pCounts.outOfStock} producto(s) sin stock disponible.`
+                : ' Los comercios aún no han publicado artículos aprobados con inventario.';
+          responses.push(
+            `En este momento no hay productos aprobados con stock en el catálogo público de las ${structured.stores.length} tienda(s) activa(s).${pendingHint}\n` +
+              `Categorías disponibles: ${catsText}.`
+          );
+        } else if (isExplicitCatalogSearch && rawTokens.length > 0) {
+          responses.push(
+            `No encontré "${rawTokens.join(' ')}" entre los ${structured.products.length} productos activos del catálogo.\n` +
+              `Categorías disponibles: ${catsText}.` +
+              (suggestions.length > 0 ? `\n\nAlgunos productos disponibles ahora:\n${suggestions.join('\n')}` : '')
+          );
+        }
       }
 
       if (wantsCatalogOverview || /(tienda|comercio|negocio)/.test(norm)) {
@@ -6044,26 +6201,44 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       }
     }
 
-    // Respuesta contextual enriquecida cuando no coincidió ningún bloque específico
+    // Respuesta conversacional inteligente cuando la consulta es abierta o fuera de catálogo
     if (responses.length === 0) {
-      const sampleProds = structured.products.slice(0, 5).map((p) => formatProductLine(p, false));
-      const sampleStores = structured.stores.slice(0, 4).map((s) => formatStoreLine(s, false));
-      const adminBlock = isAdminUser ? `\n\n${buildAdminSnapshotBlock(false)}` : '';
-      responses.push(
-        `Consulté Firestore en vivo para responder a "${rawClean.slice(0, 90)}" (${stats.storesCount} tiendas activas, ${stats.productsCount} productos aprobados${rate > 0 ? `, BCV Bs. ${rate.toFixed(2)}/USD` : ''}).` +
-          adminBlock +
-          (sampleStores.length > 0 ? `\n\nTiendas destacadas:\n${sampleStores.join('\n')}` : '') +
-          (sampleProds.length > 0 ? `\n\nMuestra de productos con stock:\n${sampleProds.join('\n')}` : '') +
-          `\n\nSi quieres profundizar en algo específico, indícame el nombre de un producto, tienda, monto en $ o Bs., o pide "detalle completo de colas pendientes" / "reporte general".`
-      );
+      skipAntiRepetitionSuffix = true;
+      const isQuestion = rawClean.includes('?') || /^(si\b|como\b|que\b|cual\b|por\s+que\b|puedo\b|puedes\b|se\s+puede\b)/.test(norm);
+      const pCounts = structured.productStatusCounts;
+      const liveHint = isAdminUser
+        ? `Actualmente la BD reporta ${stats.storesCount} tienda(s) activa(s), ${stats.productsCount} producto(s) aprobados${pCounts.pendingApproval > 0 ? ` (${pCounts.pendingApproval} por aprobar)` : ''}${rate > 0 ? ` y tasa BCV Bs. ${rate.toFixed(2)}/USD` : ''}.`
+        : `Actualmente hay ${stats.storesCount} tienda(s) activa(s) y ${stats.productsCount} producto(s) con stock en línea${rate > 0 ? ` (tasa BCV Bs. ${rate.toFixed(2)}/USD)` : ''}.`;
+
+      const leadIns = isQuestion
+        ? [
+            'Buena pregunta. Como IA Local opero directamente con la información real de Firestore y las reglas de AlExpressVE, sin inventar datos ni depender de APIs externas.',
+            'Te respondo directo: trabajo conectado únicamente a los registros reales de tu base de datos Firestore y a la operativa oficial de AlExpressVE.',
+            'Con gusto te oriento sobre eso según los datos en vivo y las políticas reales de AlExpressVE.',
+          ]
+        : [
+            'Entiendo lo que comentas. Estoy operando en modo IA Local directamente sobre Firestore, sin APIs pagas ni salidas hacia servicios externos.',
+            'Recibido. Como IA Local de AlExpressVE puedo responderte de forma directa sobre el estado real del marketplace y su funcionamiento.',
+            'Perfecto, aquí estoy atento. Trabajo en vivo con los datos reales de AlExpressVE en Firestore.',
+          ];
+
+      const guidance = isAdminUser
+        ? 'Para darte una respuesta más precisa, dime qué deseas revisar o confirmar (por ejemplo: privacidad al publicar, colas pendientes, tiendas y productos, conversión BCV/80-20, Fiado o configuración de API Keys).'
+        : 'Si buscas algo concreto, indícame el nombre de un producto o tienda, un monto para convertir a bolívares, o pregúntame sobre pagos, delivery, Fiado o estado de tus pedidos.';
+
+      responses.push(`${leadIns[turnVariant]}\n\n${liveHint}\n\n${guidance}`);
     }
 
     let finalReply = responses.join('\n\n');
 
-    // Guardia anti-repetición: evita devolver casi el mismo texto del turno inmediatamente anterior
-    if (lastAssistantMsg && computeLocalAiOverlap(finalReply, lastAssistantMsg) >= 0.72) {
-      const expansionBlocks: string[] = [];
-      if (isAdminUser && structured.adminQueues) {
+    // Guardia anti-repetición contextual: solo agrega detalle útil del mismo tema si hubo mucha similitud con el turno anterior
+    if (!skipAntiRepetitionSuffix && lastAssistantMsg && computeLocalAiOverlap(finalReply, lastAssistantMsg) >= 0.78) {
+      const followUpHints = [
+        'Si quieres que profundice en un punto distinto, dime el módulo o dato exacto que quieres ver (por ejemplo: detalles de colas pendientes, cálculo en bolívares o configuración de tiendas).',
+        '¿Deseas que revisemos otro aspecto específico de la plataforma o algún listado completo en particular?',
+        'Puedo darte otro enfoque si me indicas el nombre exacto de una tienda, un monto específico o el módulo administrativo que necesitas revisar.',
+      ];
+      if (isAdminUser && structured.adminQueues && /(cola|pendiente|revisar|aprobar)/.test(norm)) {
         const q = structured.adminQueues;
         const pendingItems = [
           ...q.details.accounts.map((x) => `Cuenta: ${x}`),
@@ -6074,29 +6249,11 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           ...q.details.tickets.map((x) => `Ticket: ${x}`),
         ];
         if (pendingItems.length > 0) {
-          expansionBlocks.push(`Elementos concretos esperando acción:\n• ${pendingItems.slice(0, 10).join('\n• ')}`);
+          finalReply = `${finalReply}\n\nElementos concretos pendientes:\n• ${pendingItems.slice(0, 8).join('\n• ')}`;
+          return finalReply;
         }
       }
-      if (structured.products.length > 0) {
-        const offset = safeHistory.length % Math.max(1, structured.products.length);
-        const rotated = [
-          ...structured.products.slice(offset),
-          ...structured.products.slice(0, offset),
-        ].slice(0, 5);
-        expansionBlocks.push(
-          `Otros productos activos para revisar:\n${rotated.map((p) => formatProductLine(p, true)).join('\n')}`
-        );
-      }
-      if (rate > 0) {
-        const exUsd = 15 + ((safeHistory.length * 5) % 40);
-        const fin = calculateSubOrderFinancials(exUsd, 0, rate);
-        expansionBlocks.push(
-          `Referencia financiera adicional ($${exUsd.toFixed(2)} = Bs. ${(exUsd * rate).toFixed(2)}): tienda recibe $${fin.storeNetProductsUsd.toFixed(2)} (80%) y AlExpressVE $${fin.alExpressCommissionUsd.toFixed(2)} (20%).`
-        );
-      }
-      if (expansionBlocks.length > 0) {
-        finalReply = `${finalReply}\n\n---\nDatos adicionales para no repetir el mismo resumen:\n\n${expansionBlocks.join('\n\n')}`;
-      }
+      finalReply = `${finalReply}\n\n${followUpHints[turnVariant]}`;
     }
 
     return finalReply;

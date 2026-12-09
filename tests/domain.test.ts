@@ -924,6 +924,12 @@ test('Configuracion API Keys subcollection and Local AI config store ia_local + 
   assert.equal(serverCode.includes("'/api/admin/api-keys/sync'"), true);
   assert.equal(serverCode.includes("'/api/admin/api-keys/runtime-status'"), true);
   assert.equal(serverCode.includes("'/api/admin/local-ai/chat'"), true);
+  assert.equal(serverCode.includes('isConfidentialityIntent'), true);
+  assert.equal(serverCode.includes('isMetaOrCapabilityIntent'), true);
+  assert.equal(serverCode.includes('isAckOrPraiseIntent'), true);
+  assert.equal(serverCode.includes('isExplicitCatalogSearch'), true);
+  assert.equal(serverCode.includes('productStatusCounts'), true);
+  assert.equal(serverCode.includes('Datos adicionales para no repetir el mismo resumen'), false);
 
   const envEx = fs.readFileSync('.env.example', 'utf8');
   for (const envVar of [
@@ -943,9 +949,3 @@ test('Configuracion API Keys subcollection and Local AI config store ia_local + 
     assert.equal(envEx.includes(removedEnv), false, `.env.example still includes ${removedEnv}`);
   }
 });
-
-
-
-
-
-
