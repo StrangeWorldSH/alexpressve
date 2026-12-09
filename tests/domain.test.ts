@@ -769,14 +769,16 @@ test('Web and Windows EXE request permissions directly while Android APK opens A
 
 test('Local AI runs without paid APIs on Firestore and cascades to Groq, Gemini, OpenRouter, Mistral, and Cerebras with removed providers purged', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
+  const localEngineCode = fs.readFileSync('src/lib/localAiEngine.ts', 'utf8');
   assert.equal(serverCode.includes('dbConnected'), true);
   assert.equal(serverCode.includes('dbGrounded'), true);
   assert.equal(serverCode.includes('runLocalAiHelpQuery'), true);
+  assert.equal(serverCode.includes('generateLocalAiReply'), true);
   assert.equal(serverCode.includes('runLocalAiProductSuggest'), true);
   assert.equal(serverCode.includes('getEffectiveLocalAiState'), true);
   assert.equal(serverCode.includes('computeLocalAiOverlap'), true);
   assert.equal(serverCode.includes('stemSpanishWord'), true);
-  assert.equal(serverCode.includes('isFollowUpRequest'), true);
+  assert.equal(localEngineCode.includes('isFollowUpRequest'), true);
   assert.equal(serverCode.includes('adminMetrics'), true);
   assert.equal(serverCode.includes("'/api/admin/local-ai/test'"), true);
   assert.equal(serverCode.includes("'/api/admin/local-ai/establish'"), true);
@@ -919,20 +921,21 @@ test('Configuracion API Keys subcollection and Local AI config store ia_local + 
   assert.equal(localPanelCode.includes('Establecer cambios'), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
+  const localEngineCode = fs.readFileSync('src/lib/localAiEngine.ts', 'utf8');
   assert.equal(serverCode.includes('syncPlatformApiKeysFromFirestore'), true);
   assert.equal(serverCode.includes('EXTRA_PROVIDER_IDS.map((id) => fetchKeyDoc(id))'), true);
   assert.equal(serverCode.includes("'/api/admin/api-keys/sync'"), true);
   assert.equal(serverCode.includes("'/api/admin/api-keys/runtime-status'"), true);
   assert.equal(serverCode.includes("'/api/admin/local-ai/chat'"), true);
-  assert.equal(serverCode.includes('isConfidentialityIntent'), true);
-  assert.equal(serverCode.includes('isMetaOrCapabilityIntent'), true);
-  assert.equal(serverCode.includes('isCapabilityAskIntent'), true);
-  assert.equal(serverCode.includes('isUserIdentityIntent'), true);
-  assert.equal(serverCode.includes('isAckOrPraiseIntent'), true);
-  assert.equal(serverCode.includes('isExplicitCatalogSearch'), true);
-  assert.equal(serverCode.includes('startsAsConversationalClause'), true);
-  assert.equal(serverCode.includes('productStatusCounts'), true);
-  assert.equal(serverCode.includes('Datos adicionales para no repetir el mismo resumen'), false);
+  assert.equal(localEngineCode.includes('isConfidentialityIntent'), true);
+  assert.equal(localEngineCode.includes('isLivenessCheck'), true);
+  assert.equal(localEngineCode.includes('isCapabilityAskIntent'), true);
+  assert.equal(localEngineCode.includes('isUserIdentityIntent'), true);
+  assert.equal(localEngineCode.includes('isAckOrPraiseIntent'), true);
+  assert.equal(localEngineCode.includes('isExplicitCatalogSearch'), true);
+  assert.equal(localEngineCode.includes('startsAsConversationalClause'), true);
+  assert.equal(localEngineCode.includes('productStatusCounts'), true);
+  assert.equal(localEngineCode.includes('Datos adicionales para no repetir el mismo resumen'), false);
 
   const envEx = fs.readFileSync('.env.example', 'utf8');
   for (const envVar of [
@@ -952,3 +955,102 @@ test('Configuracion API Keys subcollection and Local AI config store ia_local + 
     assert.equal(envEx.includes(removedEnv), false, `.env.example still includes ${removedEnv}`);
   }
 });
+
+test('Local AI engine handles liveness, privacy, capabilities, direct yes/no, math, and catalog checks without false search failures', async () => {
+  const { generateLocalAiReply } = await import('../src/lib/localAiEngine.ts');
+  const grounded = {
+    summaryText: '',
+    stats: {
+      connected: true,
+      databaseId: 'ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702',
+      storesCount: 2,
+      productsCount: 0,
+      categoriesCount: 0,
+      exchangeRateUsd: 938.4037,
+      userOrdersCount: 0,
+      despensaCount: 0,
+      ticketsCount: 0,
+      adminQueueCount: 0,
+    },
+    structured: {
+      exchangeRate: { rate: 938.4037, source: 'BCV' },
+      payment: {
+        pagoMovilBank: 'Banco de Venezuela',
+        pagoMovilPhone: '0412-0000000',
+        pagoMovilDoc: 'J-12345678-9',
+        transferenciaBank: '',
+        transferenciaAccount: '',
+        transferenciaHolder: '',
+      },
+      categories: [],
+      stores: [
+        { name: 'La Libertad', verified: true, deliveryEnabled: true, deliveryMode: 'flat', rating: 4.8, reviewsCount: 5, address: 'Centro' },
+        { name: 'Mini Market Sol', verified: false, deliveryEnabled: false, deliveryMode: 'disabled', rating: 0, reviewsCount: 0, address: '' },
+      ],
+      products: [],
+      productStatusCounts: { approvedInStock: 0, pendingApproval: 2, outOfStock: 0, totalRaw: 2 },
+      buyerProfile: null,
+      merchantProfile: null,
+      userOrders: [],
+      despensaSales: [],
+      tickets: [],
+      refunds: [],
+      unreadNotifications: 0,
+      adminQueues: {
+        accounts: 0,
+        rif: 0,
+        kyc: 0,
+        products: 2,
+        payments: 0,
+        openTickets: 0,
+        details: { accounts: [], rif: [], kyc: [], products: ['Harina PAN', 'Arroz'], payments: [], tickets: [] },
+      },
+      adminMetrics: null,
+    },
+  };
+
+  const ask = (message: string, isAdminUser = true) =>
+    generateLocalAiReply({
+      message,
+      history: [],
+      grounded,
+      isAdminUser,
+      databaseId: grounded.stats.databaseId,
+    });
+
+  // 1. "funcionas" debe responder estado operativo directo, NO "Estas son mis habilidades..."
+  const livenessReply = ask('funcionas');
+  assert.equal(/habilidades principales/i.test(livenessReply), false);
+  assert.equal(/funcionando|operando|operativo/i.test(livenessReply), true);
+  assert.equal(livenessReply.includes('No encontré'), false);
+
+  // 2. "que habilidades tienes?" debe explicar capacidades reales, NO "0 productos aprobados en catálogo público"
+  const capReply = ask('que habilidades tienes?');
+  assert.equal(/Consulto Firestore en vivo/i.test(capReply), true);
+  assert.equal(/no hay productos aprobados/i.test(capReply), false);
+
+  // 3. "si te publico no diras nada confidencial"
+  const privReply = ask('si te publico no diras nada confidencial');
+  assert.equal(/confidencial|privad|aislados|claves/i.test(privReply), true);
+  assert.equal(privReply.includes('No encontré'), false);
+  assert.equal(privReply.includes('$40.00'), false);
+
+  // 4. Pregunta directa Sí/No sobre pantalla y métodos prohibidos
+  assert.equal(ask('puedes ver mi pantalla?').startsWith('No.'), true);
+  assert.equal(ask('aceptan cashea?').startsWith('No,'), true);
+  assert.equal(ask('tienes acceso a la base de datos?').startsWith('Sí,'), true);
+
+  // 5. "como funciona el fiado?" NO debe activar livenessCheck
+  const fiadoReply = ask('como funciona el fiado?');
+  assert.equal(fiadoReply.includes('Fiado'), true);
+  assert.equal(/estoy funcionando/i.test(fiadoReply), false);
+
+  // 6. Pregunta por entidad real de tienda + calculadora BCV + estado de productos pendientes
+  const storeReply = ask('La Libertad tiene delivery?');
+  assert.equal(storeReply.includes('La Libertad'), true);
+  const calcReply = ask('cuanto es $20 a bs?');
+  assert.equal(calcReply.includes('Bs.'), true);
+  const prodStatusReply = ask('que productos hay?');
+  assert.equal(prodStatusReply.includes('2 producto(s) esperando aprobación'), true);
+});
+
