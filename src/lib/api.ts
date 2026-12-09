@@ -97,6 +97,7 @@ import type {
   HelpChatMessage,
   IdentityVerificationResult,
   LegalAccountingRecord,
+  LocalAiChatResponse,
   LocalAiStateSummary,
   LocalAiTestResult,
   MasterPurchase,
@@ -8483,6 +8484,16 @@ export async function testLocalAiEngine(): Promise<LocalAiTestResult> {
   return await apiFetch<LocalAiTestResult>('/api/admin/local-ai/test', {
     method: 'POST',
     body: JSON.stringify({}),
+  });
+}
+
+export async function sendLocalAiConsoleMessage(
+  message: string,
+  history: Array<{ role: 'user' | 'assistant'; text: string }> = []
+): Promise<LocalAiChatResponse> {
+  return await apiFetch<LocalAiChatResponse>('/api/admin/local-ai/chat', {
+    method: 'POST',
+    body: JSON.stringify({ message, history }),
   });
 }
 

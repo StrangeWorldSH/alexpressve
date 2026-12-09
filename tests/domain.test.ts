@@ -904,12 +904,22 @@ test('Configuracion API Keys subcollection and Local AI config store ia_local + 
 
   const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
   assert.equal(adminCode.includes('<ApiKeysSettingsPanel'), true);
+  assert.equal(adminCode.includes("id: 'ia_local', label: '14. IA Local'"), true);
+  assert.equal(adminCode.includes('<LocalAiConsolePanel'), true);
+
+  const localPanelCode = fs.readFileSync('src/components/LocalAiConsolePanel.tsx', 'utf8');
+  assert.equal(localPanelCode.includes('id="local-ai-console-input"'), true);
+  assert.equal(localPanelCode.includes('sendLocalAiConsoleMessage'), true);
+  assert.equal(localPanelCode.includes('Probar IA Local'), true);
+  assert.equal(localPanelCode.includes('{testResult?.ok && ('), true);
+  assert.equal(localPanelCode.includes('Establecer cambios'), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('syncPlatformApiKeysFromFirestore'), true);
   assert.equal(serverCode.includes('EXTRA_PROVIDER_IDS.map((id) => fetchKeyDoc(id))'), true);
   assert.equal(serverCode.includes("'/api/admin/api-keys/sync'"), true);
   assert.equal(serverCode.includes("'/api/admin/api-keys/runtime-status'"), true);
+  assert.equal(serverCode.includes("'/api/admin/local-ai/chat'"), true);
 
   const envEx = fs.readFileSync('.env.example', 'utf8');
   for (const envVar of [

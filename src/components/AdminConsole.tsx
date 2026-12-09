@@ -9,6 +9,7 @@ import {
   Bot,
   CheckCircle2,
   ClipboardList,
+  Cpu,
   CreditCard,
   ExternalLink,
   FileArchive,
@@ -131,6 +132,7 @@ import type {
   TicketStatus,
 } from '../types';
 import { ApiKeysSettingsPanel } from './ApiKeysSettingsPanel';
+import { LocalAiConsolePanel } from './LocalAiConsolePanel';
 import { PaymentSettingsPanel } from './PaymentSettingsPanel';
 import { VerificationBadge } from './VerificationBadge';
 
@@ -160,6 +162,7 @@ type AdminSection =
   | 'cancelaciones'
   | 'soporte'
   | 'ia_logs'
+  | 'ia_local'
   | 'notificaciones'
   | 'configuracion';
 
@@ -590,8 +593,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'cancelaciones', label: '11. Cancelaciones', icon: <XCircle className="w-4 h-4 shrink-0" />, badge: cancelRequests.length },
     { id: 'soporte', label: '12. Soporte y Tickets', icon: <Headset className="w-4 h-4 shrink-0" />, badge: waitingChatsCount + openTicketsCount },
     { id: 'ia_logs', label: '13. Consultas Ayuda IA', icon: <Bot className="w-4 h-4 shrink-0" /> },
-    { id: 'notificaciones', label: '14. Notificaciones', icon: <Bell className="w-4 h-4 shrink-0" /> },
-    { id: 'configuracion', label: '15. Config y Auditoría', icon: <Settings className="w-4 h-4 shrink-0" /> },
+    { id: 'ia_local', label: '14. IA Local', icon: <Cpu className="w-4 h-4 shrink-0" /> },
+    { id: 'notificaciones', label: '15. Notificaciones', icon: <Bell className="w-4 h-4 shrink-0" /> },
+    { id: 'configuracion', label: '16. Config y Auditoría', icon: <Settings className="w-4 h-4 shrink-0" /> },
   ];
 
   const q = searchTerm.trim().toLowerCase();
@@ -2800,7 +2804,10 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
             </div>
           )}
 
-          {/* 14. NOTIFICACIONES */}
+          {/* 14. IA LOCAL (CONSOLA DIRECTA CON CAMPO DE TEXTO) */}
+          {section === 'ia_local' && <LocalAiConsolePanel onNotify={showToast} />}
+
+          {/* 15. NOTIFICACIONES */}
           {section === 'notificaciones' && (
             <section className="aev-card p-6 max-w-2xl space-y-4">
               <h2 className="font-display text-lg font-extrabold text-slate-950">Enviar notificaciones</h2>

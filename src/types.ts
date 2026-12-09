@@ -956,6 +956,21 @@ export interface LocalAiTestResult {
   errorMessage?: string;
 }
 
+export interface LocalAiChatResponse {
+  ok: boolean;
+  reply: string;
+  provider: AiProviderId;
+  usedFallback: boolean;
+  dbConnected: boolean;
+  databaseId: string;
+  storesCount: number;
+  productsCount: number;
+  categoriesCount: number;
+  exchangeRateUsd: number | null;
+  latencyMs: number;
+  errorMessage?: string;
+}
+
 export interface PlatformApiKeyRecord {
   id: PlatformApiKeyId;
   provider: PlatformApiKeyId;

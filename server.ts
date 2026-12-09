@@ -3627,6 +3627,181 @@ async function createApp() {
     });
   });
 
+  app.post('/api/admin/local-ai/chat', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({ error: 'Solo administradores autorizados pueden consultar la IA Local.' });
+      return;
+    }
+
+    const callerDeviceId =
+      typeof req.headers['x-admin-device-id'] === 'string' ? req.headers['x-admin-device-id'].trim() : '';
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(callerDeviceId)) {
+      res.status(403).json({ error: 'Dispositivo de administrador no verificado.' });
+      return;
+    }
+    const callerAccess = await verifyAdminDeviceAccess({
+      req,
+      idToken,
+      uid,
+      deviceId: callerDeviceId,
+      bindIfMissing: false,
+    });
+    if (!callerAccess.allowed) {
+      res.status(403).json({ error: 'Solo un dispositivo autorizado puede usar la consola de IA Local.' });
+      return;
+    }
+
+    const { message, history } = req.body as {
+      message?: string;
+      history?: Array<{ role?: string; text?: string }>;
+    };
+    const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 2000) : '';
+    if (!cleanMessage) {
+      res.status(400).json({ error: 'Escribe una consulta o mensaje para la IA Local.' });
+      return;
+    }
+
+    const startedAt = Date.now();
+    const grounded = await buildGroundedCatalogContext(idToken, uid, true);
+    try {
+      const reply = runLocalAiHelpQuery({
+        message: cleanMessage,
+        history,
+        grounded,
+        isAdminUser: true,
+        context: { screen: 'admin', userRole: 'admin', isAndroid: false, adminPanel: true },
+        parsedMediaItems: [],
+        textDocsNotes: '',
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        reply,
+        provider: 'ia_local',
+        usedFallback: false,
+        dbConnected: grounded.stats.connected,
+        databaseId: FIRESTORE_DATABASE_ID,
+        storesCount: grounded.stats.storesCount,
+        productsCount: grounded.stats.productsCount,
+        categoriesCount: grounded.stats.categoriesCount,
+        exchangeRateUsd: grounded.stats.exchangeRateUsd,
+        latencyMs: Date.now() - startedAt,
+      });
+      return;
+    } catch (localErr) {
+      const localReason = sanitizeAiErrorMessage(
+        localErr instanceof Error ? localErr.message : String(localErr)
+      );
+      // Respaldo automático con APIs externas configuradas si IA Local falló
+      const backupProviders = getProviderOrder(false);
+      const safeContext = grounded.summaryText ? `DATOS EN FIRESTORE:\n${grounded.summaryText}\n\n` : '';
+      const sysPrompt = `Eres el asistente administrativo de AlExpressVE. IA Local falló (${localReason}); estás respondiendo como respaldo con base de datos Firestore (${FIRESTORE_DATABASE_ID}). Responde claro y en español.`;
+      for (const provider of backupProviders) {
+        if (provider === 'ia_local') continue;
+        try {
+          if (provider === 'groq') {
+            const reply = (
+              await callGroqChat({
+                messages: [
+                  { role: 'system', content: sysPrompt },
+                  { role: 'user', content: `${safeContext}Consulta admin: ${cleanMessage}` },
+                ],
+                temperature: 0.25,
+                maxTokens: 700,
+              })
+            ).trim();
+            if (reply) {
+              res.json({
+                ok: true,
+                reply,
+                provider: 'groq',
+                usedFallback: true,
+                dbConnected: grounded.stats.connected,
+                databaseId: FIRESTORE_DATABASE_ID,
+                storesCount: grounded.stats.storesCount,
+                productsCount: grounded.stats.productsCount,
+                categoriesCount: grounded.stats.categoriesCount,
+                exchangeRateUsd: grounded.stats.exchangeRateUsd,
+                latencyMs: Date.now() - startedAt,
+              });
+              return;
+            }
+          } else if (provider === 'gemini') {
+            const reply = (
+              await callGeminiChat({
+                systemInstruction: sysPrompt,
+                contents: `${safeContext}Consulta admin: ${cleanMessage}`,
+              })
+            ).trim();
+            if (reply) {
+              res.json({
+                ok: true,
+                reply,
+                provider: 'gemini',
+                usedFallback: true,
+                dbConnected: grounded.stats.connected,
+                databaseId: FIRESTORE_DATABASE_ID,
+                storesCount: grounded.stats.storesCount,
+                productsCount: grounded.stats.productsCount,
+                categoriesCount: grounded.stats.categoriesCount,
+                exchangeRateUsd: grounded.stats.exchangeRateUsd,
+                latencyMs: Date.now() - startedAt,
+              });
+              return;
+            }
+          } else {
+            const reply = (
+              await callOpenAiCompatibleProviderChat(provider, {
+                messages: [
+                  { role: 'system', content: sysPrompt },
+                  { role: 'user', content: `${safeContext}Consulta admin: ${cleanMessage}` },
+                ],
+                temperature: 0.25,
+                maxTokens: 700,
+              })
+            ).trim();
+            if (reply) {
+              res.json({
+                ok: true,
+                reply,
+                provider,
+                usedFallback: true,
+                dbConnected: grounded.stats.connected,
+                databaseId: FIRESTORE_DATABASE_ID,
+                storesCount: grounded.stats.storesCount,
+                productsCount: grounded.stats.productsCount,
+                categoriesCount: grounded.stats.categoriesCount,
+                exchangeRateUsd: grounded.stats.exchangeRateUsd,
+                latencyMs: Date.now() - startedAt,
+              });
+              return;
+            }
+          }
+        } catch {
+          // continúa al siguiente proveedor de respaldo
+        }
+      }
+
+      res.status(503).json({
+        ok: false,
+        reply: '',
+        provider: 'ia_local',
+        usedFallback: false,
+        dbConnected: grounded.stats.connected,
+        databaseId: FIRESTORE_DATABASE_ID,
+        storesCount: grounded.stats.storesCount,
+        productsCount: grounded.stats.productsCount,
+        categoriesCount: grounded.stats.categoriesCount,
+        exchangeRateUsd: grounded.stats.exchangeRateUsd,
+        latencyMs: Date.now() - startedAt,
+        errorMessage: `IA Local no disponible (${localReason}) y ninguna API de respaldo pudo responder.`,
+      });
+    }
+  });
+
   app.get('/api/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -5393,6 +5568,15 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           responses.push(`Tiendas activas en Firestore (${structured.stores.length}):\n${topStores.join('\n')}`);
         } else {
           responses.push('Actualmente hay 0 tiendas activas visibles en Firestore.');
+        }
+      }
+      if (/(categoria|categorias|rubro)/.test(norm)) {
+        if (structured.categories.length > 0) {
+          responses.push(
+            `Categorías registradas en Firestore (${structured.categories.length}): ${structured.categories.join(', ')}.`
+          );
+        } else {
+          responses.push('Actualmente hay 0 categorías personalizadas en Firestore (puedes crearlas o cargar las predeterminadas en 6. Categorías).');
         }
       }
     }
