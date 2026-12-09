@@ -5692,13 +5692,25 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       (/(publicar|publico|publica|produccion|salir\s+en\s+vivo)/.test(norm) &&
         !/(producto|articulo|catalogo|tienda)/.test(norm));
 
-    const isMetaOrCapabilityIntent =
-      /(por\s+que\s+(dices|respondes|repites|haces|pones|sale|respondiste|dijiste)|no\s+(me\s+)?entend|repites|repetitiv|mensajes?\s+cortos|mejor(a|ar|ate)|que\s+(sabes|puedes)\s+hacer|como\s+funcionas|eres\s+(inteligente|real|ia|bot)|de\s+donde\s+sacas)/.test(
+    const isMetaCritiqueIntent =
+      /(por\s+que\s+(dices|respondes|repites|haces|pones|sale|respondiste|dijiste)|no\s+(me\s+)?entend|repites|repetitiv|mensajes?\s+cortos|mejor(a|ar|ate))/.test(
+        norm
+      );
+
+    const isCapabilityAskIntent =
+      /(habilidad|habilidades|capacidad|capacidades|funcion(es)?|para\s+que\s+sirve|que\s+(sabes|puedes)\s+hacer|que\s+sabes|que\s+haces|en\s+que\s+(me\s+)?(puedes\s+)?ayud|como\s+me\s+(puedes\s+)?ayud|como\s+(funcionas|trabajas|operas)|eres\s+(inteligente|real|ia|bot)|de\s+donde\s+sacas|tienes\s+(memoria|inteligencia|acceso)|cual\s+es\s+tu\s+(nombre|funcion|proposito|rol)|presentate|cuentame\s+de\s+ti|quien\s+(eres|te\s+creo))/.test(
+        norm
+      );
+
+    const isMetaOrCapabilityIntent = isMetaCritiqueIntent || isCapabilityAskIntent;
+
+    const isUserIdentityIntent =
+      /^(quien\s+soy|cual\s+es\s+mi\s+(cuenta|perfil|rol)|que\s+rol\s+tengo|mi\s+perfil|mi\s+sesion|estoy\s+conectado)(\s|[!.?])*$/.test(
         norm
       );
 
     const hasConcreteDomainAsk =
-      /(tasa|bcv|dolar|bolivar|comision|80%|20%|fiado|despensa|pago\s*movil|transferencia|pedido|reembolso|ticket|kyc|rif|barcode|codigo\s+de\s+barra|cola|pendiente|reporte|metrica|venta|producto|tienda|catalogo|oferta|precio|stock|categoria|delivery|api\s*key)/.test(
+      /(tasa|bcv|dolar|bolivar|ves|\bbs\b|comision|80%|20%|fiado|despensa|pago\s*movil|transferencia|pedido|reembolso|ticket|kyc|rif|barcode|codigo\s+de\s+barra|cola|pendiente|reporte|metrica|venta|producto|tienda|catalogo|oferta|precio|stock|categoria|delivery|api\s*key)/.test(
         norm
       );
 
@@ -5706,6 +5718,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       !hasConcreteDomainAsk &&
       !isConfidentialityIntent &&
       !isMetaOrCapabilityIntent &&
+      !isUserIdentityIntent &&
       /(gracias|muchas\s+gracias|perfecto|excelente|genial|chevere|brutal|buen\s+trabajo|vamos\s+por\s+buen\s+camino|vas\s+bien|funciona(\s+bien)?|entendido|listo|de\s+acuerdo|me\s+parece|estupendo|super|^(ok|vale|bien|claro|si|sip|aja)(\s|[!.])*$)/.test(
         norm
       );
@@ -5796,19 +5809,62 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       return praiseReplies[turnVariant];
     }
 
+    if (isUserIdentityIntent) {
+      skipAntiRepetitionSuffix = true;
+      if (isAdminUser) {
+        responses.push(
+          `Estás autenticado como Administrador verificado en un dispositivo autorizado de AlExpressVE.\n\n` +
+            `• Base de datos conectada: ${FIRESTORE_DATABASE_ID}\n` +
+            `• Visibilidad en esta consola: acceso completo a métricas globales, colas de verificación, pedidos, liquidaciones y pruebas de IA Local.\n` +
+            `• En la vista pública para compradores, esos datos administrativos permanecen completamente ocultos.`
+        );
+      } else if (structured.merchantProfile) {
+        responses.push(
+          `Tu sesión está activa como comercio (${structured.merchantProfile.storeName}, estado: ${structured.merchantProfile.verificationStatus}, delivery: ${structured.merchantProfile.deliveryEnabled ? 'activo' : 'desactivado'}).`
+        );
+      } else if (structured.buyerProfile) {
+        responses.push(
+          `Tu sesión está activa como comprador (${structured.buyerProfile.name}, KYC: ${structured.buyerProfile.kycStatus}).`
+        );
+      } else {
+        responses.push(
+          `Estás navegando en modo público dentro de AlExpressVE (tienes acceso al catálogo aprobado, tiendas activas, tasa BCV y cuentas oficiales de pago).`
+        );
+      }
+    }
+
     if (isMetaOrCapabilityIntent) {
       skipAntiRepetitionSuffix = true;
       const pCounts = structured.productStatusCounts;
       const catalogSummaryNote =
         pCounts.approvedInStock > 0
           ? `${pCounts.approvedInStock} producto(s) aprobados con stock`
-          : `0 productos aprobados con stock${pCounts.pendingApproval > 0 ? ` (aunque hay ${pCounts.pendingApproval} esperando aprobación en 5. Productos)` : ''}${pCounts.outOfStock > 0 ? ` y ${pCounts.outOfStock} sin stock` : ''}`;
-      responses.push(
-        `Entendido — te explico cómo trabajo y en qué te puedo dar respuestas completas y naturales:\n\n` +
-          `• Opero directamente sobre tu servidor leyendo Firestore en vivo (ahora mismo veo ${structured.stores.length} tienda(s) activa(s) y ${catalogSummaryNote}${rate > 0 ? `, tasa BCV Bs. ${rate.toFixed(2)}/USD` : ''}), sin gastar créditos de APIs externas.\n` +
-          `• Puedo mantener conversaciones sobre privacidad, reglas de la app, permisos (Web / Windows / APK), flujos de Fiado y Despensa, cálculos exactos entre $ USD / Bs. y reparto 80%/20%${isAdminUser ? ', además de resumirte en detalle las colas pendientes, pedidos recientes, liquidaciones y reembolsos' : ''}.\n` +
-          `• Si detecto una frase conversacional ya no la confundo con una búsqueda de producto; solo busco en catálogo cuando me pides un artículo, código de barras, tienda o categoría concreta.`
-      );
+          : `0 productos aprobados con stock${pCounts.pendingApproval > 0 ? ` (${pCounts.pendingApproval} esperando aprobación en 5. Productos)` : ''}${pCounts.outOfStock > 0 ? ` y ${pCounts.outOfStock} sin stock` : ''}`;
+
+      if (isMetaCritiqueIntent && !isCapabilityAskIntent) {
+        responses.push(
+          `Tienes razón en exigir respuestas naturales — ajusté cómo analizo tus mensajes para no confundir frases conversacionales con búsquedas de catálogo:\n\n` +
+            `• Ya no muestro errores de "no hay productos" ni resúmenes repetitivos cuando haces preguntas abiertas o de privacidad.\n` +
+            `• Ahora distingo entre dudas generales, privacidad, cálculos BCV/80-20, estado operativo y búsquedas reales de productos o tiendas.\n` +
+            `• Estado real conectado en este instante: ${structured.stores.length} tienda(s) activa(s) y ${catalogSummaryNote}${rate > 0 ? `, BCV Bs. ${rate.toFixed(2)}/USD` : ''}.`
+        );
+      } else {
+        const adminSkills = isAdminUser
+          ? `\n• Monitoreo administrativo en vivo: consulto al instante colas pendientes (solicitudes de cuenta, RIF, biometría KYC, productos por aprobar, pagos y tickets), ventas globales (GMV), liquidaciones listas y reembolsos.`
+          : '';
+        const exampleIdeas = isAdminUser
+          ? `Por ejemplo, pruébame con: "¿Cómo están las colas pendientes?", "Lista las 2 tiendas activas", "Calcula $35 en bolívares y el reparto 80/20" o "¿Qué datos protegen las reglas al publicar?"`
+          : `Por ejemplo, pregúntame: "¿Qué tiendas tienen delivery?", "¿Cuánto son $15 en bolívares?", "¿Cómo funciona el Fiado?" o el nombre de un producto.`;
+        responses.push(
+          `Estas son mis habilidades principales operando 100% gratis en vivo sobre tu Firestore (sin APIs externas pagas):\n\n` +
+            `• Datos reales del marketplace: consulto tiendas activas (${structured.stores.length} ahora), productos aprobados (${catalogSummaryNote}), categorías, cuentas oficiales de Pago Móvil/Transferencia y la tasa BCV oficial${rate > 0 ? ` (Bs. ${rate.toFixed(2)}/USD hoy)` : ''}.` +
+            adminSkills +
+            `\n• Cálculos en USD y Bolívares: convierto montos exactos a tasa BCV y desgloso el reparto 80% tienda / 20% AlExpressVE (con 0% de comisión en delivery).` +
+            `\n• Soporte operativo y seguridad: explico flujos de Fiado y Despensa POS, cancelaciones, permisos por plataforma (Web, Windows y APK), privacidad de datos y respaldo automático de APIs.` +
+            `\n• Conversación contextual y documentos: recuerdo tus turnos anteriores cuando pides "dime más" o "en bolívares", y leo archivos de texto/CSV adjuntos.\n\n` +
+            exampleIdeas
+        );
+      }
     }
 
     // Seguimiento inteligente sobre el turno anterior cuando el usuario pide ampliar/detallar
@@ -5880,7 +5936,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     }
 
     // Calculadora de tasa BCV y divisas
-    if (/(tasa|bcv|dolar|cambio|bolivar|ves|cuanto\s+(es|son)\s+\d+|convertir|tabla)/.test(norm)) {
+    if (/(tasa|bcv|dolar|cambio|bolivar|ves|\bbs\b|cuanto\s+(es|son)\s+\d+|convierte|convertir|tabla|\$\s*\d+)/.test(norm)) {
       if (rate > 0) {
         const usdMatch = rawClean.match(/\$\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*(?:usd|d[oó]lares?)/i);
         const bsMatch = rawClean.match(/(\d+(?:[.,]\d+)?)\s*(?:bs\.?|bol[ií]vares?|ves)\b/i);
@@ -6072,6 +6128,8 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       'si', 'no', 'te', 'me', 'se', 'lo', 'le', 'les', 'nos', 'su', 'sus', 'tu', 'tus', 'mi', 'mis', 'es', 'son', 'fue',
       'era', 'ser', 'estar', 'esto', 'eso', 'esa', 'ese', 'algo', 'nada', 'todo', 'muy', 'menos', 'pero', 'porque',
       'aunque', 'hacer', 'hace', 'haces', 'dices', 'diras', 'digo', 'hablar', 'hablas', 'sabes', 'quieres', 'tengo',
+      'tienes', 'eres', 'soy', 'estoy', 'estas', 'habilidad', 'habilidades', 'capacidad', 'capacidades', 'funcion',
+      'funciones', 'sirves', 'sirve', 'memoria', 'nombre', 'rol', 'ayudas', 'ayudame', 'cuentame', 'presentate',
       'publico', 'publicar', 'publicas', 'confidencial', 'privado', 'secreto', 'seguro', 'pasa', 'creo', 'crees',
       'bueno', 'malo', 'solo', 'solamente', 'tambien', 'aqui', 'alla', 'asi', 'ya', 'aun', 'todavia', 'bien', 'mal',
       'favor', 'mejora', 'mejor', 'repites', 'gracias', 'ok', 'vale', 'claro', 'listo', 'perfecto', 'genial',
@@ -6080,23 +6138,28 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       .split(/\s+/)
       .filter((t) => t.length >= 2 && !stopWords.has(t));
     const wantsCatalogOverview =
-      /(tienda|comercio|producto|catalogo|disponible|oferta|descuento|categoria|comprar|vende|stock|inventario|articulo|busco|buscar|tienen)/.test(
+      /(tienda|comercio|producto|catalogo|disponible|oferta|descuento|categoria|comprar|vende|venden|stock|inventario|articulo|busco|buscar|tienen)/.test(
         norm
       );
     const barcodeMatch = rawClean.match(/\b\d{6,14}\b/);
-    const startsAsConversationalClause = /^(si|no|te|me|porque|por\s+que|como|cuando|crees|piensas|opinas|puedes|eres|dime\s+si)\b/.test(
-      norm
-    );
+    const startsAsConversationalClause =
+      /^(que|cual|cuales|quien|quienes|donde|cuando|como|porque|por\s+que|para\s+que|si|no|te|me|tienes|sabes|puedes|eres|soy|estoy|estas|son|dime|cuentame|explicame|ayudame|crees|piensas|opinas)\b/.test(
+        norm
+      );
     const looksLikeShortCatalogKeyword =
       !isConfidentialityIntent &&
       !isMetaOrCapabilityIntent &&
+      !isUserIdentityIntent &&
+      !rawClean.includes('?') &&
       rawClean.split(/\s+/).length <= 3 &&
       rawTokens.length >= 1 &&
-      !startsAsConversationalClause;
+      !startsAsConversationalClause &&
+      structured.products.length > 0;
 
     if (
       !isConfidentialityIntent &&
       !isMetaOrCapabilityIntent &&
+      !isUserIdentityIntent &&
       (barcodeMatch || rawTokens.length > 0 || wantsCatalogOverview)
     ) {
       let matchedProducts = structured.products;

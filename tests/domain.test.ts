@@ -926,8 +926,11 @@ test('Configuracion API Keys subcollection and Local AI config store ia_local + 
   assert.equal(serverCode.includes("'/api/admin/local-ai/chat'"), true);
   assert.equal(serverCode.includes('isConfidentialityIntent'), true);
   assert.equal(serverCode.includes('isMetaOrCapabilityIntent'), true);
+  assert.equal(serverCode.includes('isCapabilityAskIntent'), true);
+  assert.equal(serverCode.includes('isUserIdentityIntent'), true);
   assert.equal(serverCode.includes('isAckOrPraiseIntent'), true);
   assert.equal(serverCode.includes('isExplicitCatalogSearch'), true);
+  assert.equal(serverCode.includes('startsAsConversationalClause'), true);
   assert.equal(serverCode.includes('productStatusCounts'), true);
   assert.equal(serverCode.includes('Datos adicionales para no repetir el mismo resumen'), false);
 
