@@ -129,11 +129,12 @@ function cleanEnvSecretValue(raw: string | undefined): string {
 function sanitizeAiErrorMessage(msg: string): string {
   return msg
     .replace(/gsk_[A-Za-z0-9_-]+/g, '[GROQ_KEY]')
+    .replace(/AQ\.[A-Za-z0-9._-]+/g, '[GEMINI_KEY]')
     .replace(/AIza[A-Za-z0-9_-]+/g, '[KEY]')
     .replace(/sk-or-(?:v1-)?[A-Za-z0-9_-]+/g, '[OPENROUTER_KEY]')
     .replace(/nvapi-[A-Za-z0-9_-]+/g, '[NVIDIA_KEY]')
     .replace(/csk-[A-Za-z0-9_-]+/g, '[CEREBRAS_KEY]')
-    .replace(/key=[A-Za-z0-9_-]+/gi, 'key=[REDACTED]')
+    .replace(/key=[A-Za-z0-9._-]+/gi, 'key=[REDACTED]')
     .replace(/Bearer\s+[^\s"']+/gi, 'Bearer [REDACTED]')
     .slice(0, 220);
 }
@@ -274,11 +275,11 @@ function extractGeminiKeysFromValues(values: string[]): string[] {
   const seen = new Set<string>();
   const keys: string[] = [];
   const pushKey = (raw: string) => {
-    const clean = cleanEnvSecretValue(raw).replace(/[.,;:'"\])]+$/g, '');
+    const clean = cleanEnvSecretValue(raw).replace(/[,;:'"\])]+$/g, '');
     if (
       clean.length >= 20 &&
       !/^gsk_/i.test(clean) &&
-      /^[A-Za-z0-9_-]+$/.test(clean) &&
+      /^[A-Za-z0-9._-]+$/.test(clean) &&
       !seen.has(clean)
     ) {
       seen.add(clean);
@@ -291,6 +292,16 @@ function extractGeminiKeysFromValues(values: string[]): string[] {
     for (const chunk of val.split(/[\s,;'"\[\]\(\)|]+/)) {
       const part = chunk.trim();
       if (!part) continue;
+      if (part.includes('AQ.')) {
+        const prefixMatches = part.match(/AQ\./g) || [];
+        if (prefixMatches.length > 1) {
+          for (const sub of part.split(/(?=AQ\.)/)) {
+            const m = sub.match(/AQ\.[A-Za-z0-9._-]{17,}/);
+            if (m?.[0]) pushKey(m[0]);
+          }
+          continue;
+        }
+      }
       if (part.includes('AIza')) {
         const prefixMatches = part.match(/AIza/g) || [];
         if (prefixMatches.length > 1) {

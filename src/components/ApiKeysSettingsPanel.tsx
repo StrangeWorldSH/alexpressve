@@ -48,9 +48,9 @@ const AI_PROVIDER_META: AiProviderCardMeta[] = [
   {
     id: 'gemini',
     title: 'API de Gemini AI (Respaldo)',
-    keyLabel: 'Clave principal Gemini AI (AIza...)',
-    placeholder: 'AIza...',
-    backupPlaceholder: 'AIza..., AIza...',
+    keyLabel: 'Clave principal Gemini AI (AQ....)',
+    placeholder: 'AQ....',
+    backupPlaceholder: 'AQ...., AQ....',
     accentClass: 'text-indigo-600',
     roleLabel: 'Respaldo #2',
   },

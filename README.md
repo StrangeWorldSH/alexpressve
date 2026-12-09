@@ -23,7 +23,7 @@ Crea un archivo `.env` en la raíz (basado en `.env.example`) sin subir secretos
 | Variable | Uso | Obligatoria |
 |---|---|---|
 | `GROQ_API_KEYS` / `GROQ_API_KEY` | Claves IA de Groq (`gsk_...`, proveedor principal) para `¿Necesitas ayuda?` y búsqueda inteligente | Recomendada |
-| `GEMINI_API_KEYS` / `GEMINI_API_KEY` | Claves Gemini AI (`@google/genai`, `gemini-4-hydrogen`) como respaldo si falla Groq | Opcional (Respaldo) |
+| `GEMINI_API_KEYS` / `GEMINI_API_KEY` | Claves Gemini AI (`AQ....`, `@google/genai`, `gemini-4-hydrogen`) como respaldo si falla Groq | Opcional (Respaldo) |
 | `OPENROUTER_API_KEYS` / `OPENROUTER_API_KEY` | Claves OpenRouter (`sk-or-v1-...`) como respaldo en cascada | Opcional (Respaldo) |
 | `MISTRAL_API_KEYS` / `MISTRAL_API_KEY` | Claves Mistral AI como respaldo en cascada | Opcional (Respaldo) |
 | `NVIDIA_API_KEYS` / `NVIDIA_API_KEY` | Claves NVIDIA API Catalog / NIM (`nvapi-...`) como respaldo en cascada | Opcional (Respaldo) |

@@ -770,6 +770,8 @@ test('Help AI cascades through Groq, Gemini, OpenRouter, Mistral, NVIDIA NIM, Ce
   assert.equal(serverCode.includes('groqStatusCounts'), true);
   assert.equal(serverCode.includes('geminiStatusCounts'), true);
   assert.equal(serverCode.includes('callGeminiChat'), true);
+  assert.equal(serverCode.includes('/AQ\\.[A-Za-z0-9._-]+/g'), true);
+  assert.equal(serverCode.includes('/^[A-Za-z0-9._-]+$/.test(clean)'), true);
   assert.equal(serverCode.includes('callOpenAiCompatibleProviderChat'), true);
   assert.equal(serverCode.includes('callCohereChat'), true);
   assert.equal(serverCode.includes('probeAllAiProvidersStatus'), true);
