@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MotionConfig } from 'motion/react';
 import {
   AlertCircle,
@@ -11,6 +11,7 @@ import {
   Landmark,
   LogOut,
   MapPin,
+  MessageSquare,
   MoreVertical,
   Package,
   RefreshCw,
@@ -28,8 +29,10 @@ import {
 import {
   getProducts,
   getPublicStorePreview,
+  mapFirebaseError,
   subscribeMerchantDespensaSales,
   subscribeMerchantPayouts,
+  subscribeMerchantStoreChats,
   subscribeMerchantSubOrders,
   updateProfile,
   updateSubOrderFulfillment,
@@ -43,6 +46,7 @@ import type {
   MerchantAccount,
   Product,
   PublicStorePreview,
+  StoreChatThread,
   StoreLocation,
   StorePayoutRecord,
   SubOrder,
@@ -50,8 +54,9 @@ import type {
 } from '../types';
 import { DespensaPanel } from './DespensaPanel';
 import { IdentityVerificationPanel } from './IdentityVerificationPanel';
+import { MerchantMessagingPanel } from './MerchantMessagingPanel';
 import { ProductStudio } from './ProductStudio';
-import { SettingsView } from './SettingsView';
+import { SettingsView, type SettingsTab } from './SettingsView';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 import { VerificationBadge } from './VerificationBadge';
 
@@ -61,6 +66,7 @@ type DashboardView =
   | 'productos'
   | 'despensa'
   | 'pedidos'
+  | 'mensajeria'
   | 'finanzas'
   | 'tienda'
   | 'configuracion';
@@ -84,6 +90,7 @@ const VIEW_LABELS: Record<DashboardView, string> = {
   productos: 'Catálogo de productos',
   despensa: 'Almacén / Despensa (Ventas y Fiados)',
   pedidos: 'Pedidos y despacho',
+  mensajeria: 'Mensajería con clientes',
   finanzas: 'Finanzas y liquidaciones (80%)',
   tienda: 'Mi tienda y mapa',
   configuracion: 'Configuración',
@@ -102,6 +109,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   onSwitchModule,
 }) => {
   const [view, setView] = useState<DashboardView>('inicio');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
   const [menuOpen, setMenuOpen] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
@@ -110,8 +118,11 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [loadingDespensa, setLoadingDespensa] = useState(true);
   const [subOrders, setSubOrders] = useState<SubOrder[]>([]);
   const [payouts, setPayouts] = useState<StorePayoutRecord[]>([]);
+  const [storeChats, setStoreChats] = useState<StoreChatThread[]>([]);
+  const [loadingStoreChats, setLoadingStoreChats] = useState(true);
   const [loadingData, setLoadingData] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Order fulfillment action state
   const [orderFilter, setOrderFilter] = useState<'all' | 'actionable' | 'in_progress' | 'completed'>('all');
@@ -135,6 +146,24 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   }, [merchant.id, merchant.address, merchant.location]);
 
   useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
     if (merchant.verified && view === 'verificacion') {
       setView('inicio');
     }
@@ -144,6 +173,8 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     try {
       const prodRes = await getProducts(merchant.id);
       setProducts(prodRes.products);
+    } catch (err) {
+      setSubError(mapFirebaseError(err));
     } finally {
       setLoadingData(false);
     }
@@ -152,8 +183,9 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   useEffect(() => {
     void loadProducts();
     setLoadingDespensa(true);
+    setLoadingStoreChats(true);
     const onSubError = (err: unknown) => {
-      setSubError(err instanceof Error ? err.message : 'Error sincronizando pedidos o liquidaciones.');
+      setSubError(mapFirebaseError(err));
     };
     const unsubOrders = subscribeMerchantSubOrders(merchant.id, setSubOrders, onSubError);
     const unsubPayouts = subscribeMerchantPayouts(merchant.id, setPayouts, onSubError);
@@ -168,17 +200,36 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
         onSubError(err);
       }
     );
+    const unsubChats = subscribeMerchantStoreChats(
+      merchant.id,
+      (rows) => {
+        setStoreChats(rows);
+        setLoadingStoreChats(false);
+      },
+      (err) => {
+        setLoadingStoreChats(false);
+        onSubError(err);
+      }
+    );
     return () => {
       unsubOrders();
       unsubPayouts();
       unsubDespensa();
+      unsubChats();
     };
   }, [loadProducts, merchant.id]);
 
   useEffect(() => {
-    if (view === 'tienda' && !merchant.suspended) {
-      void getPublicStorePreview(merchant, products).then(setPublicPreview);
-    }
+    if (view !== 'tienda' || merchant.suspended) return;
+    let active = true;
+    void getPublicStorePreview(merchant, products)
+      .then((preview) => {
+        if (active) setPublicPreview(preview);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
   }, [view, merchant, products]);
 
   const handleRefreshAll = async () => {
@@ -249,6 +300,11 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     [despensaSales]
   );
 
+  const unreadStoreChatsCount = useMemo(
+    () => storeChats.reduce((acc, c) => acc + c.unreadMerchant, 0),
+    [storeChats]
+  );
+
   const filteredSubOrders = useMemo(() => {
     if (orderFilter === 'actionable') {
       return subOrders.filter((s) => s.paymentStatus === 'approved' && s.status === 'Pago aprobado');
@@ -278,7 +334,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     } catch (err) {
       setOrderFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo actualizar el pedido.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setBusySubOrderId(null);
@@ -301,7 +357,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     } catch (err) {
       setOrderFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo rechazar el subpedido.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setBusySubOrderId(null);
@@ -325,7 +381,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     } catch (err) {
       setStoreMsg({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo actualizar la tienda.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setSavingStore(false);
@@ -364,6 +420,13 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
       shortLabel: 'Pedidos',
       icon: <Package className="w-4 h-4 shrink-0" />,
       badge: pendingActionCount,
+    },
+    {
+      id: 'mensajeria',
+      label: 'Mensajería',
+      shortLabel: 'Mensajes',
+      icon: <MessageSquare className="w-4 h-4 shrink-0" />,
+      badge: unreadStoreChatsCount,
     },
     { id: 'finanzas', label: 'Finanzas (80%)', shortLabel: 'Finanzas', icon: <Landmark className="w-4 h-4 shrink-0" /> },
     { id: 'tienda', label: 'Mi tienda', shortLabel: 'Tienda', icon: <Store className="w-4 h-4 shrink-0" /> },
@@ -509,11 +572,12 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                 </button>
 
                 {/* Kebab menu */}
-                <div className="relative">
+                <div ref={menuContainerRef} className="relative">
                   <button
                     type="button"
                     onClick={() => setMenuOpen((v) => !v)}
                     aria-label="Menú adicional"
+                    aria-expanded={menuOpen}
                     className="p-2 rounded-xl bg-white/85 hover:bg-white text-slate-950 border border-slate-950/15 cursor-pointer"
                   >
                     <MoreVertical className="w-4 h-4" />
@@ -1024,6 +1088,15 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
               </div>
             )}
 
+            {/* MENSAJERIA */}
+            {view === 'mensajeria' && (
+              <MerchantMessagingPanel
+                merchant={merchant}
+                threads={storeChats}
+                loadingThreads={loadingStoreChats}
+              />
+            )}
+
             {/* FINANZAS & LIQUIDACIONES */}
             {view === 'finanzas' && (
               <div className="space-y-6">
@@ -1152,7 +1225,10 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setView('configuracion')}
+                      onClick={() => {
+                        setSettingsTab('delivery_horarios');
+                        setView('configuracion');
+                      }}
                       className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
                     >
                       Editar delivery y horarios →
@@ -1187,7 +1263,13 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                     )}
 
                     {storeMsg && (
-                      <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs">
+                      <div
+                        className={`p-3 rounded-xl border text-xs ${
+                          storeMsg.type === 'success'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                            : 'bg-red-50 border-red-200 text-red-900'
+                        }`}
+                      >
                         {storeMsg.text}
                       </div>
                     )}
@@ -1263,7 +1345,11 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
             {/* CONFIGURACION */}
             {view === 'configuracion' && (
-              <SettingsView merchant={merchant} onMerchantUpdated={onMerchantUpdated} />
+              <SettingsView
+                merchant={merchant}
+                initialTab={settingsTab}
+                onMerchantUpdated={onMerchantUpdated}
+              />
             )}
           </main>
         </div>

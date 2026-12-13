@@ -16,6 +16,7 @@ import {
   Loader2,
   LogOut,
   MapPin,
+  MessageSquare,
   Minus,
   MoreVertical,
   Package,
@@ -48,6 +49,7 @@ import {
   listAllActiveProducts,
   loadPublicStoreBySlug,
   logoutFirebase,
+  mapFirebaseError,
   requestPostPrepCancellation,
   resolveProductImageSrc,
   resubmitRejectedMasterPayment,
@@ -58,6 +60,7 @@ import {
   subscribeBuyerDespensaFiados,
   subscribeBuyerPurchasesAndSubOrders,
   subscribeBuyerRefunds,
+  subscribeBuyerStoreChats,
   subscribeCategories,
   subscribeStoreReviews,
   updateBuyerProfile,
@@ -65,6 +68,7 @@ import {
 import {
   calculateStoreDeliveryFee,
   canBuyerCancelDirectly,
+  formatLocalDateTimeInput,
   haversineDistanceKm,
   isStoreDeliveryAvailable,
   normalizeSearchText,
@@ -83,12 +87,14 @@ import type {
   PublicStoreDirectoryItem,
   PublicStorePreview,
   RefundRecord,
+  StoreChatThread,
   StoreLocation,
   SubOrder,
   SubOrderStatus,
   VerifiedReview,
 } from '../types';
 import { loadPublicPaymentMethods, type PaymentMethodsConfig } from './PaymentSettingsPanel';
+import { StoreChatModal, type StoreChatTarget } from './StoreChatModal';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 import { VerificationBadge } from './VerificationBadge';
 import { openAppPermissionsPrompt } from '../lib/device';
@@ -141,7 +147,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 }) => {
   const [tab, setTab] = useState<BuyerTab>('home');
   const [headerKebabOpen, setHeaderKebabOpen] = useState(false);
+  const headerKebabRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const lastBuyerIdRef = useRef(buyer.id);
   const [categories, setCategories] = useState<CategoryRecord[]>([]);
   const [stores, setStores] = useState<PublicStoreDirectoryItem[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
@@ -161,10 +169,14 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     }, 90);
   };
 
-  // Selected individual store view
+  // Selected individual store view & direct store messaging
   const [activeStore, setActiveStore] = useState<PublicStorePreview | null>(null);
   const [activeStoreReviews, setActiveStoreReviews] = useState<VerifiedReview[]>([]);
   const [loadingStore, setLoadingStore] = useState(false);
+  const [storeLoadError, setStoreLoadError] = useState<string | null>(null);
+  const [storeChats, setStoreChats] = useState<StoreChatThread[]>([]);
+  const [chatModalOpen, setChatModalOpen] = useState(false);
+  const [chatInitialTarget, setChatInitialTarget] = useState<StoreChatTarget | null>(null);
 
   // Unified multi-store cart persisted per buyer UID
   const cartStorageKey = `aev_cart_${buyer.id}`;
@@ -201,7 +213,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [payMethod, setPayMethod] = useState<'pago_movil' | 'transferencia' | 'fiado'>('pago_movil');
   const [payBankOrigin, setPayBankOrigin] = useState('');
   const [payReference, setPayReference] = useState('');
-  const [payDateTime, setPayDateTime] = useState(() => new Date().toISOString().slice(0, 16));
+  const [payDateTime, setPayDateTime] = useState(() => formatLocalDateTimeInput());
   const [proofFile, setProofFile] = useState<File | null>(null);
   const [fiadoNotes, setFiadoNotes] = useState('');
   const [pendingFiadoConfirm, setPendingFiadoConfirm] = useState(false);
@@ -230,7 +242,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [resubMethod, setResubMethod] = useState<'pago_movil' | 'transferencia'>('pago_movil');
   const [resubBank, setResubBank] = useState('');
   const [resubRef, setResubRef] = useState('');
-  const [resubDate, setResubDate] = useState(() => new Date().toISOString().slice(0, 16));
+  const [resubDate, setResubDate] = useState(() => formatLocalDateTimeInput());
   const [resubFile, setResubFile] = useState<File | null>(null);
 
   // Profile editor
@@ -244,6 +256,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [savingProfile, setSavingProfile] = useState(false);
 
   useEffect(() => {
+    const switchedAccount = lastBuyerIdRef.current !== buyer.id;
+    lastBuyerIdRef.current = buyer.id;
     setEditPhone(buyer.phone);
     setEditAddress(buyer.address);
     setEditLoc(buyer.location);
@@ -251,8 +265,15 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     setEditPmPhone(buyer.refundPagoMovil.phone);
     setEditPmDoc(buyer.refundPagoMovil.documentId);
     setEditPmHolder(buyer.refundPagoMovil.holderName);
-    setCheckoutAddress((prev) => prev || buyer.address);
-    setCheckoutLoc((prev) => prev || buyer.location);
+    if (switchedAccount) {
+      setCheckoutAddress(buyer.address);
+      setCheckoutLoc(buyer.location);
+      setChatModalOpen(false);
+      setChatInitialTarget(null);
+    } else {
+      setCheckoutAddress((prev) => prev || buyer.address);
+      setCheckoutLoc((prev) => prev || buyer.location);
+    }
   }, [
     buyer.id,
     buyer.phone,
@@ -264,6 +285,30 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     buyer.refundPagoMovil.documentId,
     buyer.refundPagoMovil.holderName,
   ]);
+
+  useEffect(() => {
+    if (!headerKebabOpen && !openMenuId) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (headerKebabOpen && headerKebabRef.current && !headerKebabRef.current.contains(e.target as Node)) {
+        setHeaderKebabOpen(false);
+      }
+      if (openMenuId && !(e.target as HTMLElement | null)?.closest('[data-order-kebab]')) {
+        setOpenMenuId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setHeaderKebabOpen(false);
+        setOpenMenuId(null);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [headerKebabOpen, openMenuId]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -283,9 +328,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setProducts(pr);
       setPaymentMethods(pm);
     } catch (err) {
-      setCatalogError(
-        err instanceof Error ? err.message : 'No pudimos cargar el catálogo. Reintenta en unos segundos.'
-      );
+      setCatalogError(mapFirebaseError(err));
     } finally {
       setLoadingCatalog(false);
     }
@@ -293,7 +336,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
   useEffect(() => {
     const onSubError = (err: unknown) => {
-      setSubError(err instanceof Error ? err.message : 'Error sincronizando tus pedidos en tiempo real.');
+      setSubError(mapFirebaseError(err));
     };
     const unsubCat = subscribeCategories(setCategories);
     const unsubOrders = subscribeBuyerPurchasesAndSubOrders(
@@ -306,6 +349,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     );
     const unsubFiados = subscribeBuyerDespensaFiados(buyer.id, setFiadoOrders, onSubError);
     const unsubRefunds = subscribeBuyerRefunds(buyer.id, setRefunds, onSubError);
+    const unsubStoreChats = subscribeBuyerStoreChats(buyer.id, setStoreChats, onSubError);
 
     void refreshCatalog();
 
@@ -314,6 +358,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       unsubOrders();
       unsubFiados();
       unsubRefunds();
+      unsubStoreChats();
     };
   }, [buyer.id]);
 
@@ -370,18 +415,30 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       return;
     }
     return subscribeStoreReviews(activeStore.merchantId, setActiveStoreReviews, (err) =>
-      setSubError(err instanceof Error ? err.message : 'Error cargando reseñas.')
+      setSubError(mapFirebaseError(err))
     );
   }, [activeStore?.merchantId]);
 
   const openStoreDetail = async (slug: string) => {
-    setLoadingStore(true);
+    const cleanSlug = (slug || '').trim().toLowerCase();
+    setStoreLoadError(null);
     setActiveStore(null);
     setStoreProductQuery('');
     setTab('stores');
+    if (!cleanSlug) {
+      setStoreLoadError('No encontramos el enlace de esta tienda.');
+      return;
+    }
+    setLoadingStore(true);
     try {
-      const loaded = await loadPublicStoreBySlug(slug);
-      if (loaded) setActiveStore(loaded.preview);
+      const loaded = await loadPublicStoreBySlug(cleanSlug);
+      if (loaded) {
+        setActiveStore(loaded.preview);
+      } else {
+        setStoreLoadError('Esta tienda no se encuentra disponible actualmente.');
+      }
+    } catch (err) {
+      setStoreLoadError(mapFirebaseError(err));
     } finally {
       setLoadingStore(false);
     }
@@ -634,6 +691,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const archivedSubOrders = subOrders.filter((s) => s.archived || s.status === 'Cancelado' || s.status === 'Rechazado por tienda');
   const activeFiadoOrders = fiadoOrders.filter((f) => !f.paymentVerified);
   const verifiedFiadoOrders = fiadoOrders.filter((f) => f.paymentVerified);
+  const totalActiveOrdersCount = activeSubOrders.length + activeFiadoOrders.length;
+  const unreadStoreChatsCount = useMemo(
+    () => storeChats.reduce((acc, t) => acc + t.unreadBuyer, 0),
+    [storeChats]
+  );
   const totalCartItemsCount = cart.reduce((a, b) => a + b.quantity, 0);
 
   const executeFiadoSubmission = async () => {
@@ -661,7 +723,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       void refreshCatalog();
     } catch (err) {
       setPendingFiadoConfirm(false);
-      setCheckoutError(err instanceof Error ? err.message : 'No se pudo enviar tu pedido Fiado.');
+      setCheckoutError(mapFirebaseError(err));
     } finally {
       setSubmittingCheckout(false);
     }
@@ -674,7 +736,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       showToast('Solicitud de Fiado confirmada. El stock se descontó de inmediato aunque el pago quede pendiente.');
       void refreshCatalog();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'No se pudo confirmar el pedido Fiado.');
+      showToast(mapFirebaseError(err));
     } finally {
       setConfirmingFiadoId(null);
     }
@@ -734,6 +796,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setCart([]);
       setPayReference('');
       setProofFile(null);
+      setPayDateTime(formatLocalDateTimeInput());
       setCheckoutStarted(false);
       setCheckoutSuccess(
         `Compra registrada (#${res.purchase.id.slice(0, 8)}). Se generaron ${res.subOrders.length} subpedido(s) independientes. Administración verificará tu pago pronto.`
@@ -741,7 +804,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setTab('orders');
       void refreshCatalog();
     } catch (err) {
-      setCheckoutError(err instanceof Error ? err.message : 'No se pudo procesar tu compra.');
+      setCheckoutError(mapFirebaseError(err));
     } finally {
       setSubmittingCheckout(false);
     }
@@ -753,7 +816,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       await confirmBuyerDelivery(so);
       showToast('Recepción confirmada. El pedido pasó a tu historial contable y ya puedes calificar la tienda.');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Error al confirmar recepción.');
+      showToast(mapFirebaseError(err));
     } finally {
       setActionBusy(false);
     }
@@ -774,7 +837,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setCancelTarget(null);
       setCancelReason('');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'No se pudo procesar la cancelación.');
+      showToast(mapFirebaseError(err));
     } finally {
       setActionBusy(false);
     }
@@ -797,7 +860,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setReviewFiles([]);
       showToast('¡Gracias! Tu reseña verificada ya está visible en la tienda.');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'No se pudo publicar tu reseña.');
+      showToast(mapFirebaseError(err));
     } finally {
       setActionBusy(false);
     }
@@ -821,7 +884,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       }
       showToast('¡Calificación guardada en la tienda!');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'No se pudo enviar tu calificación.');
+      showToast(mapFirebaseError(err));
     } finally {
       setSubmittingObsRating(false);
     }
@@ -847,7 +910,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setCheckoutLoc(updated.location);
       showToast('Perfil y Pago Móvil de reembolsos actualizados.');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'No se pudo actualizar tu perfil.');
+      showToast(mapFirebaseError(err));
     } finally {
       setSavingProfile(false);
     }
@@ -878,7 +941,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setResubRef('');
       showToast('Comprobante reenviado correctamente. Administración lo revisará pronto.');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'No se pudo reenviar el comprobante.');
+      showToast(mapFirebaseError(err));
     } finally {
       setActionBusy(false);
     }
@@ -931,6 +994,24 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
             <button
               type="button"
+              onClick={() => {
+                setChatInitialTarget(null);
+                setChatModalOpen(true);
+              }}
+              aria-label="Mensajes con tiendas"
+              title="Mensajes con tiendas"
+              className="relative p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer"
+            >
+              <MessageSquare className="w-4 h-4" />
+              {unreadStoreChatsCount > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-slate-950 text-amber-400 text-[10px] font-extrabold flex items-center justify-center tabular-nums">
+                  {unreadStoreChatsCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={onOpenNotifications}
               aria-label="Notificaciones"
               className="relative p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer"
@@ -962,7 +1043,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
             </button>
 
             {/* Kebab Menu (Mobile & Desktop) */}
-            <div className="relative">
+            <div ref={headerKebabRef} className="relative">
               <button
                 type="button"
                 aria-label="Abrir menú principal"
@@ -1005,6 +1086,25 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     type="button"
                     onClick={() => {
                       setHeaderKebabOpen(false);
+                      setChatInitialTarget(null);
+                      setChatModalOpen(true);
+                    }}
+                    className="w-full text-left px-3 py-2.5 rounded-xl font-bold text-slate-700 hover:bg-slate-50 flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2">
+                      <MessageSquare className="w-4 h-4 text-amber-600" />
+                      Mensajes con tiendas
+                    </span>
+                    {unreadStoreChatsCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-slate-950 text-amber-300 text-[10px] font-extrabold tabular-nums">
+                        {unreadStoreChatsCount}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHeaderKebabOpen(false);
                       setTab('orders');
                     }}
                     className={`w-full text-left px-3 py-2.5 rounded-xl font-bold flex items-center gap-2 cursor-pointer ${
@@ -1012,7 +1112,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     }`}
                   >
                     <PackageCheck className="w-4 h-4 text-amber-600" />
-                    Mis pedidos ({activeSubOrders.length})
+                    Mis pedidos ({totalActiveOrdersCount})
                   </button>
                   <button
                     type="button"
@@ -1080,7 +1180,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   ['home', 'Inicio', Home],
                   ['stores', 'Tiendas', Store],
                   ['cart', `Carrito (${totalCartItemsCount})`, ShoppingCart],
-                  ['orders', `Mis pedidos (${activeSubOrders.length})`, PackageCheck],
+                  ['orders', `Mis pedidos (${totalActiveOrdersCount})`, PackageCheck],
                   ['profile', 'Mi perfil', User],
                 ] as const
               ).map(([id, label, Icon]) => (
@@ -1172,7 +1272,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     className="px-4 py-2.5 rounded-xl bg-slate-950 text-amber-300 hover:bg-slate-800 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                   >
                     <PackageCheck className="w-4 h-4" />
-                    Mis pedidos ({activeSubOrders.length})
+                    Mis pedidos ({totalActiveOrdersCount})
                   </button>
                   <button
                     type="button"
@@ -1198,7 +1298,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     <PackageCheck className="w-4 h-4 text-amber-600 relative z-10" />
                   </div>
                   <p className="font-display text-3xl font-extrabold text-slate-950 mt-2 tabular-nums">
-                    {activeSubOrders.length}
+                    {totalActiveOrdersCount}
                   </p>
                   <p className="text-[11px] text-slate-500 mt-1">
                     {archivedSubOrders.length} completados en tu historial
@@ -1544,7 +1644,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                             rateNum={rateNum}
                             storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
                             onAdd={() => addToCart(p)}
-                            onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
+                            onOpenStore={() =>
+                              void openStoreDetail(
+                                p.storeSlug || storeByMerchantMap.get(p.merchantId)?.slug || ''
+                              )
+                            }
                           />
                         ))}
                       </div>
@@ -1627,7 +1731,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               rateNum={rateNum}
                               storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
                               onAdd={() => addToCart(p)}
-                              onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
+                              onOpenStore={() =>
+                                void openStoreDetail(
+                                  p.storeSlug || storeByMerchantMap.get(p.merchantId)?.slug || ''
+                                )
+                              }
                             />
                           ))}
                         </div>
@@ -1649,7 +1757,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               rateNum={rateNum}
                               storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
                               onAdd={() => addToCart(p)}
-                              onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
+                              onOpenStore={() =>
+                                void openStoreDetail(
+                                  p.storeSlug || storeByMerchantMap.get(p.merchantId)?.slug || ''
+                                )
+                              }
                             />
                           ))}
                         </div>
@@ -1679,7 +1791,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               rateNum={rateNum}
                               storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
                               onAdd={() => addToCart(p)}
-                              onOpenStore={() => void openStoreDetail(p.storeSlug || '')}
+                              onOpenStore={() =>
+                                void openStoreDetail(
+                                  p.storeSlug || storeByMerchantMap.get(p.merchantId)?.slug || ''
+                                )
+                              }
                             />
                           ))}
                         </div>
@@ -1747,7 +1863,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {activeStore.whatsappPublic && (
                         <a
                           href={`https://wa.me/${activeStore.whatsappPublic.replace(/\D/g, '')}`}
@@ -1759,6 +1875,22 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           Contactar tienda
                         </a>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChatInitialTarget({
+                            merchantId: activeStore.merchantId,
+                            storeSlug: activeStore.slug,
+                            storeName: activeStore.storeName,
+                            storeLogoUrl: activeStore.logoUrl,
+                          });
+                          setChatModalOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-xs font-extrabold text-amber-300 cursor-pointer"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                        Abrir chat con la tienda
+                      </button>
                     </div>
                   </div>
 
@@ -1938,6 +2070,14 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               </div>
             ) : (
               <section className="space-y-4">
+                {storeLoadError && (
+                  <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-xs font-semibold text-amber-950 flex items-center justify-between gap-2">
+                    <span>{storeLoadError}</span>
+                    <button type="button" onClick={() => setStoreLoadError(null)} className="cursor-pointer">
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )}
                 <h1 className="font-display text-xl font-extrabold text-slate-950">
                   Tiendas activas en Venezuela ({nearbyStores.length})
                 </h1>
@@ -2627,7 +2767,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               setResubMethod(mp.paymentMethod);
                               setResubBank(mp.paymentBankOrigin);
                               setResubRef('');
-                              setResubDate(new Date().toISOString().slice(0, 16));
+                              setResubDate(formatLocalDateTimeInput());
                               setResubFile(null);
                             }}
                             className="px-3.5 py-1.5 rounded-xl aev-btn-primary cursor-pointer"
@@ -2793,12 +2933,13 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               </p>
                             </div>
                             {/* Kebab Menu */}
-                            <div className="relative">
+                            <div data-order-kebab className="relative">
                               <button
                                 type="button"
                                 onClick={() => setOpenMenuId((cur) => (cur === so.id ? null : so.id))}
                                 className="p-2 rounded-lg hover:bg-slate-100 text-slate-600 cursor-pointer"
                                 aria-label="Más acciones"
+                                aria-expanded={openMenuId === so.id}
                               >
                                 <MoreVertical className="w-4 h-4" />
                               </button>
@@ -3381,6 +3522,16 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {chatModalOpen && (
+        <StoreChatModal
+          buyer={buyer}
+          initialTarget={chatInitialTarget}
+          threads={storeChats}
+          onClose={() => setChatModalOpen(false)}
+          onOpenStore={(slug) => void openStoreDetail(slug)}
+        />
       )}
     </div>
   );

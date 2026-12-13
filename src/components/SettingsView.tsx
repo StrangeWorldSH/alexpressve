@@ -21,6 +21,7 @@ import {
   DEFAULT_STORE_SCHEDULE,
   changeEmail,
   changePassword,
+  mapFirebaseError,
   normalizeImageFileToDataUrl,
   requestAccountDeletion,
   revealSecretKey,
@@ -37,8 +38,11 @@ import type {
 } from '../types';
 import { PasswordInput } from './PasswordInput';
 
+export type SettingsTab = 'general' | 'delivery_horarios' | 'liquidacion' | 'compartir' | 'cuenta';
+
 interface SettingsViewProps {
   merchant: MerchantAccount;
+  initialTab?: SettingsTab;
   onMerchantUpdated: (merchant: MerchantAccount) => void;
 }
 
@@ -57,8 +61,14 @@ const VENEZUELAN_BANKS = [
   'Otro',
 ];
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchantUpdated }) => {
-  const [tab, setTab] = useState<'general' | 'delivery_horarios' | 'liquidacion' | 'compartir' | 'cuenta'>('general');
+export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, initialTab, onMerchantUpdated }) => {
+  const [tab, setTab] = useState<SettingsTab>(initialTab || 'general');
+
+  useEffect(() => {
+    if (initialTab) {
+      setTab(initialTab);
+    }
+  }, [initialTab]);
 
   const [phone, setPhone] = useState(merchant.phone);
   const [description, setDescription] = useState(merchant.description);
@@ -102,7 +112,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
     setPayoutPhone(merchant.payoutPhone || '');
     setPayoutDocument(merchant.payoutDocument || '');
     setPayoutHolderName(merchant.payoutHolderName || merchant.sellerName);
-  }, [merchant]);
+  }, [merchant.id, merchant.updatedAt]);
 
   useEffect(() => {
     return () => {
@@ -167,7 +177,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
     } catch (err) {
       setProfileMsg({
         type: 'error',
-        text: err instanceof Error ? err.message : 'El logo debe ser una imagen válida (JPG, PNG o WEBP).',
+        text: mapFirebaseError(err),
       });
       setLogoFile(null);
     } finally {
@@ -188,7 +198,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
         text: res.warning || 'Perfil del comercio actualizado.',
       });
     } catch (err) {
-      setProfileMsg({ type: 'error', text: err instanceof Error ? err.message : 'Error al guardar.' });
+      setProfileMsg({ type: 'error', text: mapFirebaseError(err) });
     } finally {
       setSavingProfile(false);
     }
@@ -226,8 +236,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
 
   const handleSaveLogistics = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSavingLogistics(true);
     setLogisticsMsg(null);
+    if (deliveryConfig.mode === 'zones') {
+      if (deliveryConfig.zones.length === 0) {
+        setLogisticsMsg({
+          type: 'error',
+          text: 'Agrega al menos una zona de cobertura o selecciona otra modalidad de delivery.',
+        });
+        return;
+      }
+      if (deliveryConfig.zones.some((z) => !z.name.trim())) {
+        setLogisticsMsg({
+          type: 'error',
+          text: 'Completa el nombre de todas las zonas de delivery antes de guardar.',
+        });
+        return;
+      }
+    }
+    setSavingLogistics(true);
     try {
       const res = await updateProfile({
         scheduleSummary,
@@ -240,7 +266,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
         text: 'Horarios y configuración de delivery guardados correctamente.',
       });
     } catch (err) {
-      setLogisticsMsg({ type: 'error', text: err instanceof Error ? err.message : 'Error al guardar.' });
+      setLogisticsMsg({ type: 'error', text: mapFirebaseError(err) });
     } finally {
       setSavingLogistics(false);
     }
@@ -263,7 +289,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
         text: 'Datos bancarios privados de liquidación actualizados.',
       });
     } catch (err) {
-      setPayoutMsg({ type: 'error', text: err instanceof Error ? err.message : 'Error al guardar.' });
+      setPayoutMsg({ type: 'error', text: mapFirebaseError(err) });
     } finally {
       setSavingPayout(false);
     }
@@ -280,7 +306,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
       setEmailPassword('');
       setEmailMsg({ type: 'success', text: 'Correo actualizado. Revisa el nuevo correo para verificarlo.' });
     } catch (err) {
-      setEmailMsg({ type: 'error', text: err instanceof Error ? err.message : 'Error al actualizar correo.' });
+      setEmailMsg({ type: 'error', text: mapFirebaseError(err) });
     } finally {
       setSavingEmail(false);
     }
@@ -305,7 +331,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
         text: 'Contraseña actualizada y Secret Key renovada automáticamente.',
       });
     } catch (err) {
-      setPassMsg({ type: 'error', text: err instanceof Error ? err.message : 'Error al cambiar contraseña.' });
+      setPassMsg({ type: 'error', text: mapFirebaseError(err) });
     } finally {
       setSavingPass(false);
     }
@@ -324,7 +350,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
         text: 'Identidad verificada. Protege esta Secret Key y su código QR.',
       });
     } catch (err) {
-      setSecretMsg({ type: 'error', text: err instanceof Error ? err.message : 'Contraseña incorrecta.' });
+      setSecretMsg({ type: 'error', text: mapFirebaseError(err) });
     } finally {
       setRevealingSecret(false);
     }
@@ -354,7 +380,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
           : 'Tu tienda está activa nuevamente.',
       });
     } catch (err) {
-      setSuspendMsg({ type: 'error', text: err instanceof Error ? err.message : 'Error.' });
+      setSuspendMsg({ type: 'error', text: mapFirebaseError(err) });
     } finally {
       setSuspending(false);
     }
@@ -374,7 +400,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
         text: 'Solicitud de eliminación registrada. La tienda fue desactivada.',
       });
     } catch (err) {
-      setDelMsg({ type: 'error', text: err instanceof Error ? err.message : 'Error al solicitar eliminación.' });
+      setDelMsg({ type: 'error', text: mapFirebaseError(err) });
     } finally {
       setDeletingAcc(false);
     }
@@ -393,7 +419,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
     } catch (err) {
       setRifUpgradeMsg({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo procesar la foto del RIF.',
+        text: mapFirebaseError(err),
       });
     } finally {
       e.target.value = '';
@@ -416,7 +442,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
     } catch (err) {
       setRifUpgradeMsg({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo validar o actualizar el RIF.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setUpgradingRif(false);
@@ -787,7 +813,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                         step="0.1"
                         value={deliveryConfig.flatFeeUsd}
                         onChange={(e) =>
-                          setDeliveryConfig((prev) => ({ ...prev, flatFeeUsd: Number(e.target.value) || 0 }))
+                          setDeliveryConfig((prev) => ({
+                            ...prev,
+                            flatFeeUsd: Math.max(0, Number(e.target.value) || 0),
+                          }))
                         }
                         className="mt-1 w-full px-3 py-2 text-sm tabular-nums border border-slate-300 rounded-xl"
                       />
@@ -802,7 +831,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                         step="1"
                         value={deliveryConfig.freeOverUsd || 0}
                         onChange={(e) =>
-                          setDeliveryConfig((prev) => ({ ...prev, freeOverUsd: Number(e.target.value) || 0 }))
+                          setDeliveryConfig((prev) => ({
+                            ...prev,
+                            freeOverUsd: Math.max(0, Number(e.target.value) || 0),
+                          }))
                         }
                         className="mt-1 w-full px-3 py-2 text-sm tabular-nums border border-slate-300 rounded-xl"
                       />
@@ -861,7 +893,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                                 min="0"
                                 step="0.1"
                                 value={z.priceUsd}
-                                onChange={(e) => handleUpdateZone(z.id, { priceUsd: Number(e.target.value) || 0 })}
+                                onChange={(e) =>
+                                  handleUpdateZone(z.id, { priceUsd: Math.max(0, Number(e.target.value) || 0) })
+                                }
                                 className="mt-1 w-full px-2.5 py-1.5 text-xs tabular-nums bg-white border border-slate-300 rounded-lg"
                               />
                             </div>
@@ -873,7 +907,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, onMerchant
                                 step="1"
                                 value={z.maxDistanceKm || 0}
                                 onChange={(e) =>
-                                  handleUpdateZone(z.id, { maxDistanceKm: Number(e.target.value) || 0 })
+                                  handleUpdateZone(z.id, { maxDistanceKm: Math.max(0, Number(e.target.value) || 0) })
                                 }
                                 className="mt-1 w-full px-2.5 py-1.5 text-xs tabular-nums bg-white border border-slate-300 rounded-lg"
                               />

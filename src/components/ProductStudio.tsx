@@ -22,6 +22,7 @@ import {
   ProductModerationBlockedError,
   createProduct,
   deleteProduct,
+  mapFirebaseError,
   normalizeImageFileToDataUrl,
   resolveProductImageSrc,
   searchGoogleProductImages,
@@ -282,7 +283,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       setUploadedFile(file);
       setSelectedGoogleOption(null);
     } catch (err) {
-      setUploadError(err instanceof Error ? err.message : 'Error al procesar la imagen.');
+      setUploadError(mapFirebaseError(err));
       setUploadedFile(null);
       e.target.value = '';
     }
@@ -309,7 +310,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
     } catch (err) {
       setFormFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Error al buscar imágenes en Google.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setSearchingGoogle(false);
@@ -428,7 +429,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       }
       setFormFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo guardar el producto.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setSaving(false);
@@ -504,7 +505,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       if (err instanceof ProductModerationBlockedError) {
         setEditModeration(err.moderation);
       }
-      setEditError(err instanceof Error ? err.message : 'No se pudo actualizar el producto.');
+      setEditError(mapFirebaseError(err));
     } finally {
       setEditSaving(false);
     }
@@ -519,7 +520,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
     } catch (err) {
       setFormFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo eliminar el producto.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setDeletingId(null);

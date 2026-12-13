@@ -1022,3 +1022,33 @@ export interface PlatformApiKeysBundle {
   google_maps: PlatformApiKeyRecord;
   runtime?: PlatformApiKeysRuntimeStatus;
 }
+
+export interface StoreChatThread {
+  id: string;
+  buyerUid: string;
+  buyerName: string;
+  merchantId: string;
+  storeSlug: string;
+  storeName: string;
+  storeLogoUrl?: string;
+  lastMessage: string;
+  lastSenderUid: string;
+  lastSenderRole: 'comprador' | 'vendedor';
+  unreadMerchant: number;
+  unreadBuyer: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoreChatMessage {
+  id: string;
+  chatId: string;
+  buyerUid: string;
+  merchantId: string;
+  senderUid: string;
+  senderRole: 'comprador' | 'vendedor';
+  senderName: string;
+  text: string;
+  createdAt: string;
+}
+

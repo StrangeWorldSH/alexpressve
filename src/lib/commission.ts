@@ -163,7 +163,9 @@ export function calculateStoreDeliveryFee(params: {
     return {
       available: true,
       feeUsd: Math.max(0, round2(matchedByText.priceUsd)),
-      zoneLabel: `${matchedByText.name} (${matchedByText.cityOrState})`,
+      zoneLabel: matchedByText.cityOrState.trim()
+        ? `${matchedByText.name} (${matchedByText.cityOrState.trim()})`
+        : matchedByText.name,
     };
   }
 
@@ -364,3 +366,23 @@ export function scoreProductSearchMatch(
   }
   return score;
 }
+
+/**
+ * Formats a Date as local YYYY-MM-DD (never UTC-shifted).
+ */
+export function formatLocalDateKey(date: Date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * Formats a Date as local YYYY-MM-DDTHH:mm for <input type="datetime-local" />.
+ */
+export function formatLocalDateTimeInput(date: Date = new Date()): string {
+  const h = String(date.getHours()).padStart(2, '0');
+  const min = String(date.getMinutes()).padStart(2, '0');
+  return `${formatLocalDateKey(date)}T${h}:${min}`;
+}
+

@@ -7,6 +7,7 @@ import {
   Loader2,
   MapPin,
   MessageCircle,
+  MessageSquare,
   Package,
   ShieldCheck,
   ShoppingBag,
@@ -316,6 +317,14 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                     WhatsApp
                   </a>
                 )}
+                <button
+                  type="button"
+                  onClick={() => onRequireBuyerLogin(store.slug)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-xs font-extrabold text-amber-300 whitespace-nowrap cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  Abrir chat con la tienda
+                </button>
               </div>
             </section>
 

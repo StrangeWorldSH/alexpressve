@@ -1,5 +1,5 @@
 import { jsPDF } from 'jspdf';
-import { round2 } from './commission';
+import { formatLocalDateKey, round2 } from './commission';
 import type {
   DespensaSaleRecord,
   ExchangeRateInfo,
@@ -267,12 +267,13 @@ export function exportDespensaReportPdf(payload: DespensaPdfPayload): void {
   for (let offset = 6; offset >= 0; offset--) {
     const d = new Date();
     d.setDate(d.getDate() - offset);
-    const key = d.toISOString().slice(0, 10);
+    const key = formatLocalDateKey(d);
     const label = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
     dayBuckets.push({ key, label, verifiedUsd: 0, pendingUsd: 0 });
   }
   for (const s of sales) {
-    const dayKey = (s.createdAt || '').slice(0, 10);
+    const parsed = s.createdAt ? new Date(s.createdAt) : null;
+    const dayKey = parsed && !Number.isNaN(parsed.getTime()) ? formatLocalDateKey(parsed) : (s.createdAt || '').slice(0, 10);
     const bucket = dayBuckets.find((b) => b.key === dayKey);
     if (!bucket) continue;
     if (s.paymentVerified) {
@@ -674,6 +675,6 @@ export function exportDespensaReportPdf(payload: DespensaPdfPayload): void {
     );
   }
 
-  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const stamp = formatLocalDateKey().replace(/-/g, '');
   doc.save(`despensa-${merchant.slug || 'tienda'}-${stamp}.pdf`);
 }

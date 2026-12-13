@@ -120,6 +120,8 @@ import type {
   PublicStorePreview,
   RefundRecord,
   SeniatVerificationResult,
+  StoreChatMessage,
+  StoreChatThread,
   StoreLocation,
   StorePayoutRecord,
   StoreScheduleDay,
@@ -2761,6 +2763,8 @@ export async function registerMerchant(payload: {
         delivery_habilitado: Boolean(payload.deliveryEnabled),
         delivery_modo: payload.deliveryEnabled ? 'flat' : 'disabled',
         delivery_tarifa_fija_usd: payload.deliveryEnabled ? 2.5 : 0,
+        delivery_gratis_desde_usd: 0,
+        delivery_condiciones: payload.deliveryEnabled ? DEFAULT_DELIVERY_CONFIG.conditions || '' : '',
         delivery_zonas: [],
         horarios_resumen: 'Lun - Sáb: 8:00 AM - 6:00 PM',
         horarios_semana: DEFAULT_STORE_SCHEDULE,
@@ -2790,6 +2794,8 @@ export async function registerMerchant(payload: {
         delivery_habilitado: Boolean(payload.deliveryEnabled),
         delivery_modo: payload.deliveryEnabled ? 'flat' : 'disabled',
         delivery_tarifa_fija_usd: payload.deliveryEnabled ? 2.5 : 0,
+        delivery_gratis_desde_usd: 0,
+        delivery_condiciones: payload.deliveryEnabled ? DEFAULT_DELIVERY_CONFIG.conditions || '' : '',
         delivery_zonas: [],
         horarios_resumen: 'Lun - Sáb: 8:00 AM - 6:00 PM',
         horarios_semana: DEFAULT_STORE_SCHEDULE,
@@ -3035,34 +3041,51 @@ export async function updateProfile(payload: {
     publicUpdates.delivery_habilitado = payload.deliveryEnabled;
   }
   if (payload.deliveryConfig) {
-    const enabled = payload.deliveryConfig.mode !== 'disabled';
-    updates.delivery_habilitado = enabled;
-    updates.delivery_modo = payload.deliveryConfig.mode;
-    updates.delivery_tarifa_fija_usd = Math.max(0, round2(payload.deliveryConfig.flatFeeUsd || 0));
-    updates.delivery_gratis_desde_usd = payload.deliveryConfig.freeOverUsd || 0;
-    updates.delivery_condiciones = (payload.deliveryConfig.conditions || '').slice(0, 300);
-    updates.delivery_zonas = (payload.deliveryConfig.zones || []).map((z) => ({
-      id: z.id,
-      nombre: z.name.trim().slice(0, 80),
-      ciudad_estado: z.cityOrState.trim().slice(0, 80),
-      tarifa_usd: Math.max(0, round2(z.priceUsd)),
-      distancia_max_km: z.maxDistanceKm || 0,
-      notas: (z.notes || '').slice(0, 140),
+    const rawMode = payload.deliveryConfig.mode;
+    const safeMode: DeliveryConfig['mode'] =
+      rawMode === 'disabled' || rawMode === 'free' || rawMode === 'flat' || rawMode === 'zones'
+        ? rawMode
+        : 'flat';
+    const enabled = safeMode !== 'disabled';
+    const safeFlatFee = Math.min(10000, Math.max(0, round2(Number(payload.deliveryConfig.flatFeeUsd) || 0)));
+    const safeFreeOver = Math.min(100000, Math.max(0, round2(Number(payload.deliveryConfig.freeOverUsd) || 0)));
+    const safeConditions = String(payload.deliveryConfig.conditions || '').trim().slice(0, 300);
+    const safeZones = (payload.deliveryConfig.zones || []).slice(0, 40).map((z, idx) => ({
+      id: String(z.id || `zona_${idx + 1}`).trim().slice(0, 64) || `zona_${idx + 1}`,
+      nombre: String(z.name || '').trim().slice(0, 80) || `Zona ${idx + 1}`,
+      ciudad_estado: String(z.cityOrState || '').trim().slice(0, 80),
+      tarifa_usd: Math.min(10000, Math.max(0, round2(Number(z.priceUsd) || 0))),
+      distancia_max_km: Math.min(5000, Math.max(0, round2(Number(z.maxDistanceKm) || 0))),
+      notas: String(z.notes || '').trim().slice(0, 140),
     }));
+
+    updates.delivery_habilitado = enabled;
+    updates.delivery_modo = safeMode;
+    updates.delivery_tarifa_fija_usd = safeFlatFee;
+    updates.delivery_gratis_desde_usd = safeFreeOver;
+    updates.delivery_condiciones = safeConditions;
+    updates.delivery_zonas = safeZones;
+
     publicUpdates.delivery_habilitado = enabled;
-    publicUpdates.delivery_modo = updates.delivery_modo;
-    publicUpdates.delivery_tarifa_fija_usd = updates.delivery_tarifa_fija_usd;
-    publicUpdates.delivery_gratis_desde_usd = updates.delivery_gratis_desde_usd;
-    publicUpdates.delivery_condiciones = updates.delivery_condiciones;
-    publicUpdates.delivery_zonas = updates.delivery_zonas;
+    publicUpdates.delivery_modo = safeMode;
+    publicUpdates.delivery_tarifa_fija_usd = safeFlatFee;
+    publicUpdates.delivery_gratis_desde_usd = safeFreeOver;
+    publicUpdates.delivery_condiciones = safeConditions;
+    publicUpdates.delivery_zonas = safeZones;
   }
   if (typeof payload.scheduleSummary === 'string') {
     updates.horarios_resumen = payload.scheduleSummary.trim().slice(0, 180);
     publicUpdates.horarios_resumen = updates.horarios_resumen;
   }
   if (payload.schedule) {
-    updates.horarios_semana = payload.schedule;
-    publicUpdates.horarios_semana = payload.schedule;
+    const safeSchedule = payload.schedule.slice(0, 7).map((d, idx) => ({
+      day: (String(d.day || DEFAULT_STORE_SCHEDULE[idx % 7].day).slice(0, 12) as StoreScheduleDay['day']),
+      open: Boolean(d.open),
+      from: String(d.from || '08:00').slice(0, 10),
+      to: String(d.to || '18:00').slice(0, 10),
+    }));
+    updates.horarios_semana = safeSchedule;
+    publicUpdates.horarios_semana = safeSchedule;
   }
   if (typeof payload.payoutBank === 'string' && payload.payoutBank.trim()) {
     updates.banco_receptor = payload.payoutBank.trim().slice(0, 80);
@@ -3104,11 +3127,24 @@ export async function updateProfile(payload: {
   const existingData = snap.data() as Record<string, unknown>;
   const slug = String(existingData.slug || buildStoreSlug(String(existingData.nombre_tienda || 'tienda'), user.uid));
 
-  await updateDoc(merchantRef, updates);
   const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-  if (pubSnap?.exists()) {
-    await updateDoc(pubRef, publicUpdates).catch(() => undefined);
+  const hasPublicChanges = Object.keys(publicUpdates).length > 1;
+  const pubSnap = hasPublicChanges ? await getDoc(pubRef).catch(() => null) : null;
+
+  try {
+    if (pubSnap?.exists() && hasPublicChanges) {
+      const batch = writeBatch(db);
+      batch.update(merchantRef, updates);
+      batch.update(pubRef, publicUpdates);
+      await withTimeout(batch.commit(), 'actualizar perfil y ficha pública del comercio', 20000);
+    } else {
+      await withTimeout(updateDoc(merchantRef, updates), 'actualizar perfil del comercio', 20000);
+    }
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      throw new Error(mapFirebaseError(err));
+    }
+    throw new Error(mapFirebaseError(err));
   }
 
   const merchant = await loadMerchantByUid(user.uid);
@@ -3963,7 +3999,7 @@ export async function createProduct(payload: {
       payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0
         ? round2(payload.offerPriceUsd)
         : 0,
-    disponible: payload.available !== false,
+    disponible: cleanStock > 0 ? payload.available !== false : false,
     bloqueado_admin: false,
     estado_aprobacion: 'pending_review',
     aprobado_admin: false,
@@ -4063,6 +4099,7 @@ export async function updateProduct(payload: {
       : payload.product.approvalStatus || 'approved';
   const nextAdminApproved = nextApprovalStatus === 'approved';
 
+  const nextAvailable = cleanStock > 0 ? payload.available !== false : false;
   const updates: Record<string, unknown> = {
     nombre: cleanName,
     descripcion: cleanDescription,
@@ -4078,7 +4115,7 @@ export async function updateProduct(payload: {
       payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0
         ? round2(payload.offerPriceUsd)
         : 0,
-    disponible: payload.available !== false,
+    disponible: nextAvailable,
     estado_aprobacion: nextApprovalStatus,
     aprobado_admin: nextAdminApproved,
     ...(nextApprovalStatus === 'pending_review' ? { motivo_rechazo_admin: '' } : {}),
@@ -4110,7 +4147,7 @@ export async function updateProduct(payload: {
       priceVes,
       isOffer: Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0),
       offerPriceUsd: payload.isOffer && payload.offerPriceUsd ? round2(payload.offerPriceUsd) : null,
-      available: payload.available !== false,
+      available: nextAvailable,
       approvalStatus: nextApprovalStatus,
       adminApproved: nextAdminApproved,
       stock: cleanStock,
@@ -4379,6 +4416,7 @@ export async function submitNoDeliveryStoreRating(payload: {
       comprador_alias: alias,
       calificacion: cleanRating,
       comentario: cleanComment,
+      updated_at: serverTimestamp(),
     });
   } else {
     await setDoc(reviewRef, {
@@ -4990,10 +5028,14 @@ async function restoreSubOrderStock(subOrder: SubOrder): Promise<void> {
       const pRef = doc(db, COLLECTIONS.PRODUCTS, it.productId);
       const pSnap = await getDoc(pRef);
       if (!pSnap.exists()) continue;
-      const current = Number(pSnap.data()?.stock || 0);
+      const pData = pSnap.data() as Record<string, unknown>;
+      const current = Math.max(0, Number(pData.stock || 0));
       const nextStock = Math.min(1_000_000, Math.max(0, Math.round(current + it.quantity)));
+      const shouldEnable =
+        nextStock > 0 && !Boolean(pData.bloqueado_admin) && pData.estado_aprobacion !== 'rejected';
       await updateDoc(pRef, {
         stock: nextStock,
+        ...(shouldEnable ? { disponible: true } : {}),
         updated_at: serverTimestamp(),
       });
     } catch {
@@ -8680,6 +8722,252 @@ export async function saveAdminConfigApiKeys(input: {
     };
   }
 }
+
+export function buildStoreChatId(buyerUid: string, merchantId: string): string {
+  return `${buyerUid.trim()}__${merchantId.trim()}`;
+}
+
+function mapStoreChatThread(id: string, x: Record<string, unknown>): StoreChatThread {
+  return {
+    id,
+    buyerUid: String(x.comprador_uid || ''),
+    buyerName: String(x.comprador_nombre || 'Cliente'),
+    merchantId: String(x.vendedor_uid || ''),
+    storeSlug: String(x.slug_tienda || ''),
+    storeName: String(x.nombre_tienda || 'Tienda'),
+    storeLogoUrl: typeof x.logo_tienda === 'string' && x.logo_tienda ? x.logo_tienda : undefined,
+    lastMessage: String(x.ultimo_mensaje || ''),
+    lastSenderUid: String(x.ultimo_remitente_uid || ''),
+    lastSenderRole: x.ultimo_remitente_rol === 'vendedor' ? 'vendedor' : 'comprador',
+    unreadMerchant: Math.max(0, Math.floor(Number(x.no_leidos_comercio || 0))),
+    unreadBuyer: Math.max(0, Math.floor(Number(x.no_leidos_comprador || 0))),
+    createdAt: toIsoDate(x.created_at),
+    updatedAt: toIsoDate(x.updated_at),
+  };
+}
+
+function mapStoreChatMessage(id: string, chatId: string, x: Record<string, unknown>): StoreChatMessage {
+  return {
+    id,
+    chatId: String(x.chat_id || chatId),
+    buyerUid: String(x.comprador_uid || ''),
+    merchantId: String(x.vendedor_uid || ''),
+    senderUid: String(x.remitente_uid || ''),
+    senderRole: x.remitente_rol === 'vendedor' ? 'vendedor' : 'comprador',
+    senderName: String(x.remitente_nombre || 'Usuario'),
+    text: String(x.texto || ''),
+    createdAt: toIsoDate(x.created_at),
+  };
+}
+
+export function subscribeBuyerStoreChats(
+  buyerUid: string,
+  cb: (threads: StoreChatThread[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, COLLECTIONS.STORE_CHATS), where('comprador_uid', '==', buyerUid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapStoreChatThread(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      );
+    },
+    (err) => {
+      if (isExpectedAuthTeardownError(err, buyerUid)) return;
+      console.warn('Error cargando conversaciones con tiendas:', err);
+      onError?.(err);
+    }
+  );
+}
+
+export function subscribeMerchantStoreChats(
+  merchantId: string,
+  cb: (threads: StoreChatThread[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const q = query(collection(db, COLLECTIONS.STORE_CHATS), where('vendedor_uid', '==', merchantId));
+  return onSnapshot(
+    q,
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapStoreChatThread(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      );
+    },
+    (err) => {
+      if (isExpectedAuthTeardownError(err, merchantId)) return;
+      console.warn('Error cargando mensajería del comercio:', err);
+      onError?.(err);
+    }
+  );
+}
+
+export function subscribeStoreChatMessages(
+  chatId: string,
+  cb: (messages: StoreChatMessage[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.STORE_CHATS, chatId, COLLECTIONS.STORE_CHAT_MESSAGES),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapStoreChatMessage(d.id, chatId, d.data() as Record<string, unknown>))
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      );
+    },
+    (err) => {
+      if (isExpectedAuthTeardownError(err)) return;
+      console.warn('Error cargando mensajes de tienda:', err);
+      onError?.(err);
+    }
+  );
+}
+
+export async function markStoreChatRead(
+  chatId: string,
+  viewerRole: 'comprador' | 'vendedor'
+): Promise<void> {
+  if (!auth.currentUser || !chatId) return;
+  const chatRef = doc(db, COLLECTIONS.STORE_CHATS, chatId);
+  try {
+    await updateDoc(chatRef, {
+      ...(viewerRole === 'comprador'
+        ? { no_leidos_comprador: 0 }
+        : { no_leidos_comercio: 0 }),
+      updated_at: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking read receipt sync
+  }
+}
+
+export async function sendStoreChatMessage(payload: {
+  buyerUid: string;
+  buyerName: string;
+  merchantId: string;
+  storeSlug: string;
+  storeName: string;
+  storeLogoUrl?: string;
+  senderRole: 'comprador' | 'vendedor';
+  senderName: string;
+  text: string;
+}): Promise<{ chatId: string }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Debes iniciar sesión para enviar mensajes.');
+  const expectedSender = payload.senderRole === 'comprador' ? payload.buyerUid : payload.merchantId;
+  if (user.uid !== expectedSender) {
+    throw new Error('Tu sesión actual no corresponde con el remitente de este chat.');
+  }
+
+  const cleanText = payload.text.trim().slice(0, 1500);
+  if (!cleanText) {
+    throw new Error('Escribe un mensaje antes de enviar.');
+  }
+  const cleanSlug = payload.storeSlug.trim().toLowerCase();
+  if (!cleanSlug) {
+    throw new Error('No pudimos identificar la tienda destinataria.');
+  }
+
+  const chatId = buildStoreChatId(payload.buyerUid, payload.merchantId);
+  const chatRef = doc(db, COLLECTIONS.STORE_CHATS, chatId);
+  const msgRef = doc(collection(db, COLLECTIONS.STORE_CHATS, chatId, COLLECTIONS.STORE_CHAT_MESSAGES));
+
+  const safeBuyerName = (payload.buyerName || 'Cliente').trim().slice(0, 120) || 'Cliente';
+  const safeStoreName = (payload.storeName || 'Tienda').trim().slice(0, 120) || 'Tienda';
+  const safeSenderName = (payload.senderName || safeBuyerName).trim().slice(0, 120) || 'Usuario';
+  const safeLogo =
+    typeof payload.storeLogoUrl === 'string' &&
+    payload.storeLogoUrl.trim().length > 0 &&
+    payload.storeLogoUrl.trim().length <= 150000
+      ? payload.storeLogoUrl.trim()
+      : undefined;
+  const previewText = cleanText.slice(0, 400);
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(chatRef);
+      if (!snap.exists()) {
+        if (payload.senderRole !== 'comprador') {
+          throw new Error('Solo el comprador puede iniciar un nuevo chat con la tienda.');
+        }
+        tx.set(chatRef, {
+          chat_id: chatId,
+          comprador_uid: payload.buyerUid,
+          comprador_nombre: safeBuyerName,
+          vendedor_uid: payload.merchantId,
+          slug_tienda: cleanSlug,
+          nombre_tienda: safeStoreName,
+          ...(safeLogo ? { logo_tienda: safeLogo } : {}),
+          ultimo_mensaje: previewText,
+          ultimo_remitente_uid: user.uid,
+          ultimo_remitente_rol: 'comprador',
+          no_leidos_comercio: 1,
+          no_leidos_comprador: 0,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        });
+      } else {
+        const existing = snap.data() as Record<string, unknown>;
+        const prevMerchantUnread = Math.max(0, Math.floor(Number(existing.no_leidos_comercio || 0)));
+        const prevBuyerUnread = Math.max(0, Math.floor(Number(existing.no_leidos_comprador || 0)));
+        tx.update(chatRef, {
+          comprador_nombre: safeBuyerName,
+          nombre_tienda: safeStoreName,
+          ...(safeLogo ? { logo_tienda: safeLogo } : {}),
+          ultimo_mensaje: previewText,
+          ultimo_remitente_uid: user.uid,
+          ultimo_remitente_rol: payload.senderRole,
+          no_leidos_comercio:
+            payload.senderRole === 'comprador' ? Math.min(10000, prevMerchantUnread + 1) : 0,
+          no_leidos_comprador:
+            payload.senderRole === 'vendedor' ? Math.min(10000, prevBuyerUnread + 1) : 0,
+          updated_at: serverTimestamp(),
+        });
+      }
+
+      tx.set(msgRef, {
+        chat_id: chatId,
+        comprador_uid: payload.buyerUid,
+        vendedor_uid: payload.merchantId,
+        remitente_uid: user.uid,
+        remitente_rol: payload.senderRole,
+        remitente_nombre: safeSenderName,
+        texto: cleanText,
+        created_at: serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.WRITE, `${COLLECTIONS.STORE_CHATS}/${chatId}`);
+    }
+    throw new Error(mapFirebaseError(err));
+  }
+
+  // Non-blocking notification to recipient
+  const targetUid = payload.senderRole === 'comprador' ? payload.merchantId : payload.buyerUid;
+  const targetRole = payload.senderRole === 'comprador' ? 'vendedor' : 'comprador';
+  const linkModule = payload.senderRole === 'comprador' ? 'comercios' : 'compradores';
+  void sendNotification({
+    targetUid,
+    targetRole,
+    eventKey: 'soporte_tickets',
+    title:
+      payload.senderRole === 'comprador'
+        ? `Nuevo mensaje de ${safeBuyerName}`
+        : `Respuesta de ${safeStoreName}`,
+    body: previewText,
+    linkModule,
+    referenceId: chatId,
+  });
+
+  return { chatId };
+}
+
 
 
 

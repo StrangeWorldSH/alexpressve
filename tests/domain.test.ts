@@ -1054,3 +1054,151 @@ test('Local AI engine handles liveness, privacy, capabilities, direct yes/no, ma
   assert.equal(prodStatusReply.includes('2 producto(s) esperando aprobación'), true);
 });
 
+test('Merchant delivery & schedule rules, blueprint, atomic profile sync, and UI bug fixes remain intact', async () => {
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8'));
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  const settingsCode = fs.readFileSync('src/components/SettingsView.tsx', 'utf8');
+  const dashboardCode = fs.readFileSync('src/components/MerchantDashboard.tsx', 'utf8');
+
+  const logisticsFields = [
+    'delivery_habilitado',
+    'delivery_modo',
+    'delivery_tarifa_fija_usd',
+    'delivery_gratis_desde_usd',
+    'delivery_condiciones',
+    'delivery_zonas',
+    'horarios_resumen',
+    'horarios_semana',
+  ];
+
+  for (const field of logisticsFields) {
+    assert.equal(rules.includes(field), true, `firestore.rules missing ${field}`);
+    assert.equal(
+      Boolean(blueprint.entities?.Merchant?.properties?.[field]),
+      true,
+      `firebase-blueprint Merchant missing ${field}`
+    );
+    assert.equal(
+      Boolean(blueprint.entities?.PublicStore?.properties?.[field]),
+      true,
+      `firebase-blueprint PublicStore missing ${field}`
+    );
+  }
+
+  // Ensure tiendas_publicas owner update has an explicit affectedKeys guard
+  const publicStoreRuleMatch = rules.match(
+    /match \/tiendas_publicas\/\{slug\}[\s\S]*?allow update:[\s\S]*?;/
+  );
+  assert.ok(publicStoreRuleMatch, 'tiendas_publicas update rule must exist');
+  assert.equal(
+    publicStoreRuleMatch[0].includes('incoming().diff(existing()).affectedKeys().hasOnly(['),
+    true,
+    'tiendas_publicas owner update must restrict affectedKeys()'
+  );
+  assert.equal(
+    publicStoreRuleMatch[0].includes("'horarios_semana'"),
+    true,
+    'tiendas_publicas owner update must allow horarios_semana'
+  );
+
+  // Atomic batch sync & error mapping in api.ts
+  assert.equal(apiCode.includes('const batch = writeBatch(db);'), true);
+  assert.equal(apiCode.includes('batch.update(merchantRef, updates);'), true);
+  assert.equal(apiCode.includes('batch.update(pubRef, publicUpdates);'), true);
+  assert.equal(apiCode.includes('throw new Error(mapFirebaseError(err));'), true);
+  assert.equal(
+    apiCode.includes("disponible: cleanStock > 0 ? payload.available !== false : false"),
+    true,
+    'createProduct/updateProduct should mark zero-stock products unavailable'
+  );
+  assert.equal(
+    apiCode.includes("nextStock > 0 && !Boolean(pData.bloqueado_admin) && pData.estado_aprobacion !== 'rejected'") &&
+      apiCode.includes('...(shouldEnable ? { disponible: true } : {})'),
+    true,
+    'restoreSubOrderStock should restore disponible when stock returns above zero'
+  );
+
+  // SettingsView & MerchantDashboard fixes
+  assert.equal(settingsCode.includes('export type SettingsTab ='), true);
+  assert.equal(settingsCode.includes('initialTab?: SettingsTab;'), true);
+  assert.equal(settingsCode.includes('Agrega al menos una zona de cobertura o selecciona otra modalidad de delivery.'), true);
+  assert.equal(settingsCode.includes('[merchant.id, merchant.updatedAt]'), true);
+  assert.equal(dashboardCode.includes("setSettingsTab('delivery_horarios');"), true);
+  assert.equal(
+    dashboardCode.includes("storeMsg.type === 'success'") && dashboardCode.includes('bg-red-50 border-red-200 text-red-900'),
+    true
+  );
+
+  // Commission delivery label should not have empty trailing parentheses
+  const { calculateStoreDeliveryFee } = await import('../src/lib/commission.ts');
+  const fee = calculateStoreDeliveryFee({
+    deliveryEnabled: true,
+    deliveryConfig: {
+      mode: 'zones',
+      flatFeeUsd: 0,
+      freeOverUsd: 0,
+      zones: [{ id: 'z1', name: 'Centro', cityOrState: '', priceUsd: 3 }],
+      conditions: '',
+    },
+    productsSubtotalUsd: 10,
+    buyerAddressText: 'Centro',
+  });
+  assert.equal(fee.zoneLabel, 'Centro');
+});
+
+test('Local date formatting helpers avoid UTC day/time shifts', async () => {
+  const { formatLocalDateKey, formatLocalDateTimeInput } = await import('../src/lib/commission.ts');
+  const sample = new Date(2026, 4, 15, 22, 45);
+  assert.equal(formatLocalDateKey(sample), '2026-05-15');
+  assert.equal(formatLocalDateTimeInput(sample), '2026-05-15T22:45');
+  assert.match(formatLocalDateKey(), /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(formatLocalDateTimeInput(), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+});
+
+test('Store-buyer messaging schema, rules, API helpers, and UI components are wired properly', () => {
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8'));
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  const storefrontCode = fs.readFileSync('src/components/PublicStorefront.tsx', 'utf8');
+  const buyerCode = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  const merchantDashCode = fs.readFileSync('src/components/MerchantDashboard.tsx', 'utf8');
+  const despensaCode = fs.readFileSync('src/components/DespensaPanel.tsx', 'utf8');
+
+  // Blueprint entities and collections
+  assert.equal(Boolean(blueprint.entities?.StoreChat), true, 'StoreChat entity missing from blueprint');
+  assert.equal(Boolean(blueprint.entities?.StoreChatMessage), true, 'StoreChatMessage entity missing from blueprint');
+  assert.equal(Boolean(blueprint.firestore?.['/mensajes_tiendas/{chatId}']), true);
+  assert.equal(Boolean(blueprint.firestore?.['/mensajes_tiendas/{chatId}/mensajes/{msgId}']), true);
+
+  // Security rules for mensajes_tiendas and subcollection mensajes
+  assert.equal(rules.includes('function isValidStoreChat('), true);
+  assert.equal(rules.includes('function isValidStoreChatMessage('), true);
+  assert.equal(rules.includes('match /mensajes_tiendas/{chatId}'), true);
+  assert.equal(rules.includes('match /mensajes/{msgId}'), true);
+  assert.equal(rules.includes('!exists(/databases/$(database)/documents/mensajes_tiendas/$(chatId))'), true);
+  assert.equal(rules.includes('getAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId))'), true);
+
+  // API functions & transactional send
+  assert.equal(apiCode.includes('export function buildStoreChatId('), true);
+  assert.equal(apiCode.includes('export async function sendStoreChatMessage('), true);
+  assert.equal(apiCode.includes('export function subscribeBuyerStoreChats('), true);
+  assert.equal(apiCode.includes('export function subscribeMerchantStoreChats('), true);
+  assert.equal(apiCode.includes('export function subscribeStoreChatMessages('), true);
+  assert.equal(apiCode.includes('export async function markStoreChatRead('), true);
+
+  // UI entry points & bug fixes
+  assert.equal(storefrontCode.includes('Abrir chat con la tienda'), true);
+  assert.equal(buyerCode.includes('Abrir chat con la tienda'), true);
+  assert.equal(buyerCode.includes('Mensajes con tiendas'), true);
+  assert.equal(buyerCode.includes('<StoreChatModal'), true);
+  assert.equal(buyerCode.includes('lastBuyerIdRef'), true);
+  assert.equal(buyerCode.includes('totalActiveOrdersCount'), true);
+  assert.equal(merchantDashCode.includes("id: 'mensajeria'"), true);
+  assert.equal(merchantDashCode.includes("label: 'Mensajería'"), true);
+  assert.equal(merchantDashCode.includes('<MerchantMessagingPanel'), true);
+  assert.equal(despensaCode.includes('formatLocalDateKey('), true);
+});
+
+
+

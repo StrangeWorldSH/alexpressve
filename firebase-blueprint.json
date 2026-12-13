@@ -129,6 +129,27 @@
         "estado_aprobacion": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
         "aprobado_admin": { "type": "boolean" },
         "cuenta_suspendida": { "type": "boolean" },
+        "estado_cuenta": { "type": "string", "enum": ["activa", "suspendida", "eliminacion_solicitada"] },
+        "telefono": { "type": "string", "minLength": 7, "maxLength": 25 },
+        "descripcion": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "pagina_web": { "type": "string", "maxLength": 300 },
+        "direccion": { "type": "string", "maxLength": 300 },
+        "ubicacion_lat": { "type": "number" },
+        "ubicacion_lng": { "type": "number" },
+        "ubicacion_fuente": { "type": "string", "enum": ["gps", "map_click"] },
+        "foto_perfil": { "type": "string", "maxLength": 150000 },
+        "banco_receptor": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "telefono_pago": { "type": "string", "minLength": 7, "maxLength": 25 },
+        "cedula_titular_pago": { "type": "string", "minLength": 5, "maxLength": 20 },
+        "titular_pago_nombre": { "type": "string", "maxLength": 100 },
+        "delivery_habilitado": { "type": "boolean" },
+        "delivery_modo": { "type": "string", "enum": ["disabled", "free", "flat", "zones"] },
+        "delivery_tarifa_fija_usd": { "type": "number" },
+        "delivery_gratis_desde_usd": { "type": "number" },
+        "delivery_condiciones": { "type": "string", "maxLength": 300 },
+        "delivery_zonas": { "type": "array" },
+        "horarios_resumen": { "type": "string", "maxLength": 180 },
+        "horarios_semana": { "type": "array" },
         "created_at": { "type": "string", "format": "date-time" },
         "updated_at": { "type": "string", "format": "date-time" }
       },
@@ -196,9 +217,32 @@
         "vendedor_uid": { "type": "string" },
         "slug": { "type": "string" },
         "nombre_tienda": { "type": "string" },
+        "tipo_documento": { "type": "string", "enum": ["RIF", "CEDULA"] },
+        "seniat_status": { "type": "string", "maxLength": 50 },
+        "descripcion": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "pagina_web": { "type": "string", "maxLength": 300 },
+        "direccion": { "type": "string", "maxLength": 300 },
+        "ubicacion_lat": { "type": "number" },
+        "ubicacion_lng": { "type": "number" },
+        "ubicacion_fuente": { "type": "string", "enum": ["gps", "map_click"] },
+        "whatsapp_publico": { "type": "string", "minLength": 7, "maxLength": 25 },
+        "foto_perfil": { "type": "string", "maxLength": 150000 },
+        "delivery_habilitado": { "type": "boolean" },
+        "delivery_modo": { "type": "string", "enum": ["disabled", "free", "flat", "zones"] },
+        "delivery_tarifa_fija_usd": { "type": "number" },
+        "delivery_gratis_desde_usd": { "type": "number" },
+        "delivery_condiciones": { "type": "string", "maxLength": 300 },
+        "delivery_zonas": { "type": "array" },
+        "horarios_resumen": { "type": "string", "maxLength": 180 },
+        "horarios_semana": { "type": "array" },
         "verificado": { "type": "boolean" },
+        "estado_aprobacion": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
         "cuenta_suspendida": { "type": "boolean" },
-        "pais": { "type": "string", "enum": ["VE"] }
+        "calificacion_promedio": { "type": "number" },
+        "calificacion_total": { "type": "integer" },
+        "pais": { "type": "string", "enum": ["VE"] },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
       },
       "required": ["vendedor_uid", "slug", "nombre_tienda", "cuenta_suspendida", "pais"]
     },
@@ -444,6 +488,67 @@
         "created_at",
         "updated_at"
       ]
+    },
+    "StoreChat": {
+      "title": "StoreChat",
+      "description": "Direct messaging thread between an authenticated buyer and a marketplace store.",
+      "type": "object",
+      "properties": {
+        "chat_id": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "comprador_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "comprador_nombre": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "vendedor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "slug_tienda": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "nombre_tienda": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "logo_tienda": { "type": "string", "maxLength": 150000 },
+        "ultimo_mensaje": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "ultimo_remitente_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ultimo_remitente_rol": { "type": "string", "enum": ["comprador", "vendedor"] },
+        "no_leidos_comercio": { "type": "integer" },
+        "no_leidos_comprador": { "type": "integer" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "chat_id",
+        "comprador_uid",
+        "comprador_nombre",
+        "vendedor_uid",
+        "slug_tienda",
+        "nombre_tienda",
+        "ultimo_mensaje",
+        "ultimo_remitente_uid",
+        "ultimo_remitente_rol",
+        "no_leidos_comercio",
+        "no_leidos_comprador",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "StoreChatMessage": {
+      "title": "StoreChatMessage",
+      "description": "Individual message sent in a direct buyer-store conversation.",
+      "type": "object",
+      "properties": {
+        "chat_id": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "comprador_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "vendedor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "remitente_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "remitente_rol": { "type": "string", "enum": ["comprador", "vendedor"] },
+        "remitente_nombre": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "texto": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "chat_id",
+        "comprador_uid",
+        "vendedor_uid",
+        "remitente_uid",
+        "remitente_rol",
+        "remitente_nombre",
+        "texto",
+        "created_at"
+      ]
     }
   },
   "firestore": {
@@ -468,6 +573,8 @@
     "/tickets_soporte/{ticketId}": { "schema": { "$ref": "#/entities/SupportTicket" }, "description": "Support tickets." },
     "/notificaciones_alexpress/{notifId}": { "schema": { "$ref": "#/entities/Notification" }, "description": "User notifications." },
     "/audit_logs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "System audit log." },
-    "/ventas_despensa/{saleId}": { "schema": { "$ref": "#/entities/DespensaSale" }, "description": "Merchant Despensa in-store and fiado sales with payment verification and stock deduction." }
+    "/ventas_despensa/{saleId}": { "schema": { "$ref": "#/entities/DespensaSale" }, "description": "Merchant Despensa in-store and fiado sales with payment verification and stock deduction." },
+    "/mensajes_tiendas/{chatId}": { "schema": { "$ref": "#/entities/StoreChat" }, "description": "Direct buyer-to-store conversation threads." },
+    "/mensajes_tiendas/{chatId}/mensajes/{msgId}": { "schema": { "$ref": "#/entities/StoreChatMessage" }, "description": "Messages inside a buyer-to-store conversation thread." }
   }
 }

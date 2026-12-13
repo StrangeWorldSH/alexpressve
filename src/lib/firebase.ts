@@ -36,6 +36,8 @@ export const COLLECTIONS = {
   TICKET_REPLIES: 'respuestas',
   AI_QUESTIONS: 'preguntas_ia_alexpress',
   DESPENSA_SALES: 'ventas_despensa',
+  STORE_CHATS: 'mensajes_tiendas',
+  STORE_CHAT_MESSAGES: 'mensajes',
 } as const;
 
 export const CLOUDINARY_CONFIG = {

@@ -23,10 +23,11 @@ import {
   confirmSellerFiadoAndDeductStock,
   createDespensaSale,
   deleteUnverifiedDespensaSale,
+  mapFirebaseError,
   updateDespensaDeliveryStatus,
   verifyDespensaSalePayment,
 } from '../lib/api';
-import { round2 } from '../lib/commission';
+import { formatLocalDateKey, round2 } from '../lib/commission';
 import { exportDespensaReportPdf } from '../lib/despensaPdf';
 import type {
   DespensaPaymentType,
@@ -219,12 +220,13 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
     for (let offset = 6; offset >= 0; offset--) {
       const d = new Date();
       d.setDate(d.getDate() - offset);
-      const key = d.toISOString().slice(0, 10);
+      const key = formatLocalDateKey(d);
       const label = `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
       days.push({ key, label, verifiedUsd: 0, pendingUsd: 0 });
     }
     for (const s of sales) {
-      const k = (s.createdAt || '').slice(0, 10);
+      const parsed = s.createdAt ? new Date(s.createdAt) : null;
+      const k = parsed && !Number.isNaN(parsed.getTime()) ? formatLocalDateKey(parsed) : '';
       const bucket = days.find((d) => d.key === k);
       if (!bucket) continue;
       if (s.paymentVerified) {
@@ -310,7 +312,7 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
             : `Venta guardada por verificar para ${res.sale.customerName}. Confirma el pago para descontar el inventario.`,
       });
     } catch (err) {
-      setWizardError(err instanceof Error ? err.message : 'No se pudo registrar la operación en Despensa.');
+      setWizardError(mapFirebaseError(err));
     } finally {
       setSubmittingSale(false);
     }
@@ -338,7 +340,7 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo verificar el pago.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setBusySaleId(null);
@@ -358,7 +360,7 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo confirmar el fiado ni descontar el stock.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setBusySaleId(null);
@@ -382,7 +384,7 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo eliminar el registro.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setBusySaleId(null);
@@ -404,7 +406,7 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
     } catch (err) {
       setFeedback({
         type: 'error',
-        text: err instanceof Error ? err.message : 'No se pudo actualizar el estado de entrega.',
+        text: mapFirebaseError(err),
       });
     } finally {
       setBusySaleId(null);

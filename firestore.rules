@@ -225,6 +225,13 @@ service cloud.firestore {
         && (!('verificacion_estado' in data) || data.verificacion_estado in ['unverified', 'pending_review', 'approved', 'rejected'])
         && (!('estado_aprobacion' in data) || data.estado_aprobacion in ['pending_review', 'approved', 'rejected'])
         && (!('aprobado_admin' in data) || data.aprobado_admin is bool)
+        && (!('delivery_modo' in data) || data.delivery_modo in ['disabled', 'free', 'flat', 'zones'])
+        && (!('delivery_tarifa_fija_usd' in data) || ((data.delivery_tarifa_fija_usd is int || data.delivery_tarifa_fija_usd is float) && data.delivery_tarifa_fija_usd >= 0 && data.delivery_tarifa_fija_usd <= 10000))
+        && (!('delivery_gratis_desde_usd' in data) || ((data.delivery_gratis_desde_usd is int || data.delivery_gratis_desde_usd is float) && data.delivery_gratis_desde_usd >= 0 && data.delivery_gratis_desde_usd <= 100000))
+        && (!('delivery_condiciones' in data) || (data.delivery_condiciones is string && data.delivery_condiciones.size() <= 300))
+        && (!('delivery_zonas' in data) || (data.delivery_zonas is list && data.delivery_zonas.size() <= 40))
+        && (!('horarios_resumen' in data) || (data.horarios_resumen is string && data.horarios_resumen.size() <= 180))
+        && (!('horarios_semana' in data) || (data.horarios_semana is list && data.horarios_semana.size() <= 7))
         && data.created_at is timestamp
         && data.updated_at is timestamp;
     }
@@ -305,6 +312,13 @@ service cloud.firestore {
         && data.pais == 'VE'
         && (!('calificacion_promedio' in data) || ((data.calificacion_promedio is int || data.calificacion_promedio is float) && data.calificacion_promedio >= 0 && data.calificacion_promedio <= 5))
         && (!('calificacion_total' in data) || (data.calificacion_total is int && data.calificacion_total >= 0))
+        && (!('delivery_modo' in data) || data.delivery_modo in ['disabled', 'free', 'flat', 'zones'])
+        && (!('delivery_tarifa_fija_usd' in data) || ((data.delivery_tarifa_fija_usd is int || data.delivery_tarifa_fija_usd is float) && data.delivery_tarifa_fija_usd >= 0 && data.delivery_tarifa_fija_usd <= 10000))
+        && (!('delivery_gratis_desde_usd' in data) || ((data.delivery_gratis_desde_usd is int || data.delivery_gratis_desde_usd is float) && data.delivery_gratis_desde_usd >= 0 && data.delivery_gratis_desde_usd <= 100000))
+        && (!('delivery_condiciones' in data) || (data.delivery_condiciones is string && data.delivery_condiciones.size() <= 300))
+        && (!('delivery_zonas' in data) || (data.delivery_zonas is list && data.delivery_zonas.size() <= 40))
+        && (!('horarios_resumen' in data) || (data.horarios_resumen is string && data.horarios_resumen.size() <= 180))
+        && (!('horarios_semana' in data) || (data.horarios_semana is list && data.horarios_semana.size() <= 7))
         && data.created_at is timestamp
         && data.updated_at is timestamp;
     }
@@ -500,6 +514,57 @@ service cloud.firestore {
         && (!('verificado_at' in data) || data.verificado_at is timestamp || (data.verificado_at is string && data.verificado_at.size() <= 50))
         && data.created_at is timestamp
         && data.updated_at is timestamp;
+    }
+
+    function isValidStoreChat(data, chatId) {
+      return data.keys().hasAll([
+          'chat_id', 'comprador_uid', 'comprador_nombre', 'vendedor_uid',
+          'slug_tienda', 'nombre_tienda', 'ultimo_mensaje',
+          'ultimo_remitente_uid', 'ultimo_remitente_rol',
+          'no_leidos_comercio', 'no_leidos_comprador',
+          'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'chat_id', 'comprador_uid', 'comprador_nombre', 'vendedor_uid',
+          'slug_tienda', 'nombre_tienda', 'logo_tienda', 'ultimo_mensaje',
+          'ultimo_remitente_uid', 'ultimo_remitente_rol',
+          'no_leidos_comercio', 'no_leidos_comprador',
+          'created_at', 'updated_at'
+        ])
+        && data.chat_id == chatId
+        && isValidId(data.chat_id)
+        && isValidId(data.comprador_uid)
+        && data.comprador_nombre is string && data.comprador_nombre.size() >= 2 && data.comprador_nombre.size() <= 120
+        && isValidId(data.vendedor_uid)
+        && isValidSlug(data.slug_tienda)
+        && data.nombre_tienda is string && data.nombre_tienda.size() >= 2 && data.nombre_tienda.size() <= 120
+        && (!('logo_tienda' in data) || (data.logo_tienda is string && data.logo_tienda.size() <= 150000))
+        && data.ultimo_mensaje is string && data.ultimo_mensaje.size() >= 1 && data.ultimo_mensaje.size() <= 400
+        && isValidId(data.ultimo_remitente_uid)
+        && data.ultimo_remitente_rol in ['comprador', 'vendedor']
+        && data.no_leidos_comercio is int && data.no_leidos_comercio >= 0 && data.no_leidos_comercio <= 10000
+        && data.no_leidos_comprador is int && data.no_leidos_comprador >= 0 && data.no_leidos_comprador <= 10000
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
+    function isValidStoreChatMessage(data, chatId) {
+      return data.keys().hasAll([
+          'chat_id', 'comprador_uid', 'vendedor_uid', 'remitente_uid',
+          'remitente_rol', 'remitente_nombre', 'texto', 'created_at'
+        ])
+        && data.keys().hasOnly([
+          'chat_id', 'comprador_uid', 'vendedor_uid', 'remitente_uid',
+          'remitente_rol', 'remitente_nombre', 'texto', 'created_at'
+        ])
+        && data.chat_id == chatId
+        && isValidId(data.comprador_uid)
+        && isValidId(data.vendedor_uid)
+        && isValidId(data.remitente_uid)
+        && data.remitente_rol in ['comprador', 'vendedor']
+        && data.remitente_nombre is string && data.remitente_nombre.size() >= 1 && data.remitente_nombre.size() <= 120
+        && data.texto is string && data.texto.size() >= 1 && data.texto.size() <= 1500
+        && data.created_at is timestamp;
     }
 
     // 0. Admin Roles Directory (with up to 3 authorized devices per admin)
@@ -956,6 +1021,14 @@ service cloud.firestore {
             && isValidPublicStore(incoming(), slug)
             && incoming().get('verificado', false) == existing().get('verificado', false)
             && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'whatsapp_publico', 'descripcion', 'pagina_web', 'direccion',
+              'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
+              'delivery_habilitado', 'delivery_modo', 'delivery_tarifa_fija_usd',
+              'delivery_gratis_desde_usd', 'delivery_condiciones', 'delivery_zonas',
+              'horarios_resumen', 'horarios_semana', 'foto_perfil',
+              'cuenta_suspendida', 'tipo_documento', 'seniat_status', 'updated_at'
+            ])
           ) || (
             isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1613,6 +1686,134 @@ service cloud.firestore {
           (existing().vendedor_uid == request.auth.uid && existing().pago_verificado == false)
           || isAdmin()
         );
+    }
+
+    // 18. Store <-> Buyer Direct Messaging (mensajes_tiendas)
+    match /mensajes_tiendas/{chatId} {
+      allow get: if isSignedIn() && isValidId(chatId) && (
+        (
+          resource == null
+          && chatId.split('__').size() == 2
+          && (chatId.split('__')[0] == request.auth.uid || chatId.split('__')[1] == request.auth.uid)
+        )
+        || (
+          resource != null
+          && (
+            existing().comprador_uid == request.auth.uid
+            || existing().vendedor_uid == request.auth.uid
+            || isAdmin()
+          )
+        )
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(chatId)
+        && isValidStoreChat(incoming(), chatId)
+        && chatId == request.auth.uid + '__' + incoming().vendedor_uid
+        && incoming().comprador_uid == request.auth.uid
+        && incoming().ultimo_remitente_uid == request.auth.uid
+        && incoming().ultimo_remitente_rol == 'comprador'
+        && incoming().no_leidos_comercio == 1
+        && incoming().no_leidos_comprador == 0
+        && exists(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid))
+        && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.cuenta_suspendida == false
+        && exists(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda))
+        && get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.vendedor_uid == incoming().vendedor_uid
+        && get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.cuenta_suspendida == false
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isSignedIn()
+        && isValidId(chatId)
+        && isValidStoreChat(incoming(), chatId)
+        && incoming().chat_id == existing().chat_id
+        && incoming().comprador_uid == existing().comprador_uid
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().slug_tienda == existing().slug_tienda
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          (
+            existing().comprador_uid == request.auth.uid
+            && incoming().no_leidos_comprador == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly(['no_leidos_comprador', 'updated_at'])
+          )
+          || (
+            existing().vendedor_uid == request.auth.uid
+            && incoming().no_leidos_comercio == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly(['no_leidos_comercio', 'updated_at'])
+          )
+          || (
+            (
+              (
+                existing().comprador_uid == request.auth.uid
+                && incoming().ultimo_remitente_rol == 'comprador'
+                && incoming().no_leidos_comprador == 0
+                && incoming().no_leidos_comercio >= 1
+              )
+              || (
+                existing().vendedor_uid == request.auth.uid
+                && incoming().ultimo_remitente_rol == 'vendedor'
+                && incoming().no_leidos_comercio == 0
+                && incoming().no_leidos_comprador >= 1
+              )
+            )
+            && incoming().ultimo_remitente_uid == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'comprador_nombre',
+              'nombre_tienda',
+              'logo_tienda',
+              'ultimo_mensaje',
+              'ultimo_remitente_uid',
+              'ultimo_remitente_rol',
+              'no_leidos_comercio',
+              'no_leidos_comprador',
+              'updated_at'
+            ])
+          )
+        );
+      allow delete: if false;
+
+      match /mensajes/{msgId} {
+        allow get, list: if isSignedIn() && isValidId(chatId) && (
+          (
+            exists(/databases/$(database)/documents/mensajes_tiendas/$(chatId))
+            && (
+              get(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.comprador_uid == request.auth.uid
+              || get(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.vendedor_uid == request.auth.uid
+              || isAdmin()
+            )
+          )
+          || (
+            !exists(/databases/$(database)/documents/mensajes_tiendas/$(chatId))
+            && chatId.split('__').size() == 2
+            && (chatId.split('__')[0] == request.auth.uid || chatId.split('__')[1] == request.auth.uid)
+          )
+        );
+        allow create: if isSignedIn()
+          && isValidId(chatId)
+          && isValidId(msgId)
+          && isValidStoreChatMessage(incoming(), chatId)
+          && incoming().remitente_uid == request.auth.uid
+          && incoming().created_at == request.time
+          && existsAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId))
+          && incoming().comprador_uid == getAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.comprador_uid
+          && incoming().vendedor_uid == getAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.vendedor_uid
+          && (
+            (
+              getAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.comprador_uid == request.auth.uid
+              && incoming().remitente_rol == 'comprador'
+            )
+            || (
+              getAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.vendedor_uid == request.auth.uid
+              && incoming().remitente_rol == 'vendedor'
+            )
+          );
+        allow update, delete: if false;
+      }
     }
   }
 }
