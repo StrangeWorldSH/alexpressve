@@ -98,11 +98,11 @@ export interface FirestoreErrorInfo {
   };
 }
 
-export function handleFirestoreError(
+export function buildFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null
-): never {
+): Error {
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -122,8 +122,17 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+  const json = JSON.stringify(errInfo);
+  console.error('Firestore Error: ', json);
+  return new Error(json);
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  throw buildFirestoreError(error, operationType, path);
 }
 
 async function testConnection() {

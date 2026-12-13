@@ -200,7 +200,7 @@ service cloud.firestore {
         && data.seniat_razon_social is string && data.seniat_razon_social.size() <= 200
         && data.telefono is string && data.telefono.size() >= 7 && data.telefono.size() <= 25
         && data.email is string && data.email.size() >= 5 && data.email.size() <= 150
-        && data.descripcion is string && data.descripcion.size() >= 2 && data.descripcion.size() <= 500
+        && data.descripcion is string && data.descripcion.size() <= 500
         && isValidSlug(data.slug)
         && data.url_tienda is string && data.url_tienda.size() <= 300
         && data.tipo_comercio in ['SUPERMERCADO_GRANDE', 'PEQUENO_NEGOCIO']
@@ -215,7 +215,7 @@ service cloud.firestore {
         && data.estado_cuenta in ['activa', 'suspendida', 'eliminacion_solicitada']
         && data.delivery_habilitado is bool
         && data.direccion is string && data.direccion.size() <= 300
-        && data.foto_perfil is string && data.foto_perfil.size() <= 150000
+        && data.foto_perfil is string && data.foto_perfil.size() <= 500000
         && data.pagina_web is string && data.pagina_web.size() <= 300
         && data.banco_receptor is string && data.banco_receptor.size() >= 2 && data.banco_receptor.size() <= 80
         && data.telefono_pago is string && data.telefono_pago.size() >= 7 && data.telefono_pago.size() <= 25
@@ -305,7 +305,7 @@ service cloud.firestore {
         && isValidSlug(data.slug)
         && data.nombre_tienda is string && data.nombre_tienda.size() >= 2 && data.nombre_tienda.size() <= 100
         && data.tipo_documento in ['RIF', 'CEDULA']
-        && data.descripcion is string && data.descripcion.size() >= 2 && data.descripcion.size() <= 500
+        && data.descripcion is string && data.descripcion.size() <= 500
         && isInVenezuela(data.ubicacion_lat, data.ubicacion_lng)
         && data.delivery_habilitado is bool
         && data.cuenta_suspendida is bool
@@ -534,11 +534,11 @@ service cloud.firestore {
         && data.chat_id == chatId
         && isValidId(data.chat_id)
         && isValidId(data.comprador_uid)
-        && data.comprador_nombre is string && data.comprador_nombre.size() >= 2 && data.comprador_nombre.size() <= 120
+        && data.comprador_nombre is string && data.comprador_nombre.size() >= 1 && data.comprador_nombre.size() <= 120
         && isValidId(data.vendedor_uid)
         && isValidSlug(data.slug_tienda)
-        && data.nombre_tienda is string && data.nombre_tienda.size() >= 2 && data.nombre_tienda.size() <= 120
-        && (!('logo_tienda' in data) || (data.logo_tienda is string && data.logo_tienda.size() <= 150000))
+        && data.nombre_tienda is string && data.nombre_tienda.size() >= 1 && data.nombre_tienda.size() <= 120
+        && (!('logo_tienda' in data) || (data.logo_tienda is string && data.logo_tienda.size() <= 500000))
         && data.ultimo_mensaje is string && data.ultimo_mensaje.size() >= 1 && data.ultimo_mensaje.size() <= 400
         && isValidId(data.ultimo_remitente_uid)
         && data.ultimo_remitente_rol in ['comprador', 'vendedor']
@@ -546,6 +546,11 @@ service cloud.firestore {
         && data.no_leidos_comprador is int && data.no_leidos_comprador >= 0 && data.no_leidos_comprador <= 10000
         && data.created_at is timestamp
         && data.updated_at is timestamp;
+    }
+
+    function isStoreChatParticipantId(chatId, uid) {
+      return chatId.split('__').size() == 2
+        && (chatId.split('__')[0] == uid || chatId.split('__')[1] == uid);
     }
 
     function isValidStoreChatMessage(data, chatId) {
@@ -1691,19 +1696,15 @@ service cloud.firestore {
     // 18. Store <-> Buyer Direct Messaging (mensajes_tiendas)
     match /mensajes_tiendas/{chatId} {
       allow get: if isSignedIn() && isValidId(chatId) && (
-        (
-          resource == null
-          && chatId.split('__').size() == 2
-          && (chatId.split('__')[0] == request.auth.uid || chatId.split('__')[1] == request.auth.uid)
-        )
+        isStoreChatParticipantId(chatId, request.auth.uid)
         || (
           resource != null
           && (
             existing().comprador_uid == request.auth.uid
             || existing().vendedor_uid == request.auth.uid
-            || isAdmin()
           )
         )
+        || isAdmin()
       );
       allow list: if isSignedIn() && (
         existing().comprador_uid == request.auth.uid
@@ -1720,10 +1721,18 @@ service cloud.firestore {
         && incoming().no_leidos_comercio == 1
         && incoming().no_leidos_comprador == 0
         && exists(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid))
-        && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.cuenta_suspendida == false
-        && exists(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda))
-        && get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.vendedor_uid == incoming().vendedor_uid
-        && get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.cuenta_suspendida == false
+        && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) == false
+        && (
+          (
+            exists(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda))
+            && get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.vendedor_uid == incoming().vendedor_uid
+            && get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.get('cuenta_suspendida', false) == false
+          )
+          || (
+            exists(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid))
+            && get(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid)).data.get('cuenta_suspendida', false) == false
+          )
+        )
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
       allow update: if isSignedIn()
@@ -1779,36 +1788,31 @@ service cloud.firestore {
 
       match /mensajes/{msgId} {
         allow get, list: if isSignedIn() && isValidId(chatId) && (
-          (
+          isStoreChatParticipantId(chatId, request.auth.uid)
+          || (
             exists(/databases/$(database)/documents/mensajes_tiendas/$(chatId))
             && (
               get(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.comprador_uid == request.auth.uid
               || get(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.vendedor_uid == request.auth.uid
-              || isAdmin()
             )
           )
-          || (
-            !exists(/databases/$(database)/documents/mensajes_tiendas/$(chatId))
-            && chatId.split('__').size() == 2
-            && (chatId.split('__')[0] == request.auth.uid || chatId.split('__')[1] == request.auth.uid)
-          )
+          || isAdmin()
         );
         allow create: if isSignedIn()
           && isValidId(chatId)
           && isValidId(msgId)
           && isValidStoreChatMessage(incoming(), chatId)
+          && chatId == incoming().comprador_uid + '__' + incoming().vendedor_uid
           && incoming().remitente_uid == request.auth.uid
           && incoming().created_at == request.time
           && existsAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId))
-          && incoming().comprador_uid == getAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.comprador_uid
-          && incoming().vendedor_uid == getAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.vendedor_uid
           && (
             (
-              getAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.comprador_uid == request.auth.uid
+              incoming().comprador_uid == request.auth.uid
               && incoming().remitente_rol == 'comprador'
             )
             || (
-              getAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.vendedor_uid == request.auth.uid
+              incoming().vendedor_uid == request.auth.uid
               && incoming().remitente_rol == 'vendedor'
             )
           );

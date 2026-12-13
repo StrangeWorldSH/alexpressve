@@ -41,6 +41,7 @@ import {
   FIREBASE_PUBLIC_CONFIG,
   OperationType,
   auth,
+  buildFirestoreError,
   db,
   functions,
   handleFirestoreError,
@@ -270,6 +271,20 @@ function isExpectedAuthTeardownError(err: unknown, expectedUid?: string): boolea
   if (!current) return true;
   if (expectedUid && current.uid !== expectedUid) return true;
   return false;
+}
+
+function forwardSnapshotError(
+  err: unknown,
+  path: string,
+  onError?: (err: unknown) => void,
+  expectedUid?: string
+): void {
+  if (isExpectedAuthTeardownError(err, expectedUid)) return;
+  const wrapped = isPermissionDenied(err)
+    ? buildFirestoreError(err, OperationType.LIST, path)
+    : err;
+  console.warn(`Error en listener de Firestore (${path}):`, wrapped);
+  onError?.(wrapped);
 }
 
 function bytesToBase64(bytes: ArrayBuffer | Uint8Array): string {
@@ -3142,7 +3157,13 @@ export async function updateProfile(payload: {
     }
   } catch (err) {
     if (isPermissionDenied(err)) {
-      throw new Error(mapFirebaseError(err));
+      handleFirestoreError(
+        err,
+        OperationType.UPDATE,
+        pubSnap?.exists() && hasPublicChanges
+          ? `${COLLECTIONS.MERCHANTS}/${user.uid}+${COLLECTIONS.PUBLIC_STORES}/${slug}`
+          : `${COLLECTIONS.MERCHANTS}/${user.uid}`
+      );
     }
     throw new Error(mapFirebaseError(err));
   }
@@ -4311,10 +4332,7 @@ export function subscribeStoreReviews(
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       cb(list);
     },
-    (err) => {
-      console.warn('Error cargando reseñas:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.REVIEWS, onError)
   );
 }
 
@@ -4895,10 +4913,7 @@ export function subscribeBuyerPurchasesAndSubOrders(
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       cb({ purchases, subOrders });
     },
-    (err) => {
-      console.warn('Error cargando compras del comprador:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.MASTER_PURCHASES, onError, buyerUid)
   );
   const u2 = onSnapshot(
     query(collection(db, COLLECTIONS.SUBORDERS), where('comprador_uid', '==', buyerUid)),
@@ -4908,10 +4923,7 @@ export function subscribeBuyerPurchasesAndSubOrders(
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       cb({ purchases, subOrders });
     },
-    (err) => {
-      console.warn('Error cargando subpedidos del comprador:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.SUBORDERS, onError, buyerUid)
   );
   return () => {
     u1();
@@ -4933,10 +4945,7 @@ export function subscribeMerchantSubOrders(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     },
-    (err) => {
-      console.warn('Error cargando subpedidos del comercio:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.SUBORDERS, onError, merchantId)
   );
 }
 
@@ -4954,10 +4963,7 @@ export function subscribeMerchantPayouts(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     },
-    (err) => {
-      console.warn('Error cargando liquidaciones del comercio:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.PAYOUTS, onError, merchantId)
   );
 }
 
@@ -5568,10 +5574,7 @@ export function subscribeAllMasterPurchasesForAdmin(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     },
-    (err) => {
-      console.warn('Error cargando compras:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.MASTER_PURCHASES, onError)
   );
 }
 
@@ -5588,10 +5591,7 @@ export function subscribeAllSubOrdersForAdmin(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     },
-    (err) => {
-      console.warn('Error cargando subpedidos:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.SUBORDERS, onError)
   );
 }
 
@@ -5608,10 +5608,7 @@ export function subscribeAllPayoutsForAdmin(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     },
-    (err) => {
-      console.warn('Error cargando liquidaciones:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.PAYOUTS, onError)
   );
 }
 
@@ -5628,10 +5625,7 @@ export function subscribeAllRefundsForAdmin(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     },
-    (err) => {
-      console.warn('Error cargando reembolsos:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.REFUNDS, onError)
   );
 }
 
@@ -5649,10 +5643,7 @@ export function subscribeBuyerRefunds(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     },
-    (err) => {
-      console.warn('Error cargando reembolsos del comprador:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.REFUNDS, onError, buyerUid)
   );
 }
 
@@ -7285,11 +7276,7 @@ export function subscribeUserTickets(
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       );
     },
-    (err) => {
-      if (isExpectedAuthTeardownError(err, ownerUid)) return;
-      console.warn('Error cargando tickets del usuario:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.TICKETS, onError, ownerUid)
   );
 }
 
@@ -7306,10 +7293,7 @@ export function subscribeAllTicketsForAdmin(
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       );
     },
-    (err) => {
-      console.warn('Error cargando tickets:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.TICKETS, onError)
   );
 }
 
@@ -7341,11 +7325,12 @@ export function subscribeTicketReplies(
           .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       );
     },
-    (err) => {
-      if (isExpectedAuthTeardownError(err)) return;
-      console.warn('Error cargando respuestas del ticket:', err);
-      onError?.(err);
-    }
+    (err) =>
+      forwardSnapshotError(
+        err,
+        `${COLLECTIONS.TICKETS}/${ticketId}/${COLLECTIONS.TICKET_REPLIES}`,
+        onError
+      )
   );
 }
 
@@ -7511,11 +7496,7 @@ export function subscribeMerchantDespensaSales(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     },
-    (err) => {
-      if (isExpectedAuthTeardownError(err)) return;
-      console.warn('Error sincronizando ventas de Despensa:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.DESPENSA_SALES, onError, merchantId)
   );
 }
 
@@ -7534,11 +7515,7 @@ export function subscribeBuyerDespensaFiados(
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       );
     },
-    (err) => {
-      if (isExpectedAuthTeardownError(err)) return;
-      console.warn('Error sincronizando pedidos fiados del comprador:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.DESPENSA_SALES, onError, buyerUid)
   );
 }
 
@@ -8775,11 +8752,7 @@ export function subscribeBuyerStoreChats(
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       );
     },
-    (err) => {
-      if (isExpectedAuthTeardownError(err, buyerUid)) return;
-      console.warn('Error cargando conversaciones con tiendas:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.STORE_CHATS, onError, buyerUid)
   );
 }
 
@@ -8798,11 +8771,7 @@ export function subscribeMerchantStoreChats(
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       );
     },
-    (err) => {
-      if (isExpectedAuthTeardownError(err, merchantId)) return;
-      console.warn('Error cargando mensajería del comercio:', err);
-      onError?.(err);
-    }
+    (err) => forwardSnapshotError(err, COLLECTIONS.STORE_CHATS, onError, merchantId)
   );
 }
 
@@ -8820,11 +8789,12 @@ export function subscribeStoreChatMessages(
           .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
       );
     },
-    (err) => {
-      if (isExpectedAuthTeardownError(err)) return;
-      console.warn('Error cargando mensajes de tienda:', err);
-      onError?.(err);
-    }
+    (err) =>
+      forwardSnapshotError(
+        err,
+        `${COLLECTIONS.STORE_CHATS}/${chatId}/${COLLECTIONS.STORE_CHAT_MESSAGES}`,
+        onError
+      )
   );
 }
 
@@ -8883,7 +8853,7 @@ export async function sendStoreChatMessage(payload: {
   const safeLogo =
     typeof payload.storeLogoUrl === 'string' &&
     payload.storeLogoUrl.trim().length > 0 &&
-    payload.storeLogoUrl.trim().length <= 150000
+    payload.storeLogoUrl.trim().length <= 500000
       ? payload.storeLogoUrl.trim()
       : undefined;
   const previewText = cleanText.slice(0, 400);

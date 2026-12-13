@@ -1173,13 +1173,17 @@ test('Store-buyer messaging schema, rules, API helpers, and UI components are wi
 
   // Security rules for mensajes_tiendas and subcollection mensajes
   assert.equal(rules.includes('function isValidStoreChat('), true);
+  assert.equal(rules.includes('function isStoreChatParticipantId('), true);
   assert.equal(rules.includes('function isValidStoreChatMessage('), true);
   assert.equal(rules.includes('match /mensajes_tiendas/{chatId}'), true);
   assert.equal(rules.includes('match /mensajes/{msgId}'), true);
-  assert.equal(rules.includes('!exists(/databases/$(database)/documents/mensajes_tiendas/$(chatId))'), true);
-  assert.equal(rules.includes('getAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId))'), true);
+  assert.equal(rules.includes('isStoreChatParticipantId(chatId, request.auth.uid)'), true);
+  assert.equal(rules.includes('existsAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId))'), true);
 
-  // API functions & transactional send
+  // API functions, structured permission diagnostics & transactional send
+  const firebaseCode = fs.readFileSync('src/lib/firebase.ts', 'utf8');
+  assert.equal(firebaseCode.includes('export function buildFirestoreError('), true);
+  assert.equal(apiCode.includes('function forwardSnapshotError('), true);
   assert.equal(apiCode.includes('export function buildStoreChatId('), true);
   assert.equal(apiCode.includes('export async function sendStoreChatMessage('), true);
   assert.equal(apiCode.includes('export function subscribeBuyerStoreChats('), true);
