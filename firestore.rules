@@ -236,6 +236,42 @@ service cloud.firestore {
         && data.updated_at is timestamp;
     }
 
+    function isValidMerchantOwnerUpdate(data, changed) {
+      return (!('telefono' in changed) || (data.telefono is string && data.telefono.size() >= 7 && data.telefono.size() <= 25))
+        && (!('descripcion' in changed) || (data.descripcion is string && data.descripcion.size() <= 500))
+        && (!('pagina_web' in changed) || (data.pagina_web is string && data.pagina_web.size() <= 300))
+        && (!('direccion' in changed) || (data.direccion is string && data.direccion.size() <= 300))
+        && ((!('ubicacion_lat' in changed) && !('ubicacion_lng' in changed)) || isInVenezuela(data.ubicacion_lat, data.ubicacion_lng))
+        && (!('ubicacion_fuente' in changed) || data.ubicacion_fuente in ['gps', 'map_click'])
+        && (!('delivery_habilitado' in changed) || data.delivery_habilitado is bool)
+        && (!('delivery_modo' in changed) || data.delivery_modo in ['disabled', 'free', 'flat', 'zones'])
+        && (!('delivery_tarifa_fija_usd' in changed) || ((data.delivery_tarifa_fija_usd is int || data.delivery_tarifa_fija_usd is float) && data.delivery_tarifa_fija_usd >= 0 && data.delivery_tarifa_fija_usd <= 10000))
+        && (!('delivery_gratis_desde_usd' in changed) || ((data.delivery_gratis_desde_usd is int || data.delivery_gratis_desde_usd is float) && data.delivery_gratis_desde_usd >= 0 && data.delivery_gratis_desde_usd <= 100000))
+        && (!('delivery_condiciones' in changed) || (data.delivery_condiciones is string && data.delivery_condiciones.size() <= 300))
+        && (!('delivery_zonas' in changed) || (data.delivery_zonas is list && data.delivery_zonas.size() <= 40))
+        && (!('horarios_resumen' in changed) || (data.horarios_resumen is string && data.horarios_resumen.size() <= 180))
+        && (!('horarios_semana' in changed) || (data.horarios_semana is list && data.horarios_semana.size() <= 7))
+        && (!('banco_receptor' in changed) || (data.banco_receptor is string && data.banco_receptor.size() >= 2 && data.banco_receptor.size() <= 80))
+        && (!('telefono_pago' in changed) || (data.telefono_pago is string && data.telefono_pago.size() >= 7 && data.telefono_pago.size() <= 25))
+        && (!('cedula_titular_pago' in changed) || (data.cedula_titular_pago is string && data.cedula_titular_pago.size() >= 5 && data.cedula_titular_pago.size() <= 20))
+        && (!('titular_pago_nombre' in changed) || (data.titular_pago_nombre is string && data.titular_pago_nombre.size() >= 2 && data.titular_pago_nombre.size() <= 100))
+        && (!('foto_perfil' in changed) || (data.foto_perfil is string && data.foto_perfil.size() <= 500000))
+        && (!('cuenta_suspendida' in changed) || data.cuenta_suspendida is bool)
+        && (!('estado_cuenta' in changed) || data.estado_cuenta in ['activa', 'suspendida', 'eliminacion_solicitada'])
+        && (!('email' in changed) || (data.email is string && data.email.size() >= 5 && data.email.size() <= 150))
+        && (!('secret_key_hash' in changed) || (data.secret_key_hash is string && data.secret_key_hash.size() >= 16 && data.secret_key_hash.size() <= 128))
+        && (!('secret_key_version' in changed) || (data.secret_key_version is int && data.secret_key_version >= 1))
+        && (!('solicitud_eliminacion' in changed) || data.solicitud_eliminacion is bool)
+        && (!('verificacion_estado' in changed) || data.verificacion_estado in ['unverified', 'pending_review'])
+        && (!('verificacion_resumen' in changed) || (data.verificacion_resumen is string && data.verificacion_resumen.size() <= 350))
+        && (!('verificacion_motivo_rechazo' in changed) || (data.verificacion_motivo_rechazo is string && data.verificacion_motivo_rechazo.size() <= 350))
+        && (!('tipo_documento' in changed) || data.tipo_documento in ['RIF', 'CEDULA'])
+        && (!('rif_cedula' in changed) || (data.rif_cedula is string && data.rif_cedula.size() >= 4 && data.rif_cedula.size() <= 30))
+        && (!('seniat_status' in changed) || (data.seniat_status is string && data.seniat_status.size() >= 4 && data.seniat_status.size() <= 50))
+        && (!('seniat_razon_social' in changed) || (data.seniat_razon_social is string && data.seniat_razon_social.size() <= 200))
+        && (!('tipo_comercio' in changed) || data.tipo_comercio in ['SUPERMERCADO_GRANDE', 'PEQUENO_NEGOCIO']);
+    }
+
     function isValidAccountRequest(data) {
       return data.keys().hasAll([
           'uid', 'tipo_cuenta', 'nombre', 'email', 'tipo_documento', 'documento',
@@ -321,6 +357,33 @@ service cloud.firestore {
         && (!('horarios_semana' in data) || (data.horarios_semana is list && data.horarios_semana.size() <= 7))
         && data.created_at is timestamp
         && data.updated_at is timestamp;
+    }
+
+    function isValidPublicStoreOwnerUpdate(data, changed) {
+      return !('nombre_vendedor' in data)
+        && !('rif_cedula' in data)
+        && !('banco_receptor' in data)
+        && !('telefono_pago' in data)
+        && !('cedula_titular_pago' in data)
+        && !('secret_key_hash' in data)
+        && (!('whatsapp_publico' in changed) || (data.whatsapp_publico is string && data.whatsapp_publico.size() >= 7 && data.whatsapp_publico.size() <= 25))
+        && (!('descripcion' in changed) || (data.descripcion is string && data.descripcion.size() <= 500))
+        && (!('pagina_web' in changed) || (data.pagina_web is string && data.pagina_web.size() <= 300))
+        && (!('direccion' in changed) || (data.direccion is string && data.direccion.size() <= 300))
+        && ((!('ubicacion_lat' in changed) && !('ubicacion_lng' in changed)) || isInVenezuela(data.ubicacion_lat, data.ubicacion_lng))
+        && (!('ubicacion_fuente' in changed) || data.ubicacion_fuente in ['gps', 'map_click'])
+        && (!('delivery_habilitado' in changed) || data.delivery_habilitado is bool)
+        && (!('delivery_modo' in changed) || data.delivery_modo in ['disabled', 'free', 'flat', 'zones'])
+        && (!('delivery_tarifa_fija_usd' in changed) || ((data.delivery_tarifa_fija_usd is int || data.delivery_tarifa_fija_usd is float) && data.delivery_tarifa_fija_usd >= 0 && data.delivery_tarifa_fija_usd <= 10000))
+        && (!('delivery_gratis_desde_usd' in changed) || ((data.delivery_gratis_desde_usd is int || data.delivery_gratis_desde_usd is float) && data.delivery_gratis_desde_usd >= 0 && data.delivery_gratis_desde_usd <= 100000))
+        && (!('delivery_condiciones' in changed) || (data.delivery_condiciones is string && data.delivery_condiciones.size() <= 300))
+        && (!('delivery_zonas' in changed) || (data.delivery_zonas is list && data.delivery_zonas.size() <= 40))
+        && (!('horarios_resumen' in changed) || (data.horarios_resumen is string && data.horarios_resumen.size() <= 180))
+        && (!('horarios_semana' in changed) || (data.horarios_semana is list && data.horarios_semana.size() <= 7))
+        && (!('foto_perfil' in changed) || (data.foto_perfil is string && data.foto_perfil.size() <= 500000))
+        && (!('cuenta_suspendida' in changed) || data.cuenta_suspendida is bool)
+        && (!('tipo_documento' in changed) || data.tipo_documento in ['RIF', 'CEDULA'])
+        && (!('seniat_status' in changed) || (data.seniat_status is string && data.seniat_status.size() >= 4 && data.seniat_status.size() <= 50));
     }
 
     function isValidSecurityDoc(data) {
@@ -920,15 +983,15 @@ service cloud.firestore {
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
       allow update: if isValidId(merchantId)
-        && incoming().uid == existing().uid
-        && incoming().created_at == existing().created_at
-        && incoming().rol == existing().rol
+        && incoming().get('uid', merchantId) == existing().get('uid', merchantId)
+        && incoming().get('created_at', null) == existing().get('created_at', null)
+        && incoming().get('rol', 'vendedor') == existing().get('rol', 'vendedor')
         && incoming().get('es_administrador', false) == existing().get('es_administrador', false)
         && incoming().updated_at == request.time
         && (
           (
             isOwner(merchantId)
-            && isValidMerchant(incoming(), merchantId)
+            && isValidMerchantOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
             && incoming().verificado == existing().verificado
             && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
             && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
@@ -1023,7 +1086,7 @@ service cloud.firestore {
         && (
           (
             existing().vendedor_uid == request.auth.uid
-            && isValidPublicStore(incoming(), slug)
+            && isValidPublicStoreOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
             && incoming().get('verificado', false) == existing().get('verificado', false)
             && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
             && incoming().diff(existing()).affectedKeys().hasOnly([
