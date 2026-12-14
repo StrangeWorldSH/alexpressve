@@ -1250,4 +1250,18 @@ test('Fiado checkout rules, stock-only updates, and direct delivery completion w
   const cancelFnMatch = apiCode.match(/export async function cancelSubOrderDirectly[\s\S]*?export async function requestPostPrepCancellation/);
   assert.ok(cancelFnMatch, 'cancelSubOrderDirectly block must exist');
   assert.equal(cancelFnMatch[0].includes('restoreSubOrderStock'), false);
+
+  // Every custom helper function called in firestore.rules (code outside // comments) must be defined
+  const codeWithoutComments = rules.replace(/\/\/.*$/gm, '');
+  const definedFns = new Set([...codeWithoutComments.matchAll(/function\s+([a-zA-Z0-9_]+)\s*\(/g)].map((m) => m[1]));
+  const ruleBuiltins = new Set([
+    'return', 'if',
+    'exists', 'existsAfter', 'get', 'getAfter', 'math', 'duration', 'timestamp', 'latlng', 'hashing',
+    'request', 'resource', 'is', 'in', 'size', 'matches', 'hasAll', 'hasOnly', 'hasAny', 'keys',
+    'values', 'affectedKeys', 'diff', 'split', 'trim', 'lower', 'upper', 'replace', 'join',
+    'abs', 'ceil', 'floor', 'round', 'min', 'max', 'int', 'float', 'bool', 'string', 'list', 'map', 'path', 'debug',
+  ]);
+  const invoked = [...codeWithoutComments.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g)].map((m) => m[1]);
+  const undefinedFns = [...new Set(invoked.filter((fn) => !definedFns.has(fn) && !ruleBuiltins.has(fn)))];
+  assert.deepEqual(undefinedFns, [], `Undefined helper functions in firestore.rules: ${undefinedFns.join(', ')}`);
 });

@@ -98,6 +98,11 @@ service cloud.firestore {
         && isStoreDeliveryEnabledData(d);
     }
 
+    function isMerchantFiadoReadyData(merchantData) {
+      return merchantData.get('cuenta_suspendida', false) != true
+        && isStoreDeliveryEnabledData(merchantData);
+    }
+
     function isPublicSlugFiadoReady(vendorUid, data) {
       return ('slug_tienda' in data)
         && isValidSlug(data.slug_tienda)
@@ -109,7 +114,7 @@ service cloud.firestore {
       return isPublicSlugFiadoReady(vendorUid, data)
         || (
           exists(/databases/$(database)/documents/comercios_alexpress/$(vendorUid))
-          && isMerchantAndSlugFiadoReady(get(/databases/$(database)/documents/comercios_alexpress/$(vendorUid)).data, vendorUid, data)
+          && isMerchantFiadoReadyData(get(/databases/$(database)/documents/comercios_alexpress/$(vendorUid)).data)
         );
     }
 

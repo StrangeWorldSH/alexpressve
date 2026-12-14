@@ -7902,6 +7902,9 @@ export async function submitBuyerFiadoCheckout(payload: {
       throw new Error(`La tienda "${g.storeName}" ya no se encuentra publicada.`);
     }
     const sData = storeSnap.data() as Record<string, unknown>;
+    if (String(sData.vendedor_uid || '') !== g.merchantId) {
+      throw new Error(`El identificador de "${g.storeName}" no coincide con su ficha pública.`);
+    }
     if (Boolean(sData.cuenta_suspendida)) {
       throw new Error(`La tienda "${g.storeName}" está suspendida temporalmente.`);
     }
