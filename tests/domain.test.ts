@@ -113,15 +113,15 @@ test('isValidSubOrderTransition and canBuyerCancelDirectly enforce seller/buyer/
   assert.equal(canBuyerCancelDirectly('Preparando pedido'), false);
   assert.equal(canBuyerCancelDirectly('En camino'), false);
 
-  // Seller cannot approve payments or confirm buyer delivery
+  // Seller cannot approve payments or confirm legacy buyer receipt; Entregado is terminal for buyer/seller
   assert.equal(isValidSubOrderTransition('Pago en verificación', 'Pago aprobado', 'seller'), false);
   assert.equal(isValidSubOrderTransition('Entregado', 'Recepción confirmada', 'seller'), false);
   assert.equal(isValidSubOrderTransition('Pago aprobado', 'Pedido recibido por la tienda', 'seller'), true);
   assert.equal(isValidSubOrderTransition('Pedido recibido por la tienda', 'Preparando pedido', 'seller'), true);
 
-  // Buyer can confirm delivery only after Entregado
+  // Buyer does not need to confirm delivery receipt anymore
   assert.equal(isValidSubOrderTransition('En camino', 'Recepción confirmada', 'buyer'), false);
-  assert.equal(isValidSubOrderTransition('Entregado', 'Recepción confirmada', 'buyer'), true);
+  assert.equal(isValidSubOrderTransition('Entregado', 'Recepción confirmada', 'buyer'), false);
 });
 
 test('Codebase hygiene: zero occurrences of forbidden features (Stripe, Cashea, COD, Reservations, GoogleAuthProvider)', () => {
@@ -1204,5 +1204,49 @@ test('Store-buyer messaging schema, rules, API helpers, and UI components are wi
   assert.equal(despensaCode.includes('formatLocalDateKey('), true);
 });
 
+test('Fiado checkout rules, stock-only updates, and direct delivery completion without buyer receipt confirmation', () => {
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8'));
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  const buyerCode = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  const storefrontCode = fs.readFileSync('src/components/PublicStorefront.tsx', 'utf8');
 
+  // Blueprint & rules allow optional slug_tienda on Despensa/Fiado sales
+  assert.equal(Boolean(blueprint.entities?.DespensaSale?.properties?.slug_tienda), true);
+  assert.equal(rules.includes("!('slug_tienda' in data) || isValidSlug(data.slug_tienda)"), true);
+  assert.equal(rules.includes('match /ventas_despensa/{saleId}'), true);
+  assert.equal(rules.includes('tiendas_publicas/$(incoming().slug_tienda)'), true);
 
+  // Stock deduction rules isolate stock fields from full legacy product validation
+  assert.equal(
+    rules.includes("incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'ventas_totales', 'disponible', 'updated_at'])"),
+    true
+  );
+  assert.equal(
+    rules.includes('incoming().stock <= existing().stock'),
+    true
+  );
+
+  // Buyer delivery receipt confirmation is removed; seller Entregado goes straight to Disponible para transferencia
+  assert.equal(apiCode.includes('export async function confirmBuyerDelivery'), false);
+  assert.equal(buyerCode.includes('Confirmar recepción del pedido'), false);
+  assert.equal(storefrontCode.includes('confirman la recepción'), false);
+  assert.equal(
+    apiCode.includes("updates.estado_liquidacion = 'Disponible para transferencia'") &&
+      apiCode.includes('updates.archivado = true') &&
+      apiCode.includes('COLLECTIONS.ACCOUNTING_RECORDS'),
+    true
+  );
+  assert.equal(
+    rules.includes("incoming().estado == 'Entregado'") &&
+      rules.includes("incoming().estado_liquidacion == 'Disponible para transferencia' && incoming().archivado == true"),
+    true
+  );
+
+  // Fiado buyer pre-confirmation remains active and buyer direct cancellation does not run merchant stock restore
+  assert.equal(apiCode.includes('export async function confirmBuyerFiadoRequest'), true);
+  assert.equal(apiCode.includes('export async function submitBuyerFiadoCheckout'), true);
+  const cancelFnMatch = apiCode.match(/export async function cancelSubOrderDirectly[\s\S]*?export async function requestPostPrepCancellation/);
+  assert.ok(cancelFnMatch, 'cancelSubOrderDirectly block must exist');
+  assert.equal(cancelFnMatch[0].includes('restoreSubOrderStock'), false);
+});

@@ -82,8 +82,8 @@ export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false
           <strong>0% de comisión</strong> y corresponde íntegramente a la tienda.
         </p>
         <p>
-          Los fondos pasan a estado <strong>Disponible para transferencia</strong> únicamente después
-          de que el comprador confirme la recepción del pedido. Administración ejecuta y registra
+          Los fondos pasan a estado <strong>Disponible para transferencia</strong> en cuanto el
+          comercio marca el pedido como <strong>Entregado</strong>. Administración ejecuta y registra
           manualmente las transferencias hacia el banco, teléfono y cédula registrados por la tienda,
           cambiando el estado a <strong>Transferencia en proceso</strong> y finalmente a{' '}
           <strong>Pagado</strong> al adjuntar el comprobante bancario.

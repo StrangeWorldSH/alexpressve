@@ -425,6 +425,7 @@ export type PaymentVerificationStatus =
   | 'rejected';
 
 export type StorePayoutStatus =
+  | 'Pendiente de entrega'
   | 'Pendiente de confirmación del comprador'
   | 'Disponible para transferencia'
   | 'Transferencia en proceso'

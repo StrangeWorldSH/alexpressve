@@ -224,18 +224,25 @@ export function isValidSubOrderTransition(
   actor: 'buyer' | 'seller' | 'admin'
 ): boolean {
   if (fromStatus === toStatus) return false;
-  if (fromStatus === 'Recepción confirmada' || fromStatus === 'Cancelado' || fromStatus === 'Rechazado por tienda') {
+  if (
+    fromStatus === 'Entregado' ||
+    fromStatus === 'Recepción confirmada' ||
+    fromStatus === 'Cancelado' ||
+    fromStatus === 'Rechazado por tienda'
+  ) {
+    if (actor === 'admin' && fromStatus === 'Entregado' && toStatus === 'Cancelado') {
+      return true;
+    }
     return false;
   }
 
   if (actor === 'seller') {
-    // Sellers can NEVER mark a payment approved, cancel buyer-confirmed states, or confirm receipt
+    // Sellers can NEVER mark a payment approved or cancel buyer orders
     return (SELLER_TRANSITIONS[fromStatus] || []).includes(toStatus);
   }
 
   if (actor === 'buyer') {
     if (toStatus === 'Cancelado') return canBuyerCancelDirectly(fromStatus);
-    if (toStatus === 'Recepción confirmada') return fromStatus === 'Entregado';
     return false;
   }
 
@@ -248,7 +255,6 @@ export function isValidSubOrderTransition(
     'Pedido recibido por la tienda': ['Preparando pedido', 'Cancelado'],
     'Preparando pedido': ['En camino', 'Cancelado'],
     'En camino': ['Entregado', 'Cancelado'],
-    Entregado: ['Recepción confirmada', 'Cancelado'],
   };
   return (adminTransitions[fromStatus] || []).includes(toStatus);
 }

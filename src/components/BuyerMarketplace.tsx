@@ -43,7 +43,6 @@ import {
 } from 'lucide-react';
 import {
   cancelSubOrderDirectly,
-  confirmBuyerDelivery,
   confirmBuyerFiadoRequest,
   listActivePublicStores,
   listAllActiveProducts,
@@ -122,7 +121,6 @@ const ORDER_STEPS: SubOrderStatus[] = [
   'Preparando pedido',
   'En camino',
   'Entregado',
-  'Recepción confirmada',
 ];
 
 function effectiveUnitPriceUsd(p: Product): number {
@@ -810,17 +808,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     }
   };
 
-  const handleConfirmDelivery = async (so: SubOrder) => {
-    setActionBusy(true);
-    try {
-      await confirmBuyerDelivery(so);
-      showToast('Recepción confirmada. El pedido pasó a tu historial contable y ya puedes calificar la tienda.');
-    } catch (err) {
-      showToast(mapFirebaseError(err));
-    } finally {
-      setActionBusy(false);
-    }
-  };
 
   const handleCancelOrderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2899,7 +2886,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   ) : null
                 ) : (
                   (ordersSubTab === 'activos' ? activeSubOrders : archivedSubOrders).map((so) => {
-                    const stepPos = ORDER_STEPS.indexOf(so.status);
+                    const stepPos =
+                      so.status === 'Recepción confirmada'
+                        ? ORDER_STEPS.length - 1
+                        : ORDER_STEPS.indexOf(so.status);
                     const directCancelAllowed = canBuyerCancelDirectly(so.status);
                     const postPrepRequestAllowed =
                       (so.status === 'Preparando pedido' || so.status === 'En camino') &&
@@ -2989,7 +2979,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
                         {/* Step Progress Bar */}
                         {stepPos >= 0 && (
-                          <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
+                          <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
                             {ORDER_STEPS.map((st, idx) => (
                               <div key={st} className="space-y-1">
                                 <div
@@ -3017,17 +3007,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         )}
 
                         <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
-                          {so.status === 'Entregado' && (
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() => void handleConfirmDelivery(so)}
-                              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
-                            >
-                              Confirmar recepción del pedido
-                            </button>
-                          )}
-                          {so.status === 'Recepción confirmada' && !so.reviewed && (
+                          {(so.status === 'Entregado' || so.status === 'Recepción confirmada') && !so.reviewed && (
                             <button
                               type="button"
                               onClick={() => setReviewTarget(so)}

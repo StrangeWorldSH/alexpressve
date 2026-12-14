@@ -476,7 +476,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
               {reviews.length === 0 ? (
                 <p className="text-xs text-slate-500">
                   {storeDeliveryOk
-                    ? 'Esta tienda aún no tiene reseñas verificadas. Solo compradores que confirman la recepción de su pedido pueden calificar.'
+                    ? 'Esta tienda aún no tiene reseñas verificadas. Solo compradores con pedidos entregados pueden calificar.'
                     : 'Esta tienda aún no tiene calificaciones. Inicia sesión para dejar tu valoración de observación.'}
                 </p>
               ) : (

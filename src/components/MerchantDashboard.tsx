@@ -253,7 +253,11 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
     const pendingBuyerConfirmUsd = round2(
       valid
-        .filter((s) => s.payoutStatus === 'Pendiente de confirmación del comprador')
+        .filter(
+          (s) =>
+            s.payoutStatus === 'Pendiente de entrega' ||
+            s.payoutStatus === 'Pendiente de confirmación del comprador'
+        )
         .reduce((acc, s) => acc + s.storeNetProductsUsd + s.deliveryCostUsd, 0)
     );
     const availableToPayoutUsd = round2(
@@ -311,12 +315,12 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     }
     if (orderFilter === 'in_progress') {
       return subOrders.filter((s) =>
-        ['Pedido recibido por la tienda', 'Preparando pedido', 'En camino', 'Entregado'].includes(s.status)
+        ['Pedido recibido por la tienda', 'Preparando pedido', 'En camino'].includes(s.status)
       );
     }
     if (orderFilter === 'completed') {
       return subOrders.filter((s) =>
-        ['Recepción confirmada', 'Rechazado por tienda', 'Cancelado'].includes(s.status)
+        ['Entregado', 'Recepción confirmada', 'Rechazado por tienda', 'Cancelado'].includes(s.status)
       );
     }
     return subOrders;
@@ -746,7 +750,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                       ${financeMetrics.availableToPayoutUsd.toFixed(2)}
                     </p>
                     <p className="mt-1 text-[11px] text-slate-500 tabular-nums">
-                      Pend. confirmar comprador: ${financeMetrics.pendingBuyerConfirmUsd.toFixed(2)}
+                      En tránsito / por entregar: ${financeMetrics.pendingBuyerConfirmUsd.toFixed(2)}
                     </p>
                   </article>
 
@@ -1115,7 +1119,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 tabular-nums">
                     <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200">
-                      <p className="text-[11px] font-bold text-slate-500">Pendiente confirmación comprador</p>
+                      <p className="text-[11px] font-bold text-slate-500">Pendiente de entrega</p>
                       <p className="text-xl font-extrabold text-slate-950 mt-1">
                         ${financeMetrics.pendingBuyerConfirmUsd.toFixed(2)}
                       </p>
@@ -1147,7 +1151,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                   </h3>
                   {payouts.length === 0 ? (
                     <p className="text-xs text-slate-500 py-6 text-center">
-                      Aún no tienes transferencias registradas. Cuando tus compradores confirmen recepción, Administración procesará tu transferencia manual.
+                      Aún no tienes transferencias registradas. Al marcar tus pedidos como entregados, Administración procesará tu transferencia manual.
                     </p>
                   ) : (
                     <div className="space-y-3">

@@ -4827,8 +4827,13 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
           const name = f.nombre_tienda?.stringValue || 'Tienda';
           const ver = f.verificado?.booleanValue ? 'Verificada' : 'Sin check';
           const dir = f.direccion?.stringValue || '';
-          const deliveryEnabled = Boolean(f.delivery_habilitado?.booleanValue);
-          const deliveryMode = f.delivery_modo?.stringValue || (deliveryEnabled ? 'flat' : 'disabled');
+          const deliveryRawEnabled = Boolean(f.delivery_habilitado?.booleanValue);
+          const deliveryMode = f.delivery_modo?.stringValue || (deliveryRawEnabled ? 'flat' : 'disabled');
+          const deliveryEnabled =
+            deliveryMode === 'free' ||
+            deliveryMode === 'flat' ||
+            deliveryMode === 'zones' ||
+            (deliveryRawEnabled && deliveryMode !== 'disabled');
           const rating = Number(f.calificacion_promedio?.doubleValue ?? f.calificacion_promedio?.integerValue ?? 0);
           const reviewsCount = Number(f.calificacion_total?.integerValue ?? f.calificacion_total?.doubleValue ?? 0);
           const deliv = deliveryEnabled
@@ -6633,8 +6638,13 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           return;
         }
         const deliveryEnabled = storeFields.delivery_habilitado?.booleanValue === true;
-        const deliveryMode = storeFields.delivery_modo?.stringValue || '';
-        if (!deliveryEnabled || deliveryMode === 'disabled') {
+        const deliveryMode = storeFields.delivery_modo?.stringValue || (deliveryEnabled ? 'flat' : 'disabled');
+        const deliveryActive =
+          deliveryMode === 'free' ||
+          deliveryMode === 'flat' ||
+          deliveryMode === 'zones' ||
+          (deliveryEnabled && deliveryMode !== 'disabled');
+        if (!deliveryActive) {
           const name = storeFields.nombre_tienda?.stringValue || 'Una tienda';
           res.status(400).json({
             error: `"${name}" no tiene delivery activo. Solo se permite observar su catálogo y calificar.`,

@@ -428,7 +428,7 @@ service cloud.firestore {
         ])
         && isValidId(data.vendedor_uid)
         && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 120
-        && (!('codigo_barras' in data) || (data.codigo_barras is string && data.codigo_barras.size() >= 4 && data.codigo_barras.size() <= 64))
+        && (!('codigo_barras' in data) || data.codigo_barras == '' || (data.codigo_barras is string && data.codigo_barras.size() >= 4 && data.codigo_barras.size() <= 64))
         && (!('estado_aprobacion' in data) || data.estado_aprobacion in ['pending_review', 'approved', 'rejected'])
         && (!('aprobado_admin' in data) || data.aprobado_admin is bool)
         && (!('motivo_rechazo_admin' in data) || (data.motivo_rechazo_admin is string && data.motivo_rechazo_admin.size() <= 350))
@@ -533,7 +533,7 @@ service cloud.firestore {
           'created_at', 'updated_at'
         ])
         && data.keys().hasOnly([
-          'vendedor_uid', 'nombre_tienda', 'origen', 'comprador_uid',
+          'vendedor_uid', 'slug_tienda', 'nombre_tienda', 'origen', 'comprador_uid',
           'cliente_nombre', 'cliente_telefono', 'cliente_cedula', 'cliente_email',
           'requiere_entrega', 'direccion_entrega', 'ubicacion_lat', 'ubicacion_lng',
           'zona_delivery', 'entrega_estado', 'subtotal_productos_usd', 'costo_delivery_usd',
@@ -543,12 +543,13 @@ service cloud.firestore {
           'notas', 'verificado_at', 'created_at', 'updated_at'
         ])
         && isValidId(data.vendedor_uid)
-        && data.nombre_tienda is string && data.nombre_tienda.size() >= 2 && data.nombre_tienda.size() <= 120
+        && (!('slug_tienda' in data) || isValidSlug(data.slug_tienda))
+        && data.nombre_tienda is string && data.nombre_tienda.size() >= 1 && data.nombre_tienda.size() <= 120
         && (!('origen' in data) || data.origen in ['tienda_pos', 'comprador_online'])
         && (!('comprador_uid' in data) || isValidId(data.comprador_uid))
         && data.cliente_nombre is string && data.cliente_nombre.size() >= 2 && data.cliente_nombre.size() <= 120
         && data.cliente_telefono is string && data.cliente_telefono.size() >= 7 && data.cliente_telefono.size() <= 30
-        && (!('cliente_cedula' in data) || (data.cliente_cedula is string && data.cliente_cedula.size() >= 4 && data.cliente_cedula.size() <= 30))
+        && (!('cliente_cedula' in data) || (data.cliente_cedula is string && data.cliente_cedula.size() >= 1 && data.cliente_cedula.size() <= 30))
         && (!('cliente_email' in data) || (data.cliente_email is string && data.cliente_email.size() <= 150))
         && (!('requiere_entrega' in data) || data.requiere_entrega is bool)
         && (!('direccion_entrega' in data) || (data.direccion_entrega is string && data.direccion_entrega.size() <= 300))
@@ -992,7 +993,7 @@ service cloud.firestore {
           (
             isOwner(merchantId)
             && isValidMerchantOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
-            && incoming().verificado == existing().verificado
+            && (!('verificado' in existing()) ? incoming().get('verificado', false) == false : incoming().verificado == existing().verificado)
             && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
             && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
             && incoming().get('verificacion_estado', existing().get('verificacion_estado', 'unverified')) in ['unverified', 'pending_review', existing().get('verificacion_estado', 'unverified')]
@@ -1104,7 +1105,12 @@ service cloud.firestore {
             ])
           ) || (
             exists(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid))
-            && isValidPublicStore(incoming(), slug)
+            && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) == false
+            && (incoming().calificacion_promedio is int || incoming().calificacion_promedio is float)
+            && incoming().calificacion_promedio >= 0
+            && incoming().calificacion_promedio <= 5
+            && incoming().calificacion_total is int
+            && incoming().calificacion_total >= 0
             && incoming().diff(existing()).affectedKeys().hasOnly(['calificacion_promedio', 'calificacion_total', 'updated_at'])
           )
         );
@@ -1182,21 +1188,30 @@ service cloud.firestore {
         && incoming().created_at == request.time
         && incoming().updated_at == request.time
         && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
-        && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.cuenta_suspendida == false
+        && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
         && (
-          get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.tipo_documento == 'RIF'
+          get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('tipo_documento', '') == 'RIF'
           || incoming().image_source == 'google_preset'
         );
       allow update: if isSignedIn()
         && isValidId(productId)
         && incoming().vendedor_uid == existing().vendedor_uid
-        && incoming().created_at == existing().created_at
+        && incoming().get('created_at', null) == existing().get('created_at', null)
         && incoming().updated_at == request.time
         && (
           (
             existing().vendedor_uid == request.auth.uid
+            && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+            && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
+            && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'ventas_totales', 'disponible', 'updated_at'])
+            && incoming().stock is int && incoming().stock >= 0 && incoming().stock <= 1000000
+            && (!('ventas_totales' in incoming().diff(existing()).affectedKeys()) || (incoming().ventas_totales is int && incoming().ventas_totales >= 0))
+            && (!('disponible' in incoming().diff(existing()).affectedKeys()) || incoming().disponible is bool)
+          ) || (
+            existing().vendedor_uid == request.auth.uid
             && isValidProduct(incoming())
-            && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.cuenta_suspendida == false
+            && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+            && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
             && incoming().get('bloqueado_admin', false) == existing().get('bloqueado_admin', false)
             && incoming().get('revisado_por_uid', '') == existing().get('revisado_por_uid', '')
             && (
@@ -1211,15 +1226,24 @@ service cloud.firestore {
             && incoming().stock is int && incoming().stock >= 0 && incoming().stock <= 1000000
           ) || (
             exists(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid))
-            && isValidProduct(incoming())
+            && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
             && (
               (
                 incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'ventas_totales', 'disponible', 'updated_at'])
-                && incoming().stock <= existing().stock
+                && incoming().stock is int
                 && incoming().stock >= 0
-                && (incoming().stock > 0 ? incoming().get('disponible', true) == existing().get('disponible', true) : incoming().get('disponible', false) == false)
+                && (existing().stock is int || existing().stock is float)
+                && incoming().stock <= existing().stock
+                && (!('ventas_totales' in incoming().diff(existing()).affectedKeys()) || (incoming().ventas_totales is int && (!(existing().get('ventas_totales', null) is int) || incoming().ventas_totales >= existing().ventas_totales)))
+                && (!('disponible' in incoming().diff(existing()).affectedKeys()) || incoming().disponible is bool)
+                && (incoming().stock == 0 ? incoming().get('disponible', false) == false : true)
               ) || (
                 incoming().diff(existing()).affectedKeys().hasOnly(['calificacion_promedio', 'calificacion_total', 'updated_at'])
+                && (incoming().calificacion_promedio is int || incoming().calificacion_promedio is float)
+                && incoming().calificacion_promedio >= 0
+                && incoming().calificacion_promedio <= 5
+                && incoming().calificacion_total is int
+                && incoming().calificacion_total >= 0
               )
             )
           )
@@ -1281,7 +1305,7 @@ service cloud.firestore {
         && isValidId(subOrderId)
         && incoming().comprador_uid == request.auth.uid
         && incoming().estado in ['Pago pendiente', 'Comprobante enviado', 'Pago en verificación']
-        && incoming().estado_liquidacion == 'Pendiente de confirmación del comprador'
+        && incoming().estado_liquidacion in ['Pendiente de entrega', 'Pendiente de confirmación del comprador']
         && incoming().subtotal_productos_usd > 0
         && incoming().costo_delivery_usd >= 0
         && incoming().comision_alexpress_usd >= 0
@@ -1290,7 +1314,8 @@ service cloud.firestore {
         && incoming().created_at == request.time
         && incoming().updated_at == request.time
         && exists(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid))
-        && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.kyc_estado == 'approved'
+        && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.get('kyc_estado', '') == 'approved'
+        && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) == false
         && exists(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid));
       allow update: if isSignedIn()
         && isValidId(subOrderId)
@@ -1304,19 +1329,26 @@ service cloud.firestore {
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && (
-          // Seller can ONLY progress fulfillment or reject with reason; NEVER touch payment/payout
+          // Seller progresses fulfillment; marking Entregado immediately unlocks payout & review without buyer confirmation
           (
             existing().vendedor_uid == request.auth.uid
             && existing().estado_pago == 'approved'
             && incoming().estado in ['Pedido recibido por la tienda', 'Preparando pedido', 'En camino', 'Entregado', 'Rechazado por tienda']
-            && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'motivo_rechazo', 'estado_liquidacion', 'updated_at'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'motivo_rechazo', 'estado_liquidacion', 'archivado', 'updated_at'])
             && (
-              incoming().estado != 'Rechazado por tienda'
-              ? incoming().estado_liquidacion == existing().estado_liquidacion
-              : incoming().estado_liquidacion == 'Cancelado'
+              incoming().estado == 'Entregado'
+              ? (incoming().estado_liquidacion == 'Disponible para transferencia' && incoming().archivado == true)
+              : (
+                incoming().estado == 'Rechazado por tienda'
+                ? incoming().estado_liquidacion == 'Cancelado'
+                : (
+                  incoming().estado_liquidacion == existing().estado_liquidacion
+                  && incoming().get('archivado', false) == existing().get('archivado', false)
+                )
+              )
             )
           ) ||
-          // Buyer can submit proof update, cancel directly before prep, request cancellation after prep, confirm receipt, or mark reviewed
+          // Buyer can submit proof update, cancel directly before prep, request cancellation after prep, or mark reviewed once Entregado
           (
             existing().comprador_uid == request.auth.uid
             && (
@@ -1339,14 +1371,7 @@ service cloud.firestore {
                 && incoming().diff(existing()).affectedKeys().hasOnly(['solicitud_cancelacion', 'motivo_cancelacion', 'estado_cancelacion', 'updated_at'])
               ) ||
               (
-                existing().estado == 'Entregado'
-                && incoming().estado == 'Recepción confirmada'
-                && incoming().estado_liquidacion == 'Disponible para transferencia'
-                && incoming().archivado == true
-                && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'estado_liquidacion', 'confirmado_comprador_at', 'archivado', 'updated_at'])
-              ) ||
-              (
-                existing().estado == 'Recepción confirmada'
+                existing().estado in ['Entregado', 'Recepción confirmada']
                 && incoming().resenado == true
                 && incoming().diff(existing()).affectedKeys().hasOnly(['resenado', 'updated_at'])
               )
@@ -1425,17 +1450,20 @@ service cloud.firestore {
           (
             exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id))
             && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.comprador_uid == request.auth.uid
-            && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.estado == 'Recepción confirmada'
+            && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.estado in ['Entregado', 'Recepción confirmada']
           ) || (
             reviewId == 'obs_' + incoming().vendedor_uid + '_' + request.auth.uid
             && incoming().subpedido_id == 'obs_' + incoming().vendedor_uid
             && incoming().get('slug_tienda', '') is string
             && isValidSlug(incoming().slug_tienda)
             && exists(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid))
-            && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.cuenta_suspendida == false
+            && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) == false
             && exists(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda))
             && get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.vendedor_uid == incoming().vendedor_uid
-            && get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.delivery_habilitado == false
+            && (
+              get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.get('delivery_habilitado', false) == false
+              || get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.get('delivery_modo', 'disabled') == 'disabled'
+            )
           )
         );
       allow update: if isValidId(reviewId) && (
@@ -1464,7 +1492,16 @@ service cloud.firestore {
           'subtotal_productos_usd', 'costo_delivery_usd', 'comision_alexpress_usd',
           'ganancia_tienda_usd', 'confirmado_at', 'retencion_hasta', 'created_at'
         ])
-        && (incoming().comprador_uid == request.auth.uid || isAdmin())
+        && (
+          isAdmin()
+          || (
+            (incoming().vendedor_uid == request.auth.uid || incoming().comprador_uid == request.auth.uid)
+            && exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id))
+            && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.vendedor_uid == incoming().vendedor_uid
+            && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.comprador_uid == incoming().comprador_uid
+            && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data.estado in ['Entregado', 'Recepción confirmada']
+          )
+        )
         && incoming().created_at == request.time;
       allow update, delete: if false;
     }
@@ -1671,7 +1708,7 @@ service cloud.firestore {
           (
             incoming().vendedor_uid == request.auth.uid
             && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
-            && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.cuenta_suspendida == false
+            && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
           ) || (
             incoming().get('origen', '') == 'comprador_online'
             && incoming().get('comprador_uid', '') == request.auth.uid
@@ -1684,11 +1721,26 @@ service cloud.firestore {
             && incoming().get('entrega_estado', '') == 'pendiente_despacho'
             && isInVenezuela(incoming().get('ubicacion_lat', 0), incoming().get('ubicacion_lng', 0))
             && exists(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid))
-            && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.kyc_estado == 'approved'
-            && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.cuenta_suspendida == false
+            && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.get('kyc_estado', '') == 'approved'
+            && get(/databases/$(database)/documents/compradores_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
             && exists(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid))
-            && get(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid)).data.cuenta_suspendida == false
-            && get(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid)).data.delivery_habilitado == true
+            && get(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid)).data.get('cuenta_suspendida', false) != true
+            && (
+              ('delivery_habilitado' in get(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid)).data
+                && get(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid)).data.delivery_habilitado == true)
+              || get(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid)).data.get('delivery_modo', 'disabled') in ['free', 'flat', 'zones']
+              || (
+                ('slug_tienda' in incoming())
+                && isValidSlug(incoming().slug_tienda)
+                && exists(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda))
+                && get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.vendedor_uid == incoming().vendedor_uid
+                && get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.get('cuenta_suspendida', false) != true
+                && (
+                  get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.get('delivery_habilitado', false) == true
+                  || get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data.get('delivery_modo', 'disabled') in ['free', 'flat', 'zones']
+                )
+              )
+            )
           )
         );
       allow update: if isSignedIn()

@@ -34,7 +34,7 @@ export const NOTIFICATION_EVENT_LABELS: Record<
   },
   pedido_entregado: {
     title: 'Pedido entregado',
-    description: 'Recordatorio para confirmar la recepción del pedido.',
+    description: 'Aviso cuando la tienda marca tu pedido como entregado.',
   },
   pedido_cancelado: {
     title: 'Cancelaciones y rechazos',

@@ -2144,7 +2144,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     Saldos disponibles para transferir (80% productos + 100% delivery)
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Solo incluye subpedidos donde el comprador ya confirmó recepción del pedido.
+                    Incluye automáticamente los subpedidos marcados como entregados por cada tienda.
                   </p>
                 </div>
 
@@ -2164,7 +2164,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           <div>
                             <p className="font-extrabold text-sm text-slate-950">{g.storeName}</p>
                             <p className="text-slate-700">
-                              {g.subOrders.length} subpedido(s) confirmados · Banco: {g.merchant?.payoutBank || '—'} · Pago Móvil:{' '}
+                              {g.subOrders.length} subpedido(s) entregados · Banco: {g.merchant?.payoutBank || '—'} · Pago Móvil:{' '}
                               {g.merchant?.payoutPhone || '—'} ({g.merchant?.payoutDocument || '—'})
                             </p>
                             {!hasPayoutData && (
