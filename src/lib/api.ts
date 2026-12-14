@@ -4596,8 +4596,22 @@ export async function submitMultiStoreCheckout(payload: {
 }): Promise<{ purchase: MasterPurchase; subOrders: SubOrder[] }> {
   const user = auth.currentUser;
   if (!user || user.uid !== payload.buyer.id) throw new Error('Sesión de comprador no activa.');
+  if (payload.buyer.suspended) {
+    throw new Error('Tu cuenta de comprador está suspendida temporalmente. Contacta a soporte.');
+  }
   if (payload.buyer.kycStatus !== 'approved') {
     throw new Error('Tu identidad debe estar verificada y aprobada antes de comprar.');
+  }
+  const freshBuyerSnap = await getDoc(doc(db, COLLECTIONS.BUYERS, user.uid));
+  if (!freshBuyerSnap.exists()) {
+    throw new Error('No se encontró tu perfil de comprador en la base de datos.');
+  }
+  const freshBuyerData = freshBuyerSnap.data() as Record<string, unknown>;
+  if (Boolean(freshBuyerData.cuenta_suspendida)) {
+    throw new Error('Tu cuenta de comprador está suspendida temporalmente y no puede realizar compras.');
+  }
+  if (freshBuyerData.kyc_estado !== 'approved') {
+    throw new Error('Tu verificación KYC debe estar aprobada en la base de datos antes de comprar.');
   }
   if (payload.storeGroups.length === 0) throw new Error('El carrito está vacío.');
   const blockedGroup = payload.storeGroups.find((g) => g.deliveryAvailable === false);
@@ -7844,8 +7858,22 @@ export async function submitBuyerFiadoCheckout(payload: {
   if (!user || user.uid !== payload.buyer.id) {
     throw new Error('Sesión de comprador no activa.');
   }
+  if (payload.buyer.suspended) {
+    throw new Error('Tu cuenta de comprador está suspendida temporalmente. Contacta a soporte.');
+  }
   if (payload.buyer.kycStatus !== 'approved') {
     throw new Error('Tu identidad debe estar verificada y aprobada antes de pedir fiado.');
+  }
+  const freshBuyerSnap = await getDoc(doc(db, COLLECTIONS.BUYERS, user.uid));
+  if (!freshBuyerSnap.exists()) {
+    throw new Error('No se encontró tu perfil de comprador en la base de datos.');
+  }
+  const freshBuyerData = freshBuyerSnap.data() as Record<string, unknown>;
+  if (Boolean(freshBuyerData.cuenta_suspendida)) {
+    throw new Error('Tu cuenta de comprador está suspendida temporalmente y no puede solicitar Fiado.');
+  }
+  if (freshBuyerData.kyc_estado !== 'approved') {
+    throw new Error('Tu verificación KYC debe estar aprobada en la base de datos antes de pedir Fiado.');
   }
   if (payload.storeGroups.length === 0) {
     throw new Error('Tu carrito está vacío.');
@@ -8075,7 +8103,11 @@ export async function submitBuyerFiadoCheckout(payload: {
     );
   } catch (err) {
     if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.DESPENSA_SALES);
+      handleFirestoreError(
+        err,
+        OperationType.CREATE,
+        `${COLLECTIONS.DESPENSA_SALES}+${COLLECTIONS.PRODUCTS}`
+      );
     }
     throw err;
   }
@@ -8280,7 +8312,10 @@ export async function updateDespensaDeliveryStatus(
       updated_at: serverTimestamp(),
     });
   } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DESPENSA_SALES}/${sale.id}`);
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DESPENSA_SALES}/${sale.id}`);
+    }
+    throw err;
   }
 
   if (sale.buyerUid) {
@@ -8343,6 +8378,21 @@ export async function verifyDespensaSalePayment(
       });
 
       if (!alreadyDeducted) {
+        for (let i = 0; i < mapped.items.length; i++) {
+          const item = mapped.items[i];
+          const snap = prodSnapshots[i];
+          if (!snap.exists()) {
+            throw new Error(`El producto "${item.name}" ya no existe en el catálogo.`);
+          }
+          const pData = snap.data() as Record<string, unknown>;
+          if (String(pData.vendedor_uid || '') !== user.uid) continue;
+          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
+          if (currentStock < item.quantity) {
+            throw new Error(
+              `Stock insuficiente para "${item.name}". Disponible: ${currentStock}, requerido: ${item.quantity}.`
+            );
+          }
+        }
         for (let i = 0; i < mapped.items.length; i++) {
           const item = mapped.items[i];
           const snap = prodSnapshots[i];

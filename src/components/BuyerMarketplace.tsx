@@ -745,6 +745,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     setCheckoutError(null);
     setCheckoutSuccess(null);
 
+    if (buyer.suspended) {
+      setCheckoutError('Tu cuenta de comprador está suspendida temporalmente. Contacta a soporte.');
+      return;
+    }
     if (groupedCart.length === 0) {
       setCheckoutError('Tu carrito está vacío.');
       return;
@@ -1221,6 +1225,17 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       )}
 
       <main className="max-w-7xl mx-auto px-4 py-6 space-y-6">
+        {buyer.suspended && (
+          <div className="p-4 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-start gap-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
+            <div>
+              <p className="font-extrabold">Tu cuenta de comprador está suspendida temporalmente.</p>
+              <p className="mt-0.5">
+                {buyer.suspensionReason || 'No puedes realizar nuevos pedidos ni solicitudes de Fiado hasta que administración reactive tu cuenta.'}
+              </p>
+            </div>
+          </div>
+        )}
         {/* ================= HOME TAB ================= */}
         {tab === 'home' && (
           <>
@@ -2618,6 +2633,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         type="submit"
                         disabled={
                           submittingCheckout ||
+                          buyer.suspended ||
                           hasUnavailableDeliveryGroup ||
                           (payMethod === 'fiado' && !canUseFiado)
                         }
