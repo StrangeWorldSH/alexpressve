@@ -1215,7 +1215,8 @@ test('Fiado checkout rules, stock-only updates, and direct delivery completion w
   assert.equal(Boolean(blueprint.entities?.DespensaSale?.properties?.slug_tienda), true);
   assert.equal(rules.includes("!('slug_tienda' in data) || isValidSlug(data.slug_tienda)"), true);
   assert.equal(rules.includes('match /ventas_despensa/{saleId}'), true);
-  assert.equal(rules.includes('tiendas_publicas/$(incoming().slug_tienda)'), true);
+  assert.equal(rules.includes('isVendorEligibleForFiado(incoming().vendedor_uid, incoming())'), true);
+  assert.equal(rules.includes('tiendas_publicas/$(data.slug_tienda)'), true);
 
   // Stock deduction rules isolate stock fields from full legacy product validation
   assert.equal(
