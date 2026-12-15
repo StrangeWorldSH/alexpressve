@@ -62,6 +62,19 @@ import {
   round2,
 } from './commission';
 import { detectDeviceContext } from './device';
+import {
+  bytesToHex,
+  decryptSecretWithCompat,
+  encryptSecretWithCompat,
+  randomBytesCompat,
+  safeRandomUuid,
+  sha256HexCompat,
+} from './cryptoCompat';
+import {
+  generateLocalAiReply,
+  type GroundedStatsSummary,
+  type GroundedStructuredCatalog,
+} from './localAiEngine';
 import { isInsideVenezuela } from './venezuela';
 import type {
   AccountApprovalStatus,
@@ -80,6 +93,9 @@ import type {
   CartItem,
   CategoryRecord,
   DeliveryConfig,
+  DeliveryProofMediaType,
+  DeliveryProofPayload,
+  DeliveryProofRecord,
   DespensaDeliveryStatus,
   DespensaOrigin,
   DespensaPaymentType,
@@ -287,70 +303,30 @@ function forwardSnapshotError(
   onError?.(wrapped);
 }
 
-function bytesToBase64(bytes: ArrayBuffer | Uint8Array): string {
-  return btoa(String.fromCharCode(...new Uint8Array(bytes)));
-}
-
-function base64ToBytes(value: string): Uint8Array {
-  return Uint8Array.from(atob(value), (c) => c.charCodeAt(0));
-}
-
-function bytesToHex(bytes: ArrayBuffer | Uint8Array): string {
-  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-async function deriveAesKey(password: string, salt: Uint8Array) {
-  const keyMaterial = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(password),
-    'PBKDF2',
-    false,
-    ['deriveKey']
-  );
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt: salt as BufferSource, iterations: 210000, hash: 'SHA-256' },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
 async function hashSecretKey(secret: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    'SHA-256',
-    new TextEncoder().encode(secret.trim().toUpperCase())
-  );
-  return bytesToHex(digest);
+  return sha256HexCompat(secret.trim().toUpperCase());
 }
 
 async function createEncryptedSecretKey(password: string) {
-  const random = crypto.getRandomValues(new Uint8Array(24));
+  const random = randomBytesCompat(24);
   const hex = bytesToHex(random);
   const secret = `AEV-${hex.slice(0, 8)}-${hex.slice(8, 16)}-${hex.slice(16, 24)}-${hex.slice(
     24,
     32
   )}-${hex.slice(32, 48)}`.toUpperCase();
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveAesKey(password, salt);
-  const cipher = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    key,
-    new TextEncoder().encode(secret)
-  );
+  const encrypted = await encryptSecretWithCompat(password, secret);
   const secret_key_hash = await hashSecretKey(secret);
   return {
     secret,
     publicFields: {
       secret_key_hash,
-      secret_key_version: 1,
+      secret_key_version: encrypted.secret_key_version,
     },
     privateFields: {
-      secret_key_ciphertext: bytesToBase64(cipher),
-      secret_key_salt: bytesToBase64(salt),
-      secret_key_iv: bytesToBase64(iv),
-      secret_key_version: 1,
+      secret_key_ciphertext: encrypted.secret_key_ciphertext,
+      secret_key_salt: encrypted.secret_key_salt,
+      secret_key_iv: encrypted.secret_key_iv,
+      secret_key_version: encrypted.secret_key_version,
       updated_at: serverTimestamp(),
     },
   };
@@ -360,17 +336,7 @@ async function decryptSecretKey(
   data: Record<string, unknown>,
   password: string
 ): Promise<string | null> {
-  const ct = data.secret_key_ciphertext;
-  const salt = data.secret_key_salt;
-  const iv = data.secret_key_iv;
-  if (typeof ct !== 'string' || typeof salt !== 'string' || typeof iv !== 'string') return null;
-  const key = await deriveAesKey(password, base64ToBytes(salt));
-  const plain = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: base64ToBytes(iv) as BufferSource },
-    key,
-    base64ToBytes(ct) as BufferSource
-  );
-  return new TextDecoder().decode(plain);
+  return decryptSecretWithCompat(data, password);
 }
 
 export function normalizePhoneVE(value: string): string | null {
@@ -420,10 +386,8 @@ function toIsoDate(val: unknown): string {
 }
 
 const RAILWAY_BACKEND_URL = 'https://alexpressve-backend-production.up.railway.app';
-const CLOUD_RUN_BACKUP_BACKEND_URL =
-  'https://ais-pre-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app';
 const DEFAULT_PACKAGED_BACKEND_URL = RAILWAY_BACKEND_URL;
-const FALLBACK_BACKEND_CANDIDATES = [RAILWAY_BACKEND_URL, CLOUD_RUN_BACKUP_BACKEND_URL];
+const FALLBACK_BACKEND_CANDIDATES = [RAILWAY_BACKEND_URL];
 
 function buildTimeoutSignal(existingSignal: AbortSignal | null | undefined, timeoutMs: number): {
   signal: AbortSignal;
@@ -470,14 +434,23 @@ function withPromiseTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback:
 function isPackagedAppOrigin(): boolean {
   if (typeof window === 'undefined') return false;
   const { protocol, hostname, port } = window.location;
-  if (protocol === 'capacitor:' || protocol === 'file:' || protocol === 'ionic:') {
+  if (
+    protocol === 'capacitor:' ||
+    protocol === 'file:' ||
+    protocol === 'ionic:' ||
+    protocol === 'content:' ||
+    protocol === 'app:'
+  ) {
+    return true;
+  }
+  if (hostname === 'appassets.androidplatform.net') {
     return true;
   }
   if (hostname === 'localhost' && !port && protocol === 'https:') {
     return true;
   }
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
-  if (hostname === 'localhost' && !port && /Electron|Android|;\s*wv\)/i.test(ua)) {
+  if ((hostname === 'localhost' || hostname === '127.0.0.1') && /Electron|Android|;\s*wv\)|FreeWebToApk/i.test(ua)) {
     return true;
   }
   return false;
@@ -650,10 +623,12 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   }
 
   const requestTimeoutMs = url.startsWith('/api/help-ai')
-    ? 28_000
-    : url.includes('probe=1')
-      ? 10_000
-      : 8_000;
+    ? 22_000
+    : url.startsWith('/api/seniat/verify')
+      ? 4_500
+      : url.includes('probe=1')
+        ? 10_000
+        : 8_000;
 
   let resp: Response | null = null;
   let fetchErr: unknown = null;
@@ -673,10 +648,12 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
       !contentType.includes('application/json') ||
       resp.status === 404 ||
       resp.status === 405 ||
+      resp.status === 500 ||
       resp.status === 502 ||
+      resp.status === 503 ||
       resp.status === 504);
 
-  // Auto-failover to Railway / same-origin / Cloud Run backend if primary origin failed, 404'd, or served static HTML
+  // Auto-failover to Railway / same-origin backend if primary origin failed, 404'd, 5xx'd, or served static HTML
   if (needsFallback) {
     const currentOrigin = discoveredBackendBaseUrl || API_BASE_URL;
     const host = typeof window !== 'undefined' ? window.location.hostname : '';
@@ -699,7 +676,15 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
           signal: retrySig.signal,
         });
         const retryCt = retryResp.headers.get('content-type') || '';
-        if (retryCt.includes('application/json') && retryResp.status !== 404 && retryResp.status !== 405) {
+        if (
+          retryCt.includes('application/json') &&
+          retryResp.status !== 404 &&
+          retryResp.status !== 405 &&
+          retryResp.status !== 500 &&
+          retryResp.status !== 502 &&
+          retryResp.status !== 503 &&
+          retryResp.status !== 504
+        ) {
           discoveredBackendBaseUrl = candidate;
           resp = retryResp;
           contentType = retryCt;
@@ -1190,10 +1175,16 @@ function dataUrlToJpegFile(dataUrl: string, originalName: string): File {
 export async function uploadImageCloudinary(
   file: File,
   uid: string,
-  tipo: 'negocio' | 'producto' | 'perfil' | 'comprobante' | 'kyc' | 'resena' | 'soporte'
+  tipo: 'negocio' | 'producto' | 'perfil' | 'comprobante' | 'kyc' | 'resena' | 'soporte' | 'entrega',
+  resourceType: 'image' | 'video' | 'auto' = 'image'
 ): Promise<string> {
-  if (file.size > 8 * 1024 * 1024) {
-    throw new Error('El archivo debe pesar 8 MB o menos.');
+  const maxBytes = resourceType === 'image' ? 8 * 1024 * 1024 : 20 * 1024 * 1024;
+  if (file.size > maxBytes) {
+    throw new Error(
+      resourceType === 'image'
+        ? 'El archivo debe pesar 8 MB o menos.'
+        : 'El video no puede superar los 20 MB.'
+    );
   }
   const formData = new FormData();
   formData.append('file', file);
@@ -1201,12 +1192,12 @@ export async function uploadImageCloudinary(
   formData.append('folder', `alexpressve/${tipo}/${uid}`);
 
   const response = await withTimeout(
-    fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CONFIG.CLOUD_NAME}/image/upload`, {
+    fetch(`https://api.cloudinary.com/v1_1/${CLOUDINARY_CONFIG.CLOUD_NAME}/${resourceType}/upload`, {
       method: 'POST',
       body: formData,
     }),
     'subir archivo a Cloudinary',
-    40000
+    60000
   );
   const data = (await response.json().catch(() => ({}))) as {
     secure_url?: string;
@@ -1261,7 +1252,7 @@ export async function uploadAsset(
 
   if (isImage) {
     try {
-      return await uploadImageCloudinary(fileToUpload, uid, folder);
+      return await uploadImageCloudinary(fileToUpload, uid, folder, 'image');
     } catch {
       // Fallback to Firebase Storage / compressed data URL below
     }
@@ -1286,6 +1277,96 @@ export async function uploadAsset(
     }
     return await normalizeImageFileToDataUrl(file, 900, 140000);
   }
+}
+
+export async function uploadDeliveryProofAsset(
+  file: File,
+  merchantUid: string
+): Promise<{ url: string; mediaType: DeliveryProofMediaType }> {
+  const mime = (file.type || '').toLowerCase();
+  const isVideo =
+    mime.startsWith('video/') ||
+    /\.(mp4|mov|webm|m4v|3gp|mkv|avi)$/i.test(file.name);
+  const isImage =
+    !isVideo &&
+    (mime.startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|bmp|avif|jfif|heic|heif)$/i.test(file.name));
+
+  if (!isVideo && !isImage) {
+    throw new Error('Selecciona una imagen (JPG, PNG, WEBP) o un video (MP4, MOV, WEBM) válido.');
+  }
+
+  const maxBytes = isVideo ? 20 * 1024 * 1024 : 16 * 1024 * 1024;
+  if (file.size > maxBytes) {
+    throw new Error(
+      isVideo
+        ? 'El video de evidencia no puede superar los 20 MB.'
+        : 'La foto de evidencia no puede superar los 16 MB.'
+    );
+  }
+
+  if (isImage) {
+    let fileToUpload = file;
+    if (
+      !mime ||
+      /heic|heif|bmp|avif/i.test(mime) ||
+      /\.(heic|heif|bmp|avif)$/i.test(file.name) ||
+      file.size > 2.2 * 1024 * 1024
+    ) {
+      try {
+        const normalized = await normalizeImageFileToDataUrl(file, 1280, 950_000);
+        fileToUpload = dataUrlToJpegFile(normalized, file.name);
+      } catch {
+        // Keep original file if browser cannot pre-normalize
+      }
+    }
+
+    try {
+      const url = await uploadImageCloudinary(fileToUpload, merchantUid, 'entrega', 'image');
+      return { url, mediaType: 'image' };
+    } catch {
+      // Fallback to Firebase Storage / compressed data URL below
+    }
+
+    try {
+      const cleanName = fileToUpload.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60);
+      const fileRef = storageRef(storage, `entregas/${merchantUid}/${Date.now()}-${cleanName}`);
+      await withTimeout(uploadBytes(fileRef, fileToUpload), 'subir foto de entrega a Firebase Storage', 25000);
+      const url = await getDownloadURL(fileRef);
+      return { url, mediaType: 'image' };
+    } catch {
+      const fallbackDataUrl = await normalizeImageFileToDataUrl(file, 900, 140000);
+      return { url: fallbackDataUrl, mediaType: 'image' };
+    }
+  }
+
+  // Video delivery evidence
+  try {
+    const url = await uploadImageCloudinary(file, merchantUid, 'entrega', 'video');
+    return { url, mediaType: 'video' };
+  } catch {
+    // Fallback to Firebase Storage
+  }
+
+  try {
+    const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60);
+    const fileRef = storageRef(storage, `entregas/${merchantUid}/${Date.now()}-${cleanName}`);
+    await withTimeout(uploadBytes(fileRef, file), 'subir video de entrega a Firebase Storage', 45000);
+    const url = await getDownloadURL(fileRef);
+    return { url, mediaType: 'video' };
+  } catch {
+    throw new Error(
+      'No se pudo subir el video de entrega. Verifica tu conexión, usa un video más corto (< 20 MB) o toma una foto en su lugar.'
+    );
+  }
+}
+
+export async function uploadDeliveryProofDataUrl(
+  dataUrl: string,
+  merchantUid: string
+): Promise<{ url: string; mediaType: DeliveryProofMediaType }> {
+  const jpegFile = dataUrlToJpegFile(dataUrl, `entrega-${Date.now()}`);
+  return uploadDeliveryProofAsset(jpegFile, merchantUid);
 }
 
 export async function compressAvatarDataUrl(file: File): Promise<string> {
@@ -1375,13 +1456,26 @@ function buildStoreSlug(storeName: string, uid: string): string {
   return `${slugify(storeName)}-${cleanSuffix}`;
 }
 
+let memoryDeviceIdFallback = '';
+
 export function getLocalDeviceId(): string {
-  let id = localStorage.getItem('aev_device_id');
-  if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
-    id = crypto.randomUUID ? crypto.randomUUID() : bytesToHex(crypto.getRandomValues(new Uint8Array(12)));
-    localStorage.setItem('aev_device_id', id);
+  try {
+    if (typeof localStorage !== 'undefined') {
+      let id = localStorage.getItem('aev_device_id');
+      if (!id || !/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
+        id = safeRandomUuid();
+        localStorage.setItem('aev_device_id', id);
+      }
+      memoryDeviceIdFallback = id;
+      return id;
+    }
+  } catch {
+    // Restricted WebView where localStorage throws SecurityError
   }
-  return id;
+  if (!memoryDeviceIdFallback) {
+    memoryDeviceIdFallback = safeRandomUuid();
+  }
+  return memoryDeviceIdFallback;
 }
 
 async function registerDeviceInFirestore(uid: string, deviceName: string): Promise<void> {
@@ -1893,8 +1987,7 @@ export function subscribeBuyerProfile(uid: string, cb: (buyer: BuyerAccount) => 
 const KNOWN_BUYER_HASHES_KEY = 'aev_known_buyer_hashes';
 
 export async function hashBuyerIdentifier(kind: 'email' | 'phone', normalized: string): Promise<string> {
-  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(normalized));
-  const hex = Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, '0')).join('');
+  const hex = await sha256HexCompat(normalized);
   return `${kind}_${hex}`;
 }
 
@@ -2099,6 +2192,7 @@ export async function registerBuyer(payload: {
         credUser = signInCred.user;
       }
 
+      await credUser.getIdToken(true).catch(() => undefined);
       const uid = credUser.uid;
       const nowIso = new Date().toISOString();
       const retentionUntil = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
@@ -2720,6 +2814,7 @@ export async function registerMerchant(payload: {
         credUser = signInCred.user;
       }
 
+      await credUser.getIdToken(true).catch(() => undefined);
       const uid = credUser.uid;
       let resolvedPhotoUrl = '';
       let photoWarning: string | undefined;
@@ -2872,14 +2967,14 @@ export async function registerMerchant(payload: {
         await sendEmailVerification(credUser).catch(() => undefined);
       }
 
-      await writeAuditLog({
+      void writeAuditLog({
         actorName: cleanSeller,
         actorRole: 'vendedor',
         action: 'MERCHANT_ACCOUNT_CREATED',
         targetType: 'solicitud_cuenta',
         targetId: `comercio_${uid}`,
         details: `Solicitud de cuenta de comercio "${cleanStore}" (${payload.docType}: ${seniat.normalized}) enviada a Consola Admin.`,
-      });
+      }).catch(() => undefined);
 
       await signOut(auth).catch(() => undefined);
       return { email: cleanEmail, storeName: cleanStore, seniat, photoWarning };
@@ -4567,6 +4662,15 @@ function mapSubOrder(id: string, d: Record<string, unknown>): SubOrder {
     cancellationReason: typeof d.motivo_cancelacion === 'string' && d.motivo_cancelacion ? d.motivo_cancelacion : undefined,
     cancellationStatus: (d.estado_cancelacion as SubOrder['cancellationStatus']) || 'none',
     buyerConfirmedAt: typeof d.confirmado_comprador_at === 'string' && d.confirmado_comprador_at ? d.confirmado_comprador_at : undefined,
+    deliveryProofUrl: typeof d.evidencia_entrega_url === 'string' && d.evidencia_entrega_url ? d.evidencia_entrega_url : undefined,
+    deliveryProofType:
+      d.evidencia_entrega_tipo === 'video'
+        ? 'video'
+        : d.evidencia_entrega_tipo === 'image'
+          ? 'image'
+          : undefined,
+    deliveryProofAt: typeof d.evidencia_entrega_at === 'string' && d.evidencia_entrega_at ? d.evidencia_entrega_at : undefined,
+    deliveryProofNotes: typeof d.evidencia_entrega_notas === 'string' && d.evidencia_entrega_notas ? d.evidencia_entrega_notas : undefined,
     archived: Boolean(d.archivado),
     reviewed: Boolean(d.resenado),
     createdAt: toIsoDate(d.created_at),
@@ -4866,24 +4970,25 @@ export async function submitMultiStoreCheckout(payload: {
     throw err;
   }
 
-  await sendNotification({
-    targetUid: user.uid,
-    targetRole: 'comprador',
-    eventKey: 'pago_recibido',
-    title: 'Comprobante enviado a AlExpressVE',
-    body: `Recibimos tu comprobante Ref. ${payload.paymentReference} por $${grandTotalUsd.toFixed(2)}. Administración verificará el pago.`,
-    linkModule: 'compradores',
-    referenceId: masterRef.id,
-  });
-
-  await writeAuditLog({
-    actorName: payload.buyer.fullName,
-    actorRole: 'comprador',
-    action: 'COMPRA_COMPROBANTE_ENVIADO',
-    targetType: 'compra_general',
-    targetId: masterRef.id,
-    details: `${payload.storeGroups.length} tiendas · Total $${grandTotalUsd.toFixed(2)} · Ref ${payload.paymentReference}`,
-  });
+  await Promise.allSettled([
+    sendNotification({
+      targetUid: user.uid,
+      targetRole: 'comprador',
+      eventKey: 'pago_recibido',
+      title: 'Comprobante enviado a AlExpressVE',
+      body: `Recibimos tu comprobante Ref. ${payload.paymentReference} por $${grandTotalUsd.toFixed(2)}. Administración verificará el pago.`,
+      linkModule: 'compradores',
+      referenceId: masterRef.id,
+    }),
+    writeAuditLog({
+      actorName: payload.buyer.fullName,
+      actorRole: 'comprador',
+      action: 'COMPRA_COMPROBANTE_ENVIADO',
+      targetType: 'compra_general',
+      targetId: masterRef.id,
+      details: `${payload.storeGroups.length} tiendas · Total $${grandTotalUsd.toFixed(2)} · Ref ${payload.paymentReference}`,
+    }),
+  ]);
 
   return {
     purchase: mapMasterPurchase(masterRef.id, { ...masterDoc, created_at: new Date(), updated_at: new Date() }),
@@ -5117,7 +5222,8 @@ async function restoreSubOrderStock(subOrder: SubOrder): Promise<void> {
 export async function updateSubOrderFulfillment(
   subOrder: SubOrder,
   nextStatus: SubOrderStatus,
-  rejectionReason?: string
+  rejectionReason?: string,
+  deliveryProof?: DeliveryProofPayload
 ): Promise<void> {
   if (!isValidSubOrderTransition(subOrder.status, nextStatus, 'seller')) {
     throw new Error(`No está permitido pasar de "${subOrder.status}" a "${nextStatus}" desde la tienda.`);
@@ -5128,9 +5234,22 @@ export async function updateSubOrderFulfillment(
   };
   const deliveredAt = new Date().toISOString();
   const retainedUntil = new Date(Date.now() + 5 * 365 * 24 * 3600 * 1000).toISOString();
+  const cleanProofUrl = (deliveryProof?.url || '').trim();
+  const cleanProofNotes = (deliveryProof?.notes || '').trim().slice(0, 400);
+  const proofType: DeliveryProofMediaType = deliveryProof?.mediaType === 'video' ? 'video' : 'image';
+
   if (nextStatus === 'Entregado') {
+    if (cleanProofUrl.length < 5) {
+      throw new Error('Debes capturar una foto o adjuntar una imagen/video obligatorio para confirmar la entrega.');
+    }
     updates.estado_liquidacion = 'Disponible para transferencia';
     updates.archivado = true;
+    updates.evidencia_entrega_url = cleanProofUrl;
+    updates.evidencia_entrega_tipo = proofType;
+    updates.evidencia_entrega_at = deliveredAt;
+    if (cleanProofNotes) {
+      updates.evidencia_entrega_notas = cleanProofNotes;
+    }
   } else if (nextStatus === 'Rechazado por tienda') {
     const cleanReason = (rejectionReason || '').trim().slice(0, 300);
     if (cleanReason.length < 4) throw new Error('Indica el motivo del rechazo para notificar al comprador.');
@@ -5149,6 +5268,46 @@ export async function updateSubOrderFulfillment(
   }
 
   if (nextStatus === 'Entregado') {
+    const buyerNameSafe = (subOrder.buyerName || '').trim().slice(0, 120);
+    const storeNameSafe = (subOrder.storeName || '').trim().slice(0, 120);
+    const addressSafe = (subOrder.deliveryAddress || '').trim().slice(0, 300);
+    try {
+      await setDoc(doc(db, COLLECTIONS.DELIVERY_PROOFS, `subpedido_${subOrder.id}`), {
+        tipo_origen: 'subpedido',
+        referencia_id: subOrder.id,
+        compra_general_id: subOrder.masterPurchaseId,
+        vendedor_uid: subOrder.merchantId,
+        nombre_tienda: storeNameSafe.length >= 1 ? storeNameSafe : 'Tienda AlExpressVE',
+        ...(subOrder.storeSlug ? { slug_tienda: subOrder.storeSlug.slice(0, 80) } : {}),
+        comprador_uid: subOrder.buyerUid,
+        nombre_comprador: buyerNameSafe.length >= 2 ? buyerNameSafe : 'Comprador AlExpressVE',
+        ...(subOrder.buyerPhone ? { telefono_comprador: subOrder.buyerPhone.slice(0, 30) } : {}),
+        direccion_entrega: addressSafe.length >= 3 ? addressSafe : 'Entrega coordinada en Venezuela',
+        evidencia_url: cleanProofUrl,
+        evidencia_tipo: proofType,
+        ...(cleanProofNotes ? { notas: cleanProofNotes } : {}),
+        total_usd: round2(subOrder.totalChargeUsd || 0),
+        revisada_admin: false,
+        entregado_at: deliveredAt,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    } catch (err) {
+      if (isPermissionDenied(err)) {
+        handleFirestoreError(err, OperationType.CREATE, `${COLLECTIONS.DELIVERY_PROOFS}/subpedido_${subOrder.id}`);
+      }
+      console.warn('No se pudo enviar evidencia de entrega a administración:', err);
+    }
+
+    await writeAuditLog({
+      actorName: storeNameSafe || 'Comercio',
+      actorRole: 'vendedor',
+      action: 'ENTREGA_CONFIRMADA_CON_EVIDENCIA',
+      targetType: 'subpedido',
+      targetId: subOrder.id,
+      details: `Evidencia (${proofType === 'video' ? 'video' : 'foto'}) enviada a Administración · ${cleanProofNotes || 'Sin nota adicional'}`,
+    });
+
     try {
       await addDoc(collection(db, COLLECTIONS.ACCOUNTING_RECORDS), {
         subpedido_id: subOrder.id,
@@ -5216,7 +5375,7 @@ export async function updateSubOrderFulfillment(
     title: `${subOrder.storeName}: ${nextStatus}`,
     body:
       nextStatus === 'Entregado'
-        ? `Tu pedido de ${subOrder.storeName} fue marcado como entregado. Ya puedes calificar la tienda y el producto en "Mis pedidos".`
+        ? `Tu pedido de ${subOrder.storeName} fue marcado como entregado con evidencia enviada a Administración. Ya puedes calificar la tienda y el producto en "Mis pedidos".`
         : nextStatus === 'Rechazado por tienda'
           ? `${subOrder.storeName} rechazó el subpedido (${rejectionReason}). Administración tramitará el reembolso.`
           : `Tu subpedido en ${subOrder.storeName} ahora está en estado: ${nextStatus}.`,
@@ -6816,6 +6975,258 @@ export async function adminUnsuspendMerchant(
 // HELP AI, SUPPORT LIVE CHATS & STRUCTURED TICKETS
 // ======================================================
 
+async function buildClientGroundedCatalogForLocalAi(): Promise<{
+  summaryText: string;
+  stats: GroundedStatsSummary;
+  structured: GroundedStructuredCatalog;
+}> {
+  await persistenceReady.catch(() => undefined);
+
+  const [rateInfo, paymentSnap, stores, products, categories] = await Promise.all([
+    getExchangeRate().catch(() => null),
+    getDoc(doc(db, COLLECTIONS.CONFIG, 'metodos_pago')).catch(() => null),
+    listActivePublicStores().catch(() => []),
+    listAllActiveProducts().catch(() => []),
+    listCategories().catch(() => DEFAULT_CATEGORIES),
+  ]);
+
+  const payData = (paymentSnap?.exists() ? paymentSnap.data() : {}) as Record<string, unknown>;
+  const pmData = (payData.pago_movil as Record<string, unknown>) || {};
+  const trData = (payData.transferencia as Record<string, unknown>) || {};
+  const rate = rateInfo?.rate && rateInfo.rate > 0 ? rateInfo.rate : Number(payData.tasa_bcv || 0) || null;
+  const rateSource = rateInfo?.source || 'BCV';
+
+  let buyerProfile: GroundedStructuredCatalog['buyerProfile'] = null;
+  let merchantProfile: GroundedStructuredCatalog['merchantProfile'] = null;
+  let userOrders: GroundedStructuredCatalog['userOrders'] = [];
+  let despensaSales: GroundedStructuredCatalog['despensaSales'] = [];
+  let tickets: GroundedStructuredCatalog['tickets'] = [];
+  let refunds: GroundedStructuredCatalog['refunds'] = [];
+  let unreadNotifications = 0;
+
+  const currentUser = auth.currentUser;
+  if (currentUser) {
+    const [bSnap, mSnap, subBuySnap, subSellSnap, despSellSnap, despBuySnap, tktSnap, refSnap, notifSnap] =
+      await Promise.all([
+        getDoc(doc(db, COLLECTIONS.BUYERS, currentUser.uid)).catch(() => null),
+        getDoc(doc(db, COLLECTIONS.MERCHANTS, currentUser.uid)).catch(() => null),
+        getDocs(query(collection(db, COLLECTIONS.SUBORDERS), where('comprador_uid', '==', currentUser.uid))).catch(
+          () => null
+        ),
+        getDocs(query(collection(db, COLLECTIONS.SUBORDERS), where('vendedor_uid', '==', currentUser.uid))).catch(
+          () => null
+        ),
+        getDocs(query(collection(db, COLLECTIONS.DESPENSA_SALES), where('vendedor_uid', '==', currentUser.uid))).catch(
+          () => null
+        ),
+        getDocs(query(collection(db, COLLECTIONS.DESPENSA_SALES), where('comprador_uid', '==', currentUser.uid))).catch(
+          () => null
+        ),
+        getDocs(query(collection(db, COLLECTIONS.TICKETS), where('usuario_uid', '==', currentUser.uid))).catch(
+          () => null
+        ),
+        getDocs(query(collection(db, COLLECTIONS.REFUNDS), where('comprador_uid', '==', currentUser.uid))).catch(
+          () => null
+        ),
+        getDocs(query(collection(db, COLLECTIONS.NOTIFICATIONS), where('target_uid', '==', currentUser.uid))).catch(
+          () => null
+        ),
+      ]);
+
+    if (bSnap?.exists()) {
+      const bd = bSnap.data() as Record<string, unknown>;
+      buyerProfile = {
+        name: String(bd.nombre_completo || currentUser.displayName || 'Comprador'),
+        kycStatus: String(bd.kyc_estado || 'unverified'),
+      };
+    }
+    if (mSnap?.exists()) {
+      const md = mSnap.data() as Record<string, unknown>;
+      merchantProfile = {
+        storeName: String(md.nombre_tienda || 'Tienda'),
+        verificationStatus: String(md.verificacion_estado || 'unverified'),
+        deliveryEnabled: Boolean(md.delivery_habilitado),
+      };
+    }
+
+    const orderDocs = [...(subBuySnap?.docs || []), ...(subSellSnap?.docs || [])];
+    const seenOrders = new Set<string>();
+    userOrders = orderDocs
+      .filter((d) => {
+        if (seenOrders.has(d.id)) return false;
+        seenOrders.add(d.id);
+        return true;
+      })
+      .slice(0, 20)
+      .map((d) => {
+        const x = d.data() as Record<string, unknown>;
+        return {
+          id: d.id,
+          store: String(x.nombre_tienda || 'Tienda'),
+          status: String(x.estado || 'Pendiente'),
+          totalUsd: Number(x.total_cobro_usd || 0),
+        };
+      });
+
+    const despDocs = [...(despSellSnap?.docs || []), ...(despBuySnap?.docs || [])];
+    const seenDesp = new Set<string>();
+    despensaSales = despDocs
+      .filter((d) => {
+        if (seenDesp.has(d.id)) return false;
+        seenDesp.add(d.id);
+        return true;
+      })
+      .slice(0, 20)
+      .map((d) => {
+        const x = d.data() as Record<string, unknown>;
+        return {
+          id: d.id,
+          customer: String(x.cliente_nombre || 'Cliente'),
+          paymentType: String(x.tipo_pago || 'contado'),
+          status: String(x.estado || 'pendiente'),
+          deliveryStatus: String(x.entrega_estado || 'pendiente_despacho'),
+          totalUsd: Number(x.total_usd || 0),
+        };
+      });
+
+    tickets = (tktSnap?.docs || []).slice(0, 15).map((d) => {
+      const x = d.data() as Record<string, unknown>;
+      return {
+        subject: String(x.asunto || 'Ticket'),
+        status: String(x.estado || 'abierto'),
+      };
+    });
+
+    refunds = (refSnap?.docs || []).slice(0, 15).map((d) => {
+      const x = d.data() as Record<string, unknown>;
+      return {
+        amountUsd: Number(x.monto_usd || 0),
+        status: String(x.estado || 'pendiente'),
+      };
+    });
+
+    unreadNotifications = (notifSnap?.docs || []).filter((d) => !Boolean(d.data()?.leida)).length;
+  }
+
+  const structured: GroundedStructuredCatalog = {
+    exchangeRate: rate ? { rate, source: rateSource } : null,
+    payment: {
+      pagoMovilBank: String(pmData.banco || payData.pago_movil_banco || ''),
+      pagoMovilPhone: String(pmData.telefono || payData.pago_movil_telefono || ''),
+      pagoMovilDoc: String(pmData.cedula_rif || payData.pago_movil_documento || ''),
+      transferenciaBank: String(trData.banco || payData.transferencia_banco || ''),
+      transferenciaAccount: String(trData.numero_cuenta || payData.transferencia_cuenta || ''),
+      transferenciaHolder: String(trData.titular || payData.transferencia_titular || ''),
+    },
+    categories: categories.map((c) => c.name),
+    stores: stores.map((s) => ({
+      name: s.storeName,
+      verified: s.verified,
+      deliveryEnabled: s.deliveryEnabled,
+      deliveryMode: s.deliveryConfig?.mode || 'disabled',
+      rating: s.ratingAverage || 0,
+      reviewsCount: s.ratingCount || 0,
+      address: s.address || '',
+    })),
+    products: products.map((p) => {
+      const baseUsd = Number(p.priceUsd || 0);
+      const effectiveUsd = p.isOffer && p.offerPriceUsd && p.offerPriceUsd > 0 ? p.offerPriceUsd : baseUsd;
+      return {
+        name: p.name,
+        store: p.storeName,
+        category: p.category,
+        description: p.description,
+        barcode: p.barcode || '',
+        priceUsd: baseUsd,
+        offerPriceUsd: p.offerPriceUsd || 0,
+        isOffer: Boolean(p.isOffer),
+        stock: p.stock,
+        vesPrice: rate ? round2(effectiveUsd * rate) : p.priceVes || null,
+      };
+    }),
+    productStatusCounts: {
+      approvedInStock: products.length,
+      pendingApproval: 0,
+      outOfStock: 0,
+      totalRaw: products.length,
+    },
+    buyerProfile,
+    merchantProfile,
+    userOrders,
+    despensaSales,
+    tickets,
+    refunds,
+    unreadNotifications,
+    adminQueues: null,
+    adminMetrics: null,
+  };
+
+  const stats: GroundedStatsSummary = {
+    connected: Boolean(paymentSnap || stores.length > 0 || products.length > 0),
+    databaseId: FIREBASE_PUBLIC_CONFIG.firestoreDatabaseId,
+    storesCount: stores.length,
+    productsCount: products.length,
+    categoriesCount: categories.length,
+    exchangeRateUsd: rate,
+    userOrdersCount: userOrders.length,
+    despensaCount: despensaSales.length,
+    ticketsCount: tickets.length,
+    adminQueueCount: 0,
+  };
+
+  const summaryText = `Base de datos Firestore (${stats.databaseId}): ${stats.storesCount} tienda(s), ${stats.productsCount} producto(s), ${stats.categoriesCount} categoría(s)${rate ? `, tasa BCV Bs. ${rate.toFixed(2)}/USD` : ''}.`;
+
+  return { summaryText, stats, structured };
+}
+
+async function askHelpAssistantClientFallback(payload: {
+  message: string;
+  history: HelpChatMessage[];
+  context: {
+    screen: 'auth' | 'dashboard' | 'buyer' | 'admin';
+    userRole?: 'comprador' | 'vendedor' | 'admin';
+    docType?: DocType;
+    isAndroid: boolean;
+    adminPanel?: boolean;
+  };
+  mediaAttachments?: AiMediaAttachment[];
+}): Promise<HelpAssistantResponse> {
+  const grounded = await buildClientGroundedCatalogForLocalAi();
+  const isAdminUser = Boolean(
+    payload.context.adminPanel || payload.context.userRole === 'admin' || payload.context.screen === 'admin'
+  );
+  const reply = generateLocalAiReply({
+    message: payload.message,
+    history: payload.history.map((h) => ({ role: h.role, text: h.text })),
+    grounded,
+    isAdminUser,
+    databaseId: FIREBASE_PUBLIC_CONFIG.firestoreDatabaseId,
+    parsedMediaItems: payload.mediaAttachments?.map((att) => ({
+      kind: att.kind,
+      name: att.name,
+      mimeType: att.mimeType,
+    })),
+  });
+
+  return {
+    reply,
+    mode: isAdminUser ? 'admin' : payload.mediaAttachments?.length ? 'vision' : 'text',
+    isAdminMode: isAdminUser,
+    dbGrounded: {
+      connected: grounded.stats.connected,
+      databaseId: grounded.stats.databaseId,
+      storesCount: grounded.stats.storesCount,
+      productsCount: grounded.stats.productsCount,
+      categoriesCount: grounded.stats.categoriesCount,
+      exchangeRateUsd: grounded.stats.exchangeRateUsd,
+      userOrdersCount: grounded.stats.userOrdersCount,
+      despensaCount: grounded.stats.despensaCount,
+      ticketsCount: grounded.stats.ticketsCount,
+      adminQueueCount: grounded.stats.adminQueueCount,
+    },
+  };
+}
+
 export async function getAiStatus(probe = false): Promise<{
   configured: boolean;
   ready?: boolean;
@@ -6847,53 +7258,105 @@ export async function getAiStatus(probe = false): Promise<{
   const probeClientFirestore = async () => {
     try {
       await persistenceReady;
-      const [stores, rateSnap] = await Promise.all([
+      const [stores, rateSnap, rateInfo] = await Promise.all([
         listActivePublicStores().catch(() => []),
         getDoc(doc(db, COLLECTIONS.CONFIG, 'metodos_pago')).catch(() => null),
+        getExchangeRate().catch(() => null),
       ]);
+      const dbConnected = Boolean(rateSnap || stores.length > 0);
       return {
-        dbConnected: Boolean(rateSnap || stores.length >= 0),
+        dbConnected,
         storesCount: stores.length,
+        exchangeRateUsd: rateInfo?.rate ?? null,
       };
     } catch {
-      return { dbConnected: false, storesCount: 0 };
+      return { dbConnected: false, storesCount: 0, exchangeRateUsd: null };
     }
   };
+  const buildLocalReadyFallback = (clientDb: {
+    dbConnected: boolean;
+    storesCount: number;
+    exchangeRateUsd: number | null;
+  }) => ({
+    configured: clientDb.dbConnected,
+    ready: clientDb.dbConnected,
+    provider: 'ia_local',
+    localAi: {
+      enabled: clientDb.dbConnected,
+      testedOk: clientDb.dbConnected,
+      activePrimary: clientDb.dbConnected,
+      mode: 'local_sin_api' as const,
+      lastSummary: clientDb.dbConnected
+        ? `IA Local conectada directamente a Firestore (${clientDb.storesCount} tiendas).`
+        : undefined,
+    },
+    groqConfigured: false,
+    groqKeyCount: 0,
+    groqHealthyCount: 0,
+    geminiConfigured: false,
+    geminiKeyCount: 0,
+    geminiHealthyCount: 0,
+    totalHealthyAiProviders: clientDb.dbConnected ? 1 : 0,
+    dbConnected: clientDb.dbConnected,
+    storesCount: clientDb.storesCount,
+    exchangeRateUsd: clientDb.exchangeRateUsd,
+  });
+
   if (isStaticNoBackendHost() || (!probe && isBackendCurrentlyOffline())) {
     const clientDb = await probeClientFirestore();
-    return {
-      configured: false,
-      ready: false,
-      provider: 'groq',
-      groqConfigured: false,
-      groqKeyCount: 0,
-      groqHealthyCount: 0,
-      geminiConfigured: false,
-      geminiKeyCount: 0,
-      geminiHealthyCount: 0,
-      totalHealthyAiProviders: 0,
-      dbConnected: clientDb.dbConnected,
-      storesCount: clientDb.storesCount,
-    };
+    return buildLocalReadyFallback(clientDb);
   }
   try {
-    return await apiFetch(`/api/ai-status${probe ? '?probe=1' : ''}`, { cache: 'no-store' });
+    const serverStatus = await apiFetch<{
+      configured: boolean;
+      ready?: boolean;
+      provider?: string;
+      localAi?: LocalAiStateSummary;
+      groqConfigured: boolean;
+      groqKeyCount: number;
+      groqHealthyCount?: number;
+      groqKeyLengths?: number[];
+      groqStatusCounts?: Record<string, number>;
+      groqErrorMessage?: string;
+      geminiConfigured?: boolean;
+      geminiKeyCount?: number;
+      geminiHealthyCount?: number;
+      geminiStatusCounts?: Record<string, number>;
+      geminiErrorMessage?: string;
+      aiProviders?: Partial<Record<AiProviderId, AiProviderRuntimeSummary>>;
+      totalHealthyAiProviders?: number;
+      dbConnected?: boolean;
+      dbDatabaseId?: string;
+      dbError?: string;
+      storesCount?: number;
+      categoriesCount?: number;
+      exchangeRateUsd?: number | null;
+    }>(`/api/ai-status${probe ? '?probe=1' : ''}`, { cache: 'no-store' });
+    if (serverStatus.ready) {
+      return serverStatus;
+    }
+    const clientDb = await probeClientFirestore();
+    if (clientDb.dbConnected) {
+      return {
+        ...serverStatus,
+        configured: true,
+        ready: true,
+        provider: serverStatus.provider || 'ia_local',
+        localAi: serverStatus.localAi || {
+          enabled: true,
+          testedOk: true,
+          activePrimary: true,
+          mode: 'local_sin_api',
+        },
+        dbConnected: true,
+        storesCount: serverStatus.storesCount ?? clientDb.storesCount,
+        exchangeRateUsd: serverStatus.exchangeRateUsd ?? clientDb.exchangeRateUsd,
+      };
+    }
+    return serverStatus;
   } catch {
     const clientDb = await probeClientFirestore();
-    return {
-      configured: false,
-      ready: false,
-      provider: 'groq',
-      groqConfigured: false,
-      groqKeyCount: 0,
-      groqHealthyCount: 0,
-      geminiConfigured: false,
-      geminiKeyCount: 0,
-      geminiHealthyCount: 0,
-      totalHealthyAiProviders: 0,
-      dbConnected: clientDb.dbConnected,
-      storesCount: clientDb.storesCount,
-    };
+    return buildLocalReadyFallback(clientDb);
   }
 }
 
@@ -6910,22 +7373,18 @@ export async function askHelpAssistant(payload: {
   imageDataUrl?: string;
   mediaAttachments?: AiMediaAttachment[];
 }): Promise<HelpAssistantResponse> {
-  if (isStaticNoBackendHost()) {
-    throw new Error('STATIC_NO_BACKEND_AI');
-  }
-  backendOfflineUntil = 0;
-  try {
-    return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
-  } catch (err) {
-    const e = err as { status?: number; isBackendOffline?: boolean };
-    if (e?.isBackendOffline || e?.status === 405 || e?.status === 404) {
-      throw new Error('STATIC_NO_BACKEND_AI');
+  if (!isStaticNoBackendHost()) {
+    backendOfflineUntil = 0;
+    try {
+      return await apiFetch<HelpAssistantResponse>('/api/help-ai', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      console.warn('Backend /api/help-ai no disponible, usando IA Local en cliente Firestore:', err);
     }
-    throw err;
   }
+  return askHelpAssistantClientFallback(payload);
 }
 
 export async function getSupportWaitEstimate(): Promise<{
@@ -7599,6 +8058,18 @@ function mapDespensaSaleDoc(id: string, data: Record<string, unknown>): Despensa
     totalVes: round2(Number(data.total_ves || 0)),
     exchangeRate: Number(data.tasa_bcv || 0),
     ...(typeof data.notas === 'string' && data.notas ? { notes: data.notas } : {}),
+    ...(typeof data.evidencia_entrega_url === 'string' && data.evidencia_entrega_url
+      ? { deliveryProofUrl: data.evidencia_entrega_url }
+      : {}),
+    ...(data.evidencia_entrega_tipo === 'video' || data.evidencia_entrega_tipo === 'image'
+      ? { deliveryProofType: data.evidencia_entrega_tipo }
+      : {}),
+    ...(typeof data.evidencia_entrega_at === 'string' && data.evidencia_entrega_at
+      ? { deliveryProofAt: data.evidencia_entrega_at }
+      : {}),
+    ...(typeof data.evidencia_entrega_notas === 'string' && data.evidencia_entrega_notas
+      ? { deliveryProofNotes: data.evidencia_entrega_notas }
+      : {}),
     ...(data.verificado_at ? { verifiedAt: toIsoDate(data.verificado_at) } : {}),
     createdAt: toIsoDate(data.created_at),
     updatedAt: toIsoDate(data.updated_at),
@@ -7854,10 +8325,12 @@ export async function submitBuyerFiadoCheckout(payload: {
     deliveryAvailable?: boolean;
   }>;
 }): Promise<{ records: DespensaSaleRecord[] }> {
+  await persistenceReady.catch(() => undefined);
   const user = auth.currentUser;
   if (!user || user.uid !== payload.buyer.id) {
     throw new Error('Sesión de comprador no activa.');
   }
+  await user.getIdToken().catch(() => undefined);
   if (payload.buyer.suspended) {
     throw new Error('Tu cuenta de comprador está suspendida temporalmente. Contacta a soporte.');
   }
@@ -8062,6 +8535,7 @@ export async function submitBuyerFiadoCheckout(payload: {
           ref: ReturnType<typeof doc>;
           nextStock: number;
           nextSales: number;
+          currentAvailable: boolean;
           nextAvailable: boolean;
         }> = [];
 
@@ -8081,11 +8555,13 @@ export async function submitBuyerFiadoCheckout(payload: {
           }
           const nextStock = currentStock - qtyNeeded;
           const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
+          const currentAvailable = pData.disponible !== false;
           stockUpdates.push({
             ref: doc(db, COLLECTIONS.PRODUCTS, pid),
             nextStock,
             nextSales: currentSales + qtyNeeded,
-            nextAvailable: nextStock > 0 ? pData.disponible !== false : false,
+            currentAvailable,
+            nextAvailable: nextStock > 0 ? currentAvailable : false,
           });
         }
 
@@ -8096,7 +8572,7 @@ export async function submitBuyerFiadoCheckout(payload: {
           tx.update(u.ref, {
             stock: u.nextStock,
             ventas_totales: u.nextSales,
-            disponible: u.nextAvailable,
+            ...(u.nextAvailable !== u.currentAvailable ? { disponible: u.nextAvailable } : {}),
             updated_at: serverTimestamp(),
           });
         }
@@ -8117,8 +8593,8 @@ export async function submitBuyerFiadoCheckout(payload: {
 
   const createdRecords = preparedSales.map((s) => s.record);
 
-  await Promise.all(
-    createdRecords.map((rec) =>
+  await Promise.allSettled([
+    ...createdRecords.map((rec) =>
       sendNotification({
         targetUid: rec.merchantId,
         targetRole: 'vendedor',
@@ -8128,17 +8604,16 @@ export async function submitBuyerFiadoCheckout(payload: {
         linkModule: 'comercios',
         referenceId: rec.id,
       })
-    )
-  );
-
-  await writeAuditLog({
-    actorName: cleanCustomerName,
-    actorRole: 'comprador',
-    action: 'COMPRA_FIADO_CONFIRMADA_STOCK_DESCONTADO',
-    targetType: 'ventas_despensa',
-    targetId: createdRecords.map((r) => r.id).join(','),
-    details: `${createdRecords.length} tienda(s) · Entrega en ${cleanAddress} · Stock descontado inmediatamente`,
-  });
+    ),
+    writeAuditLog({
+      actorName: cleanCustomerName,
+      actorRole: 'comprador',
+      action: 'COMPRA_FIADO_CONFIRMADA_STOCK_DESCONTADO',
+      targetType: 'ventas_despensa',
+      targetId: createdRecords.map((r) => r.id).join(','),
+      details: `${createdRecords.length} tienda(s) · Entrega en ${cleanAddress} · Stock descontado inmediatamente`,
+    }),
+  ]);
 
   return { records: createdRecords };
 }
@@ -8299,7 +8774,8 @@ export async function confirmSellerFiadoAndDeductStock(sale: DespensaSaleRecord)
 
 export async function updateDespensaDeliveryStatus(
   sale: DespensaSaleRecord,
-  nextStatus: 'en_camino' | 'entregado'
+  nextStatus: 'en_camino' | 'entregado',
+  deliveryProof?: DeliveryProofPayload
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || user.uid !== sale.merchantId) {
@@ -8309,16 +8785,75 @@ export async function updateDespensaDeliveryStatus(
     throw new Error('Este registro no requiere entrega a domicilio.');
   }
 
+  const deliveredAt = new Date().toISOString();
+  const cleanProofUrl = (deliveryProof?.url || '').trim();
+  const cleanProofNotes = (deliveryProof?.notes || '').trim().slice(0, 400);
+  const proofType: DeliveryProofMediaType = deliveryProof?.mediaType === 'video' ? 'video' : 'image';
+
+  const updates: Record<string, unknown> = {
+    entrega_estado: nextStatus,
+    updated_at: serverTimestamp(),
+  };
+
+  if (nextStatus === 'entregado') {
+    if (cleanProofUrl.length < 5) {
+      throw new Error('Debes capturar una foto o adjuntar una imagen/video obligatorio antes de confirmar la entrega.');
+    }
+    updates.evidencia_entrega_url = cleanProofUrl;
+    updates.evidencia_entrega_tipo = proofType;
+    updates.evidencia_entrega_at = deliveredAt;
+    if (cleanProofNotes) {
+      updates.evidencia_entrega_notas = cleanProofNotes;
+    }
+  }
+
   try {
-    await updateDoc(doc(db, COLLECTIONS.DESPENSA_SALES, sale.id), {
-      entrega_estado: nextStatus,
-      updated_at: serverTimestamp(),
-    });
+    await updateDoc(doc(db, COLLECTIONS.DESPENSA_SALES, sale.id), updates);
   } catch (err) {
     if (isPermissionDenied(err)) {
       handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DESPENSA_SALES}/${sale.id}`);
     }
     throw err;
+  }
+
+  if (nextStatus === 'entregado') {
+    const buyerNameSafe = (sale.customerName || '').trim().slice(0, 120);
+    const storeNameSafe = (sale.storeName || '').trim().slice(0, 120);
+    const addressSafe = (sale.deliveryAddress || '').trim().slice(0, 300);
+    try {
+      await setDoc(doc(db, COLLECTIONS.DELIVERY_PROOFS, `fiado_${sale.id}`), {
+        tipo_origen: 'fiado_despensa',
+        referencia_id: sale.id,
+        vendedor_uid: sale.merchantId,
+        nombre_tienda: storeNameSafe.length >= 1 ? storeNameSafe : 'Tienda AlExpressVE',
+        ...(sale.buyerUid ? { comprador_uid: sale.buyerUid } : {}),
+        nombre_comprador: buyerNameSafe.length >= 2 ? buyerNameSafe : 'Cliente Fiado',
+        ...(sale.customerPhone ? { telefono_comprador: sale.customerPhone.slice(0, 30) } : {}),
+        direccion_entrega: addressSafe.length >= 3 ? addressSafe : 'Entrega a domicilio (Fiado)',
+        evidencia_url: cleanProofUrl,
+        evidencia_tipo: proofType,
+        ...(cleanProofNotes ? { notas: cleanProofNotes } : {}),
+        total_usd: round2(sale.totalUsd || 0),
+        revisada_admin: false,
+        entregado_at: deliveredAt,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    } catch (err) {
+      if (isPermissionDenied(err)) {
+        handleFirestoreError(err, OperationType.CREATE, `${COLLECTIONS.DELIVERY_PROOFS}/fiado_${sale.id}`);
+      }
+      console.warn('No se pudo enviar evidencia de entrega fiado a administración:', err);
+    }
+
+    await writeAuditLog({
+      actorName: storeNameSafe || 'Comercio',
+      actorRole: 'vendedor',
+      action: 'ENTREGA_FIADO_CONFIRMADA_CON_EVIDENCIA',
+      targetType: 'ventas_despensa',
+      targetId: sale.id,
+      details: `Evidencia (${proofType === 'video' ? 'video' : 'foto'}) enviada a Administración · ${cleanProofNotes || 'Sin nota adicional'}`,
+    });
   }
 
   if (sale.buyerUid) {
@@ -8333,11 +8868,85 @@ export async function updateDespensaDeliveryStatus(
       body:
         nextStatus === 'en_camino'
           ? `El vendedor va en camino hacia ${sale.deliveryAddress || 'tu dirección'} con tus productos.`
-          : `Entrega marcada como completada en ${sale.deliveryAddress || 'tu dirección'}.`,
+          : `Entrega marcada como completada en ${sale.deliveryAddress || 'tu dirección'} con evidencia enviada a Administración.`,
       linkModule: 'compradores',
       referenceId: sale.id,
     });
   }
+}
+
+function mapDeliveryProofDoc(id: string, d: Record<string, unknown>): DeliveryProofRecord {
+  return {
+    id,
+    sourceType: d.tipo_origen === 'fiado_despensa' ? 'fiado_despensa' : 'subpedido',
+    referenceId: String(d.referencia_id || id),
+    masterPurchaseId: typeof d.compra_general_id === 'string' && d.compra_general_id ? d.compra_general_id : undefined,
+    merchantId: String(d.vendedor_uid || ''),
+    storeName: String(d.nombre_tienda || ''),
+    storeSlug: typeof d.slug_tienda === 'string' && d.slug_tienda ? d.slug_tienda : undefined,
+    buyerUid: typeof d.comprador_uid === 'string' && d.comprador_uid ? d.comprador_uid : undefined,
+    buyerName: String(d.nombre_comprador || ''),
+    buyerPhone: typeof d.telefono_comprador === 'string' && d.telefono_comprador ? d.telefono_comprador : undefined,
+    deliveryAddress: String(d.direccion_entrega || ''),
+    mediaUrl: String(d.evidencia_url || ''),
+    mediaType: d.evidencia_tipo === 'video' ? 'video' : 'image',
+    notes: typeof d.notas === 'string' && d.notas ? d.notas : undefined,
+    totalUsd: typeof d.total_usd === 'number' ? round2(d.total_usd) : undefined,
+    adminReviewed: Boolean(d.revisada_admin),
+    reviewedByUid: typeof d.revisada_por_uid === 'string' && d.revisada_por_uid ? d.revisada_por_uid : undefined,
+    reviewedByName: typeof d.revisada_por_nombre === 'string' && d.revisada_por_nombre ? d.revisada_por_nombre : undefined,
+    reviewedAt: typeof d.revisada_at === 'string' && d.revisada_at ? d.revisada_at : undefined,
+    deliveredAt: String(d.entregado_at || toIsoDate(d.created_at)),
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+export function subscribeDeliveryProofsForAdmin(
+  cb: (proofs: DeliveryProofRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.DELIVERY_PROOFS),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => mapDeliveryProofDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => b.deliveredAt.localeCompare(a.deliveredAt))
+      );
+    },
+    (err) => forwardSnapshotError(err, COLLECTIONS.DELIVERY_PROOFS, onError)
+  );
+}
+
+export async function adminMarkDeliveryProofReviewed(
+  proof: DeliveryProofRecord,
+  admin: { uid: string; name: string }
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  try {
+    await updateDoc(doc(db, COLLECTIONS.DELIVERY_PROOFS, proof.id), {
+      revisada_admin: true,
+      revisada_por_uid: admin.uid,
+      revisada_por_nombre: admin.name.trim().slice(0, 120) || 'Admin',
+      revisada_at: nowIso,
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DELIVERY_PROOFS}/${proof.id}`);
+    }
+    throw err;
+  }
+
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: 'EVIDENCIA_ENTREGA_REVISADA',
+    targetType: proof.sourceType,
+    targetId: proof.referenceId,
+    details: `Evidencia de ${proof.storeName} revisada por Administración`,
+  });
 }
 
 export async function verifyDespensaSalePayment(
@@ -8370,16 +8979,6 @@ export async function verifyDespensaSalePayment(
         ? []
         : await Promise.all(mapped.items.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId))));
 
-      tx.update(saleRef, {
-        pago_verificado: true,
-        stock_descontado: true,
-        estado: 'pagado_verificado',
-        ...(cleanMethodNote ? { metodo_pago_detalle: cleanMethodNote } : {}),
-        ...(cleanNotes ? { notas: cleanNotes } : {}),
-        verificado_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-      });
-
       if (!alreadyDeducted) {
         for (let i = 0; i < mapped.items.length; i++) {
           const item = mapped.items[i];
@@ -8396,6 +8995,19 @@ export async function verifyDespensaSalePayment(
             );
           }
         }
+      }
+
+      tx.update(saleRef, {
+        pago_verificado: true,
+        stock_descontado: true,
+        estado: 'pagado_verificado',
+        ...(cleanMethodNote ? { metodo_pago_detalle: cleanMethodNote } : {}),
+        ...(cleanNotes ? { notas: cleanNotes } : {}),
+        verificado_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+
+      if (!alreadyDeducted) {
         for (let i = 0; i < mapped.items.length; i++) {
           const item = mapped.items[i];
           const snap = prodSnapshots[i];

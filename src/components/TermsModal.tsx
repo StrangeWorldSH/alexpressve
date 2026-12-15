@@ -1,7 +1,12 @@
 import React from 'react';
 import { FileText, ShieldCheck, X } from 'lucide-react';
 
-export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
+export type TermsAudience = 'all' | 'seller' | 'buyer';
+
+export const TermsDocument: React.FC<{ compact?: boolean; audience?: TermsAudience }> = ({
+  compact = false,
+  audience = 'all',
+}) => {
   return (
     <div
       className={`space-y-4 text-xs text-slate-700 leading-relaxed ${
@@ -15,7 +20,11 @@ export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false
             Términos y Condiciones de Uso Comercial — AlExpressVE Venezuela
           </p>
           <p className="text-[11px] text-slate-600 mt-0.5">
-            Vigente para compradores, comercios y operaciones dentro de la República Bolivariana de Venezuela.
+            {audience === 'seller'
+              ? 'Normativa oficial vigente para comercios y vendedores en la República Bolivariana de Venezuela.'
+              : audience === 'buyer'
+                ? 'Normativa oficial vigente para compradores verificados en la República Bolivariana de Venezuela.'
+                : 'Vigente para compradores, comercios y operaciones dentro de la República Bolivariana de Venezuela.'}
           </p>
         </div>
       </div>
@@ -64,11 +73,12 @@ export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false
       </section>
 
       <section className="space-y-1.5">
-        <h5 className="font-bold text-slate-950">4. Compras Únicamente Pagadas por Adelantado</h5>
+        <h5 className="font-bold text-slate-950">4. Compras Pagadas por Adelantado y Pedidos Fiado</h5>
         <p>
-          AlExpressVE no opera mediante pagos contra entrega, créditos ni reservas/apartados sin pago.
-          Todo pedido nace de un pago verificado por la administración de AlExpressVE a las cuentas
-          centrales oficiales antes de autorizar el despacho por parte del comercio.
+          Las compras en el marketplace se procesan con pago verificado por la administración de
+          AlExpressVE a las cuentas centrales oficiales antes de autorizar el despacho por parte del
+          comercio. Las tiendas con entrega a domicilio habilitada también pueden recibir solicitudes
+          de crédito directo (Fiado) gestionadas en su sección Almacén / Despensa.
         </p>
       </section>
 
@@ -83,19 +93,46 @@ export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false
         </p>
         <p>
           Los fondos pasan a estado <strong>Disponible para transferencia</strong> en cuanto el
-          comercio marca el pedido como <strong>Entregado</strong>. Administración ejecuta y registra
-          manualmente las transferencias hacia el banco, teléfono y cédula registrados por la tienda,
-          cambiando el estado a <strong>Transferencia en proceso</strong> y finalmente a{' '}
-          <strong>Pagado</strong> al adjuntar el comprobante bancario.
+          comercio confirma la entrega como <strong>Entregado</strong> adjuntando la evidencia
+          fotográfica o de video obligatoria. Administración ejecuta y registra manualmente las
+          transferencias hacia el banco, teléfono y cédula registrados por la tienda, cambiando el
+          estado a <strong>Transferencia en proceso</strong> y finalmente a <strong>Pagado</strong>{' '}
+          al adjuntar el comprobante bancario.
         </p>
       </section>
 
       <section className="space-y-1.5">
-        <h5 className="font-bold text-slate-950">6. Seguridad, Moderación y Auditoría</h5>
+        <h5 className="font-bold text-slate-950">
+          6. Evidencia Obligatoria de Entrega por Delivery (Foto o Video)
+        </h5>
+        <ul className="list-disc pl-5 space-y-1">
+          {audience !== 'buyer' && (
+            <li>
+              <strong>Obligación del vendedor / comercio:</strong> cuando vayas a realizar un
+              delivery, en el último paso de confirmación (<strong>Confirmar entrega</strong>) debes
+              tomar obligatoriamente una fotografía o adjuntar una imagen o video real de la entrega.
+              Sin esta imagen o video obligatorio no se podrá completar la entrega, y dicha evidencia
+              se enviará automáticamente a la <strong>Administración de AlExpressVE</strong>.
+            </li>
+          )}
+          {audience !== 'seller' && (
+            <li>
+              <strong>Obligación del comprador:</strong> al solicitar cualquier pedido con delivery,
+              el comprador acepta de forma obligatoria que en cada entrega el comercio o repartidor
+              tome una fotografía (o video de respaldo) al momento de entregar el pedido como prueba
+              verificable para la Administración de AlExpressVE.
+            </li>
+          )}
+        </ul>
+      </section>
+
+      <section className="space-y-1.5">
+        <h5 className="font-bold text-slate-950">7. Seguridad, Moderación y Auditoría</h5>
         <p>
           AlExpressVE podrá suspender cuentas o bloquear productos que incurran en suplantación de
-          identidad, comprobantes falsos, precios engañosos o artículos prohibidos por la legislación
-          venezolana. Todas las acciones administrativas quedan registradas en auditoría.
+          identidad, comprobantes falsos, evidencias de entrega adulteradas, precios engañosos o
+          artículos prohibidos por la legislación venezolana. Todas las acciones administrativas quedan
+          registradas en auditoría.
         </p>
       </section>
     </div>
@@ -105,9 +142,10 @@ export const TermsDocument: React.FC<{ compact?: boolean }> = ({ compact = false
 interface TermsModalProps {
   open: boolean;
   onClose: () => void;
+  audience?: TermsAudience;
 }
 
-export const TermsModal: React.FC<TermsModalProps> = ({ open, onClose }) => {
+export const TermsModal: React.FC<TermsModalProps> = ({ open, onClose, audience = 'all' }) => {
   if (!open) return null;
 
   return (
@@ -126,6 +164,7 @@ export const TermsModal: React.FC<TermsModalProps> = ({ open, onClose }) => {
             <div>
               <h3 id="terms-modal-title" className="font-display text-base font-extrabold text-slate-950">
                 Términos y Condiciones
+                {audience === 'seller' ? ' del Vendedor' : audience === 'buyer' ? ' del Comprador' : ''}
               </h3>
               <p className="text-xs text-slate-800">AlExpressVE · Normativa oficial en Venezuela</p>
             </div>
@@ -141,7 +180,7 @@ export const TermsModal: React.FC<TermsModalProps> = ({ open, onClose }) => {
         </header>
 
         <div className="p-5 overflow-y-auto flex-1">
-          <TermsDocument />
+          <TermsDocument audience={audience} />
         </div>
 
         <footer className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex justify-end">

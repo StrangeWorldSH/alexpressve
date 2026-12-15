@@ -280,7 +280,7 @@ test('Static host client guards prevent 404/405 API errors and parse dolarvzla c
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('API_HTTP_${resp.status}'), false);
   assert.equal(apiCode.includes('d.current?.usd'), true);
-  assert.equal(apiCode.includes('STATIC_NO_BACKEND_AI'), true);
+  assert.equal(apiCode.includes('askHelpAssistantClientFallback'), true);
   assert.equal(apiCode.includes('resolveRuntimeApiBaseUrl'), true);
   assert.equal(apiCode.includes('sanitizeApiBaseUrl'), true);
   assert.equal(apiCode.includes("url.startsWith('/api/') &&\n    !ENV_API_BASE_URL"), false);
@@ -601,7 +601,8 @@ test('Buyer cart Realizar shows Pago Móvil, Transferencia, and Fiado (disabled 
   const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
   assert.equal(rulesCode.includes("incoming().get('origen', '') == 'comprador_online'"), true);
   assert.equal(rulesCode.includes('delivery_habilitado == true'), true);
-  assert.equal(rulesCode.includes("incoming().entrega_estado in ['en_camino', 'entregado']"), true);
+  assert.equal(rulesCode.includes("incoming().entrega_estado == 'en_camino'"), true);
+  assert.equal(rulesCode.includes("incoming().entrega_estado == 'entregado'"), true);
 });
 
 test('APK permissions flow opens Ajustes -> Aplicaciones -> AlExpressVE on Habilitar and displays Permisos a activar', () => {
@@ -1240,7 +1241,8 @@ test('Fiado checkout rules, stock-only updates, and direct delivery completion w
   );
   assert.equal(
     rules.includes("incoming().estado == 'Entregado'") &&
-      rules.includes("incoming().estado_liquidacion == 'Disponible para transferencia' && incoming().archivado == true"),
+      rules.includes("incoming().estado_liquidacion == 'Disponible para transferencia'") &&
+      rules.includes('incoming().archivado == true'),
     true
   );
 
@@ -1264,4 +1266,160 @@ test('Fiado checkout rules, stock-only updates, and direct delivery completion w
   const invoked = [...codeWithoutComments.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g)].map((m) => m[1]);
   const undefinedFns = [...new Set(invoked.filter((fn) => !definedFns.has(fn) && !ruleBuiltins.has(fn)))];
   assert.deepEqual(undefinedFns, [], `Undefined helper functions in firestore.rules: ${undefinedFns.join(', ')}`);
+
+  // console.txt must stay an exact copy of firestore.rules for Firebase Console paste
+  const consoleTxt = fs.readFileSync('console.txt', 'utf8');
+  assert.equal(consoleTxt, rules, 'console.txt must stay synced byte-for-byte with firestore.rules');
+
+  // All helper functions must be declared before collection match blocks, with no ternary operators
+  const firstCollectionMatchIdx = codeWithoutComments.indexOf('match /admins_alexpress/');
+  const lastFnIdx = codeWithoutComments.lastIndexOf('function ');
+  assert.ok(firstCollectionMatchIdx > 0 && lastFnIdx < firstCollectionMatchIdx, 'All helper functions must be declared before collection match blocks');
+  assert.equal(/\?[^?]*:/.test(codeWithoutComments), false, 'firestore.rules should avoid ternary operators for maximum compiler compatibility');
 });
+
+test('Mandatory delivery photo/video proof flow enforces buyer & seller terms, rules, modal capture, and Admin inbox', () => {
+  const termsCode = fs.readFileSync('src/components/TermsModal.tsx', 'utf8');
+  assert.equal(termsCode.includes('6. Evidencia Obligatoria de Entrega por Delivery (Foto o Video)'), true);
+  assert.equal(termsCode.includes('Confirmar entrega'), true);
+  assert.equal(termsCode.includes('Obligación del comprador'), true);
+
+  const authPortalCode = fs.readFileSync('src/components/AuthPortal.tsx', 'utf8');
+  assert.equal(authPortalCode.includes('audience="seller"'), true);
+
+  const buyerAuthCode = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
+  assert.equal(buyerAuthCode.includes('audience="buyer"'), true);
+  assert.equal(buyerAuthCode.includes('acceptedBuyerTerms'), true);
+
+  const buyerCode = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  assert.equal(buyerCode.includes('Condición de delivery:'), true);
+  assert.equal(buyerCode.includes('Ver Términos del Comprador'), true);
+  assert.equal(buyerCode.includes('audience="buyer"'), true);
+
+  const modalCode = fs.readFileSync('src/components/DeliveryProofModal.tsx', 'utf8');
+  assert.equal(modalCode.includes('uploadDeliveryProofDataUrl'), true);
+  assert.equal(modalCode.includes('uploadDeliveryProofAsset'), true);
+  assert.equal(modalCode.includes('accept="image/*,video/*"'), true);
+  assert.equal(modalCode.includes('Confirmar entrega y enviar al Admin'), true);
+
+  const merchantCode = fs.readFileSync('src/components/MerchantDashboard.tsx', 'utf8');
+  assert.equal(merchantCode.includes('<DeliveryProofModal'), true);
+  assert.equal(merchantCode.includes('setDeliveryProofTarget(so)'), true);
+  assert.equal(merchantCode.includes('updateSubOrderFulfillment(deliveryProofTarget, \'Entregado\', undefined, proof)'), true);
+
+  const despensaCode = fs.readFileSync('src/components/DespensaPanel.tsx', 'utf8');
+  assert.equal(despensaCode.includes('<DeliveryProofModal'), true);
+  assert.equal(despensaCode.includes('setDeliveryProofTarget(s)'), true);
+  assert.equal(despensaCode.includes("updateDespensaDeliveryStatus(deliveryProofTarget, 'entregado', proof)"), true);
+
+  const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
+  assert.equal(adminCode.includes('subscribeDeliveryProofsForAdmin'), true);
+  assert.equal(adminCode.includes('adminMarkDeliveryProofReviewed'), true);
+  assert.equal(adminCode.includes('7b. Evidencias Entrega'), true);
+  assert.equal(adminCode.includes("section === 'evidencias'"), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('COLLECTIONS.DELIVERY_PROOFS'), true);
+  assert.equal(apiCode.includes('export async function uploadDeliveryProofAsset'), true);
+  assert.equal(apiCode.includes('export async function uploadDeliveryProofDataUrl'), true);
+  assert.equal(apiCode.includes('export function subscribeDeliveryProofsForAdmin'), true);
+  assert.equal(apiCode.includes('export async function adminMarkDeliveryProofReviewed'), true);
+
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rulesCode.includes('function hasValidEmbeddedDeliveryProof(data)'), true);
+  assert.equal(rulesCode.includes('function isValidDeliveryProof(data)'), true);
+  assert.equal(rulesCode.includes('match /evidencias_entrega/{proofId}'), true);
+
+  const storageCode = fs.readFileSync('storage.rules', 'utf8');
+  assert.equal(storageCode.includes('match /entregas/{uid}/{fileName}'), true);
+
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8'));
+  assert.equal(Boolean(blueprint.entities?.DeliveryProof), true);
+  assert.equal(Boolean(blueprint.firestore?.['/evidencias_entrega/{proofId}']), true);
+});
+
+test('APK/FreeWebToApk compatibility: google-services.json, sw.js, cryptoCompat, WebView Firestore/CORS, and local AI fallback', async () => {
+  // 1. google-services.json matches Firebase project & Android package
+  assert.equal(fs.existsSync('google-services.json'), true);
+  const gs = JSON.parse(fs.readFileSync('google-services.json', 'utf8'));
+  assert.equal(gs.project_info?.project_id, 'marketplaceomnicanal');
+  assert.equal(gs.project_info?.project_number, '584833272263');
+  assert.equal(gs.client?.[0]?.client_info?.android_client_info?.package_name, 'com.alexpressve.app');
+  assert.equal(gs.client?.[0]?.api_key?.[0]?.current_key, 'AIzaSyAHQaVRr2aTnhCY4tRcLsfgbHAGC8XFQ98');
+
+  // 2. Service Worker & cellular notification helpers
+  assert.equal(fs.existsSync('public/sw.js'), true);
+  const swCode = fs.readFileSync('public/sw.js', 'utf8');
+  assert.equal(swCode.includes('showNotification') && swCode.includes('notificationclick'), true);
+
+  const notifCode = fs.readFileSync('src/lib/notifications.ts', 'utf8');
+  assert.equal(notifCode.includes('registerNotificationServiceWorker'), true);
+  assert.equal(notifCode.includes('showNativeLocalNotificationIfAvailable'), true);
+  assert.equal(notifCode.includes('subscribeInAppNotificationToast'), true);
+
+  // 3. WebView pure-JS SHA-256 & v2 secret encryption fallback (even when crypto.subtle is missing)
+  const { sha256Sync, bytesToHex, encryptSecretWithCompat, decryptSecretWithCompat, safeRandomUuid } =
+    await import('../src/lib/cryptoCompat.ts');
+  const abcHash = bytesToHex(sha256Sync(new TextEncoder().encode('abc')));
+  assert.equal(abcHash, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  assert.match(safeRandomUuid(), /^[0-9a-f-]{36}$/i);
+
+  const encV1OrV2 = await encryptSecretWithCompat('ClaveSegura123', 'AEV-TEST-SECRET-KEY');
+  const decryptedOk = await decryptSecretWithCompat(
+    encV1OrV2 as unknown as Record<string, unknown>,
+    'ClaveSegura123'
+  );
+  assert.equal(decryptedOk, 'AEV-TEST-SECRET-KEY');
+
+  // Explicitly test v2 round-trip and tamper/wrong-password rejection
+  const origSubtle = globalThis.crypto?.subtle;
+  const fakeSubtleDesc = origSubtle ? Object.getOwnPropertyDescriptor(Crypto.prototype, 'subtle') : undefined;
+  let v2Record: Record<string, unknown> | null = null;
+  if (origSubtle) {
+    Object.defineProperty(globalThis.crypto, 'subtle', { configurable: true, get: () => undefined });
+    try {
+      v2Record = (await encryptSecretWithCompat('ClaveWebView99', 'AEV-WEBVIEW-KEY')) as unknown as Record<
+        string,
+        unknown
+      >;
+    } finally {
+      if (fakeSubtleDesc) {
+        Object.defineProperty(Crypto.prototype, 'subtle', fakeSubtleDesc);
+      }
+      delete (globalThis.crypto as { subtle?: unknown }).subtle;
+    }
+  } else {
+    v2Record = (await encryptSecretWithCompat('ClaveWebView99', 'AEV-WEBVIEW-KEY')) as unknown as Record<
+      string,
+      unknown
+    >;
+  }
+  assert.ok(v2Record && v2Record.secret_key_version === 2);
+  assert.equal(await decryptSecretWithCompat(v2Record, 'ClaveWebView99'), 'AEV-WEBVIEW-KEY');
+  assert.equal(await decryptSecretWithCompat(v2Record, 'OtraClaveMala'), null);
+
+  // 4. WebView Firestore long polling & persistence cascade (never setting mutually exclusive flags together)
+  const firebaseCode = fs.readFileSync('src/lib/firebase.ts', 'utf8');
+  assert.equal(firebaseCode.includes('experimentalForceLongPolling: true'), true);
+  assert.equal(firebaseCode.includes('experimentalAutoDetectLongPolling: true'), true);
+  assert.equal(firebaseCode.includes('inMemoryPersistence'), true);
+
+  // 5. Client-side Firestore AI fallback, APK CORS origins, and cloud APK workflow
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('askHelpAssistantClientFallback'), true);
+  assert.equal(apiCode.includes('appassets.androidplatform.net'), true);
+  assert.equal(apiCode.includes('ais-pre-myc6no4m3f2fdl7kgh2yne'), false);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('appassets\\.androidplatform\\.net'), true);
+  assert.equal(serverCode.includes("origin.startsWith('content://')"), true);
+
+  assert.equal(fs.existsSync('.github/workflows/build-apk.yml'), true);
+  const psScript = fs.readFileSync('scripts/build-android-apk.ps1', 'utf8');
+  assert.equal(psScript.includes('google-services.json'), true);
+  assert.equal(psScript.includes('showLocalNotification'), true);
+  assert.equal(psScript.includes('@capacitor/push-notifications'), true);
+});
+
+
+

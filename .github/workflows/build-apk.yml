@@ -1,0 +1,110 @@
+name: Build AlExpressVE Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      modulo:
+        description: 'Módulo inicial del APK'
+        required: true
+        default: 'compradores'
+        type: choice
+        options:
+          - compradores
+          - comercios
+          - admin
+      build_type:
+        description: 'Tipo de compilación Gradle'
+        required: true
+        default: 'debug'
+        type: choice
+        options:
+          - debug
+          - release
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install dependencies and Capacitor Android plugins
+        run: |
+          npm ci || npm install
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android @capacitor/geolocation @capacitor/camera @capacitor/app @capacitor/push-notifications
+
+      - name: Build production web bundle
+        env:
+          VITE_DEFAULT_MODULE: ${{ inputs.modulo }}
+          VITE_API_BASE_URL: https://alexpressve-backend-production.up.railway.app
+          VITE_PUBLIC_WEB_URL: https://alexpressve-backend-production.up.railway.app
+        run: npm run build
+
+      - name: Initialize and sync Capacitor Android with google-services.json
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          if [ -f "google-services.json" ] && [ -d "android/app" ]; then
+            cp google-services.json android/app/google-services.json
+          fi
+          npx cap sync android
+
+      - name: Configure AndroidManifest permissions
+        run: |
+          node -e "
+            const fs = require('fs');
+            const manifestPath = 'android/app/src/main/AndroidManifest.xml';
+            if (!fs.existsSync(manifestPath)) process.exit(0);
+            let xml = fs.readFileSync(manifestPath, 'utf8');
+            const perms = [
+              'android.permission.INTERNET',
+              'android.permission.CAMERA',
+              'android.permission.RECORD_AUDIO',
+              'android.permission.ACCESS_FINE_LOCATION',
+              'android.permission.ACCESS_COARSE_LOCATION',
+              'android.permission.POST_NOTIFICATIONS',
+              'android.permission.READ_MEDIA_IMAGES',
+            ];
+            for (const p of perms) {
+              if (!xml.includes(p)) {
+                xml = xml.replace('<application', '    <uses-permission android:name=\"' + p + '\" />\n    <application');
+              }
+            }
+            fs.writeFileSync(manifestPath, xml);
+          "
+
+      - name: Compile APK with Gradle
+        run: |
+          cd android
+          chmod +x gradlew
+          if [ "${{ inputs.build_type }}" = "release" ]; then
+            ./gradlew assembleRelease
+          else
+            ./gradlew assembleDebug
+          fi
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alexpressve-${{ inputs.modulo }}-${{ inputs.build_type }}-apk
+          path: android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error

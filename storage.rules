@@ -57,5 +57,13 @@ service firebase.storage {
         && request.resource.size < 6 * 1024 * 1024
         && request.resource.contentType.matches('image/.*|application/pdf|text/plain');
     }
+
+    // Mandatory seller delivery proof photos & videos sent to Admin
+    match /entregas/{uid}/{fileName} {
+      allow read: if isOwner(uid) || isAdminEmail();
+      allow write: if isOwner(uid)
+        && request.resource.size < 20 * 1024 * 1024
+        && request.resource.contentType.matches('image/.*|video/.*');
+    }
   }
 }

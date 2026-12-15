@@ -58,6 +58,7 @@ import type {
 } from '../types';
 import { PasswordInput } from './PasswordInput';
 import { PasswordRecoveryPanel } from './PasswordRecoveryPanel';
+import { TermsDocument, TermsModal } from './TermsModal';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 
 interface BuyerAuthAndKycProps {
@@ -119,6 +120,8 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
   const [regEmail, setRegEmail] = useState('');
   const [regPass, setRegPass] = useState('');
   const [biometricConsent, setBiometricConsent] = useState(false);
+  const [acceptedBuyerTerms, setAcceptedBuyerTerms] = useState(false);
+  const [showTermsModal, setShowTermsModal] = useState(false);
 
   // Email OTP for buyer registration & recovery panel
   const [regPhase, setRegPhase] = useState<'form' | 'otp'>('form');
@@ -333,6 +336,10 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     }
     if (!biometricConsent) {
       setErrorMsg('Debes marcar la casilla de consentimiento biométrico para continuar con la verificación.');
+      return;
+    }
+    if (!acceptedBuyerTerms) {
+      setErrorMsg('Debes aceptar los Términos y Condiciones del Comprador, incluyendo la foto obligatoria en cada delivery.');
       return;
     }
 
@@ -1605,6 +1612,35 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                         </span>
                       </label>
 
+                      <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-extrabold text-slate-950">
+                            Términos y Condiciones del Comprador
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setShowTermsModal(true)}
+                            className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
+                          >
+                            Leer documento completo
+                          </button>
+                        </div>
+                        <div className="p-2.5 rounded-lg bg-white border border-amber-200/80">
+                          <TermsDocument compact audience="buyer" />
+                        </div>
+                        <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={acceptedBuyerTerms}
+                            onChange={(e) => setAcceptedBuyerTerms(e.target.checked)}
+                            className="mt-0.5 w-4 h-4 accent-amber-500 shrink-0"
+                          />
+                          <span className="font-semibold">
+                            Acepto los Términos y Condiciones del Comprador y confirmo que en cada delivery debo aceptar obligatoriamente que el vendedor o repartidor tome una fotografía de entrega para Administración.
+                          </span>
+                        </label>
+                      </div>
+
                       <button
                         type="submit"
                         disabled={busy}
@@ -1627,6 +1663,7 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
           )}
         </AnimatePresence>
       </div>
+      <TermsModal open={showTermsModal} onClose={() => setShowTermsModal(false)} audience="buyer" />
     </div>
   );
 };

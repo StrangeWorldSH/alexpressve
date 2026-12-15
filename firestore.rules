@@ -619,7 +619,8 @@ service cloud.firestore {
           'tipo_pago', 'metodo_pago_detalle', 'pago_verificado', 'stock_descontado',
           'comprador_confirmado', 'comprador_confirmado_at', 'vendedor_confirmado', 'vendedor_confirmado_at',
           'estado', 'items', 'total_unidades', 'total_usd', 'total_ves', 'tasa_bcv',
-          'notas', 'verificado_at', 'created_at', 'updated_at'
+          'notas', 'evidencia_entrega_url', 'evidencia_entrega_tipo', 'evidencia_entrega_at', 'evidencia_entrega_notas',
+          'verificado_at', 'created_at', 'updated_at'
         ])
         && isValidId(data.vendedor_uid)
         && (!('slug_tienda' in data) || isValidSlug(data.slug_tienda))
@@ -654,6 +655,10 @@ service cloud.firestore {
         && (data.total_ves is int || data.total_ves is float) && data.total_ves >= 0
         && (data.tasa_bcv is int || data.tasa_bcv is float) && data.tasa_bcv >= 0
         && (!('notas' in data) || (data.notas is string && data.notas.size() <= 400))
+        && (!('evidencia_entrega_url' in data) || (data.evidencia_entrega_url is string && data.evidencia_entrega_url.size() <= 500000))
+        && (!('evidencia_entrega_tipo' in data) || data.evidencia_entrega_tipo in ['image', 'video'])
+        && (!('evidencia_entrega_at' in data) || (data.evidencia_entrega_at is string && data.evidencia_entrega_at.size() <= 60))
+        && (!('evidencia_entrega_notas' in data) || (data.evidencia_entrega_notas is string && data.evidencia_entrega_notas.size() <= 400))
         && (!('verificado_at' in data) || data.verificado_at is timestamp || (data.verificado_at is string && data.verificado_at.size() <= 50))
         && data.created_at is timestamp
         && data.updated_at is timestamp;
@@ -713,6 +718,131 @@ service cloud.firestore {
         && data.remitente_nombre is string && data.remitente_nombre.size() >= 1 && data.remitente_nombre.size() <= 120
         && data.texto is string && data.texto.size() >= 1 && data.texto.size() <= 1500
         && data.created_at is timestamp;
+    }
+
+    function isValidLocalAiConfigDoc(data) {
+      return data.keys().hasAll(['modo', 'activa', 'habilitada_principal', 'probada_ok', 'updated_by', 'updated_at'])
+        && data.keys().hasOnly([
+          'modo',
+          'activa',
+          'habilitada_principal',
+          'probada_ok',
+          'ultimo_test_resumen',
+          'ultimo_test_at',
+          'updated_by',
+          'updated_at'
+        ])
+        && data.modo == 'local_sin_api'
+        && data.activa is bool
+        && data.habilitada_principal is bool
+        && data.probada_ok is bool
+        && (!data.habilitada_principal || (data.activa && data.probada_ok))
+        && (!('ultimo_test_resumen' in data) || (data.ultimo_test_resumen is string && data.ultimo_test_resumen.size() <= 400))
+        && (!('ultimo_test_at' in data) || (data.ultimo_test_at is string && data.ultimo_test_at.size() <= 60))
+        && data.updated_by is string && data.updated_by == request.auth.uid
+        && data.updated_at == request.time;
+    }
+
+    function isValidPlatformApiKeyEntry(data, apiKeyId) {
+      return data.keys().hasAll(['provider', 'label', 'api_key', 'activa', 'origen', 'updated_at', 'updated_by'])
+        && data.keys().hasOnly([
+          'provider',
+          'label',
+          'api_key',
+          'api_keys',
+          'database_id',
+          'project_id',
+          'auth_domain',
+          'app_id',
+          'storage_bucket',
+          'modo',
+          'habilitada_principal',
+          'probada_ok',
+          'ultimo_test_resumen',
+          'ultimo_test_at',
+          'activa',
+          'origen',
+          'updated_at',
+          'updated_by'
+        ])
+        && data.provider in [
+          'database',
+          'ia_local',
+          'groq',
+          'gemini',
+          'openrouter',
+          'mistral',
+          'cerebras',
+          'google_maps'
+        ]
+        && data.provider == apiKeyId
+        && data.label is string && data.label.size() >= 2 && data.label.size() <= 120
+        && data.api_key is string && data.api_key.size() <= 2000
+        && (!('api_keys' in data) || (data.api_keys is string && data.api_keys.size() <= 4000))
+        && (!('database_id' in data) || (data.database_id is string && data.database_id.size() <= 160))
+        && (!('project_id' in data) || (data.project_id is string && data.project_id.size() <= 120))
+        && (!('auth_domain' in data) || (data.auth_domain is string && data.auth_domain.size() <= 160))
+        && (!('app_id' in data) || (data.app_id is string && data.app_id.size() <= 160))
+        && (!('storage_bucket' in data) || (data.storage_bucket is string && data.storage_bucket.size() <= 160))
+        && (!('modo' in data) || (data.modo is string && data.modo.size() <= 40))
+        && (!('habilitada_principal' in data) || data.habilitada_principal is bool)
+        && (!('probada_ok' in data) || data.probada_ok is bool)
+        && (!('ultimo_test_resumen' in data) || (data.ultimo_test_resumen is string && data.ultimo_test_resumen.size() <= 400))
+        && (!('ultimo_test_at' in data) || (data.ultimo_test_at is string && data.ultimo_test_at.size() <= 60))
+        && data.activa is bool
+        && data.origen in ['firebase_config', 'admin_panel', 'server_env']
+        && data.updated_by is string && data.updated_by == request.auth.uid
+        && data.updated_at == request.time;
+    }
+
+    function hasValidEmbeddedDeliveryProof(data) {
+      return ('evidencia_entrega_url' in data)
+        && data.evidencia_entrega_url is string
+        && data.evidencia_entrega_url.size() >= 5
+        && data.evidencia_entrega_url.size() <= 500000
+        && ('evidencia_entrega_tipo' in data)
+        && data.evidencia_entrega_tipo in ['image', 'video']
+        && ('evidencia_entrega_at' in data)
+        && data.evidencia_entrega_at is string
+        && data.evidencia_entrega_at.size() >= 5
+        && data.evidencia_entrega_at.size() <= 60
+        && (!('evidencia_entrega_notas' in data) || (data.evidencia_entrega_notas is string && data.evidencia_entrega_notas.size() <= 400));
+    }
+
+    function isValidDeliveryProof(data) {
+      return data.keys().hasAll([
+          'tipo_origen', 'referencia_id', 'vendedor_uid', 'nombre_tienda',
+          'nombre_comprador', 'direccion_entrega', 'evidencia_url', 'evidencia_tipo',
+          'revisada_admin', 'entregado_at', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'tipo_origen', 'referencia_id', 'compra_general_id', 'vendedor_uid',
+          'nombre_tienda', 'slug_tienda', 'comprador_uid', 'nombre_comprador',
+          'telefono_comprador', 'direccion_entrega', 'evidencia_url', 'evidencia_tipo',
+          'notas', 'total_usd', 'revisada_admin', 'revisada_por_uid',
+          'revisada_por_nombre', 'revisada_at', 'entregado_at', 'created_at', 'updated_at'
+        ])
+        && data.tipo_origen in ['subpedido', 'fiado_despensa']
+        && isValidId(data.referencia_id)
+        && (!('compra_general_id' in data) || (data.compra_general_id is string && data.compra_general_id.size() <= 128))
+        && isValidId(data.vendedor_uid)
+        && data.nombre_tienda is string && data.nombre_tienda.size() >= 1 && data.nombre_tienda.size() <= 120
+        && (!('slug_tienda' in data) || (data.slug_tienda is string && data.slug_tienda.size() <= 80))
+        && (!('comprador_uid' in data) || (data.comprador_uid is string && data.comprador_uid.size() <= 128))
+        && data.nombre_comprador is string && data.nombre_comprador.size() >= 2 && data.nombre_comprador.size() <= 120
+        && (!('telefono_comprador' in data) || (data.telefono_comprador is string && data.telefono_comprador.size() <= 30))
+        && data.direccion_entrega is string && data.direccion_entrega.size() >= 3 && data.direccion_entrega.size() <= 300
+        && data.evidencia_url is string && data.evidencia_url.size() >= 5 && data.evidencia_url.size() <= 500000
+        && data.evidencia_tipo in ['image', 'video']
+        && (!('notas' in data) || (data.notas is string && data.notas.size() <= 400))
+        && (!('total_usd' in data) || ((data.total_usd is int || data.total_usd is float) && data.total_usd >= 0))
+        && data.revisada_admin is bool
+        && (!('revisada_por_uid' in data) || (data.revisada_por_uid is string && data.revisada_por_uid.size() <= 128))
+        && (!('revisada_por_nombre' in data) || (data.revisada_por_nombre is string && data.revisada_por_nombre.size() <= 120))
+        && (!('revisada_at' in data) || (data.revisada_at is string && data.revisada_at.size() <= 60))
+        && data.entregado_at is string && data.entregado_at.size() >= 5 && data.entregado_at.size() <= 60
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
     }
 
     // 0. Admin Roles Directory (with up to 3 authorized devices per admin)
@@ -786,29 +916,6 @@ service cloud.firestore {
       allow delete: if isSuperAdmin() && isValidId(docId) && docId != request.auth.uid;
     }
 
-    function isValidLocalAiConfigDoc(data) {
-      return data.keys().hasAll(['modo', 'activa', 'habilitada_principal', 'probada_ok', 'updated_by', 'updated_at'])
-        && data.keys().hasOnly([
-          'modo',
-          'activa',
-          'habilitada_principal',
-          'probada_ok',
-          'ultimo_test_resumen',
-          'ultimo_test_at',
-          'updated_by',
-          'updated_at'
-        ])
-        && data.modo == 'local_sin_api'
-        && data.activa is bool
-        && data.habilitada_principal is bool
-        && data.probada_ok is bool
-        && (!data.habilitada_principal || (data.activa && data.probada_ok))
-        && (!('ultimo_test_resumen' in data) || (data.ultimo_test_resumen is string && data.ultimo_test_resumen.size() <= 400))
-        && (!('ultimo_test_at' in data) || (data.ultimo_test_at is string && data.ultimo_test_at.size() <= 60))
-        && data.updated_by is string && data.updated_by == request.auth.uid
-        && data.updated_at == request.time;
-    }
-
     // 0b. Platform Configuration (public safe config + restricted admin payment security vault)
     match /configuracion_alexpress/{configId} {
       allow get: if configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'ia_local']
@@ -850,58 +957,6 @@ service cloud.firestore {
         && incoming().updated_at is timestamp
         && incoming().updated_by == request.auth.uid;
       allow delete: if false;
-    }
-
-    function isValidPlatformApiKeyEntry(data, apiKeyId) {
-      return data.keys().hasAll(['provider', 'label', 'api_key', 'activa', 'origen', 'updated_at', 'updated_by'])
-        && data.keys().hasOnly([
-          'provider',
-          'label',
-          'api_key',
-          'api_keys',
-          'database_id',
-          'project_id',
-          'auth_domain',
-          'app_id',
-          'storage_bucket',
-          'modo',
-          'habilitada_principal',
-          'probada_ok',
-          'ultimo_test_resumen',
-          'ultimo_test_at',
-          'activa',
-          'origen',
-          'updated_at',
-          'updated_by'
-        ])
-        && data.provider in [
-          'database',
-          'ia_local',
-          'groq',
-          'gemini',
-          'openrouter',
-          'mistral',
-          'cerebras',
-          'google_maps'
-        ]
-        && data.provider == apiKeyId
-        && data.label is string && data.label.size() >= 2 && data.label.size() <= 120
-        && data.api_key is string && data.api_key.size() <= 2000
-        && (!('api_keys' in data) || (data.api_keys is string && data.api_keys.size() <= 4000))
-        && (!('database_id' in data) || (data.database_id is string && data.database_id.size() <= 160))
-        && (!('project_id' in data) || (data.project_id is string && data.project_id.size() <= 120))
-        && (!('auth_domain' in data) || (data.auth_domain is string && data.auth_domain.size() <= 160))
-        && (!('app_id' in data) || (data.app_id is string && data.app_id.size() <= 160))
-        && (!('storage_bucket' in data) || (data.storage_bucket is string && data.storage_bucket.size() <= 160))
-        && (!('modo' in data) || (data.modo is string && data.modo.size() <= 40))
-        && (!('habilitada_principal' in data) || data.habilitada_principal is bool)
-        && (!('probada_ok' in data) || data.probada_ok is bool)
-        && (!('ultimo_test_resumen' in data) || (data.ultimo_test_resumen is string && data.ultimo_test_resumen.size() <= 400))
-        && (!('ultimo_test_at' in data) || (data.ultimo_test_at is string && data.ultimo_test_at.size() <= 60))
-        && data.activa is bool
-        && data.origen in ['firebase_config', 'admin_panel', 'server_env']
-        && data.updated_by is string && data.updated_by == request.auth.uid
-        && data.updated_at == request.time;
     }
 
     // Admin-only API Keys subcollection storing Database, Local AI, Google Maps, and AI providers under configuracion_alexpress/plataforma/API Keys
@@ -1064,7 +1119,7 @@ service cloud.firestore {
         && incoming().updated_at == request.time;
       allow update: if isValidId(merchantId)
         && incoming().get('uid', merchantId) == existing().get('uid', merchantId)
-        && incoming().get('created_at', null) == existing().get('created_at', null)
+        && (!('created_at' in existing()) || (('created_at' in incoming()) && incoming().created_at == existing().created_at))
         && incoming().get('rol', 'vendedor') == existing().get('rol', 'vendedor')
         && incoming().get('es_administrador', false) == existing().get('es_administrador', false)
         && incoming().updated_at == request.time
@@ -1072,7 +1127,7 @@ service cloud.firestore {
           (
             isOwner(merchantId)
             && isValidMerchantOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
-            && (!('verificado' in existing()) ? incoming().get('verificado', false) == false : incoming().verificado == existing().verificado)
+            && ((!('verificado' in existing()) && incoming().get('verificado', false) == false) || (('verificado' in existing()) && incoming().verificado == existing().verificado))
             && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
             && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
             && incoming().get('verificacion_estado', existing().get('verificacion_estado', 'unverified')) in ['unverified', 'pending_review', existing().get('verificacion_estado', 'unverified')]
@@ -1310,7 +1365,7 @@ service cloud.firestore {
                 && incoming().stock <= existing().stock
                 && (!('ventas_totales' in incoming().diff(existing()).affectedKeys()) || (incoming().ventas_totales is int && (!('ventas_totales' in existing()) || !(existing().ventas_totales is int) || incoming().ventas_totales >= existing().ventas_totales)))
                 && (!('disponible' in incoming().diff(existing()).affectedKeys()) || incoming().disponible is bool)
-                && (incoming().stock == 0 ? incoming().get('disponible', false) == false : true)
+                && (incoming().stock > 0 || incoming().get('disponible', false) == false)
               ) || (
                 incoming().diff(existing()).affectedKeys().hasOnly(['calificacion_promedio', 'calificacion_total', 'updated_at'])
                 && (incoming().calificacion_promedio is int || incoming().calificacion_promedio is float)
@@ -1408,17 +1463,24 @@ service cloud.firestore {
             existing().vendedor_uid == request.auth.uid
             && existing().estado_pago == 'approved'
             && incoming().estado in ['Pedido recibido por la tienda', 'Preparando pedido', 'En camino', 'Entregado', 'Rechazado por tienda']
-            && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'motivo_rechazo', 'estado_liquidacion', 'archivado', 'updated_at'])
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'motivo_rechazo', 'estado_liquidacion', 'archivado',
+              'evidencia_entrega_url', 'evidencia_entrega_tipo', 'evidencia_entrega_at', 'evidencia_entrega_notas',
+              'updated_at'
+            ])
             && (
-              incoming().estado == 'Entregado'
-              ? (incoming().estado_liquidacion == 'Disponible para transferencia' && incoming().archivado == true)
-              : (
+              (
+                incoming().estado == 'Entregado'
+                && incoming().estado_liquidacion == 'Disponible para transferencia'
+                && incoming().archivado == true
+                && hasValidEmbeddedDeliveryProof(incoming())
+              ) || (
                 incoming().estado == 'Rechazado por tienda'
-                ? incoming().estado_liquidacion == 'Cancelado'
-                : (
-                  incoming().estado_liquidacion == existing().estado_liquidacion
-                  && incoming().get('archivado', false) == existing().get('archivado', false)
-                )
+                && incoming().estado_liquidacion == 'Cancelado'
+              ) || (
+                !(incoming().estado in ['Entregado', 'Rechazado por tienda'])
+                && incoming().estado_liquidacion == existing().estado_liquidacion
+                && incoming().get('archivado', false) == existing().get('archivado', false)
               )
             )
           ) ||
@@ -1820,10 +1882,20 @@ service cloud.firestore {
           || (
             existing().vendedor_uid == request.auth.uid
             && existing().get('requiere_entrega', false) == true
-            && incoming().entrega_estado in ['en_camino', 'entregado']
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'entrega_estado', 'updated_at'
-            ])
+            && (
+              (
+                incoming().entrega_estado == 'en_camino'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['entrega_estado', 'updated_at'])
+              )
+              || (
+                incoming().entrega_estado == 'entregado'
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'entrega_estado', 'evidencia_entrega_url', 'evidencia_entrega_tipo',
+                  'evidencia_entrega_at', 'evidencia_entrega_notas', 'updated_at'
+                ])
+                && hasValidEmbeddedDeliveryProof(incoming())
+              )
+            )
           )
           || (
             existing().get('comprador_uid', '') == request.auth.uid
@@ -1969,6 +2041,38 @@ service cloud.firestore {
           );
         allow update, delete: if false;
       }
+    }
+
+    // 19. Mandatory Delivery Evidence Proofs (Sellers -> Admin Console)
+    match /evidencias_entrega/{proofId} {
+      allow get: if isSignedIn() && isValidId(proofId) && (
+        existing().vendedor_uid == request.auth.uid
+        || existing().get('comprador_uid', '') == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().vendedor_uid == request.auth.uid
+        || existing().comprador_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(proofId)
+        && isValidDeliveryProof(incoming())
+        && incoming().vendedor_uid == request.auth.uid
+        && incoming().revisada_admin == false
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isAdmin()
+        && isValidId(proofId)
+        && isValidDeliveryProof(incoming())
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().referencia_id == existing().referencia_id
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'revisada_admin', 'revisada_por_uid', 'revisada_por_nombre', 'revisada_at', 'updated_at'
+        ]);
+      allow delete: if false;
     }
   }
 }

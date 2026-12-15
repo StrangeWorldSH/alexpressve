@@ -302,7 +302,11 @@
         "comision_alexpress_usd": { "type": "number" },
         "ganancia_tienda_usd": { "type": "number" },
         "estado": { "type": "string" },
-        "estado_liquidacion": { "type": "string" }
+        "estado_liquidacion": { "type": "string" },
+        "evidencia_entrega_url": { "type": "string", "maxLength": 500000 },
+        "evidencia_entrega_tipo": { "type": "string", "enum": ["image", "video"] },
+        "evidencia_entrega_at": { "type": "string", "maxLength": 60 },
+        "evidencia_entrega_notas": { "type": "string", "maxLength": 400 }
       },
       "required": ["compra_general_id", "comprador_uid", "vendedor_uid", "subtotal_productos_usd", "costo_delivery_usd", "comision_alexpress_usd", "ganancia_tienda_usd", "estado", "estado_liquidacion"]
     },
@@ -468,6 +472,10 @@
         "total_ves": { "type": "number" },
         "tasa_bcv": { "type": "number" },
         "notas": { "type": "string", "maxLength": 400 },
+        "evidencia_entrega_url": { "type": "string", "maxLength": 500000 },
+        "evidencia_entrega_tipo": { "type": "string", "enum": ["image", "video"] },
+        "evidencia_entrega_at": { "type": "string", "maxLength": 60 },
+        "evidencia_entrega_notas": { "type": "string", "maxLength": 400 },
         "verificado_at": { "type": "string", "maxLength": 50 },
         "created_at": { "type": "string", "format": "date-time" },
         "updated_at": { "type": "string", "format": "date-time" }
@@ -550,6 +558,48 @@
         "texto",
         "created_at"
       ]
+    },
+    "DeliveryProof": {
+      "title": "DeliveryProof",
+      "description": "Mandatory photo or video delivery confirmation submitted by a seller at the final delivery step and reviewed by Administration.",
+      "type": "object",
+      "properties": {
+        "tipo_origen": { "type": "string", "enum": ["subpedido", "fiado_despensa"] },
+        "referencia_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "compra_general_id": { "type": "string", "maxLength": 128 },
+        "vendedor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nombre_tienda": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "slug_tienda": { "type": "string", "maxLength": 80 },
+        "comprador_uid": { "type": "string", "maxLength": 128 },
+        "nombre_comprador": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "telefono_comprador": { "type": "string", "maxLength": 30 },
+        "direccion_entrega": { "type": "string", "minLength": 3, "maxLength": 300 },
+        "evidencia_url": { "type": "string", "minLength": 5, "maxLength": 500000 },
+        "evidencia_tipo": { "type": "string", "enum": ["image", "video"] },
+        "notas": { "type": "string", "maxLength": 400 },
+        "total_usd": { "type": "number" },
+        "revisada_admin": { "type": "boolean" },
+        "revisada_por_uid": { "type": "string", "maxLength": 128 },
+        "revisada_por_nombre": { "type": "string", "maxLength": 120 },
+        "revisada_at": { "type": "string", "maxLength": 60 },
+        "entregado_at": { "type": "string", "maxLength": 60 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "tipo_origen",
+        "referencia_id",
+        "vendedor_uid",
+        "nombre_tienda",
+        "nombre_comprador",
+        "direccion_entrega",
+        "evidencia_url",
+        "evidencia_tipo",
+        "revisada_admin",
+        "entregado_at",
+        "created_at",
+        "updated_at"
+      ]
     }
   },
   "firestore": {
@@ -575,6 +625,7 @@
     "/notificaciones_alexpress/{notifId}": { "schema": { "$ref": "#/entities/Notification" }, "description": "User notifications." },
     "/audit_logs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "System audit log." },
     "/ventas_despensa/{saleId}": { "schema": { "$ref": "#/entities/DespensaSale" }, "description": "Merchant Despensa in-store and fiado sales with payment verification and stock deduction." },
+    "/evidencias_entrega/{proofId}": { "schema": { "$ref": "#/entities/DeliveryProof" }, "description": "Mandatory delivery photo or video proofs sent by sellers to Admin." },
     "/mensajes_tiendas/{chatId}": { "schema": { "$ref": "#/entities/StoreChat" }, "description": "Direct buyer-to-store conversation threads." },
     "/mensajes_tiendas/{chatId}/mensajes/{msgId}": { "schema": { "$ref": "#/entities/StoreChatMessage" }, "description": "Messages inside a buyer-to-store conversation thread." }
   }

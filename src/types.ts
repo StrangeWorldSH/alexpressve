@@ -498,8 +498,47 @@ export interface SubOrder {
   cancellationReason?: string;
   cancellationStatus?: 'none' | 'requested' | 'approved' | 'rejected';
   buyerConfirmedAt?: string;
+  deliveryProofUrl?: string;
+  deliveryProofType?: DeliveryProofMediaType;
+  deliveryProofAt?: string;
+  deliveryProofNotes?: string;
   archived: boolean;
   reviewed: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type DeliveryProofMediaType = 'image' | 'video';
+
+export type DeliveryProofSourceType = 'subpedido' | 'fiado_despensa';
+
+export interface DeliveryProofPayload {
+  url: string;
+  mediaType: DeliveryProofMediaType;
+  notes?: string;
+}
+
+export interface DeliveryProofRecord {
+  id: string;
+  sourceType: DeliveryProofSourceType;
+  referenceId: string;
+  masterPurchaseId?: string;
+  merchantId: string;
+  storeName: string;
+  storeSlug?: string;
+  buyerUid?: string;
+  buyerName: string;
+  buyerPhone?: string;
+  deliveryAddress: string;
+  mediaUrl: string;
+  mediaType: DeliveryProofMediaType;
+  notes?: string;
+  totalUsd?: number;
+  adminReviewed: boolean;
+  reviewedByUid?: string;
+  reviewedByName?: string;
+  reviewedAt?: string;
+  deliveredAt: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -906,6 +945,10 @@ export interface DespensaSaleRecord {
   totalVes: number;
   exchangeRate: number;
   notes?: string;
+  deliveryProofUrl?: string;
+  deliveryProofType?: DeliveryProofMediaType;
+  deliveryProofAt?: string;
+  deliveryProofNotes?: string;
   verifiedAt?: string;
   createdAt: string;
   updatedAt: string;

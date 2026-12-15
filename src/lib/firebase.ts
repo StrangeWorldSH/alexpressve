@@ -1,6 +1,13 @@
 import { initializeApp } from 'firebase/app';
-import { browserLocalPersistence, getAuth, setPersistence } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  browserLocalPersistence,
+  browserSessionPersistence,
+  getAuth,
+  indexedDBLocalPersistence,
+  inMemoryPersistence,
+  setPersistence,
+} from 'firebase/auth';
+import { doc, getDocFromServer, initializeFirestore } from 'firebase/firestore';
 import { getFunctions } from 'firebase/functions';
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -36,6 +43,7 @@ export const COLLECTIONS = {
   TICKET_REPLIES: 'respuestas',
   AI_QUESTIONS: 'preguntas_ia_alexpress',
   DESPENSA_SALES: 'ventas_despensa',
+  DELIVERY_PROOFS: 'evidencias_entrega',
   STORE_CHATS: 'mensajes_tiendas',
   STORE_CHAT_MESSAGES: 'mensajes',
 } as const;
@@ -60,15 +68,64 @@ export const FIREBASE_PUBLIC_CONFIG = {
   storageBucket: String(firebaseConfig.storageBucket || ''),
 } as const;
 
+function detectAndroidOrWebViewRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+  const { protocol, hostname } = window.location;
+  if (
+    protocol === 'capacitor:' ||
+    protocol === 'file:' ||
+    protocol === 'ionic:' ||
+    protocol === 'content:' ||
+    protocol === 'app:'
+  ) {
+    return true;
+  }
+  if (hostname === 'appassets.androidplatform.net') {
+    return true;
+  }
+  if (/;\s*wv\)|FreeWebToApk|Capacitor/i.test(ua)) {
+    return true;
+  }
+  if (/Android/i.test(ua) && hostname === 'localhost') {
+    return true;
+  }
+  return false;
+}
+
+export const isAndroidOrWebViewRuntime = detectAndroidOrWebViewRuntime();
+
 export const firebaseApp = initializeApp(firebaseConfig);
-export const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
+// Note: experimentalForceLongPolling and experimentalAutoDetectLongPolling are mutually exclusive in Firebase v13.
+export const db = initializeFirestore(
+  firebaseApp,
+  isAndroidOrWebViewRuntime
+    ? { experimentalForceLongPolling: true }
+    : { experimentalAutoDetectLongPolling: true },
+  firebaseConfig.firestoreDatabaseId
+);
 export const auth = getAuth(firebaseApp);
 export const storage = getStorage(firebaseApp);
 export const functions = getFunctions(firebaseApp, 'us-central1');
 
-export const persistenceReady = setPersistence(auth, browserLocalPersistence).catch((err) => {
-  console.warn('No se pudo activar la persistencia local de Firebase Auth:', err);
-});
+async function initAuthPersistence(): Promise<void> {
+  const strategies = [
+    indexedDBLocalPersistence,
+    browserLocalPersistence,
+    browserSessionPersistence,
+    inMemoryPersistence,
+  ];
+  for (const strategy of strategies) {
+    try {
+      await setPersistence(auth, strategy);
+      return;
+    } catch {
+      // Try next persistence storage compatible with the current WebView
+    }
+  }
+}
+
+export const persistenceReady = initAuthPersistence();
 
 export enum OperationType {
   CREATE = 'create',

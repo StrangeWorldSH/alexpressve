@@ -2091,8 +2091,16 @@ const EXTRA_ALLOWED_ORIGINS = new Set(
 
 function isAllowedCorsOrigin(origin: string): boolean {
   if (!origin) return false;
-  if (origin === 'null' || origin.startsWith('file://')) return true;
+  if (
+    origin === 'null' ||
+    origin.startsWith('file://') ||
+    origin.startsWith('content://') ||
+    origin.startsWith('app://')
+  ) {
+    return true;
+  }
   if (EXTRA_ALLOWED_ORIGINS.has(origin)) return true;
+  if (/^https?:\/\/appassets\.androidplatform\.net$/i.test(origin)) return true;
   if (/^https:\/\/[a-z0-9-]+\.github\.io$/i.test(origin)) return true;
   if (/^https:\/\/[a-z0-9-]+\.(web\.app|firebaseapp\.com)$/i.test(origin)) return true;
   if (/^https:\/\/[a-z0-9-]+\.(?:[a-z0-9-]+\.)?run\.app$/i.test(origin)) return true;
@@ -2816,7 +2824,9 @@ async function createApp() {
       const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
       const allowed = origin ? isAllowedCorsOrigin(origin) : false;
       if (allowed) {
-        res.setHeader('Access-Control-Allow-Origin', origin === 'null' ? '*' : origin);
+        const allowStarOrigin =
+          origin === 'null' || origin.startsWith('file://') || origin.startsWith('content://');
+        res.setHeader('Access-Control-Allow-Origin', allowStarOrigin ? '*' : origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Admin-Device-Id');

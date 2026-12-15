@@ -32,9 +32,9 @@ if (-not (Test-Path "node_modules")) {
   npm install
 }
 
-if (-not (Test-Path "node_modules/@capacitor/android") -or -not (Test-Path "node_modules/@capacitor/geolocation") -or -not (Test-Path "node_modules/@capacitor/camera") -or -not (Test-Path "node_modules/@capacitor/app")) {
-  Write-Host "Instalando Capacitor Core, CLI, Android y plugins nativos..." -ForegroundColor Cyan
-  npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/geolocation @capacitor/camera @capacitor/app
+if (-not (Test-Path "node_modules/@capacitor/android") -or -not (Test-Path "node_modules/@capacitor/geolocation") -or -not (Test-Path "node_modules/@capacitor/camera") -or -not (Test-Path "node_modules/@capacitor/app") -or -not (Test-Path "node_modules/@capacitor/push-notifications")) {
+  Write-Host "Instalando Capacitor Core, CLI, Android y plugins nativos (incluyendo PushNotifications)..." -ForegroundColor Cyan
+  npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/geolocation @capacitor/camera @capacitor/app @capacitor/push-notifications
 }
 
 $env:VITE_DEFAULT_MODULE = $Modulo
@@ -47,6 +47,11 @@ npm run build
 if (-not (Test-Path "android")) {
   Write-Host "Creando proyecto nativo android/ con Capacitor..." -ForegroundColor Cyan
   npx cap add android
+}
+
+if ((Test-Path "google-services.json") -and (Test-Path "android/app")) {
+  Copy-Item -Path "google-services.json" -Destination "android/app/google-services.json" -Force
+  Write-Host "Archivo google-services.json copiado en android/app/google-services.json." -ForegroundColor Green
 }
 
 npx cap sync android
@@ -99,12 +104,16 @@ if (Test-Path $javaDir) {
 package com.alexpressve.app;
 
 import android.Manifest;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
 import com.getcapacitor.JSObject;
@@ -115,6 +124,8 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 
 @CapacitorPlugin(name = "AlExpressSettings")
 public class AlExpressSettingsPlugin extends Plugin {
+
+  private static final String ALERT_CHANNEL_ID = "alexpressve_alerts";
 
   private void launchAppDetailsIntent(String targetScreen, String requestedPermission, PluginCall call) {
     Context ctx = getContext();
@@ -174,6 +185,56 @@ public class AlExpressSettingsPlugin extends Plugin {
   public void openAppPermissions(PluginCall call) {
     String perm = call.getString("permission", "");
     launchAppDetailsIntent("app_permissions", perm, call);
+  }
+
+  @PluginMethod
+  public void showLocalNotification(PluginCall call) {
+    Context ctx = getContext();
+    String title = call.getString("title", "AlExpressVE");
+    String body = call.getString("body", "Tienes una nueva actualización.");
+    String channelId = call.getString("channelId", ALERT_CHANNEL_ID);
+
+    if (Build.VERSION.SDK_INT >= 33 &&
+        ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+      JSObject res = new JSObject();
+      res.put("shown", false);
+      call.resolve(res);
+      return;
+    }
+
+    NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+    if (manager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      NotificationChannel channel = new NotificationChannel(
+        channelId,
+        "Alertas AlExpressVE",
+        NotificationManager.IMPORTANCE_HIGH
+      );
+      channel.setDescription("Pedidos, pagos, fiados y envíos en tiempo real");
+      channel.enableVibration(true);
+      manager.createNotificationChannel(channel);
+    }
+
+    Intent launchIntent = ctx.getPackageManager().getLaunchIntentForPackage(ctx.getPackageName());
+    int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+    PendingIntent pending = launchIntent != null ? PendingIntent.getActivity(ctx, 0, launchIntent, flags) : null;
+
+    NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, channelId)
+      .setSmallIcon(android.R.drawable.ic_dialog_info)
+      .setContentTitle(title)
+      .setContentText(body)
+      .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
+      .setPriority(NotificationCompat.PRIORITY_HIGH)
+      .setAutoCancel(true);
+    if (pending != null) {
+      builder.setContentIntent(pending);
+    }
+
+    int notifId = (int) (System.currentTimeMillis() & 0x7fffffff);
+    NotificationManagerCompat.from(ctx).notify(notifId, builder.build());
+
+    JSObject res = new JSObject();
+    res.put("shown", true);
+    call.resolve(res);
   }
 
   private String permStatus(Context ctx, String permission) {

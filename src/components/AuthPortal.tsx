@@ -1629,7 +1629,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                   </button>
                                 </div>
                                 <div className="p-3 rounded-xl bg-white border border-slate-200">
-                                  <TermsDocument compact />
+                                  <TermsDocument compact audience="seller" />
                                 </div>
                               </div>
 
@@ -1641,7 +1641,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                   className="mt-0.5 h-4 w-4 rounded border-slate-300 text-amber-500"
                                 />
                                 <span className="font-semibold">
-                                  Confirmo que mi comercio opera en Venezuela y acepto los Términos y Condiciones (20% comisión solo en productos, 0% en delivery).
+                                  Confirmo que mi comercio opera en Venezuela y acepto los Términos y Condiciones (20% comisión solo en productos, 0% en delivery, y toma obligatoria de foto o video en el paso final para confirmar cada entrega por delivery y enviarlo a Administración).
                                 </span>
                               </label>
                             </div>
@@ -1706,7 +1706,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             </div>
           </div>
         </main>
-        <TermsModal open={showTermsModal} onClose={() => setShowTermsModal(false)} />
+        <TermsModal open={showTermsModal} onClose={() => setShowTermsModal(false)} audience="seller" />
       </div>
     </MotionConfig>
   );

@@ -7,6 +7,7 @@ import {
   BarChart3,
   Bell,
   Bot,
+  Camera,
   CheckCircle2,
   ClipboardList,
   Cpu,
@@ -41,6 +42,7 @@ import {
   Upload,
   UserCheck,
   Users,
+  Video,
   X,
   XCircle,
 } from 'lucide-react';
@@ -50,6 +52,7 @@ import {
   adminConfirmStorePayout,
   adminDeleteCategory,
   adminGrantVerification,
+  adminMarkDeliveryProofReviewed,
   adminProcessRefund,
   adminRemoveAdminRole,
   adminResolveCancellationRequest,
@@ -97,6 +100,7 @@ import {
   subscribeAllTicketsForAdmin,
   subscribeAuditLogs,
   subscribeCategories,
+  subscribeDeliveryProofsForAdmin,
   subscribeMerchantVerificationsForAdmin,
   subscribePrimaryAdminDeviceLock,
   subscribeSupportMessages,
@@ -114,6 +118,7 @@ import type {
   BuyerAccount,
   BuyerKycSession,
   CategoryRecord,
+  DeliveryProofRecord,
   ExchangeRateInfo,
   LegalAccountingRecord,
   MasterPurchase,
@@ -156,6 +161,7 @@ type AdminSection =
   | 'productos'
   | 'categorias'
   | 'pedidos'
+  | 'evidencias'
   | 'pagos'
   | 'transferencias'
   | 'reembolsos'
@@ -183,7 +189,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [subError, setSubError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [previewMedia, setPreviewMedia] = useState<{ url: string; title: string } | null>(null);
+  const [previewMedia, setPreviewMedia] = useState<{ url: string; title: string; mediaType?: 'image' | 'video' } | null>(null);
 
   // Live Firestore subscriptions
   const [buyers, setBuyers] = useState<BuyerAccount[]>([]);
@@ -195,6 +201,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [categories, setCategories] = useState<CategoryRecord[]>(DEFAULT_CATEGORIES);
   const [masterPurchases, setMasterPurchases] = useState<MasterPurchase[]>([]);
   const [subOrders, setSubOrders] = useState<SubOrder[]>([]);
+  const [deliveryProofs, setDeliveryProofs] = useState<DeliveryProofRecord[]>([]);
+  const [proofFilter, setProofFilter] = useState<'pending' | 'all'>('pending');
   const [payouts, setPayouts] = useState<StorePayoutRecord[]>([]);
   const [refunds, setRefunds] = useState<RefundRecord[]>([]);
   const [supportChats, setSupportChats] = useState<SupportChatSession[]>([]);
@@ -316,6 +324,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       }, true),
       subscribeAllMasterPurchasesForAdmin(setMasterPurchases, onSubError),
       subscribeAllSubOrdersForAdmin(setSubOrders, onSubError),
+      subscribeDeliveryProofsForAdmin(setDeliveryProofs, onSubError),
       subscribeAllPayoutsForAdmin(setPayouts, onSubError),
       subscribeAllRefundsForAdmin(setRefunds, onSubError),
       subscribeAllSupportChatsForAdmin(setSupportChats, onSubError),
@@ -403,6 +412,10 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const pendingRefundsCount = useMemo(
     () => refunds.filter((r) => r.status !== 'Reembolsado').length,
     [refunds]
+  );
+  const pendingDeliveryProofsCount = useMemo(
+    () => deliveryProofs.filter((d) => !d.adminReviewed).length,
+    [deliveryProofs]
   );
   const cancelRequests = useMemo(
     () => subOrders.filter((s) => s.cancellationStatus === 'requested'),
@@ -587,6 +600,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'productos', label: '5. Productos', icon: <ShoppingBag className="w-4 h-4 shrink-0" />, badge: pendingProductsCount },
     { id: 'categorias', label: '6. Categorías', icon: <FolderTree className="w-4 h-4 shrink-0" /> },
     { id: 'pedidos', label: '7. Pedidos', icon: <Package className="w-4 h-4 shrink-0" /> },
+    { id: 'evidencias', label: '7b. Evidencias Entrega', icon: <Camera className="w-4 h-4 shrink-0" />, badge: pendingDeliveryProofsCount },
     { id: 'pagos', label: '8. Pagos', icon: <CreditCard className="w-4 h-4 shrink-0" />, badge: pendingPaymentsCount },
     { id: 'transferencias', label: '9. Transferencias', icon: <Landmark className="w-4 h-4 shrink-0" />, badge: availablePayoutGroups.length },
     { id: 'reembolsos', label: '10. Reembolsos', icon: <RotateCcw className="w-4 h-4 shrink-0" />, badge: pendingRefundsCount },
@@ -2038,11 +2052,207 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       Productos: ${so.productsSubtotalUsd.toFixed(2)} | Com. 20%: ${so.alExpressCommissionUsd.toFixed(2)} |
                       Neto tienda 80%: ${so.storeNetProductsUsd.toFixed(2)} | Delivery (0% com.): ${so.deliveryCostUsd.toFixed(2)}
                     </p>
+                    {so.deliveryProofUrl && (
+                      <div className="pt-1 flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 font-bold">
+                          {so.deliveryProofType === 'video' ? (
+                            <Video className="w-3 h-3" />
+                          ) : (
+                            <Camera className="w-3 h-3" />
+                          )}
+                          Evidencia de entrega adjunta
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPreviewMedia({
+                              url: so.deliveryProofUrl || '',
+                              title: `Evidencia de entrega · ${so.storeName} (#${so.id.slice(0, 8)})`,
+                              mediaType: so.deliveryProofType,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 font-bold text-amber-800 underline cursor-pointer"
+                        >
+                          Ver evidencia <ExternalLink className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
                   </div>
                 ))}
               </div>
             </section>
           )}
+
+          {/* 7b. EVIDENCIAS DE ENTREGA (FOTOS / VIDEOS DE DELIVERY PARA ADMIN) */}
+          {section === 'evidencias' && (() => {
+            const visibleProofs = deliveryProofs.filter((d) => {
+              if (proofFilter === 'pending' && d.adminReviewed) return false;
+              if (!q) return true;
+              return (
+                d.storeName.toLowerCase().includes(q) ||
+                d.buyerName.toLowerCase().includes(q) ||
+                d.referenceId.toLowerCase().includes(q) ||
+                (d.deliveryAddress || '').toLowerCase().includes(q)
+              );
+            });
+            return (
+              <section className="aev-card p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-display text-lg font-extrabold text-slate-950">
+                      Evidencias fotográficas y videos de entrega ({deliveryProofs.length})
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Respaldo obligatorio enviado por los vendedores en el paso final de confirmación de delivery (Subpedidos y Fiados a domicilio).
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setProofFilter('pending')}
+                      className={`px-3 py-1.5 rounded-xl font-bold cursor-pointer ${
+                        proofFilter === 'pending'
+                          ? 'bg-slate-950 text-amber-300'
+                          : 'bg-slate-100 text-slate-700'
+                      }`}
+                    >
+                      Pendientes ({pendingDeliveryProofsCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setProofFilter('all')}
+                      className={`px-3 py-1.5 rounded-xl font-bold cursor-pointer ${
+                        proofFilter === 'all'
+                          ? 'bg-slate-950 text-amber-300'
+                          : 'bg-slate-100 text-slate-700'
+                      }`}
+                    >
+                      Todas ({deliveryProofs.length})
+                    </button>
+                  </div>
+                </div>
+
+                {visibleProofs.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-8 text-center">
+                    {proofFilter === 'pending'
+                      ? 'No hay evidencias de entrega pendientes de revisión.'
+                      : 'Aún no se han recibido evidencias de entrega.'}
+                  </p>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {visibleProofs.map((proof) => (
+                      <article
+                        key={proof.id}
+                        className="p-4 rounded-2xl border border-slate-200 bg-slate-50 space-y-3 text-xs"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-extrabold text-sm text-slate-950">{proof.storeName}</span>
+                              <span className="px-2 py-0.5 rounded-md bg-slate-950 text-amber-300 font-bold text-[10px]">
+                                {proof.sourceType === 'fiado_despensa' ? 'Fiado a domicilio' : 'Subpedido'}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-md font-bold text-[10px] ${
+                                  proof.adminReviewed
+                                    ? 'bg-emerald-100 text-emerald-900'
+                                    : 'bg-amber-100 text-amber-950'
+                                }`}
+                              >
+                                {proof.adminReviewed ? 'Revisada' : 'Pendiente de revisar'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] font-mono text-slate-500 mt-0.5">
+                              #{proof.referenceId.slice(0, 8)} · {new Date(proof.createdAt).toLocaleString('es-VE')}
+                            </p>
+                          </div>
+                          {proof.totalUsd !== undefined && (
+                            <span className="font-mono text-sm font-extrabold text-slate-950 tabular-nums">
+                              ${proof.totalUsd.toFixed(2)}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="rounded-xl overflow-hidden border border-slate-200 bg-black/5">
+                          {proof.mediaType === 'video' ? (
+                            <video
+                              src={proof.mediaUrl}
+                              controls
+                              playsInline
+                              className="w-full max-h-56 bg-black object-contain"
+                            />
+                          ) : (
+                            <img
+                              src={proof.mediaUrl}
+                              alt={`Evidencia de entrega ${proof.storeName}`}
+                              className="w-full max-h-56 object-contain bg-white"
+                            />
+                          )}
+                        </div>
+
+                        <div className="space-y-1 text-slate-700">
+                          <p>
+                            <strong>Comprador:</strong> {proof.buyerName}
+                            {proof.buyerPhone ? ` (${proof.buyerPhone})` : ''}
+                          </p>
+                          <p>
+                            <strong>Dirección:</strong> {proof.deliveryAddress || 'Coordinada'}
+                          </p>
+                          {proof.notes && (
+                            <p className="p-2 rounded-lg bg-white border border-slate-200 text-slate-800">
+                              <strong>Nota del vendedor:</strong> {proof.notes}
+                            </p>
+                          )}
+                          {proof.adminReviewed && proof.reviewedByName && (
+                            <p className="text-[11px] text-emerald-800 font-semibold">
+                              Revisada por {proof.reviewedByName}
+                              {proof.reviewedAt ? ` · ${new Date(proof.reviewedAt).toLocaleString('es-VE')}` : ''}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewMedia({
+                                url: proof.mediaUrl,
+                                title: `Evidencia de entrega · ${proof.storeName} (#${proof.referenceId.slice(0, 8)})`,
+                                mediaType: proof.mediaType,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-white border border-slate-300 font-bold text-slate-800 hover:bg-slate-100 cursor-pointer"
+                          >
+                            Ampliar evidencia <ExternalLink className="w-3.5 h-3.5" />
+                          </button>
+                          {!proof.adminReviewed && (
+                            <button
+                              type="button"
+                              disabled={busyId === proof.id}
+                              onClick={async () => {
+                                setBusyId(proof.id);
+                                try {
+                                  await adminMarkDeliveryProofReviewed(proof, adminActor);
+                                  showToast('success', `Evidencia #${proof.referenceId.slice(0, 6)} marcada como revisada.`);
+                                } catch (err) {
+                                  showToast('error', err instanceof Error ? err.message : 'Error marcando evidencia.');
+                                } finally {
+                                  setBusyId(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" /> Marcar revisada
+                            </button>
+                          )}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </section>
+            );
+          })()}
 
           {/* 8. PAGOS (VERIFICACIÓN MANUAL DE COMPROBANTES) */}
           {section === 'pagos' && (
@@ -2156,6 +2366,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       const hasPayoutData = Boolean(
                         g.merchant?.payoutBank && g.merchant?.payoutPhone && g.merchant?.payoutDocument
                       );
+                      const withProofCount = g.subOrders.filter((s) => Boolean(s.deliveryProofUrl)).length;
                       return (
                         <div
                           key={g.merchantId}
@@ -2164,9 +2375,19 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           <div>
                             <p className="font-extrabold text-sm text-slate-950">{g.storeName}</p>
                             <p className="text-slate-700">
-                              {g.subOrders.length} subpedido(s) entregados · Banco: {g.merchant?.payoutBank || '—'} · Pago Móvil:{' '}
-                              {g.merchant?.payoutPhone || '—'} ({g.merchant?.payoutDocument || '—'})
+                              {g.subOrders.length} subpedido(s) entregados ({withProofCount} con foto/video) · Banco:{' '}
+                              {g.merchant?.payoutBank || '—'} · Pago Móvil: {g.merchant?.payoutPhone || '—'} (
+                              {g.merchant?.payoutDocument || '—'})
                             </p>
+                            {withProofCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setSection('evidencias')}
+                                className="text-[11px] font-bold text-emerald-800 underline mt-0.5 cursor-pointer"
+                              >
+                                Revisar evidencias de entrega antes de transferir
+                              </button>
+                            )}
                             {!hasPayoutData && (
                               <p className="text-[11px] font-bold text-red-700 mt-0.5">
                                 La tienda aún no tiene datos completos de banco/Pago Móvil para recibir transferencia.
@@ -3464,6 +3685,16 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   src={previewMedia.url}
                   title={previewMedia.title}
                   className="w-full h-[65vh] rounded-xl border border-slate-300 bg-white"
+                />
+              ) : previewMedia.mediaType === 'video' ||
+                previewMedia.url.startsWith('data:video/') ||
+                previewMedia.url.includes('/video/upload/') ||
+                /\.(mp4|webm|mov|m4v)(\?|$)/i.test(previewMedia.url) ? (
+                <video
+                  src={previewMedia.url}
+                  controls
+                  playsInline
+                  className="max-h-[70vh] w-full rounded-xl border border-slate-300 bg-black"
                 />
               ) : (
                 <img

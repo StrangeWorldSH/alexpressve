@@ -1,4 +1,10 @@
 import type { NotificationEventKey, NotificationPreferences } from '../types';
+import {
+  checkNativePushNotificationStatus,
+  isCapacitorNativeApp,
+  registerNativePushNotificationsIfAvailable,
+  showNativeLocalNotificationIfAvailable,
+} from './device';
 
 export const NOTIFICATION_EVENT_LABELS: Record<
   NotificationEventKey,
@@ -54,6 +60,66 @@ export const NOTIFICATION_EVENT_LABELS: Record<
   },
 };
 
+export interface InAppNotificationToast {
+  id: string;
+  title: string;
+  body: string;
+  eventKey?: NotificationEventKey;
+  createdAt: string;
+}
+
+const IN_APP_NOTIFICATION_EVENT = 'aev:in-app-notification';
+let cachedSwRegistration: ServiceWorkerRegistration | null = null;
+let swRegisterPromise: Promise<ServiceWorkerRegistration | null> | null = null;
+
+export async function registerNotificationServiceWorker(): Promise<ServiceWorkerRegistration | null> {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return null;
+  if (!('serviceWorker' in navigator)) return null;
+  const { protocol, hostname } = window.location;
+  if (protocol !== 'https:' && hostname !== 'localhost' && hostname !== '127.0.0.1') {
+    return null;
+  }
+  if (cachedSwRegistration) return cachedSwRegistration;
+  if (swRegisterPromise) return swRegisterPromise;
+
+  swRegisterPromise = navigator.serviceWorker
+    .register('./sw.js', { scope: './' })
+    .then((reg) => {
+      cachedSwRegistration = reg;
+      return reg;
+    })
+    .catch(() => null);
+
+  return swRegisterPromise;
+}
+
+export function subscribeInAppNotificationToast(
+  listener: (toast: InAppNotificationToast) => void
+): () => void {
+  if (typeof window === 'undefined') return () => undefined;
+  const handler = (ev: Event) => {
+    const custom = ev as CustomEvent<InAppNotificationToast>;
+    if (custom.detail) listener(custom.detail);
+  };
+  window.addEventListener(IN_APP_NOTIFICATION_EVENT, handler);
+  return () => window.removeEventListener(IN_APP_NOTIFICATION_EVENT, handler);
+}
+
+function dispatchInAppNotificationToast(title: string, body: string, eventKey?: NotificationEventKey): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent<InAppNotificationToast>(IN_APP_NOTIFICATION_EVENT, {
+      detail: {
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        title,
+        body,
+        eventKey,
+        createdAt: new Date().toISOString(),
+      },
+    })
+  );
+}
+
 function readNotificationPermission(): NotificationPermission | 'unsupported' {
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
@@ -66,10 +132,22 @@ function readNotificationPermission(): NotificationPermission | 'unsupported' {
 }
 
 export async function getBrowserNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
+  if (isCapacitorNativeApp()) {
+    const nativeStatus = await checkNativePushNotificationStatus();
+    if (nativeStatus === 'granted' || nativeStatus === 'denied') return nativeStatus;
+    if (nativeStatus === 'prompt') return 'default';
+  }
   return readNotificationPermission();
 }
 
 export async function requestBrowserNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
+  await registerNotificationServiceWorker();
+  if (isCapacitorNativeApp()) {
+    await registerNativePushNotificationsIfAvailable();
+    const nativeStatus = await checkNativePushNotificationStatus();
+    if (nativeStatus === 'granted' || nativeStatus === 'denied') return nativeStatus;
+    if (nativeStatus === 'prompt') return 'default';
+  }
   const current = readNotificationPermission();
   if (current === 'unsupported' || current === 'granted') {
     return current;
@@ -87,14 +165,55 @@ export function triggerBrowserPushNotification(
   prefs?: NotificationPreferences,
   eventKey?: NotificationEventKey
 ): void {
-  if (readNotificationPermission() !== 'granted') return;
   if (prefs && eventKey && prefs[eventKey] === false) return;
-  try {
-    new Notification(title, {
-      body,
-      icon: './assets/aistudio/favicon_36039323.jpeg',
-    });
-  } catch {
-    // Ignore environments that restrict Notification constructor (e.g. certain iframes/WebViews)
+
+  // Always show a live in-app mobile banner + subtle haptic pulse so Android WebViews never drop alerts silently
+  dispatchInAppNotificationToast(title, body, eventKey);
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate([140, 60, 140]);
+    } catch {
+      // Ignore WebViews blocking vibrate without interaction
+    }
   }
+
+  // 1. Native Android Capacitor bridge (if running inside AlExpressVE APK)
+  if (showNativeLocalNotificationIfAvailable(title, body)) {
+    return;
+  }
+
+  if (readNotificationPermission() !== 'granted') return;
+
+  // 2. Android Chrome & WebView compatible Service Worker notification
+  void registerNotificationServiceWorker().then((reg) => {
+    if (reg && typeof reg.showNotification === 'function') {
+      void reg
+        .showNotification(title, {
+          body,
+          icon: './favicon-192x192.png',
+          badge: './favicon-192x192.png',
+          tag: 'alexpressve-alert',
+          renotify: true,
+        } as NotificationOptions)
+        .catch(() => {
+          try {
+            new Notification(title, {
+              body,
+              icon: './favicon-192x192.png',
+            });
+          } catch {
+            // Ignore restricted environments
+          }
+        });
+      return;
+    }
+    try {
+      new Notification(title, {
+        body,
+        icon: './favicon-192x192.png',
+      });
+    } catch {
+      // Ignore environments that restrict Notification constructor (e.g. Android WebViews)
+    }
+  });
 }

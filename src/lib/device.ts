@@ -154,6 +154,20 @@ interface CapacitorGlobalLike {
         permission?: string;
       }>;
       checkAppPermissions?: () => Promise<Partial<Record<AppPermissionKey, string>>>;
+      showLocalNotification?: (options: {
+        title: string;
+        body: string;
+        channelId?: string;
+      }) => Promise<{ shown?: boolean }>;
+    };
+    PushNotifications?: {
+      checkPermissions?: () => Promise<{ receive?: string }>;
+      requestPermissions?: () => Promise<{ receive?: string }>;
+      register?: () => Promise<void>;
+      addListener?: (
+        eventName: 'registration' | 'registrationError' | 'pushNotificationReceived',
+        listenerFunc: (data: { value?: string; title?: string; body?: string }) => void
+      ) => Promise<{ remove: () => Promise<void> }>;
     };
     App?: {
       addListener?: (
@@ -309,14 +323,25 @@ export async function checkAllAppPermissions(): Promise<AppPermissionsSnapshot> 
 
   snapshot.microphone = await queryBrowserPermission('microphone');
 
-  if (typeof window !== 'undefined' && 'Notification' in window) {
+  const pushPlugin = cap?.Plugins?.PushNotifications;
+  if (pushPlugin?.checkPermissions) {
     try {
-      snapshot.notifications = normalizePermStatus(Notification.permission);
+      const p = await pushPlugin.checkPermissions();
+      snapshot.notifications = normalizePermStatus(p?.receive);
     } catch {
-      snapshot.notifications = 'unknown';
+      // Fall back to Notification API
     }
-  } else {
-    snapshot.notifications = 'unsupported';
+  }
+  if (snapshot.notifications === 'unknown') {
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      try {
+        snapshot.notifications = normalizePermStatus(Notification.permission);
+      } catch {
+        snapshot.notifications = 'unknown';
+      }
+    } else {
+      snapshot.notifications = 'unsupported';
+    }
   }
 
   return snapshot;
@@ -394,6 +419,20 @@ export async function requestSinglePermissionRuntime(
   }
 
   if (key === 'notifications') {
+    const pushPlugin = cap?.Plugins?.PushNotifications;
+    if (pushPlugin?.requestPermissions) {
+      try {
+        const res = await pushPlugin.requestPermissions();
+        const status = normalizePermStatus(res?.receive);
+        if (status === 'granted') {
+          await pushPlugin.register?.().catch(() => undefined);
+          return 'granted';
+        }
+        return status;
+      } catch {
+        // Fall through to web Notification API
+      }
+    }
     if (typeof window !== 'undefined' && 'Notification' in window) {
       try {
         const res = await Notification.requestPermission();
@@ -552,4 +591,89 @@ export function subscribeAppPermissionsPrompt(
   };
   window.addEventListener(APP_PERMISSIONS_MODAL_EVENT, handler);
   return () => window.removeEventListener(APP_PERMISSIONS_MODAL_EVENT, handler);
+}
+
+export function showNativeLocalNotificationIfAvailable(title: string, body: string): boolean {
+  const plugin = getCapacitorGlobal()?.Plugins?.AlExpressSettings;
+  if (!plugin?.showLocalNotification) return false;
+  try {
+    void plugin.showLocalNotification({
+      title,
+      body,
+      channelId: 'alexpressve_alerts',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function checkNativePushNotificationStatus(): Promise<AppPermissionStatus> {
+  const cap = getCapacitorGlobal();
+  const pushPlugin = cap?.Plugins?.PushNotifications;
+  if (pushPlugin?.checkPermissions) {
+    try {
+      const p = await pushPlugin.checkPermissions();
+      return normalizePermStatus(p?.receive);
+    } catch {
+      // ignore
+    }
+  }
+  const settingsPlugin = cap?.Plugins?.AlExpressSettings;
+  if (settingsPlugin?.checkAppPermissions) {
+    try {
+      const res = await settingsPlugin.checkAppPermissions();
+      return normalizePermStatus(res?.notifications);
+    } catch {
+      // ignore
+    }
+  }
+  return 'unknown';
+}
+
+export async function registerNativePushNotificationsIfAvailable(
+  onToken?: (token: string) => void
+): Promise<void> {
+  const pushPlugin = getCapacitorGlobal()?.Plugins?.PushNotifications;
+  if (!pushPlugin?.requestPermissions || !pushPlugin?.register) return;
+  try {
+    const current = await pushPlugin.checkPermissions?.().catch(() => undefined);
+    let receive = current?.receive;
+    if (receive !== 'granted') {
+      const req = await pushPlugin.requestPermissions();
+      receive = req?.receive;
+    }
+    if (receive !== 'granted') return;
+
+    if (pushPlugin.addListener) {
+      void pushPlugin
+        .addListener('registration', (tokenData) => {
+          const token = tokenData?.value?.trim();
+          if (token) {
+            try {
+              localStorage.setItem('aev_fcm_token', token);
+            } catch {
+              // ignore storage error
+            }
+            onToken?.(token);
+          }
+        })
+        .catch(() => undefined);
+
+      void pushPlugin
+        .addListener('pushNotificationReceived', (notif) => {
+          if (notif?.title || notif?.body) {
+            showNativeLocalNotificationIfAvailable(
+              notif.title || 'AlExpressVE',
+              notif.body || 'Tienes una nueva actualización.'
+            );
+          }
+        })
+        .catch(() => undefined);
+    }
+
+    await pushPlugin.register();
+  } catch {
+    // Non-fatal if native plugin is absent
+  }
 }

@@ -123,16 +123,16 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
             <div className="min-w-0">
               <p className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
                 <BellRing className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                Alertas Push / APK AlExpressVE
+                Alertas Push / Celular AlExpressVE
               </p>
               <p className="text-[11px] text-slate-500 mt-0.5">
                 {pushState === 'granted'
-                  ? 'Activadas en este dispositivo.'
+                  ? 'Activadas en este dispositivo (push del sistema + alertas en vivo).'
                   : pushState === 'denied'
-                    ? 'Desactivadas. Pulsa "Habilitar" para ir a Ajustes → AlExpressVE → Permisos.'
+                    ? 'Bloqueadas en el sistema. Pulsa "Habilitar" para ir a Ajustes → AlExpressVE → Permisos.'
                     : pushState === 'unsupported'
-                      ? 'Pulsa "Habilitar" para revisar los permisos de notificaciones en Ajustes → AlExpressVE.'
-                      : 'Activa avisos instantáneos para pedidos, pagos y envíos.'}
+                      ? 'En esta vista móvil las alertas en vivo y vibración están activas. Para push del sistema usa el APK con google-services.json o Chrome.'
+                      : 'Activa avisos instantáneos para pedidos, pagos, fiados y envíos.'}
               </p>
             </div>
             {pushState !== 'granted' && (

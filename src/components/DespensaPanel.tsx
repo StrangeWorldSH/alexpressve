@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   BarChart3,
+  Camera,
   CheckCircle2,
   Clock,
   FileDown,
@@ -30,6 +31,7 @@ import {
 import { formatLocalDateKey, round2 } from '../lib/commission';
 import { exportDespensaReportPdf } from '../lib/despensaPdf';
 import type {
+  DeliveryProofPayload,
   DespensaPaymentType,
   DespensaSaleRecord,
   ExchangeRateInfo,
@@ -37,6 +39,7 @@ import type {
   Product,
   SubOrder,
 } from '../types';
+import { DeliveryProofModal } from './DeliveryProofModal';
 
 interface DespensaPanelProps {
   merchant: MerchantAccount;
@@ -91,6 +94,7 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
   const [verifyTarget, setVerifyTarget] = useState<DespensaSaleRecord | null>(null);
   const [verifyMethodNote, setVerifyMethodNote] = useState(PAYMENT_METHODS_STORE[0]);
   const [verifyNote, setVerifyNote] = useState('');
+  const [deliveryProofTarget, setDeliveryProofTarget] = useState<DespensaSaleRecord | null>(null);
 
   // "+" New Sale Wizard Modal
   const [modalOpen, setModalOpen] = useState(false);
@@ -861,6 +865,11 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
                                   : 'Pendiente de llevar a casa'}
                             </span>
                           )}
+                          {s.deliveryProofUrl && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-900 text-[10px] font-bold">
+                              <Camera className="w-3 h-3" /> Evidencia enviada al Admin
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-3 pr-3 text-right font-mono tabular-nums whitespace-nowrap">
@@ -875,16 +884,21 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
                             <button
                               type="button"
                               disabled={busy}
-                              onClick={() =>
-                                void handleAdvanceDelivery(
-                                  s,
-                                  s.deliveryStatus === 'en_camino' ? 'entregado' : 'en_camino'
-                                )
-                              }
+                              onClick={() => {
+                                if (s.deliveryStatus === 'en_camino') {
+                                  setDeliveryProofTarget(s);
+                                } else {
+                                  void handleAdvanceDelivery(s, 'en_camino');
+                                }
+                              }}
                               className="px-3 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 text-amber-300 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
                             >
-                              <Truck className="w-3.5 h-3.5" />
-                              {s.deliveryStatus === 'en_camino' ? 'Marcar entregado en casa' : 'Salir a entregar'}
+                              {s.deliveryStatus === 'en_camino' ? (
+                                <Camera className="w-3.5 h-3.5" />
+                              ) : (
+                                <Truck className="w-3.5 h-3.5" />
+                              )}
+                              {s.deliveryStatus === 'en_camino' ? 'Marcar entregado en casa (Foto/Video)' : 'Salir a entregar'}
                             </button>
                           )}
 
@@ -1429,6 +1443,22 @@ export const DespensaPanel: React.FC<DespensaPanelProps> = ({
           </form>
         </div>
       )}
+      <DeliveryProofModal
+        open={Boolean(deliveryProofTarget)}
+        merchantUid={merchant.id}
+        orderLabel={deliveryProofTarget ? `Fiado a domicilio #${deliveryProofTarget.id.slice(0, 8)}` : ''}
+        customerName={deliveryProofTarget?.customerName || ''}
+        deliveryAddress={deliveryProofTarget?.deliveryAddress || 'Entrega a domicilio'}
+        onClose={() => setDeliveryProofTarget(null)}
+        onConfirm={async (proof: DeliveryProofPayload) => {
+          if (!deliveryProofTarget) return;
+          await updateDespensaDeliveryStatus(deliveryProofTarget, 'entregado', proof);
+          setFeedback({
+            type: 'success',
+            text: `Pedido Fiado de ${deliveryProofTarget.customerName} entregado en su casa y evidencia enviada a Administración.`,
+          });
+        }}
+      />
     </div>
   );
 };

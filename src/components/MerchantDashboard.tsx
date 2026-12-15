@@ -3,6 +3,7 @@ import { MotionConfig } from 'motion/react';
 import {
   AlertCircle,
   Bell,
+  Camera,
   CheckCircle2,
   Copy,
   ExternalLink,
@@ -41,6 +42,7 @@ import { round2 } from '../lib/commission';
 import { formatCoords } from '../lib/venezuela';
 import type {
   AppModule,
+  DeliveryProofPayload,
   DespensaSaleRecord,
   ExchangeRateInfo,
   MerchantAccount,
@@ -52,6 +54,7 @@ import type {
   SubOrder,
   SubOrderStatus,
 } from '../types';
+import { DeliveryProofModal } from './DeliveryProofModal';
 import { DespensaPanel } from './DespensaPanel';
 import { IdentityVerificationPanel } from './IdentityVerificationPanel';
 import { MerchantMessagingPanel } from './MerchantMessagingPanel';
@@ -138,7 +141,8 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [storeMsg, setStoreMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [publicPreview, setPublicPreview] = useState<PublicStorePreview | null>(null);
   const [subError, setSubError] = useState<string | null>(null);
-  const [previewReceipt, setPreviewReceipt] = useState<{ url: string; title: string } | null>(null);
+  const [previewReceipt, setPreviewReceipt] = useState<{ url: string; title: string; mediaType?: 'image' | 'video' } | null>(null);
+  const [deliveryProofTarget, setDeliveryProofTarget] = useState<SubOrder | null>(null);
 
   useEffect(() => {
     setAddress(merchant.address || '');
@@ -975,6 +979,28 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                             </p>
                           )}
 
+                          {so.deliveryProofUrl && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs">
+                              <span className="font-bold text-emerald-900 inline-flex items-center gap-1.5">
+                                <Camera className="w-3.5 h-3.5 text-emerald-700" />
+                                Evidencia de entrega enviada a Administración
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewReceipt({
+                                    url: so.deliveryProofUrl || '',
+                                    title: `Evidencia de entrega · Subpedido #${so.id.slice(0, 8)}`,
+                                    mediaType: so.deliveryProofType,
+                                  })
+                                }
+                                className="font-bold text-emerald-800 underline cursor-pointer"
+                              >
+                                Ver evidencia
+                              </button>
+                            </div>
+                          )}
+
                           {paymentApproved && (
                             <div className="flex flex-wrap items-center gap-2 pt-1">
                               {so.status === 'Pago aprobado' && (
@@ -1037,10 +1063,10 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                                 <button
                                   type="button"
                                   disabled={busy}
-                                  onClick={() => void handleAdvanceStatus(so, 'Entregado')}
-                                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                                  onClick={() => setDeliveryProofTarget(so)}
+                                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                                 >
-                                  Marcar Entregado
+                                  <Camera className="w-3.5 h-3.5" /> Confirmar entrega (Foto/Video)
                                 </button>
                               )}
                             </div>
@@ -1406,6 +1432,16 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                     title={previewReceipt.title}
                     className="w-full h-[65vh] rounded-xl border border-slate-300 bg-white"
                   />
+                ) : previewReceipt.mediaType === 'video' ||
+                  previewReceipt.url.startsWith('data:video/') ||
+                  previewReceipt.url.includes('/video/upload/') ||
+                  /\.(mp4|webm|mov|m4v)(\?|$)/i.test(previewReceipt.url) ? (
+                  <video
+                    src={previewReceipt.url}
+                    controls
+                    playsInline
+                    className="max-h-[70vh] w-full rounded-xl border border-slate-300 bg-black"
+                  />
                 ) : (
                   <img
                     src={previewReceipt.url}
@@ -1424,6 +1460,25 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
             </div>
           </div>
         )}
+
+        <DeliveryProofModal
+          open={Boolean(deliveryProofTarget)}
+          merchantUid={merchant.id}
+          orderLabel={deliveryProofTarget ? `Subpedido #${deliveryProofTarget.id.slice(0, 8)}` : ''}
+          customerName={deliveryProofTarget?.buyerName || ''}
+          deliveryAddress={
+            deliveryProofTarget?.deliveryAddress || deliveryProofTarget?.deliveryZoneLabel || 'Entrega coordinada'
+          }
+          onClose={() => setDeliveryProofTarget(null)}
+          onConfirm={async (proof: DeliveryProofPayload) => {
+            if (!deliveryProofTarget) return;
+            await updateSubOrderFulfillment(deliveryProofTarget, 'Entregado', undefined, proof);
+            setOrderFeedback({
+              type: 'success',
+              text: `Subpedido #${deliveryProofTarget.id.slice(0, 6)} entregado y evidencia enviada a Administración.`,
+            });
+          }}
+        />
       </div>
     </MotionConfig>
   );

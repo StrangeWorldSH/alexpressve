@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Bell,
   Building2,
+  Camera,
   CheckCircle2,
   Clock,
   Coffee,
@@ -94,6 +95,7 @@ import type {
 } from '../types';
 import { loadPublicPaymentMethods, type PaymentMethodsConfig } from './PaymentSettingsPanel';
 import { StoreChatModal, type StoreChatTarget } from './StoreChatModal';
+import { TermsModal } from './TermsModal';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 import { VerificationBadge } from './VerificationBadge';
 import { openAppPermissionsPrompt } from '../lib/device';
@@ -235,7 +237,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [actionBusy, setActionBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [subError, setSubError] = useState<string | null>(null);
-  const [previewReceipt, setPreviewReceipt] = useState<{ url: string; title: string } | null>(null);
+  const [previewReceipt, setPreviewReceipt] = useState<{ url: string; title: string; mediaType?: 'image' | 'video' } | null>(null);
+  const [showBuyerTermsModal, setShowBuyerTermsModal] = useState(false);
   const [resubmitTarget, setResubmitTarget] = useState<MasterPurchase | null>(null);
   const [resubMethod, setResubMethod] = useState<'pago_movil' | 'transferencia'>('pago_movil');
   const [resubBank, setResubBank] = useState('');
@@ -2622,6 +2625,22 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         </div>
                       )}
 
+                      <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-start gap-2 leading-relaxed">
+                          <Camera className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                          <span>
+                            <strong>Condición de delivery:</strong> Al completar tu pedido aceptas que en cada entrega por delivery el vendedor debe tomar obligatoriamente una foto (o video) de confirmación para la Administración.
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowBuyerTermsModal(true)}
+                          className="font-bold text-amber-900 underline cursor-pointer shrink-0"
+                        >
+                          Ver Términos del Comprador
+                        </button>
+                      </div>
+
                       {checkoutError && (
                         <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-center gap-2">
                           <AlertCircle className="w-4 h-4 shrink-0" />
@@ -2867,6 +2886,28 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                             </p>
                           )}
 
+                          {fiado.deliveryProofUrl && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs">
+                              <span className="font-semibold text-emerald-900 inline-flex items-center gap-1.5">
+                                <Camera className="w-3.5 h-3.5 text-emerald-700" />
+                                Foto/video de entrega registrado
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPreviewReceipt({
+                                    url: fiado.deliveryProofUrl || '',
+                                    title: `Evidencia de entrega · Fiado #${fiado.id.slice(0, 8)}`,
+                                    mediaType: fiado.deliveryProofType,
+                                  })
+                                }
+                                className="font-bold text-emerald-800 underline cursor-pointer"
+                              >
+                                Ver evidencia de entrega
+                              </button>
+                            </div>
+                          )}
+
                           {fiado.buyerConfirmed === false && !fiado.paymentVerified && (
                             <div className="p-3 rounded-xl bg-amber-100/80 border border-amber-300 flex flex-wrap items-center justify-between gap-2 text-xs">
                               <span className="font-semibold text-amber-950">
@@ -3020,6 +3061,27 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 p-3 rounded-xl">
                             Solicitud de cancelación en revisión administrativa: {so.cancellationReason}
                           </p>
+                        )}
+                        {so.deliveryProofUrl && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs">
+                            <span className="font-semibold text-emerald-900 inline-flex items-center gap-1.5">
+                              <Camera className="w-3.5 h-3.5 text-emerald-700" />
+                              Foto/video de entrega registrado por la tienda
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPreviewReceipt({
+                                  url: so.deliveryProofUrl || '',
+                                  title: `Evidencia de entrega · Subpedido #${so.id.slice(0, 8)}`,
+                                  mediaType: so.deliveryProofType,
+                                })
+                              }
+                              className="font-bold text-emerald-800 underline cursor-pointer"
+                            >
+                              Ver evidencia de entrega
+                            </button>
+                          </div>
                         )}
 
                         <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
@@ -3501,6 +3563,16 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   title={previewReceipt.title}
                   className="w-full h-[65vh] rounded-xl border border-slate-300 bg-white"
                 />
+              ) : previewReceipt.mediaType === 'video' ||
+                previewReceipt.url.startsWith('data:video/') ||
+                previewReceipt.url.includes('/video/upload/') ||
+                /\.(mp4|webm|mov|m4v)(\?|$)/i.test(previewReceipt.url) ? (
+                <video
+                  src={previewReceipt.url}
+                  controls
+                  playsInline
+                  className="max-h-[70vh] w-full rounded-xl border border-slate-300 bg-black"
+                />
               ) : (
                 <img
                   src={previewReceipt.url}
@@ -3519,6 +3591,12 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
           </div>
         </div>
       )}
+
+      <TermsModal
+        open={showBuyerTermsModal}
+        audience="buyer"
+        onClose={() => setShowBuyerTermsModal(false)}
+      />
 
       {chatModalOpen && (
         <StoreChatModal

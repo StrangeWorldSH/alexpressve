@@ -1,6 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithEmailAndPassword, type User } from 'firebase/auth';
-import { AlertCircle, ArrowLeft, KeyRound, Lock, ShieldCheck, Store, UserCheck } from 'lucide-react';
+import { AlertCircle, ArrowLeft, BellRing, KeyRound, Lock, ShieldCheck, Store, UserCheck, X } from 'lucide-react';
 import { AppPermissionsModal } from './components/AppPermissionsModal';
 import { HelpAssistant } from './components/HelpAssistant';
 import { NotificationsPanel } from './components/NotificationsPanel';
@@ -42,9 +42,14 @@ import {
   verifyPasswordResetOobCode,
   type DetectedUserContext,
 } from './lib/api';
-import { detectDeviceContext } from './lib/device';
+import { detectDeviceContext, registerNativePushNotificationsIfAvailable } from './lib/device';
 import { auth } from './lib/firebase';
-import { triggerBrowserPushNotification } from './lib/notifications';
+import {
+  registerNotificationServiceWorker,
+  subscribeInAppNotificationToast,
+  triggerBrowserPushNotification,
+  type InAppNotificationToast,
+} from './lib/notifications';
 import type {
   AdminDeviceLockStatus,
   AppModule,
@@ -98,6 +103,7 @@ export default function App() {
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
+  const [liveToast, setLiveToast] = useState<InAppNotificationToast | null>(null);
   const seenNotificationIdsRef = useRef<Set<string> | null>(null);
 
   // Admin login form state
@@ -316,10 +322,26 @@ export default function App() {
     return () => unsub();
   }, [userCtx?.merchant?.id]);
 
+  // Register mobile notification Service Worker + live in-app banner listener
+  useEffect(() => {
+    void registerNotificationServiceWorker();
+    let hideTimer: number | undefined;
+    const unsubToast = subscribeInAppNotificationToast((toast) => {
+      setLiveToast(toast);
+      if (hideTimer !== undefined) window.clearTimeout(hideTimer);
+      hideTimer = window.setTimeout(() => setLiveToast(null), 6500);
+    });
+    return () => {
+      unsubToast();
+      if (hideTimer !== undefined) window.clearTimeout(hideTimer);
+    };
+  }, []);
+
   // Live subscription to notifications + push alert on newly arrived unread notifications
   useEffect(() => {
     const uid = firebaseUser?.uid;
     if (!uid) return;
+    void registerNativePushNotificationsIfAvailable();
     const unsub = subscribeUserNotifications(uid, (items) => {
       setNotifications(items);
       if (seenNotificationIdsRef.current === null) {
@@ -1037,6 +1059,37 @@ export default function App() {
       />
 
       <AppPermissionsModal />
+
+      {liveToast && (
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] max-w-md pointer-events-auto">
+          <div className="rounded-2xl bg-slate-950 text-white border border-amber-400/70 shadow-2xl p-3.5 flex items-start gap-3">
+            <span className="w-8 h-8 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
+              <BellRing className="w-4 h-4" />
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setLiveToast(null);
+                setNotificationsOpen(true);
+              }}
+              className="flex-1 text-left min-w-0 cursor-pointer"
+            >
+              <p className="text-xs font-extrabold text-amber-300 truncate">{liveToast.title}</p>
+              <p className="text-[11px] text-slate-200 mt-0.5 line-clamp-2 leading-snug">
+                {liveToast.body}
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setLiveToast(null)}
+              aria-label="Cerrar alerta"
+              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </Suspense>
   );
 }
