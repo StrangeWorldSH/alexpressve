@@ -348,3 +348,123 @@ export async function decryptSecretWithCompat(
   );
   return decoder.decode(plain);
 }
+
+const SIX_DIGIT_PIN_RE = /^\d{6}$/;
+const PIN_SALT_HEX_RE = /^[0-9a-f]{32}$/;
+const PIN_HASH_HEX_RE = /^[0-9a-f]{64}$/;
+const PIN_PBKDF2_ITERATIONS = 5000;
+
+export function isValidSixDigitPin(pin: string): boolean {
+  return typeof pin === 'string' && SIX_DIGIT_PIN_RE.test(pin);
+}
+
+export function generatePinSaltHex(): string {
+  return bytesToHex(randomBytesCompat(16)).toLowerCase();
+}
+
+export function hashUserPinCompat(pin: string, saltHex: string, uid: string): string {
+  if (!isValidSixDigitPin(pin)) {
+    throw new Error('El PIN debe tener exactamente 6 dígitos numéricos.');
+  }
+  const cleanSalt = (saltHex || '').trim().toLowerCase();
+  if (!PIN_SALT_HEX_RE.test(cleanSalt)) {
+    throw new Error('Salt criptográfico inválido para el PIN.');
+  }
+  const cleanUid = (uid || '').trim();
+  if (!cleanUid) {
+    throw new Error('UID de usuario inválido para derivar el PIN.');
+  }
+  const derived = pbkdf2Sha256Sync(
+    encoder.encode(`alexpressve-pin-v1:${cleanUid}:${pin}`),
+    encoder.encode(cleanSalt),
+    PIN_PBKDF2_ITERATIONS,
+    32
+  );
+  return bytesToHex(derived).toLowerCase();
+}
+
+export function verifyUserPinCompat(
+  pin: string,
+  saltHex: string,
+  uid: string,
+  expectedHashHex: string
+): boolean {
+  const cleanExpected = (expectedHashHex || '').trim().toLowerCase();
+  const cleanSalt = (saltHex || '').trim().toLowerCase();
+  if (!isValidSixDigitPin(pin) || !PIN_SALT_HEX_RE.test(cleanSalt) || !PIN_HASH_HEX_RE.test(cleanExpected)) {
+    return false;
+  }
+  try {
+    const candidate = hashUserPinCompat(pin, cleanSalt, uid);
+    if (candidate.length !== cleanExpected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < candidate.length; i++) {
+      diff |= candidate.charCodeAt(i) ^ cleanExpected.charCodeAt(i);
+    }
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
+
+const FOUR_DIGIT_CODE_RE = /^\d{4}$/;
+
+export function isValidFourDigitCode(code: string): boolean {
+  return typeof code === 'string' && FOUR_DIGIT_CODE_RE.test(code);
+}
+
+export function hashPinRecoveryCodeCompat(
+  code: string,
+  saltHex: string,
+  requestId: string,
+  kind: 'numero' | 'correo'
+): string {
+  if (!isValidFourDigitCode(code)) {
+    throw new Error('Cada código de recuperación debe tener exactamente 4 dígitos numéricos.');
+  }
+  const cleanSalt = (saltHex || '').trim().toLowerCase();
+  if (!PIN_SALT_HEX_RE.test(cleanSalt)) {
+    throw new Error('Salt criptográfico inválido para código de recuperación.');
+  }
+  const cleanReqId = (requestId || '').trim();
+  if (!cleanReqId) {
+    throw new Error('Identificador de solicitud PIN inválido.');
+  }
+  const derived = pbkdf2Sha256Sync(
+    encoder.encode(`alexpressve-pin-recovery-v1:${cleanReqId}:${kind}:${code}`),
+    encoder.encode(cleanSalt),
+    PIN_PBKDF2_ITERATIONS,
+    32
+  );
+  return bytesToHex(derived).toLowerCase();
+}
+
+export function verifyPinRecoveryCodeCompat(
+  code: string,
+  saltHex: string,
+  requestId: string,
+  kind: 'numero' | 'correo',
+  expectedHashHex: string
+): boolean {
+  const cleanExpected = (expectedHashHex || '').trim().toLowerCase();
+  const cleanSalt = (saltHex || '').trim().toLowerCase();
+  if (
+    !isValidFourDigitCode(code) ||
+    !PIN_SALT_HEX_RE.test(cleanSalt) ||
+    !PIN_HASH_HEX_RE.test(cleanExpected)
+  ) {
+    return false;
+  }
+  try {
+    const candidate = hashPinRecoveryCodeCompat(code, cleanSalt, requestId, kind);
+    if (candidate.length !== cleanExpected.length) return false;
+    let diff = 0;
+    for (let i = 0; i < candidate.length; i++) {
+      diff |= candidate.charCodeAt(i) ^ cleanExpected.charCodeAt(i);
+    }
+    return diff === 0;
+  } catch {
+    return false;
+  }
+}
+

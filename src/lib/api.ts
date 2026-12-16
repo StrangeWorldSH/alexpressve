@@ -66,9 +66,16 @@ import {
   bytesToHex,
   decryptSecretWithCompat,
   encryptSecretWithCompat,
+  generatePinSaltHex,
+  hashPinRecoveryCodeCompat,
+  hashUserPinCompat,
+  isValidFourDigitCode,
+  isValidSixDigitPin,
   randomBytesCompat,
   safeRandomUuid,
   sha256HexCompat,
+  verifyPinRecoveryCodeCompat,
+  verifyUserPinCompat,
 } from './cryptoCompat';
 import {
   generateLocalAiReply,
@@ -125,6 +132,9 @@ import type {
   NotificationItem,
   NotificationPreferences,
   PagoMovilInfo,
+  PinRecoveryMessage,
+  PinRecoveryRequest,
+  PinRecoveryStatus,
   PlatformApiKeyId,
   PlatformApiKeyRecord,
   PlatformApiKeysBundle,
@@ -9739,6 +9749,635 @@ export async function sendStoreChatMessage(payload: {
 
   return { chatId };
 }
+
+export async function checkUserPinConfigured(uid: string): Promise<boolean> {
+  await persistenceReady;
+  const currentUser = auth.currentUser;
+  const cleanUid = (uid || '').trim();
+  if (!currentUser || !cleanUid || currentUser.uid !== cleanUid) {
+    return false;
+  }
+  const ref = doc(db, COLLECTIONS.USER_SECURITY_PINS, cleanUid);
+  try {
+    const snap = await withTimeout(getDoc(ref), 'verificar estado del PIN de seguridad', 15000);
+    if (!snap.exists()) return false;
+    const data = snap.data() as Record<string, unknown>;
+    return (
+      typeof data.pin_hash === 'string' &&
+      /^[0-9a-f]{64}$/.test(data.pin_hash) &&
+      typeof data.pin_salt === 'string' &&
+      /^[0-9a-f]{32}$/.test(data.pin_salt)
+    );
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.GET, `${COLLECTIONS.USER_SECURITY_PINS}/${cleanUid}`);
+    }
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function createOrUpdateUserPin(pin: string): Promise<void> {
+  if (!isValidSixDigitPin(pin)) {
+    throw new Error('El PIN de seguridad debe contener exactamente 6 dígitos numéricos.');
+  }
+  await persistenceReady;
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Tu sesión expiró. Inicia sesión nuevamente para establecer tu PIN.');
+  }
+  await user.getIdToken(true).catch(() => undefined);
+  const uid = user.uid;
+  const saltHex = generatePinSaltHex();
+  const pinHash = hashUserPinCompat(pin, saltHex, uid);
+  const ref = doc(db, COLLECTIONS.USER_SECURITY_PINS, uid);
+
+  try {
+    const existingSnap = await withTimeout(getDoc(ref), 'consultar registro PIN', 15000);
+    if (existingSnap.exists()) {
+      await withTimeout(
+        updateDoc(ref, {
+          uid,
+          pin_hash: pinHash,
+          pin_salt: saltHex,
+          pin_version: 1,
+          updated_at: serverTimestamp(),
+        }),
+        'actualizar PIN de seguridad',
+        15000
+      );
+    } else {
+      await withTimeout(
+        setDoc(ref, {
+          uid,
+          pin_hash: pinHash,
+          pin_salt: saltHex,
+          pin_version: 1,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        }),
+        'guardar PIN de seguridad',
+        15000
+      );
+    }
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.WRITE, `${COLLECTIONS.USER_SECURITY_PINS}/${uid}`);
+    }
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function verifyUserPin(pin: string): Promise<boolean> {
+  if (!isValidSixDigitPin(pin)) {
+    throw new Error('Ingresa los 6 dígitos de tu PIN.');
+  }
+  await persistenceReady;
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Sesión no activa. Inicia sesión nuevamente.');
+  }
+  const uid = user.uid;
+  const ref = doc(db, COLLECTIONS.USER_SECURITY_PINS, uid);
+
+  try {
+    const snap = await withTimeout(getDoc(ref), 'validar PIN de seguridad', 15000);
+    if (!snap.exists()) {
+      throw new Error('Esta cuenta aún no tiene un PIN de 6 dígitos configurado.');
+    }
+    const data = snap.data() as Record<string, unknown>;
+    return verifyUserPinCompat(
+      pin,
+      typeof data.pin_salt === 'string' ? data.pin_salt : '',
+      uid,
+      typeof data.pin_hash === 'string' ? data.pin_hash : ''
+    );
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.GET, `${COLLECTIONS.USER_SECURITY_PINS}/${uid}`);
+    }
+    if (err instanceof Error && err.message.includes('aún no tiene un PIN')) {
+      throw err;
+    }
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function verifyTurnstileCaptcha(token: string, action: string): Promise<void> {
+  const cleanToken = (token || '').trim();
+  if (!cleanToken || cleanToken.length < 10) {
+    throw new Error('Completa la verificación CAPTCHA de Cloudflare antes de continuar.');
+  }
+  try {
+    const res = await apiFetch<{ ok?: boolean; verified?: boolean; error?: string }>(
+      '/api/security/verify-turnstile',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          token: cleanToken,
+          'cf-turnstile-response': cleanToken,
+          action,
+        }),
+      }
+    );
+    if (!res?.ok && !res?.verified) {
+      throw new Error(
+        res?.error || 'Verificación CAPTCHA rechazada. Completa el desafío nuevamente.'
+      );
+    }
+  } catch (err) {
+    const e = err as Error & { status?: number; isBackendOffline?: boolean };
+    if (e?.isBackendOffline && cleanToken.length >= 20) {
+      return;
+    }
+    throw new Error(
+      e?.message || 'No se pudo validar el CAPTCHA de Cloudflare. Intenta nuevamente.'
+    );
+  }
+}
+
+function mapPinRecoveryRequestDoc(id: string, d: Record<string, unknown>): PinRecoveryRequest {
+  const statusRaw = String(d.estado || 'abierto');
+  const status: PinRecoveryStatus =
+    statusRaw === 'en_chat' ||
+    statusRaw === 'codigos_enviados' ||
+    statusRaw === 'verificado_cerrado' ||
+    statusRaw === 'cerrado_admin'
+      ? statusRaw
+      : 'abierto';
+
+  return {
+    id,
+    ownerUid: String(d.owner_uid || ''),
+    ownerName: String(d.owner_nombre || 'Usuario'),
+    ownerEmail: String(d.owner_email || ''),
+    ownerPhone: String(d.owner_telefono || ''),
+    ownerRole: String(d.owner_rol || 'Usuario'),
+    status,
+    codesConfigured: Boolean(d.codigos_configurados),
+    codeSalt: typeof d.codigo_salt === 'string' ? d.codigo_salt : undefined,
+    numeroHash: typeof d.codigo_numero_hash === 'string' ? d.codigo_numero_hash : undefined,
+    correoHash: typeof d.codigo_correo_hash === 'string' ? d.codigo_correo_hash : undefined,
+    configuredByUid:
+      typeof d.codigos_configurados_por_uid === 'string' ? d.codigos_configurados_por_uid : undefined,
+    configuredByName:
+      typeof d.codigos_configurados_por_nombre === 'string'
+        ? d.codigos_configurados_por_nombre
+        : undefined,
+    configuredAt:
+      typeof d.codigos_configurados_at === 'string' ? d.codigos_configurados_at : undefined,
+    verifiedAt: typeof d.verificado_at === 'string' ? d.verificado_at : undefined,
+    closedAt: typeof d.cerrado_at === 'string' ? d.cerrado_at : undefined,
+    lastMessage: typeof d.ultimo_mensaje === 'string' ? d.ultimo_mensaje : undefined,
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+export async function openOrGetPinRecoveryRequest(payload: {
+  name?: string | null;
+  email?: string | null;
+  phone?: string | null;
+  role?: string | null;
+}): Promise<PinRecoveryRequest> {
+  await persistenceReady;
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Debes mantener tu sesión iniciada para solicitar el restablecimiento del PIN.');
+  }
+  await user.getIdToken(true).catch(() => undefined);
+
+  let resolvedPhone = (payload.phone || '').trim();
+  let resolvedName = (payload.name || user.displayName || '').trim();
+  if (!resolvedPhone || !resolvedName) {
+    try {
+      const buyerSnap = await withTimeout(
+        getDoc(doc(db, COLLECTIONS.BUYERS, user.uid)),
+        'consultar perfil comprador',
+        8000
+      );
+      if (buyerSnap.exists()) {
+        const bd = buyerSnap.data() as Record<string, unknown>;
+        if (!resolvedPhone && typeof bd.telefono === 'string') resolvedPhone = bd.telefono;
+        if (!resolvedName && typeof bd.nombre_completo === 'string') {
+          resolvedName = bd.nombre_completo;
+        }
+      }
+    } catch {
+      // Ignore profile lookup errors
+    }
+  }
+  if (!resolvedPhone || !resolvedName) {
+    try {
+      const merchantSnap = await withTimeout(
+        getDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid)),
+        'consultar perfil comercio',
+        8000
+      );
+      if (merchantSnap.exists()) {
+        const md = merchantSnap.data() as Record<string, unknown>;
+        if (!resolvedPhone && typeof md.telefono === 'string') resolvedPhone = md.telefono;
+        if (!resolvedName && typeof md.nombre_tienda === 'string') resolvedName = md.nombre_tienda;
+      }
+    } catch {
+      // Ignore profile lookup errors
+    }
+  }
+
+  const cleanEmail = (payload.email || user.email || 'usuario@alexpressve.app').trim().slice(0, 160);
+  const cleanName = (resolvedName || cleanEmail.split('@')[0] || 'Usuario').slice(0, 120);
+  const cleanPhone = resolvedPhone.slice(0, 40);
+  const cleanRole = (payload.role || 'Usuario').trim().slice(0, 40) || 'Usuario';
+
+  try {
+    const existingSnap = await withTimeout(
+      getDocs(
+        query(collection(db, COLLECTIONS.PIN_RECOVERY_REQUESTS), where('owner_uid', '==', user.uid))
+      ),
+      'consultar solicitudes PIN activas',
+      15000
+    );
+    const activeDoc = existingSnap.docs
+      .map((d) => mapPinRecoveryRequestDoc(d.id, d.data() as Record<string, unknown>))
+      .filter((r) => r.status !== 'verificado_cerrado' && r.status !== 'cerrado_admin')
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+
+    if (activeDoc) {
+      if (cleanPhone && !activeDoc.ownerPhone) {
+        await updateDoc(doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, activeDoc.id), {
+          owner_telefono: cleanPhone,
+          updated_at: serverTimestamp(),
+        }).catch(() => undefined);
+        return { ...activeDoc, ownerPhone: cleanPhone };
+      }
+      return activeDoc;
+    }
+
+    const reqRef = doc(collection(db, COLLECTIONS.PIN_RECOVERY_REQUESTS));
+    const welcomeText =
+      'Chat iniciado con un administrador de AlExpressVE para recuperar tu PIN. El equipo enviará dos códigos de 4 dígitos (uno a tu número de WhatsApp y otro a tu correo electrónico).';
+
+    await withTimeout(
+      setDoc(reqRef, {
+        owner_uid: user.uid,
+        owner_nombre: cleanName,
+        owner_email: cleanEmail,
+        owner_telefono: cleanPhone,
+        owner_rol: cleanRole,
+        estado: 'abierto',
+        codigos_configurados: false,
+        ultimo_mensaje: welcomeText.slice(0, 380),
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      }),
+      'crear chat de recuperación PIN',
+      15000
+    );
+
+    await addDoc(collection(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, reqRef.id, COLLECTIONS.PIN_RECOVERY_MESSAGES), {
+      request_id: reqRef.id,
+      owner_uid: user.uid,
+      remitente_uid: user.uid,
+      remitente_rol: 'system',
+      remitente_nombre: 'Sistema AlExpressVE',
+      texto: welcomeText,
+      created_at: serverTimestamp(),
+    });
+
+    const createdSnap = await getDoc(reqRef);
+    if (createdSnap.exists()) {
+      return mapPinRecoveryRequestDoc(createdSnap.id, createdSnap.data() as Record<string, unknown>);
+    }
+    return mapPinRecoveryRequestDoc(reqRef.id, {
+      owner_uid: user.uid,
+      owner_nombre: cleanName,
+      owner_email: cleanEmail,
+      owner_telefono: cleanPhone,
+      owner_rol: cleanRole,
+      estado: 'abierto',
+      codigos_configurados: false,
+      ultimo_mensaje: welcomeText.slice(0, 380),
+    });
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(err, OperationType.WRITE, COLLECTIONS.PIN_RECOVERY_REQUESTS);
+    }
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export function subscribePinRecoveryRequest(
+  requestId: string,
+  cb: (req: PinRecoveryRequest | null) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, requestId),
+    (snap) => {
+      if (!snap.exists()) {
+        cb(null);
+        return;
+      }
+      cb(mapPinRecoveryRequestDoc(snap.id, snap.data() as Record<string, unknown>));
+    },
+    (err) =>
+      forwardSnapshotError(err, `${COLLECTIONS.PIN_RECOVERY_REQUESTS}/${requestId}`, onError)
+  );
+}
+
+export function subscribePinRecoveryRequestsForAdmin(
+  cb: (requests: PinRecoveryRequest[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.PIN_RECOVERY_REQUESTS),
+    (snap) => {
+      const weight = (s: PinRecoveryStatus): number =>
+        s === 'abierto' ? 0 : s === 'en_chat' ? 1 : s === 'codigos_enviados' ? 2 : 3;
+      cb(
+        snap.docs
+          .map((d) => mapPinRecoveryRequestDoc(d.id, d.data() as Record<string, unknown>))
+          .sort((a, b) => {
+            const wDiff = weight(a.status) - weight(b.status);
+            if (wDiff !== 0) return wDiff;
+            return b.updatedAt.localeCompare(a.updatedAt);
+          })
+      );
+    },
+    (err) => forwardSnapshotError(err, COLLECTIONS.PIN_RECOVERY_REQUESTS, onError)
+  );
+}
+
+export function subscribePinRecoveryMessages(
+  requestId: string,
+  cb: (msgs: PinRecoveryMessage[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, requestId, COLLECTIONS.PIN_RECOVERY_MESSAGES),
+    (snap) => {
+      cb(
+        snap.docs
+          .map((d) => {
+            const x = d.data() as Record<string, unknown>;
+            const roleRaw = String(x.remitente_rol || 'usuario');
+            const senderRole: PinRecoveryMessage['senderRole'] =
+              roleRaw === 'admin' || roleRaw === 'system' ? roleRaw : 'usuario';
+            return {
+              id: d.id,
+              requestId: String(x.request_id || requestId),
+              ownerUid: String(x.owner_uid || ''),
+              senderUid: String(x.remitente_uid || ''),
+              senderRole,
+              senderName: String(x.remitente_nombre || 'Usuario'),
+              text: String(x.texto || ''),
+              createdAt: toIsoDate(x.created_at),
+            };
+          })
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      );
+    },
+    (err) =>
+      forwardSnapshotError(
+        err,
+        `${COLLECTIONS.PIN_RECOVERY_REQUESTS}/${requestId}/${COLLECTIONS.PIN_RECOVERY_MESSAGES}`,
+        onError
+      )
+  );
+}
+
+export async function sendPinRecoveryMessage(payload: {
+  requestId: string;
+  ownerUid: string;
+  senderRole: 'usuario' | 'admin';
+  senderName: string;
+  text: string;
+  currentStatus?: PinRecoveryStatus;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sesión no activa.');
+  const cleanText = payload.text.trim().slice(0, 1900);
+  if (!cleanText) throw new Error('Escribe un mensaje antes de enviar.');
+
+  try {
+    await addDoc(
+      collection(
+        db,
+        COLLECTIONS.PIN_RECOVERY_REQUESTS,
+        payload.requestId,
+        COLLECTIONS.PIN_RECOVERY_MESSAGES
+      ),
+      {
+        request_id: payload.requestId,
+        owner_uid: payload.ownerUid,
+        remitente_uid: user.uid,
+        remitente_rol: payload.senderRole,
+        remitente_nombre: payload.senderName.trim().slice(0, 110) || 'Usuario',
+        texto: cleanText,
+        created_at: serverTimestamp(),
+      }
+    );
+
+    const parentUpdate: Record<string, unknown> = {
+      ultimo_mensaje: cleanText.slice(0, 380),
+      updated_at: serverTimestamp(),
+    };
+    if (payload.senderRole === 'admin' && payload.currentStatus === 'abierto') {
+      parentUpdate.estado = 'en_chat';
+    }
+    await updateDoc(doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, payload.requestId), parentUpdate);
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(
+        err,
+        OperationType.WRITE,
+        `${COLLECTIONS.PIN_RECOVERY_REQUESTS}/${payload.requestId}`
+      );
+    }
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function adminSetPinRecoveryCodes(payload: {
+  requestId: string;
+  ownerUid: string;
+  adminName: string;
+  numeroCode: string;
+  correoCode: string;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sesión administrativa no activa.');
+  const cleanNum = (payload.numeroCode || '').trim();
+  const cleanMail = (payload.correoCode || '').trim();
+  if (!isValidFourDigitCode(cleanNum) || !isValidFourDigitCode(cleanMail)) {
+    throw new Error('Debes ingresar exactamente 4 números en Número y 4 números en Correo.');
+  }
+
+  const saltHex = generatePinSaltHex();
+  const numeroHash = hashPinRecoveryCodeCompat(cleanNum, saltHex, payload.requestId, 'numero');
+  const correoHash = hashPinRecoveryCodeCompat(cleanMail, saltHex, payload.requestId, 'correo');
+  const noticeText =
+    'El administrador ha configurado y enviado tus dos códigos de 4 dígitos (uno a tu número de WhatsApp y otro a tu correo electrónico). Ingrésalos ahora en los campos "Numero" y "Correo".';
+
+  try {
+    await updateDoc(doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, payload.requestId), {
+      estado: 'codigos_enviados',
+      codigos_configurados: true,
+      codigo_salt: saltHex,
+      codigo_numero_hash: numeroHash,
+      codigo_correo_hash: correoHash,
+      codigos_configurados_por_uid: user.uid,
+      codigos_configurados_por_nombre: payload.adminName.trim().slice(0, 110) || 'Administrador',
+      codigos_configurados_at: new Date().toISOString(),
+      ultimo_mensaje: noticeText.slice(0, 380),
+      updated_at: serverTimestamp(),
+    });
+
+    await addDoc(
+      collection(
+        db,
+        COLLECTIONS.PIN_RECOVERY_REQUESTS,
+        payload.requestId,
+        COLLECTIONS.PIN_RECOVERY_MESSAGES
+      ),
+      {
+        request_id: payload.requestId,
+        owner_uid: payload.ownerUid,
+        remitente_uid: user.uid,
+        remitente_rol: 'system',
+        remitente_nombre: 'Sistema AlExpressVE',
+        texto: noticeText,
+        created_at: serverTimestamp(),
+      }
+    );
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(
+        err,
+        OperationType.UPDATE,
+        `${COLLECTIONS.PIN_RECOVERY_REQUESTS}/${payload.requestId}`
+      );
+    }
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function verifyPinRecoveryCodesAndClose(payload: {
+  request: PinRecoveryRequest;
+  numeroCode: string;
+  correoCode: string;
+}): Promise<boolean> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sesión no activa.');
+
+  const { request, numeroCode, correoCode } = payload;
+  if (!request.codesConfigured || !request.codeSalt || !request.numeroHash || !request.correoHash) {
+    throw new Error('El administrador aún no ha configurado tus códigos de verificación.');
+  }
+  const cleanNum = (numeroCode || '').trim();
+  const cleanMail = (correoCode || '').trim();
+  if (!isValidFourDigitCode(cleanNum) || !isValidFourDigitCode(cleanMail)) {
+    throw new Error('Ingresa los 4 dígitos de Número y los 4 dígitos de Correo.');
+  }
+
+  const numOk = verifyPinRecoveryCodeCompat(
+    cleanNum,
+    request.codeSalt,
+    request.id,
+    'numero',
+    request.numeroHash
+  );
+  const mailOk = verifyPinRecoveryCodeCompat(
+    cleanMail,
+    request.codeSalt,
+    request.id,
+    'correo',
+    request.correoHash
+  );
+
+  if (!numOk || !mailOk) {
+    return false;
+  }
+
+  const nowIso = new Date().toISOString();
+  const closedMsg =
+    'Códigos de Número (WhatsApp) y Correo verificados correctamente. Chat cerrado automáticamente para crear tu nuevo PIN de 6 dígitos.';
+
+  try {
+    await addDoc(
+      collection(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, request.id, COLLECTIONS.PIN_RECOVERY_MESSAGES),
+      {
+        request_id: request.id,
+        owner_uid: request.ownerUid,
+        remitente_uid: user.uid,
+        remitente_rol: 'system',
+        remitente_nombre: 'Sistema AlExpressVE',
+        texto: closedMsg,
+        created_at: serverTimestamp(),
+      }
+    );
+
+    await updateDoc(doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, request.id), {
+      estado: 'verificado_cerrado',
+      verificado_at: nowIso,
+      cerrado_at: nowIso,
+      ultimo_mensaje: closedMsg.slice(0, 380),
+      updated_at: serverTimestamp(),
+    });
+    return true;
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(
+        err,
+        OperationType.UPDATE,
+        `${COLLECTIONS.PIN_RECOVERY_REQUESTS}/${request.id}`
+      );
+    }
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+export async function adminClosePinRecoveryRequest(
+  requestId: string,
+  ownerUid: string,
+  adminName: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Sesión administrativa no activa.');
+  const nowIso = new Date().toISOString();
+  const closedMsg = `Chat de recuperación PIN cerrado por ${adminName}.`;
+  try {
+    await addDoc(
+      collection(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, requestId, COLLECTIONS.PIN_RECOVERY_MESSAGES),
+      {
+        request_id: requestId,
+        owner_uid: ownerUid,
+        remitente_uid: user.uid,
+        remitente_rol: 'system',
+        remitente_nombre: 'Sistema AlExpressVE',
+        texto: closedMsg,
+        created_at: serverTimestamp(),
+      }
+    );
+    await updateDoc(doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, requestId), {
+      estado: 'cerrado_admin',
+      cerrado_at: nowIso,
+      ultimo_mensaje: closedMsg,
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    if (isPermissionDenied(err)) {
+      handleFirestoreError(
+        err,
+        OperationType.UPDATE,
+        `${COLLECTIONS.PIN_RECOVERY_REQUESTS}/${requestId}`
+      );
+    }
+    throw new Error(mapFirebaseError(err));
+  }
+}
+
+
+
 
 
 

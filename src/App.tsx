@@ -6,6 +6,9 @@ import { HelpAssistant } from './components/HelpAssistant';
 import { NotificationsPanel } from './components/NotificationsPanel';
 import { PasswordInput } from './components/PasswordInput';
 import { PasswordRecoveryPanel } from './components/PasswordRecoveryPanel';
+import { PinRecoveryChatModal } from './components/PinRecoveryChatModal';
+import { PinSecurityGate } from './components/PinSecurityGate';
+import { TurnstileCaptcha } from './components/TurnstileCaptcha';
 
 const AdminConsole = lazy(() =>
   import('./components/AdminConsole').then((m) => ({ default: m.AdminConsole }))
@@ -26,8 +29,10 @@ const PublicStorefront = lazy(() =>
   import('./components/PublicStorefront').then((m) => ({ default: m.PublicStorefront }))
 );
 import {
+  checkUserPinConfigured,
   checkVenezuelaGeo,
   completePasswordResetWithOobCode,
+  createOrUpdateUserPin,
   detectUserContext,
   getExchangeRate,
   isRegistrationAuthTransition,
@@ -40,6 +45,8 @@ import {
   updateBuyerNotificationPrefs,
   verifyOrBindAdminDevice,
   verifyPasswordResetOobCode,
+  verifyTurnstileCaptcha,
+  verifyUserPin,
   type DetectedUserContext,
 } from './lib/api';
 import { detectDeviceContext, registerNativePushNotificationsIfAvailable } from './lib/device';
@@ -96,6 +103,14 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userCtx, setUserCtx] = useState<DetectedUserContext | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
+  // In-memory only: intentionally NOT saved to localStorage/sessionStorage so closing the app always re-prompts for the 6-digit PIN
+  const [pinGate, setPinGate] = useState<{
+    uid: string | null;
+    status: 'idle' | 'checking' | 'needs_setup' | 'locked' | 'unlocked' | 'error';
+    error?: string | null;
+  }>({ uid: null, status: 'idle', error: null });
+  const [pinCheckNonce, setPinCheckNonce] = useState(0);
+  const [pinRecoveryOpen, setPinRecoveryOpen] = useState(false);
 
   const [exchangeRate, setExchangeRate] = useState<ExchangeRateInfo | null>(null);
   const [geoStatus, setGeoStatus] = useState<GeoCheckResult | null>(null);
@@ -114,6 +129,8 @@ export default function App() {
   const [adminResetMsg, setAdminResetMsg] = useState<string | null>(null);
   const [adminLoginAttempted, setAdminLoginAttempted] = useState(false);
   const [adminRecoveryOpen, setAdminRecoveryOpen] = useState(false);
+  const [adminCaptchaToken, setAdminCaptchaToken] = useState('');
+  const [adminCaptchaReset, setAdminCaptchaReset] = useState(0);
   const [adminDeviceLock, setAdminDeviceLock] = useState<{
     status: 'idle' | 'checking' | 'allowed' | 'blocked';
     info: AdminDeviceLockStatus | null;
@@ -265,6 +282,8 @@ export default function App() {
       setFirebaseUser(user);
       if (!user) {
         setUserCtx(null);
+        setPinGate({ uid: null, status: 'idle', error: null });
+        setPinRecoveryOpen(false);
         setNotifications([]);
         seenNotificationIdsRef.current = null;
         window.clearTimeout(bootFailsafeTimer);
@@ -301,6 +320,55 @@ export default function App() {
       unsubHold();
     };
   }, []);
+
+  // Verify whether the signed-in account already has a 6-digit PIN configured (never caches unlock across full app close)
+  useEffect(() => {
+    const uid = firebaseUser?.uid || userCtx?.uid || null;
+    if (!uid || isRegistrationAuthTransition()) {
+      if (!uid) {
+        setPinGate({ uid: null, status: 'idle', error: null });
+      }
+      return;
+    }
+
+    let cancelled = false;
+    setPinGate((prev) => {
+      if (prev.uid === uid && prev.status === 'unlocked') {
+        return prev;
+      }
+      return { uid, status: 'checking', error: null };
+    });
+
+    checkUserPinConfigured(uid)
+      .then((hasPin) => {
+        if (cancelled) return;
+        setPinGate((prev) => {
+          if (prev.uid === uid && prev.status === 'unlocked') {
+            return prev;
+          }
+          return {
+            uid,
+            status: hasPin ? 'locked' : 'needs_setup',
+            error: null,
+          };
+        });
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPinGate({
+          uid,
+          status: 'error',
+          error:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo comprobar tu PIN de seguridad.',
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [firebaseUser?.uid, userCtx?.uid, pinCheckNonce]);
 
   // Live subscription to buyer profile
   useEffect(() => {
@@ -382,9 +450,19 @@ export default function App() {
     }
   }, [checkingAuth, activeModule, firebaseUser, userCtx, adminLoginAttempted, syncUrl]);
 
-  // Enforce max 3 authorized devices per admin whenever an admin opens the Admin Console
+  // Enforce max 3 authorized devices per admin whenever an admin opens the Admin Console (after 6-digit PIN unlock)
   useEffect(() => {
-    if (checkingAuth || activeModule !== 'admin' || !firebaseUser || !userCtx?.isAdmin) {
+    const pinUnlocked =
+      Boolean(firebaseUser?.uid) &&
+      pinGate.uid === firebaseUser?.uid &&
+      pinGate.status === 'unlocked';
+    if (
+      checkingAuth ||
+      activeModule !== 'admin' ||
+      !firebaseUser ||
+      !userCtx?.isAdmin ||
+      !pinUnlocked
+    ) {
       setAdminDeviceLock({ status: 'idle', info: null });
       return;
     }
@@ -426,7 +504,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [checkingAuth, activeModule, firebaseUser, userCtx?.isAdmin, userCtx?.uid, userCtx?.email, userCtx?.adminName]);
+  }, [checkingAuth, activeModule, firebaseUser, userCtx?.isAdmin, userCtx?.uid, userCtx?.email, userCtx?.adminName, pinGate.uid, pinGate.status]);
 
   const unreadNotifications = useMemo(
     () => notifications.filter((n) => !n.read).length,
@@ -437,6 +515,8 @@ export default function App() {
     await logoutFirebase();
     setFirebaseUser(null);
     setUserCtx(null);
+    setPinGate({ uid: null, status: 'idle', error: null });
+    setPinRecoveryOpen(false);
     setNotifications([]);
     setAdminLoginAttempted(false);
     setAdminDeviceLock({ status: 'idle', info: null });
@@ -447,9 +527,14 @@ export default function App() {
     e.preventDefault();
     setAdminAuthError(null);
     setAdminResetMsg(null);
+    if (!adminCaptchaToken.trim()) {
+      setAdminAuthError('Completa la verificación CAPTCHA de Cloudflare antes de iniciar sesión.');
+      return;
+    }
     setAdminLoginAttempted(true);
     setAdminAuthLoading(true);
     try {
+      await verifyTurnstileCaptcha(adminCaptchaToken, 'admin_login');
       const cred = await signInWithEmailAndPassword(
         auth,
         adminEmail.trim().toLowerCase(),
@@ -465,6 +550,8 @@ export default function App() {
     } catch (err) {
       setAdminAuthError(mapFirebaseError(err));
     } finally {
+      setAdminCaptchaToken('');
+      setAdminCaptchaReset((n) => n + 1);
       setAdminAuthLoading(false);
     }
   };
@@ -482,8 +569,29 @@ export default function App() {
     </div>
   );
 
-  // Public storefront preview when visiting ?tienda=slug before approved buyer entry
+  const activeSignedInUid = firebaseUser?.uid || userCtx?.uid || null;
+  const shouldRequirePinGate =
+    Boolean(activeSignedInUid) &&
+    !urlResetCode &&
+    !isRegistrationAuthTransition() &&
+    !(pinGate.uid === activeSignedInUid && pinGate.status === 'unlocked');
+
+  const resolvedPinGateMode: 'checking' | 'create' | 'unlock' | 'error' =
+    !activeSignedInUid ||
+    pinGate.uid !== activeSignedInUid ||
+    pinGate.status === 'idle' ||
+    pinGate.status === 'checking'
+      ? 'checking'
+      : pinGate.status === 'needs_setup'
+        ? 'create'
+        : pinGate.status === 'error'
+          ? 'error'
+          : 'unlock';
+
+  // Public storefront preview when visiting ?tienda=slug before approved buyer entry (only when not gated behind PIN)
   if (
+    !checkingAuth &&
+    !shouldRequirePinGate &&
     publicStoreSlug &&
     !(activeModule === 'compradores' && userCtx?.buyer?.kycStatus === 'approved')
   ) {
@@ -534,6 +642,73 @@ export default function App() {
 
       {checkingAuth ? (
         loadingFallback
+      ) : shouldRequirePinGate ? (
+        <>
+          <PinSecurityGate
+            mode={resolvedPinGateMode}
+            userEmail={userCtx?.email || firebaseUser?.email || null}
+            userLabel={
+              userCtx?.merchant?.storeName ||
+              userCtx?.buyer?.fullName ||
+              userCtx?.adminName ||
+              firebaseUser?.displayName ||
+              null
+            }
+            roleLabel={
+              userCtx?.isAdmin
+                ? 'Administrador'
+                : userCtx?.merchant
+                  ? 'Comercio'
+                  : userCtx?.buyer
+                    ? 'Comprador'
+                    : null
+            }
+            errorMessage={pinGate.error}
+            onRetryCheck={() => setPinCheckNonce((n) => n + 1)}
+            onCreatePin={createOrUpdateUserPin}
+            onVerifyPin={verifyUserPin}
+            onPinSetupComplete={() => {
+              if (activeSignedInUid) {
+                setPinGate({ uid: activeSignedInUid, status: 'unlocked', error: null });
+              }
+            }}
+            onPinUnlockComplete={() => {
+              if (activeSignedInUid) {
+                setPinGate({ uid: activeSignedInUid, status: 'unlocked', error: null });
+              }
+            }}
+            onForgotPin={() => setPinRecoveryOpen(true)}
+            onLogout={handleLogout}
+          />
+          <PinRecoveryChatModal
+            open={pinRecoveryOpen}
+            userEmail={userCtx?.email || firebaseUser?.email || null}
+            userName={
+              userCtx?.merchant?.storeName ||
+              userCtx?.buyer?.fullName ||
+              userCtx?.adminName ||
+              firebaseUser?.displayName ||
+              null
+            }
+            userPhone={userCtx?.buyer?.phone || userCtx?.merchant?.phone || null}
+            roleLabel={
+              userCtx?.isAdmin
+                ? 'Administrador'
+                : userCtx?.merchant
+                  ? 'Comercio'
+                  : userCtx?.buyer
+                    ? 'Comprador'
+                    : 'Usuario'
+            }
+            onClose={() => setPinRecoveryOpen(false)}
+            onVerifiedSuccess={() => {
+              setPinRecoveryOpen(false);
+              if (activeSignedInUid) {
+                setPinGate({ uid: activeSignedInUid, status: 'needs_setup', error: null });
+              }
+            }}
+          />
+        </>
       ) : activeModule === 'admin' ? (
         !firebaseUser ? (
           <div className="min-h-screen bg-slate-50 flex flex-col justify-center items-center p-4 sm:p-6">
@@ -620,9 +795,16 @@ export default function App() {
                       </button>
                     </div>
 
+                    <TurnstileCaptcha
+                      action="admin_login"
+                      token={adminCaptchaToken}
+                      onTokenChange={setAdminCaptchaToken}
+                      resetNonce={adminCaptchaReset}
+                    />
+
                     <button
                       type="submit"
-                      disabled={adminAuthLoading}
+                      disabled={adminAuthLoading || !adminCaptchaToken}
                       className="w-full py-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
                     >
                       <Lock className="w-4 h-4" />
@@ -806,6 +988,9 @@ export default function App() {
               geoStatus={geoStatus}
               onOpenPublicStore={handleOpenPublicStore}
               onAuthenticated={(authenticatedMerchant) => {
+                if (auth.currentUser) {
+                  setFirebaseUser(auth.currentUser);
+                }
                 setUserCtx((prev) =>
                   prev
                     ? {
@@ -878,6 +1063,9 @@ export default function App() {
           <BuyerAuthAndKyc
             buyer={userCtx?.buyer || null}
             onAuthenticated={(authenticatedBuyer) => {
+              if (auth.currentUser) {
+                setFirebaseUser(auth.currentUser);
+              }
               setUserCtx((prev) =>
                 prev
                   ? { ...prev, buyer: authenticatedBuyer }
@@ -1030,37 +1218,41 @@ export default function App() {
         </div>
       )}
 
-      <NotificationsPanel
-        open={notificationsOpen}
-        onClose={() => setNotificationsOpen(false)}
-        notifications={notifications}
-        prefs={userCtx?.buyer?.notificationPrefs}
-        onSavePrefs={
-          userCtx?.buyer
-            ? async (nextPrefs) => {
-                const buyerId = userCtx.buyer!.id;
-                await updateBuyerNotificationPrefs(buyerId, nextPrefs);
-                setUserCtx((prev) =>
-                  prev && prev.buyer
-                    ? { ...prev, buyer: { ...prev.buyer, notificationPrefs: nextPrefs } }
-                    : prev
-                );
-              }
-            : undefined
-        }
-      />
+      {!shouldRequirePinGate && (
+        <>
+          <NotificationsPanel
+            open={notificationsOpen}
+            onClose={() => setNotificationsOpen(false)}
+            notifications={notifications}
+            prefs={userCtx?.buyer?.notificationPrefs}
+            onSavePrefs={
+              userCtx?.buyer
+                ? async (nextPrefs) => {
+                    const buyerId = userCtx.buyer!.id;
+                    await updateBuyerNotificationPrefs(buyerId, nextPrefs);
+                    setUserCtx((prev) =>
+                      prev && prev.buyer
+                        ? { ...prev, buyer: { ...prev.buyer, notificationPrefs: nextPrefs } }
+                        : prev
+                    );
+                  }
+                : undefined
+            }
+          />
 
-      <HelpAssistant
-        screen={helpScreen}
-        docType={userCtx?.merchant?.docType}
-        isAndroid={device.isAndroid}
-        merchant={userCtx?.merchant}
-        buyer={userCtx?.buyer}
-      />
+          <HelpAssistant
+            screen={helpScreen}
+            docType={userCtx?.merchant?.docType}
+            isAndroid={device.isAndroid}
+            merchant={userCtx?.merchant}
+            buyer={userCtx?.buyer}
+          />
 
-      <AppPermissionsModal />
+          <AppPermissionsModal />
+        </>
+      )}
 
-      {liveToast && (
+      {!shouldRequirePinGate && liveToast && (
         <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] max-w-md pointer-events-auto">
           <div className="rounded-2xl bg-slate-950 text-white border border-amber-400/70 shadow-2xl p-3.5 flex items-start gap-3">
             <span className="w-8 h-8 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">

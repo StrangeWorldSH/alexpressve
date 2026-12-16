@@ -600,6 +600,88 @@
         "created_at",
         "updated_at"
       ]
+    },
+    "UserSecurityPin": {
+      "title": "UserSecurityPin",
+      "description": "Owner-only salted PBKDF2 hash of each user's 6-digit app security PIN.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "pin_hash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "pin_salt": { "type": "string", "minLength": 32, "maxLength": 32 },
+        "pin_version": { "type": "integer" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "pin_hash",
+        "pin_salt",
+        "pin_version",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "PinRecoveryRequest": {
+      "title": "PinRecoveryRequest",
+      "description": "PIN recovery request with live admin chat and salted PBKDF2 hashes of dual 4-digit WhatsApp and email codes.",
+      "type": "object",
+      "properties": {
+        "owner_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "owner_nombre": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "owner_email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "owner_telefono": { "type": "string", "maxLength": 40 },
+        "owner_rol": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "estado": {
+          "type": "string",
+          "enum": ["abierto", "en_chat", "codigos_enviados", "verificado_cerrado", "cerrado_admin"]
+        },
+        "codigos_configurados": { "type": "boolean" },
+        "codigo_salt": { "type": "string", "minLength": 32, "maxLength": 32 },
+        "codigo_numero_hash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "codigo_correo_hash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "codigos_configurados_por_uid": { "type": "string", "maxLength": 128 },
+        "codigos_configurados_por_nombre": { "type": "string", "maxLength": 120 },
+        "codigos_configurados_at": { "type": "string", "maxLength": 60 },
+        "verificado_at": { "type": "string", "maxLength": 60 },
+        "cerrado_at": { "type": "string", "maxLength": 60 },
+        "ultimo_mensaje": { "type": "string", "maxLength": 400 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "owner_uid",
+        "owner_nombre",
+        "owner_email",
+        "owner_rol",
+        "estado",
+        "codigos_configurados",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "PinRecoveryMessage": {
+      "title": "PinRecoveryMessage",
+      "description": "Chat message inside a user-admin PIN recovery thread.",
+      "type": "object",
+      "properties": {
+        "request_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "owner_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "remitente_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "remitente_rol": { "type": "string", "enum": ["usuario", "admin", "system"] },
+        "remitente_nombre": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "texto": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "request_id",
+        "owner_uid",
+        "remitente_uid",
+        "remitente_rol",
+        "remitente_nombre",
+        "texto",
+        "created_at"
+      ]
     }
   },
   "firestore": {
@@ -626,6 +708,9 @@
     "/audit_logs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "System audit log." },
     "/ventas_despensa/{saleId}": { "schema": { "$ref": "#/entities/DespensaSale" }, "description": "Merchant Despensa in-store and fiado sales with payment verification and stock deduction." },
     "/evidencias_entrega/{proofId}": { "schema": { "$ref": "#/entities/DeliveryProof" }, "description": "Mandatory delivery photo or video proofs sent by sellers to Admin." },
+    "/seguridad_pin_usuarios/{uid}": { "schema": { "$ref": "#/entities/UserSecurityPin" }, "description": "Owner-only salted PBKDF2 hash for per-user 6-digit app security PIN." },
+    "/seguridad_pin_recuperacion/{requestId}": { "schema": { "$ref": "#/entities/PinRecoveryRequest" }, "description": "PIN recovery request with live chat and salted PBKDF2 hashes of Admin-entered Numero and Correo 4-digit codes." },
+    "/seguridad_pin_recuperacion/{requestId}/mensajes/{msgId}": { "schema": { "$ref": "#/entities/PinRecoveryMessage" }, "description": "Messages in a PIN recovery live admin chat." },
     "/mensajes_tiendas/{chatId}": { "schema": { "$ref": "#/entities/StoreChat" }, "description": "Direct buyer-to-store conversation threads." },
     "/mensajes_tiendas/{chatId}/mensajes/{msgId}": { "schema": { "$ref": "#/entities/StoreChatMessage" }, "description": "Messages inside a buyer-to-store conversation thread." }
   }

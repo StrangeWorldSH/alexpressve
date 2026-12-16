@@ -46,6 +46,9 @@ export const COLLECTIONS = {
   DELIVERY_PROOFS: 'evidencias_entrega',
   STORE_CHATS: 'mensajes_tiendas',
   STORE_CHAT_MESSAGES: 'mensajes',
+  USER_SECURITY_PINS: 'seguridad_pin_usuarios',
+  PIN_RECOVERY_REQUESTS: 'seguridad_pin_recuperacion',
+  PIN_RECOVERY_MESSAGES: 'mensajes',
 } as const;
 
 export const CLOUDINARY_CONFIG = {

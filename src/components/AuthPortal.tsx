@@ -36,6 +36,7 @@ import {
   sendEmailOtp,
   validateBeforeOtp,
   verifySeniat,
+  verifyTurnstileCaptcha,
 } from '../lib/api';
 import { normalizeSearchText } from '../lib/commission';
 import {
@@ -54,6 +55,7 @@ import type {
   StoreLocation,
 } from '../types';
 import { TermsDocument, TermsModal } from './TermsModal';
+import { TurnstileCaptcha } from './TurnstileCaptcha';
 import { PasswordInput } from './PasswordInput';
 import { PasswordRecoveryPanel } from './PasswordRecoveryPanel';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
@@ -144,6 +146,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loginSuccess, setLoginSuccess] = useState<string | null>(null);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [loginCaptchaToken, setLoginCaptchaToken] = useState('');
+  const [loginCaptchaReset, setLoginCaptchaReset] = useState(0);
+  const [regCaptchaToken, setRegCaptchaToken] = useState('');
+  const [regCaptchaReset, setRegCaptchaReset] = useState(0);
 
   // Secret Key + QR pairing
   const [showMobilePair, setShowMobilePair] = useState(false);
@@ -446,9 +452,15 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       setRegStep(4);
       return;
     }
+    if (!regCaptchaToken.trim()) {
+      setRegError('Completa la verificación CAPTCHA de Cloudflare antes de registrarte.');
+      setRegStep(4);
+      return;
+    }
 
     setRegLoading(true);
     try {
+      await verifyTurnstileCaptcha(regCaptchaToken, 'merchant_register');
       const geoCheck = await checkVenezuelaGeo({
         lat: storeLocation.lat,
         lng: storeLocation.lng,
@@ -497,6 +509,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       if (e2.seniat) setSeniatResult(e2.seniat);
       setRegError(e2.message || 'No se pudo completar el registro.');
     } finally {
+      setRegCaptchaToken('');
+      setRegCaptchaReset((n) => n + 1);
       setRegLoading(false);
     }
   };
@@ -558,9 +572,14 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     e.preventDefault();
     setLoginError(null);
     setLoginSuccess(null);
+    if (!loginCaptchaToken.trim()) {
+      setLoginError('Completa la verificación CAPTCHA de Cloudflare antes de iniciar sesión.');
+      return;
+    }
     setLoginLoading(true);
 
     try {
+      await verifyTurnstileCaptcha(loginCaptchaToken, 'merchant_login');
       const res = await loginMerchant({
         email: loginEmail,
         password: loginPassword,
@@ -570,14 +589,24 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : 'No se pudo iniciar sesión.');
     } finally {
+      setLoginCaptchaToken('');
+      setLoginCaptchaReset((n) => n + 1);
       setLoginLoading(false);
     }
   };
 
   const handleSecretKeyRedeem = async (rawKey: string) => {
+    if (!loginCaptchaToken.trim()) {
+      setMobilePairMsg({
+        type: 'error',
+        text: 'Completa la verificación CAPTCHA de Cloudflare antes de vincular tu sesión.',
+      });
+      return;
+    }
     setMobilePairMsg({ type: 'info', text: 'Validando Secret Key en Firebase Functions...' });
     setLoginLoading(true);
     try {
+      await verifyTurnstileCaptcha(loginCaptchaToken, 'merchant_login');
       const res = await redeemSecretKeyLogin(rawKey, device.deviceName);
       setSecretKeyInput('');
       setMobilePairMsg({ type: 'success', text: 'Sesión vinculada correctamente.' });
@@ -588,6 +617,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         text: err instanceof Error ? err.message : 'No se pudo validar la Secret Key.',
       });
     } finally {
+      setLoginCaptchaToken('');
+      setLoginCaptchaReset((n) => n + 1);
       setLoginLoading(false);
     }
   };
@@ -1079,9 +1110,16 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                             />
                           </div>
 
+                          <TurnstileCaptcha
+                            action="merchant_login"
+                            token={loginCaptchaToken}
+                            onTokenChange={setLoginCaptchaToken}
+                            resetNonce={loginCaptchaReset}
+                          />
+
                           <button
                             type="submit"
-                            disabled={loginLoading}
+                            disabled={loginLoading || !loginCaptchaToken}
                             className="w-full py-3 px-4 aev-btn-primary text-sm flex items-center justify-center gap-2 disabled:opacity-60"
                           >
                             {loginLoading && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -1112,7 +1150,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                               />
                               <button
                                 type="button"
-                                disabled={loginLoading || !secretKeyInput.trim()}
+                                disabled={loginLoading || !secretKeyInput.trim() || !loginCaptchaToken}
                                 onClick={() => void handleSecretKeyRedeem(secretKeyInput)}
                                 className="px-3.5 py-2 aev-btn-dark text-xs disabled:opacity-50"
                               >
@@ -1644,6 +1682,13 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                   Confirmo que mi comercio opera en Venezuela y acepto los Términos y Condiciones (20% comisión solo en productos, 0% en delivery, y toma obligatoria de foto o video en el paso final para confirmar cada entrega por delivery y enviarlo a Administración).
                                 </span>
                               </label>
+
+                              <TurnstileCaptcha
+                                action="merchant_register"
+                                token={regCaptchaToken}
+                                onTokenChange={setRegCaptchaToken}
+                                resetNonce={regCaptchaReset}
+                              />
                             </div>
                           )}
 
@@ -1678,7 +1723,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                             ) : (
                               <button
                                 type="submit"
-                                disabled={regLoading}
+                                disabled={regLoading || !regCaptchaToken}
                                 className="inline-flex items-center justify-center gap-2 px-5 py-3 aev-btn-primary text-sm ml-auto disabled:opacity-60"
                               >
                                 {regLoading && <Loader2 className="w-4 h-4 animate-spin" />}

@@ -294,18 +294,24 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 )}
-                {store.location && (
-                  <a
-                    href={`https://www.google.com/maps?q=${store.location.lat},${store.location.lng}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-800 whitespace-nowrap"
-                  >
-                    <MapPin className="w-3.5 h-3.5 text-amber-600" />
-                    Google Maps
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                )}
+                <a
+                  href={
+                    store.location
+                      ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                          `${store.location.lat},${store.location.lng}`
+                        )}`
+                      : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                          `${store.storeName} ${store.address || 'Venezuela'}`
+                        )}`
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-xs font-extrabold text-slate-950 whitespace-nowrap"
+                >
+                  <MapPin className="w-3.5 h-3.5 text-amber-700" />
+                  Ver ubicación de la tienda
+                  <ExternalLink className="w-3 h-3 text-amber-700" />
+                </a>
                 {merchantPhone && (
                   <a
                     href={whatsappHref()}

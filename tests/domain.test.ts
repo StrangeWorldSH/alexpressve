@@ -1421,5 +1421,185 @@ test('APK/FreeWebToApk compatibility: google-services.json, sw.js, cryptoCompat,
   assert.equal(psScript.includes('@capacitor/push-notifications'), true);
 });
 
+test('Mandatory 6-digit user security PIN: PBKDF2 hash/verify, owner-only Firestore rule, blueprint, and in-memory App gate', async () => {
+  const {
+    isValidSixDigitPin,
+    generatePinSaltHex,
+    hashUserPinCompat,
+    verifyUserPinCompat,
+  } = await import('../src/lib/cryptoCompat.ts');
+
+  assert.equal(isValidSixDigitPin('123456'), true);
+  assert.equal(isValidSixDigitPin('000429'), true);
+  assert.equal(isValidSixDigitPin('12345'), false);
+  assert.equal(isValidSixDigitPin('12345a'), false);
+  assert.equal(isValidSixDigitPin(''), false);
+
+  const salt = generatePinSaltHex();
+  assert.match(salt, /^[0-9a-f]{32}$/);
+  const uid = 'uid_buyer_test_01';
+  const hash = hashUserPinCompat('482910', salt, uid);
+  assert.match(hash, /^[0-9a-f]{64}$/);
+
+  assert.equal(verifyUserPinCompat('482910', salt, uid, hash), true);
+  assert.equal(verifyUserPinCompat('482911', salt, uid, hash), false);
+  assert.equal(verifyUserPinCompat('482910', salt, 'other_uid', hash), false);
+  assert.equal(verifyUserPinCompat('482910', generatePinSaltHex(), uid, hash), false);
+
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const consoleTxt = fs.readFileSync('console.txt', 'utf8');
+  assert.equal(consoleTxt, rules);
+  assert.equal(rules.includes('function isValidUserPinDoc(data, uid)'), true);
+  assert.equal(rules.includes('match /seguridad_pin_usuarios/{uid}'), true);
+  assert.equal(rules.includes('allow get: if isOwner(uid) && isValidId(uid);'), true);
+  assert.equal(rules.includes('allow list: if false;'), true);
+
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8'));
+  assert.equal(Boolean(blueprint.entities?.UserSecurityPin), true);
+  assert.equal(Boolean(blueprint.firestore?.['/seguridad_pin_usuarios/{uid}']), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('export async function checkUserPinConfigured'), true);
+  assert.equal(apiCode.includes('export async function createOrUpdateUserPin'), true);
+  assert.equal(apiCode.includes('export async function verifyUserPin'), true);
+
+  const gateCode = fs.readFileSync('src/components/PinSecurityGate.tsx', 'utf8');
+  assert.equal(gateCode.includes('Crea tu PIN de 6 dígitos'), true);
+  assert.equal(gateCode.includes('Confirma tu PIN de 6 dígitos'), true);
+  assert.equal(gateCode.includes('Ingresa tu PIN de seguridad'), true);
+  assert.equal(gateCode.includes('MAX_FAILED_ATTEMPTS = 5'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('<PinSecurityGate'), true);
+  assert.equal(appCode.includes('shouldRequirePinGate'), true);
+  assert.equal(appCode.includes('localStorage.setItem(\'pinUnlocked'), false);
+  assert.equal(appCode.includes('sessionStorage.setItem(\'pinUnlocked'), false);
+});
+
+test('Cloudflare Turnstile CAPTCHA (0x4AAAAAAGzNtLVDW4HazBgQ) is mandatory on all login and registration forms and omitted on PIN gate', () => {
+  const indexHtml = fs.readFileSync('index.html', 'utf8');
+  assert.equal(
+    indexHtml.includes('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'),
+    true
+  );
+
+  const envExample = fs.readFileSync('.env.example', 'utf8');
+  assert.equal(envExample.includes('TURNSTILE_SECRET='), true);
+
+  const turnstileComp = fs.readFileSync('src/components/TurnstileCaptcha.tsx', 'utf8');
+  assert.equal(turnstileComp.includes("export const TURNSTILE_SITE_KEY = '0x4AAAAAAGzNtLVDW4HazBgQ';"), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes("app.post('/api/security/verify-turnstile'"), true);
+  assert.equal(
+    serverCode.includes('https://challenges.cloudflare.com/turnstile/v0/siteverify'),
+    true
+  );
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('export async function verifyTurnstileCaptcha'), true);
+
+  const buyerAuth = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
+  assert.equal(buyerAuth.includes('action="buyer_login"'), true);
+  assert.equal(buyerAuth.includes('action="buyer_register"'), true);
+  assert.equal(buyerAuth.includes("verifyTurnstileCaptcha(loginCaptchaToken, 'buyer_login')"), true);
+  assert.equal(buyerAuth.includes("verifyTurnstileCaptcha(regCaptchaToken, 'buyer_register')"), true);
+
+  const merchantAuth = fs.readFileSync('src/components/AuthPortal.tsx', 'utf8');
+  assert.equal(merchantAuth.includes('action="merchant_login"'), true);
+  assert.equal(merchantAuth.includes('action="merchant_register"'), true);
+  assert.equal(merchantAuth.includes("verifyTurnstileCaptcha(loginCaptchaToken, 'merchant_login')"), true);
+  assert.equal(merchantAuth.includes("verifyTurnstileCaptcha(regCaptchaToken, 'merchant_register')"), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('action="admin_login"'), true);
+  assert.equal(appCode.includes("verifyTurnstileCaptcha(adminCaptchaToken, 'admin_login')"), true);
+
+  const pinGateCode = fs.readFileSync('src/components/PinSecurityGate.tsx', 'utf8');
+  assert.equal(pinGateCode.includes('TurnstileCaptcha'), false);
+});
+
+test('Buyers see unconditional Ver ubicación de la tienda Google Maps button regardless of store delivery config', () => {
+  const marketCode = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  assert.equal(marketCode.includes('Ver ubicación de la tienda'), true);
+  assert.equal(marketCode.includes('https://www.google.com/maps/search/?api=1&query='), true);
+
+  const publicCode = fs.readFileSync('src/components/PublicStorefront.tsx', 'utf8');
+  assert.equal(publicCode.includes('Ver ubicación de la tienda'), true);
+  assert.equal(publicCode.includes('https://www.google.com/maps/search/?api=1&query='), true);
+});
+
+test('Forgot PIN recovery flow supports 4-digit dual Numero/Correo PBKDF2 codes, Admin PIN section, and automatic chat close', async () => {
+  const {
+    isValidFourDigitCode,
+    generatePinSaltHex,
+    hashPinRecoveryCodeCompat,
+    verifyPinRecoveryCodeCompat,
+  } = await import('../src/lib/cryptoCompat.ts');
+
+  assert.equal(isValidFourDigitCode('4829'), true);
+  assert.equal(isValidFourDigitCode('0007'), true);
+  assert.equal(isValidFourDigitCode('482'), false);
+  assert.equal(isValidFourDigitCode('48291'), false);
+  assert.equal(isValidFourDigitCode('48a9'), false);
+
+  const salt = generatePinSaltHex();
+  const reqId = 'pin_req_test_01';
+  const numHash = hashPinRecoveryCodeCompat('4829', salt, reqId, 'numero');
+  const mailHash = hashPinRecoveryCodeCompat('9104', salt, reqId, 'correo');
+  assert.match(numHash, /^[0-9a-f]{64}$/);
+  assert.match(mailHash, /^[0-9a-f]{64}$/);
+
+  assert.equal(verifyPinRecoveryCodeCompat('4829', salt, reqId, 'numero', numHash), true);
+  assert.equal(verifyPinRecoveryCodeCompat('9104', salt, reqId, 'correo', mailHash), true);
+  assert.equal(verifyPinRecoveryCodeCompat('9104', salt, reqId, 'numero', numHash), false);
+  assert.equal(verifyPinRecoveryCodeCompat('4829', salt, reqId, 'correo', mailHash), false);
+  assert.equal(verifyPinRecoveryCodeCompat('4829', salt, 'other_req', 'numero', numHash), false);
+
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const consoleTxt = fs.readFileSync('console.txt', 'utf8');
+  assert.equal(consoleTxt, rules);
+  assert.equal(rules.includes('function isValidPinRecoveryRequest(data)'), true);
+  assert.equal(rules.includes('function isValidPinRecoveryMessage(data, requestId)'), true);
+  assert.equal(rules.includes('match /seguridad_pin_recuperacion/{requestId}'), true);
+  assert.equal(rules.includes("incoming().estado == 'verificado_cerrado'"), true);
+
+  const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8'));
+  assert.equal(Boolean(blueprint.entities?.PinRecoveryRequest), true);
+  assert.equal(Boolean(blueprint.entities?.PinRecoveryMessage), true);
+  assert.equal(Boolean(blueprint.firestore?.['/seguridad_pin_recuperacion/{requestId}']), true);
+  assert.equal(
+    Boolean(blueprint.firestore?.['/seguridad_pin_recuperacion/{requestId}/mensajes/{msgId}']),
+    true
+  );
+
+  const gateCode = fs.readFileSync('src/components/PinSecurityGate.tsx', 'utf8');
+  assert.equal(gateCode.includes('Olvidé mi PIN'), true);
+
+  const modalCode = fs.readFileSync('src/components/PinRecoveryChatModal.tsx', 'utf8');
+  assert.equal(
+    modalCode.includes(
+      'Por favor se está enviando un correo a su número de WhatsApp y correo electrónico, por favor ponga los códigos a continuación aquí por separado:'
+    ),
+    true
+  );
+  assert.equal(modalCode.includes('Numero'), true);
+  assert.equal(modalCode.includes('Correo'), true);
+  assert.equal(modalCode.includes('verifyPinRecoveryCodesAndClose'), true);
+
+  const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
+  assert.equal(adminCode.includes("id: 'pin', label: '16. PIN'"), true);
+  assert.equal(adminCode.includes('adminSetPinRecoveryCodes'), true);
+  assert.equal(adminCode.includes("showHiddenPinCodes ? 'text' : 'password'"), true);
+  assert.equal(adminCode.includes('id="admin-pin-numero"'), true);
+  assert.equal(adminCode.includes('id="admin-pin-correo"'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('<PinRecoveryChatModal'), true);
+  assert.equal(appCode.includes("status: 'needs_setup'"), true);
+});
+
+
+
 
 

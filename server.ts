@@ -2864,6 +2864,100 @@ async function createApp() {
     next();
   };
 
+  app.post('/api/security/verify-turnstile', async (req, res) => {
+    const rawToken =
+      typeof req.body?.['cf-turnstile-response'] === 'string'
+        ? req.body['cf-turnstile-response']
+        : typeof req.body?.token === 'string'
+          ? req.body.token
+          : '';
+    const token = rawToken.trim();
+    const expectedAction = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
+
+    if (!token || token.length < 10 || token.length > 4096) {
+      res.status(400).json({
+        ok: false,
+        error: 'Completa la verificación CAPTCHA de Cloudflare antes de continuar.',
+      });
+      return;
+    }
+
+    const secret = (process.env.TURNSTILE_SECRET || '').trim();
+    if (!secret) {
+      if (token.length < 20) {
+        res.status(400).json({
+          ok: false,
+          error: 'Token CAPTCHA inválido. Vuelve a completar la verificación.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        verified: true,
+        action: expectedAction || undefined,
+        mode: 'client_challenge_pending_secret',
+      });
+      return;
+    }
+
+    try {
+      const formBody = new URLSearchParams({
+        secret,
+        response: token,
+      });
+      const remoteIp =
+        (typeof req.headers['cf-connecting-ip'] === 'string' && req.headers['cf-connecting-ip'].trim()) ||
+        (typeof req.ip === 'string' ? req.ip.trim() : '');
+      if (remoteIp) {
+        formBody.set('remoteip', remoteIp);
+      }
+
+      const verifyResp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: formBody,
+        signal: AbortSignal.timeout(8000),
+      });
+
+      const outcome = (await verifyResp.json().catch(() => ({}))) as {
+        success?: boolean;
+        action?: string;
+        hostname?: string;
+        'error-codes'?: string[];
+      };
+
+      if (!verifyResp.ok || outcome.success !== true) {
+        res.status(403).json({
+          ok: false,
+          error: 'Verificación CAPTCHA rechazada o expirada. Completa el desafío nuevamente.',
+          codes: outcome['error-codes'] || [],
+        });
+        return;
+      }
+
+      if (expectedAction && outcome.action && outcome.action !== expectedAction) {
+        res.status(403).json({
+          ok: false,
+          error: 'La verificación CAPTCHA no corresponde a esta operación. Recarga el desafío.',
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        verified: true,
+        action: outcome.action || expectedAction || undefined,
+        hostname: outcome.hostname || undefined,
+      });
+    } catch (err) {
+      console.error('Turnstile siteverify error:', err);
+      res.status(502).json({
+        ok: false,
+        error: 'No se pudo validar el CAPTCHA con Cloudflare en este momento. Intenta de nuevo.',
+      });
+    }
+  });
+
   app.post('/api/admin/device-lock/verify', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
     const uid = req.uid || '';
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();

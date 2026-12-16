@@ -1096,3 +1096,44 @@ export interface StoreChatMessage {
   createdAt: string;
 }
 
+export type PinRecoveryStatus =
+  | 'abierto'
+  | 'en_chat'
+  | 'codigos_enviados'
+  | 'verificado_cerrado'
+  | 'cerrado_admin';
+
+export interface PinRecoveryRequest {
+  id: string;
+  ownerUid: string;
+  ownerName: string;
+  ownerEmail: string;
+  ownerPhone: string;
+  ownerRole: string;
+  status: PinRecoveryStatus;
+  codesConfigured: boolean;
+  codeSalt?: string;
+  numeroHash?: string;
+  correoHash?: string;
+  configuredByUid?: string;
+  configuredByName?: string;
+  configuredAt?: string;
+  verifiedAt?: string;
+  closedAt?: string;
+  lastMessage?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PinRecoveryMessage {
+  id: string;
+  requestId: string;
+  ownerUid: string;
+  senderUid: string;
+  senderRole: 'usuario' | 'admin' | 'system';
+  senderName: string;
+  text: string;
+  createdAt: string;
+}
+
+

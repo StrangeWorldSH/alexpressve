@@ -10,6 +10,7 @@ import {
   Clock,
   Coffee,
   CreditCard,
+  ExternalLink,
   Flame,
   History,
   Home,
@@ -1869,6 +1870,24 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={
+                          activeStore.location
+                            ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                                `${activeStore.location.lat},${activeStore.location.lng}`
+                              )}`
+                            : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
+                                `${activeStore.storeName} ${activeStore.address || 'Venezuela'}`
+                              )}`
+                        }
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-xs font-extrabold text-slate-950"
+                      >
+                        <MapPin className="w-3.5 h-3.5 text-amber-700" />
+                        Ver ubicación de la tienda
+                        <ExternalLink className="w-3 h-3 text-amber-700" />
+                      </a>
                       {activeStore.whatsappPublic && (
                         <a
                           href={`https://wa.me/${activeStore.whatsappPublic.replace(/\D/g, '')}`}

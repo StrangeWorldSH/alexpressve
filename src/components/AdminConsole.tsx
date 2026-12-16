@@ -13,10 +13,13 @@ import {
   Cpu,
   CreditCard,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileArchive,
   FolderTree,
   Headset,
   IdCard,
+  KeyRound,
   Landmark,
   LayoutDashboard,
   Loader2,
@@ -25,6 +28,7 @@ import {
   MoreVertical,
   Package,
   Paperclip,
+  Phone,
   PhoneOff,
   Plus,
   RefreshCw,
@@ -66,6 +70,8 @@ import {
   adminSeedDefaultCategories,
   adminSetProductBlocked,
   adminStartStorePayout,
+  adminClosePinRecoveryRequest,
+  adminSetPinRecoveryCodes,
   adminSuspendBuyer,
   adminSuspendMerchant,
   adminUnsuspendBuyer,
@@ -81,6 +87,7 @@ import {
   replyToAiQuestionAsAdmin,
   revokeAdminAuthorizedDevice,
   sendNotification,
+  sendPinRecoveryMessage,
   sendSupportMessage,
   slugify,
   subscribeAccountRequestsForAdmin,
@@ -102,6 +109,8 @@ import {
   subscribeCategories,
   subscribeDeliveryProofsForAdmin,
   subscribeMerchantVerificationsForAdmin,
+  subscribePinRecoveryMessages,
+  subscribePinRecoveryRequestsForAdmin,
   subscribePrimaryAdminDeviceLock,
   subscribeSupportMessages,
   subscribeTicketReplies,
@@ -125,6 +134,8 @@ import type {
   MerchantAccount,
   MerchantVerificationRequest,
   NotificationEventKey,
+  PinRecoveryMessage,
+  PinRecoveryRequest,
   PrimaryAdminDeviceRecord,
   Product,
   RefundRecord,
@@ -170,6 +181,7 @@ type AdminSection =
   | 'ia_logs'
   | 'ia_local'
   | 'notificaciones'
+  | 'pin'
   | 'configuracion';
 
 export const AdminConsole: React.FC<AdminConsoleProps> = ({
@@ -288,7 +300,17 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [newAdminName, setNewAdminName] = useState('');
   const [newAdminRole, setNewAdminRole] = useState<'admin' | 'super_admin'>('admin');
 
+  // PIN Recovery section state
+  const [pinRecoveries, setPinRecoveries] = useState<PinRecoveryRequest[]>([]);
+  const [selectedPinReqId, setSelectedPinReqId] = useState('');
+  const [pinMessages, setPinMessages] = useState<PinRecoveryMessage[]>([]);
+  const [pinAdminReply, setPinAdminReply] = useState('');
+  const [pinNumeroCode, setPinNumeroCode] = useState('');
+  const [pinCorreoCode, setPinCorreoCode] = useState('');
+  const [showHiddenPinCodes, setShowHiddenPinCodes] = useState(false);
+
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const pinChatScrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     void pingAdminOnline(adminUid, adminEmail, adminName);
@@ -333,11 +355,28 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       subscribeAdminsForAdmin(setAdminsList, onSubError),
       subscribePrimaryAdminDeviceLock(adminUid, setPrimaryDeviceLock, onSubError),
       subscribeAllAdminDeviceRecords(setAllAdminDeviceRecords, onSubError),
+      subscribePinRecoveryRequestsForAdmin(setPinRecoveries, onSubError),
       subscribeAuditLogs(setAuditLogs, onSubError),
       subscribeAccountingRecords(setAccountingRecords, onSubError),
     ];
     return () => unsubs.forEach((u) => u());
   }, [adminUid]);
+
+  useEffect(() => {
+    if (!selectedPinReqId) {
+      setPinMessages([]);
+      return;
+    }
+    return subscribePinRecoveryMessages(selectedPinReqId, setPinMessages, (err) =>
+      setSubError(err instanceof Error ? err.message : 'Error cargando chat de recuperación PIN.')
+    );
+  }, [selectedPinReqId]);
+
+  useEffect(() => {
+    if (pinChatScrollRef.current) {
+      pinChatScrollRef.current.scrollTop = pinChatScrollRef.current.scrollHeight;
+    }
+  }, [pinMessages]);
 
   useEffect(() => {
     if (!selectedChatId) {
@@ -429,6 +468,13 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     () => tickets.filter((t) => t.status !== 'cerrado').length,
     [tickets]
   );
+  const pendingPinRecoveriesCount = useMemo(
+    () =>
+      pinRecoveries.filter(
+        (r) => r.status !== 'verificado_cerrado' && r.status !== 'cerrado_admin'
+      ).length,
+    [pinRecoveries]
+  );
   const onlineAdminsCount = useMemo(() => {
     const threshold = Date.now() - 3 * 60 * 1000;
     return adminsList.filter((a) => a.active && a.lastOnlineAt && new Date(a.lastOnlineAt).getTime() >= threshold).length;
@@ -437,6 +483,10 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const adminActor = useMemo(() => ({ uid: adminUid, name: adminName }), [adminUid, adminName]);
   const selectedChat = useMemo(() => supportChats.find((c) => c.id === selectedChatId) || null, [supportChats, selectedChatId]);
   const selectedTicket = useMemo(() => tickets.find((t) => t.id === selectedTicketId) || null, [tickets, selectedTicketId]);
+  const selectedPinReq = useMemo(
+    () => pinRecoveries.find((r) => r.id === selectedPinReqId) || null,
+    [pinRecoveries, selectedPinReqId]
+  );
 
   const showToast = (type: 'success' | 'error', text: string) => {
     setFeedback({ type, text });
@@ -609,7 +659,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'ia_logs', label: '13. Consultas Ayuda IA', icon: <Bot className="w-4 h-4 shrink-0" /> },
     { id: 'ia_local', label: '14. IA Local', icon: <Cpu className="w-4 h-4 shrink-0" /> },
     { id: 'notificaciones', label: '15. Notificaciones', icon: <Bell className="w-4 h-4 shrink-0" /> },
-    { id: 'configuracion', label: '16. Config y Auditoría', icon: <Settings className="w-4 h-4 shrink-0" /> },
+    { id: 'pin', label: '16. PIN', icon: <KeyRound className="w-4 h-4 shrink-0" />, badge: pendingPinRecoveriesCount },
+    { id: 'configuracion', label: '17. Config y Auditoría', icon: <Settings className="w-4 h-4 shrink-0" /> },
   ];
 
   const q = searchTerm.trim().toLowerCase();
@@ -3078,7 +3129,374 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
             </section>
           )}
 
-          {/* 15. CONFIGURACIÓN, TASA BCV, ROLES ADMIN, AUDITORÍA Y ARCHIVO LEGAL */}
+          {/* 16. PIN (RECUPERACIÓN DE PIN Y CÓDIGOS OCULTOS DE 4 DÍGITOS) */}
+          {section === 'pin' && (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+              {/* Lista de solicitudes de recuperación PIN */}
+              <section className="aev-card p-5 lg:col-span-5 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-base font-extrabold text-slate-950">
+                      PIN · Solicitudes de recuperación ({pinRecoveries.length})
+                    </h2>
+                    <p className="text-[11px] text-slate-500">
+                      Chatea con el usuario y asigna dos códigos ocultos de 4 dígitos para Numero (WhatsApp) y Correo.
+                    </p>
+                  </div>
+                </div>
+
+                {pinRecoveries.length === 0 ? (
+                  <div className="p-6 rounded-2xl bg-slate-50 border border-slate-200 text-center text-xs text-slate-500">
+                    No hay solicitudes de recuperación de PIN por el momento.
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-[600px] overflow-y-auto pr-1">
+                    {pinRecoveries.map((reqItem) => {
+                      const active = reqItem.id === selectedPinReqId;
+                      const closed =
+                        reqItem.status === 'verificado_cerrado' ||
+                        reqItem.status === 'cerrado_admin';
+                      return (
+                        <button
+                          key={reqItem.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedPinReqId(reqItem.id);
+                            setPinNumeroCode('');
+                            setPinCorreoCode('');
+                          }}
+                          className={`w-full text-left p-3.5 rounded-2xl border transition-colors cursor-pointer space-y-1.5 ${
+                            active
+                              ? 'bg-slate-950 border-slate-950 text-white'
+                              : 'bg-slate-50 hover:bg-amber-50/70 border-slate-200 text-slate-900'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-bold text-xs truncate">
+                              {reqItem.ownerName} ({reqItem.ownerRole})
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold shrink-0 ${
+                                reqItem.status === 'verificado_cerrado'
+                                  ? 'bg-emerald-500/20 text-emerald-700'
+                                  : reqItem.status === 'codigos_enviados'
+                                    ? 'bg-amber-400 text-slate-950'
+                                    : closed
+                                      ? 'bg-slate-300 text-slate-800'
+                                      : 'bg-rose-500 text-white'
+                              }`}
+                            >
+                              {reqItem.status === 'verificado_cerrado'
+                                ? 'Verificado · Cerrado'
+                                : reqItem.status === 'codigos_enviados'
+                                  ? 'Códigos enviados'
+                                  : reqItem.status === 'cerrado_admin'
+                                    ? 'Cerrado'
+                                    : reqItem.status === 'en_chat'
+                                      ? 'En chat'
+                                      : 'Pendiente'}
+                            </span>
+                          </div>
+                          <p
+                            className={`text-[11px] truncate ${
+                              active ? 'text-amber-300' : 'text-slate-600'
+                            }`}
+                          >
+                            Correo: {reqItem.ownerEmail}
+                          </p>
+                          <p
+                            className={`text-[11px] truncate ${
+                              active ? 'text-slate-300' : 'text-slate-600'
+                            }`}
+                          >
+                            WhatsApp: {reqItem.ownerPhone || 'Sin teléfono registrado'}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* Detalle, chat en vivo y campos ocultos Numero / Correo */}
+              <section className="aev-card p-5 lg:col-span-7 space-y-4">
+                {!selectedPinReq ? (
+                  <div className="py-16 text-center text-xs text-slate-500 space-y-2">
+                    <KeyRound className="w-8 h-8 text-amber-500 mx-auto" />
+                    <p className="font-bold text-slate-700">
+                      Selecciona una solicitud de recuperación PIN a la izquierda
+                    </p>
+                    <p>
+                      Podrás conversar en tiempo real con el usuario e introducir los códigos ocultos de 4 dígitos.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1 text-xs">
+                        <h3 className="font-display text-sm font-extrabold text-slate-950">
+                          {selectedPinReq.ownerName} · {selectedPinReq.ownerRole}
+                        </h3>
+                        <p className="text-slate-700">
+                          <span className="font-bold">Correo electrónico:</span>{' '}
+                          <span className="font-mono">{selectedPinReq.ownerEmail}</span>
+                        </p>
+                        <p className="text-slate-700 inline-flex items-center gap-1.5">
+                          <Phone className="w-3.5 h-3.5 text-emerald-600" />
+                          <span className="font-bold">Número WhatsApp:</span>{' '}
+                          <span className="font-mono">
+                            {selectedPinReq.ownerPhone || 'No disponible (pídelo por chat)'}
+                          </span>
+                        </p>
+                      </div>
+                      {selectedPinReq.status !== 'verificado_cerrado' &&
+                        selectedPinReq.status !== 'cerrado_admin' && (
+                          <button
+                            type="button"
+                            disabled={busyId === `close_${selectedPinReq.id}`}
+                            onClick={async () => {
+                              setBusyId(`close_${selectedPinReq.id}`);
+                              try {
+                                await adminClosePinRecoveryRequest(
+                                  selectedPinReq.id,
+                                  selectedPinReq.ownerUid,
+                                  adminName
+                                );
+                                showToast('success', 'Solicitud PIN cerrada.');
+                              } catch (err) {
+                                showToast(
+                                  'error',
+                                  err instanceof Error ? err.message : 'No se pudo cerrar la solicitud.'
+                                );
+                              } finally {
+                                setBusyId(null);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold cursor-pointer"
+                          >
+                            Cerrar chat
+                          </button>
+                        )}
+                    </div>
+
+                    {/* Chat en vivo Admin <-> Usuario */}
+                    <div className="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50">
+                      <div
+                        ref={pinChatScrollRef}
+                        className="h-56 overflow-y-auto p-3.5 space-y-2.5 text-xs"
+                      >
+                        {pinMessages.length === 0 ? (
+                          <p className="text-center text-slate-400 py-8">Sin mensajes aún.</p>
+                        ) : (
+                          pinMessages.map((msg) => (
+                            <div
+                              key={msg.id}
+                              className={`p-2.5 rounded-xl max-w-[88%] ${
+                                msg.senderRole === 'system'
+                                  ? 'bg-amber-50 border border-amber-200 text-slate-800 mx-auto max-w-full text-center'
+                                  : msg.senderRole === 'admin'
+                                    ? 'bg-slate-950 text-white ml-auto'
+                                    : 'bg-white border border-slate-200 text-slate-900 mr-auto'
+                              }`}
+                            >
+                              <p className="text-[10px] font-bold opacity-75">{msg.senderName}</p>
+                              <p className="mt-0.5 whitespace-pre-wrap">{msg.text}</p>
+                            </div>
+                          ))
+                        )}
+                      </div>
+
+                      {selectedPinReq.status !== 'verificado_cerrado' &&
+                        selectedPinReq.status !== 'cerrado_admin' && (
+                          <form
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              if (!pinAdminReply.trim()) return;
+                              setBusyId(`msg_${selectedPinReq.id}`);
+                              try {
+                                await sendPinRecoveryMessage({
+                                  requestId: selectedPinReq.id,
+                                  ownerUid: selectedPinReq.ownerUid,
+                                  senderRole: 'admin',
+                                  senderName: adminName,
+                                  text: pinAdminReply,
+                                  currentStatus: selectedPinReq.status,
+                                });
+                                setPinAdminReply('');
+                              } catch (err) {
+                                showToast(
+                                  'error',
+                                  err instanceof Error ? err.message : 'No se pudo enviar el mensaje.'
+                                );
+                              } finally {
+                                setBusyId(null);
+                              }
+                            }}
+                            className="p-2.5 bg-white border-t border-slate-200 flex gap-2"
+                          >
+                            <input
+                              type="text"
+                              value={pinAdminReply}
+                              onChange={(e) => setPinAdminReply(e.target.value)}
+                              placeholder="Escribir al usuario en el chat de recuperación PIN..."
+                              className="flex-1 px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                            />
+                            <button
+                              type="submit"
+                              disabled={busyId === `msg_${selectedPinReq.id}` || !pinAdminReply.trim()}
+                              className="px-3.5 py-2 aev-btn-dark text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                            >
+                              <Send className="w-3.5 h-3.5" />
+                              Enviar
+                            </button>
+                          </form>
+                        )}
+                    </div>
+
+                    {/* Campos ocultos de 4 dígitos para Numero y Correo */}
+                    {selectedPinReq.status === 'verificado_cerrado' ? (
+                      <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-900 flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>
+                          El usuario validó ambos códigos de 4 dígitos (Número y Correo); el chat se cerró automáticamente y ya puede establecer su nuevo PIN.
+                        </span>
+                      </div>
+                    ) : selectedPinReq.status === 'cerrado_admin' ? (
+                      <div className="p-4 rounded-2xl bg-slate-100 border border-slate-200 text-xs font-semibold text-slate-700">
+                        Solicitud cerrada manualmente por Administración.
+                      </div>
+                    ) : (
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          setBusyId(`codes_${selectedPinReq.id}`);
+                          try {
+                            await adminSetPinRecoveryCodes({
+                              requestId: selectedPinReq.id,
+                              ownerUid: selectedPinReq.ownerUid,
+                              adminName,
+                              numeroCode: pinNumeroCode,
+                              correoCode: pinCorreoCode,
+                            });
+                            setPinNumeroCode('');
+                            setPinCorreoCode('');
+                            showToast(
+                              'success',
+                              'Códigos de 4 dígitos guardados (ocultos) y enviados al usuario.'
+                            );
+                          } catch (err) {
+                            showToast(
+                              'error',
+                              err instanceof Error
+                                ? err.message
+                                : 'No se pudieron guardar los códigos de recuperación.'
+                            );
+                          } finally {
+                            setBusyId(null);
+                          }
+                        }}
+                        className="p-4 rounded-2xl bg-amber-50/70 border border-amber-200 space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <h4 className="font-display text-xs font-extrabold text-slate-950 uppercase tracking-wider">
+                              Códigos ocultos de verificación (4 números aleatorios)
+                            </h4>
+                            <p className="text-[11px] text-slate-600 mt-0.5">
+                              Ingresa 4 números en cada campo oculto. Envía esos mismos códigos al usuario por WhatsApp y Correo electrónico.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setShowHiddenPinCodes((v) => !v)}
+                            className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-700 hover:text-slate-950 cursor-pointer shrink-0"
+                          >
+                            {showHiddenPinCodes ? (
+                              <>
+                                <EyeOff className="w-3.5 h-3.5" />
+                                Ocultar
+                              </>
+                            ) : (
+                              <>
+                                <Eye className="w-3.5 h-3.5" />
+                                Ver
+                              </>
+                            )}
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <label
+                              htmlFor="admin-pin-numero"
+                              className="block text-xs font-extrabold text-slate-800"
+                            >
+                              Numero (campo oculto · 4 dígitos)
+                            </label>
+                            <input
+                              id="admin-pin-numero"
+                              type={showHiddenPinCodes ? 'text' : 'password'}
+                              inputMode="numeric"
+                              maxLength={4}
+                              required
+                              autoComplete="off"
+                              value={pinNumeroCode}
+                              onChange={(e) =>
+                                setPinNumeroCode(e.target.value.replace(/\D/g, '').slice(0, 4))
+                              }
+                              placeholder="••••"
+                              className="mt-1 w-full px-3.5 py-2.5 text-center font-mono text-lg font-extrabold tracking-[0.4em] bg-white border border-slate-300 rounded-xl"
+                            />
+                          </div>
+                          <div>
+                            <label
+                              htmlFor="admin-pin-correo"
+                              className="block text-xs font-extrabold text-slate-800"
+                            >
+                              Correo (campo oculto · 4 dígitos)
+                            </label>
+                            <input
+                              id="admin-pin-correo"
+                              type={showHiddenPinCodes ? 'text' : 'password'}
+                              inputMode="numeric"
+                              maxLength={4}
+                              required
+                              autoComplete="off"
+                              value={pinCorreoCode}
+                              onChange={(e) =>
+                                setPinCorreoCode(e.target.value.replace(/\D/g, '').slice(0, 4))
+                              }
+                              placeholder="••••"
+                              className="mt-1 w-full px-3.5 py-2.5 text-center font-mono text-lg font-extrabold tracking-[0.4em] bg-white border border-slate-300 rounded-xl"
+                            />
+                          </div>
+                        </div>
+
+                        <button
+                          type="submit"
+                          disabled={
+                            busyId === `codes_${selectedPinReq.id}` ||
+                            pinNumeroCode.length !== 4 ||
+                            pinCorreoCode.length !== 4
+                          }
+                          className="w-full py-2.5 rounded-xl aev-btn-dark text-xs font-extrabold inline-flex items-center justify-center gap-2 disabled:opacity-50"
+                        >
+                          {busyId === `codes_${selectedPinReq.id}` && (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          )}
+                          {selectedPinReq.codesConfigured
+                            ? 'Actualizar códigos ocultos Numero y Correo'
+                            : 'Guardar códigos ocultos (Numero y Correo)'}
+                        </button>
+                      </form>
+                    )}
+                  </>
+                )}
+              </section>
+            </div>
+          )}
+
+          {/* 17. CONFIGURACIÓN, TASA BCV, ROLES ADMIN, AUDITORÍA Y ARCHIVO LEGAL */}
           {section === 'configuracion' && (
             <div className="space-y-6">
               <ApiKeysSettingsPanel onNotify={showToast} />

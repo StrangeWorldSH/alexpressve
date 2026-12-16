@@ -845,6 +845,71 @@ service cloud.firestore {
         && data.updated_at is timestamp;
     }
 
+    function isValidUserPinDoc(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'pin_hash', 'pin_salt', 'pin_version', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'pin_hash', 'pin_salt', 'pin_version', 'created_at', 'updated_at'
+        ])
+        && data.uid is string && data.uid == uid
+        && data.pin_hash is string && data.pin_hash.size() == 64 && data.pin_hash.matches('^[0-9a-f]{64}$')
+        && data.pin_salt is string && data.pin_salt.size() == 32 && data.pin_salt.matches('^[0-9a-f]{32}$')
+        && data.pin_version is int && data.pin_version == 1
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
+    function isValidPinRecoveryRequest(data) {
+      return data.keys().hasAll([
+          'owner_uid', 'owner_nombre', 'owner_email', 'owner_rol',
+          'estado', 'codigos_configurados', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'owner_uid', 'owner_nombre', 'owner_email', 'owner_telefono', 'owner_rol',
+          'estado', 'codigos_configurados', 'codigo_salt', 'codigo_numero_hash',
+          'codigo_correo_hash', 'codigos_configurados_por_uid', 'codigos_configurados_por_nombre',
+          'codigos_configurados_at', 'verificado_at', 'cerrado_at', 'ultimo_mensaje',
+          'created_at', 'updated_at'
+        ])
+        && isValidId(data.owner_uid)
+        && data.owner_nombre is string && data.owner_nombre.size() >= 1 && data.owner_nombre.size() <= 120
+        && data.owner_email is string && data.owner_email.size() >= 3 && data.owner_email.size() <= 160
+        && (!('owner_telefono' in data) || (data.owner_telefono is string && data.owner_telefono.size() <= 40))
+        && data.owner_rol is string && data.owner_rol.size() >= 2 && data.owner_rol.size() <= 40
+        && data.estado in ['abierto', 'en_chat', 'codigos_enviados', 'verificado_cerrado', 'cerrado_admin']
+        && data.codigos_configurados is bool
+        && (!('codigo_salt' in data) || (data.codigo_salt is string && data.codigo_salt.size() == 32 && data.codigo_salt.matches('^[0-9a-f]{32}$')))
+        && (!('codigo_numero_hash' in data) || (data.codigo_numero_hash is string && data.codigo_numero_hash.size() == 64 && data.codigo_numero_hash.matches('^[0-9a-f]{64}$')))
+        && (!('codigo_correo_hash' in data) || (data.codigo_correo_hash is string && data.codigo_correo_hash.size() == 64 && data.codigo_correo_hash.matches('^[0-9a-f]{64}$')))
+        && (!('codigos_configurados_por_uid' in data) || (data.codigos_configurados_por_uid is string && data.codigos_configurados_por_uid.size() <= 128))
+        && (!('codigos_configurados_por_nombre' in data) || (data.codigos_configurados_por_nombre is string && data.codigos_configurados_por_nombre.size() <= 120))
+        && (!('codigos_configurados_at' in data) || (data.codigos_configurados_at is string && data.codigos_configurados_at.size() <= 60))
+        && (!('verificado_at' in data) || (data.verificado_at is string && data.verificado_at.size() <= 60))
+        && (!('cerrado_at' in data) || (data.cerrado_at is string && data.cerrado_at.size() <= 60))
+        && (!('ultimo_mensaje' in data) || (data.ultimo_mensaje is string && data.ultimo_mensaje.size() <= 400))
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
+    function isValidPinRecoveryMessage(data, requestId) {
+      return data.keys().hasAll([
+          'request_id', 'owner_uid', 'remitente_uid', 'remitente_rol',
+          'remitente_nombre', 'texto', 'created_at'
+        ])
+        && data.keys().hasOnly([
+          'request_id', 'owner_uid', 'remitente_uid', 'remitente_rol',
+          'remitente_nombre', 'texto', 'created_at'
+        ])
+        && data.request_id is string && data.request_id == requestId
+        && isValidId(data.owner_uid)
+        && isValidId(data.remitente_uid)
+        && data.remitente_rol in ['usuario', 'admin', 'system']
+        && data.remitente_nombre is string && data.remitente_nombre.size() >= 1 && data.remitente_nombre.size() <= 120
+        && data.texto is string && data.texto.size() >= 1 && data.texto.size() <= 2000
+        && data.created_at is timestamp;
+    }
+
     // 0. Admin Roles Directory (with up to 3 authorized devices per admin)
     match /admins_alexpress/{uid} {
       allow get: if isOwner(uid) || isAdmin();
@@ -2073,6 +2138,110 @@ service cloud.firestore {
           'revisada_admin', 'revisada_por_uid', 'revisada_por_nombre', 'revisada_at', 'updated_at'
         ]);
       allow delete: if false;
+    }
+
+    // 20. Per-User 6-Digit App Security PIN Vault (owner-only salted PBKDF2 hash)
+    match /seguridad_pin_usuarios/{uid} {
+      allow get: if isOwner(uid) && isValidId(uid);
+      allow list: if false;
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserPinDoc(incoming(), uid)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserPinDoc(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time;
+      allow delete: if false;
+    }
+
+    // 21. Forgot PIN Recovery Chats & Dual 4-Digit Verification Codes (Users <-> Admins)
+    match /seguridad_pin_recuperacion/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        existing().owner_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().owner_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(requestId)
+        && isValidPinRecoveryRequest(incoming())
+        && incoming().owner_uid == request.auth.uid
+        && incoming().estado == 'abierto'
+        && incoming().codigos_configurados == false
+        && !('codigo_salt' in incoming())
+        && !('codigo_numero_hash' in incoming())
+        && !('codigo_correo_hash' in incoming())
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isSignedIn()
+        && isValidId(requestId)
+        && isValidPinRecoveryRequest(incoming())
+        && incoming().owner_uid == existing().owner_uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          (
+            existing().owner_uid == request.auth.uid
+            && existing().codigos_configurados == true
+            && existing().estado == 'codigos_enviados'
+            && incoming().estado == 'verificado_cerrado'
+            && incoming().codigos_configurados == existing().codigos_configurados
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'verificado_at', 'cerrado_at', 'ultimo_mensaje', 'updated_at'
+            ])
+          ) || (
+            existing().owner_uid == request.auth.uid
+            && existing().estado in ['abierto', 'en_chat', 'codigos_enviados']
+            && incoming().estado == existing().estado
+            && incoming().codigos_configurados == existing().codigos_configurados
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'owner_telefono', 'ultimo_mensaje', 'updated_at'
+            ])
+          ) || (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'codigos_configurados', 'codigo_salt', 'codigo_numero_hash',
+              'codigo_correo_hash', 'codigos_configurados_por_uid',
+              'codigos_configurados_por_nombre', 'codigos_configurados_at',
+              'cerrado_at', 'ultimo_mensaje', 'updated_at'
+            ])
+          )
+        );
+      allow delete: if false;
+
+      match /mensajes/{msgId} {
+        allow get, list: if isSignedIn() && isValidId(requestId) && (
+          (
+            exists(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId))
+            && get(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId)).data.owner_uid == request.auth.uid
+          )
+          || isAdmin()
+        );
+        allow create: if isSignedIn()
+          && isValidId(requestId)
+          && isValidId(msgId)
+          && isValidPinRecoveryMessage(incoming(), requestId)
+          && incoming().remitente_uid == request.auth.uid
+          && incoming().created_at == request.time
+          && exists(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId))
+          && incoming().owner_uid == get(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId)).data.owner_uid
+          && (
+            (
+              get(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId)).data.owner_uid == request.auth.uid
+              && incoming().remitente_rol in ['usuario', 'system']
+            ) || (
+              isAdmin()
+              && incoming().remitente_rol in ['admin', 'system']
+            )
+          );
+        allow update, delete: if false;
+      }
     }
   }
 }

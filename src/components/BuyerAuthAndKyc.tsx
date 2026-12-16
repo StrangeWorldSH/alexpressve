@@ -39,6 +39,7 @@ import {
   submitBuyerKycVerification,
   subscribeBuyerKycSessions,
   verifySeniat,
+  verifyTurnstileCaptcha,
 } from '../lib/api';
 import { calculateAgeYears, isAdult18Plus, normalizeBuyerIdentifier, normalizePhoneVEInput } from '../lib/commission';
 import {
@@ -59,6 +60,7 @@ import type {
 import { PasswordInput } from './PasswordInput';
 import { PasswordRecoveryPanel } from './PasswordRecoveryPanel';
 import { TermsDocument, TermsModal } from './TermsModal';
+import { TurnstileCaptcha } from './TurnstileCaptcha';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 
 interface BuyerAuthAndKycProps {
@@ -130,6 +132,10 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
   const [otpInput, setOtpInput] = useState('');
   const [otpResendCooldown, setOtpResendCooldown] = useState(0);
   const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [loginCaptchaToken, setLoginCaptchaToken] = useState('');
+  const [loginCaptchaReset, setLoginCaptchaReset] = useState(0);
+  const [regCaptchaToken, setRegCaptchaToken] = useState('');
+  const [regCaptchaReset, setRegCaptchaReset] = useState(0);
 
   // KYC Video Call State
   const [providerStatus, setProviderStatus] = useState<{
@@ -260,13 +266,20 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
+    if (!loginCaptchaToken.trim()) {
+      setErrorMsg('Completa la verificación CAPTCHA de Cloudflare antes de iniciar sesión.');
+      return;
+    }
     setBusy(true);
     try {
+      await verifyTurnstileCaptcha(loginCaptchaToken, 'buyer_login');
       const b = await loginBuyer(loginEmail, loginPass);
       onAuthenticated(b);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo iniciar sesión.');
     } finally {
+      setLoginCaptchaToken('');
+      setLoginCaptchaReset((n) => n + 1);
       setBusy(false);
     }
   };
@@ -342,9 +355,14 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
       setErrorMsg('Debes aceptar los Términos y Condiciones del Comprador, incluyendo la foto obligatoria en cada delivery.');
       return;
     }
+    if (!regCaptchaToken.trim()) {
+      setErrorMsg('Completa la verificación CAPTCHA de Cloudflare antes de registrarte.');
+      return;
+    }
 
     setBusy(true);
     try {
+      await verifyTurnstileCaptcha(regCaptchaToken, 'buyer_register');
       const seniatCedula = await verifySeniat('CEDULA', cedula);
       if (!seniatCedula.valid) {
         throw new Error(seniatCedula.message);
@@ -354,6 +372,8 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo enviar el código al correo.');
     } finally {
+      setRegCaptchaToken('');
+      setRegCaptchaReset((n) => n + 1);
       setBusy(false);
     }
   };
@@ -1339,10 +1359,17 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                           </button>
                         </div>
 
+                        <TurnstileCaptcha
+                          action="buyer_login"
+                          token={loginCaptchaToken}
+                          onTokenChange={setLoginCaptchaToken}
+                          resetNonce={loginCaptchaReset}
+                        />
+
                         <button
                           type="submit"
-                          disabled={busy}
-                          className="w-full py-3 rounded-xl aev-btn-primary text-sm inline-flex items-center justify-center gap-2 cursor-pointer"
+                          disabled={busy || !loginCaptchaToken}
+                          className="w-full py-3 rounded-xl aev-btn-primary text-sm inline-flex items-center justify-center gap-2 disabled:opacity-60 cursor-pointer"
                         >
                           {busy ? (
                             <Loader2 className="w-4 h-4 animate-spin" />
@@ -1641,9 +1668,16 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                         </label>
                       </div>
 
+                      <TurnstileCaptcha
+                        action="buyer_register"
+                        token={regCaptchaToken}
+                        onTokenChange={setRegCaptchaToken}
+                        resetNonce={regCaptchaReset}
+                      />
+
                       <button
                         type="submit"
-                        disabled={busy}
+                        disabled={busy || !regCaptchaToken}
                         className="w-full py-3 rounded-xl aev-btn-dark text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
                       >
                         {busy ? (
