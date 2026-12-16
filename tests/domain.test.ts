@@ -1599,6 +1599,54 @@ test('Forgot PIN recovery flow supports 4-digit dual Numero/Correo PBKDF2 codes,
   assert.equal(appCode.includes("status: 'needs_setup'"), true);
 });
 
+test('15-second offline detection reveals red sad-A OfflineOverlay and resets on reconnect', async () => {
+  const {
+    OFFLINE_OVERLAY_DELAY_MS,
+    computeOfflineTransition,
+    isOfflineThresholdReached,
+  } = await import('../src/lib/networkStatus.ts');
+
+  assert.equal(OFFLINE_OVERLAY_DELAY_MS, 15_000);
+  assert.equal(isOfflineThresholdReached(null, 20_000), false);
+  assert.equal(isOfflineThresholdReached(1_000, 15_999), false);
+  assert.equal(isOfflineThresholdReached(1_000, 16_000), true);
+
+  let state = { offlineSinceMs: null as number | null, showOfflineOverlay: false };
+  // Drops offline at t=1000 -> starts timer, overlay stays hidden
+  state = computeOfflineTransition(state, false, 1_000);
+  assert.equal(state.offlineSinceMs, 1_000);
+  assert.equal(state.showOfflineOverlay, false);
+
+  // At t=15999 (14.999s) -> still hidden
+  state = computeOfflineTransition(state, false, 15_999);
+  assert.equal(state.showOfflineOverlay, false);
+
+  // Reconnects before 15s -> resets completely
+  const recoveredEarly = computeOfflineTransition(state, true, 12_000);
+  assert.equal(recoveredEarly.offlineSinceMs, null);
+  assert.equal(recoveredEarly.showOfflineOverlay, false);
+
+  // Reaches full 15s offline at t=16000 -> shows overlay
+  state = computeOfflineTransition(state, false, 16_000);
+  assert.equal(state.showOfflineOverlay, true);
+
+  // Regains internet later -> closes overlay immediately
+  state = computeOfflineTransition(state, true, 25_000);
+  assert.equal(state.offlineSinceMs, null);
+  assert.equal(state.showOfflineOverlay, false);
+
+  const overlayCode = fs.readFileSync('src/components/OfflineOverlay.tsx', 'utf8');
+  assert.equal(overlayCode.includes('bg-[#D90036]'), true);
+  assert.equal(overlayCode.includes('Por favor reconéctate a internet'), true);
+  assert.equal(overlayCode.includes('M 76 190 Q 108 162 140 190'), true);
+  assert.equal(overlayCode.includes('data-testid="offline-overlay"'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('useDelayedOfflineStatus'), true);
+  assert.equal(appCode.includes('<OfflineOverlay'), true);
+});
+
+
 
 
 

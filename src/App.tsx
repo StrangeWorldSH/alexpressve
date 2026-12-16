@@ -4,6 +4,7 @@ import { AlertCircle, ArrowLeft, BellRing, KeyRound, Lock, ShieldCheck, Store, U
 import { AppPermissionsModal } from './components/AppPermissionsModal';
 import { HelpAssistant } from './components/HelpAssistant';
 import { NotificationsPanel } from './components/NotificationsPanel';
+import { OfflineOverlay } from './components/OfflineOverlay';
 import { PasswordInput } from './components/PasswordInput';
 import { PasswordRecoveryPanel } from './components/PasswordRecoveryPanel';
 import { PinRecoveryChatModal } from './components/PinRecoveryChatModal';
@@ -38,6 +39,7 @@ import {
   isRegistrationAuthTransition,
   logoutFirebase,
   mapFirebaseError,
+  resolveApiUrl,
   subscribeBuyerProfile,
   subscribeMerchantProfile,
   subscribeRegistrationAuthTransition,
@@ -49,6 +51,7 @@ import {
   verifyUserPin,
   type DetectedUserContext,
 } from './lib/api';
+import { OFFLINE_OVERLAY_DELAY_MS, useDelayedOfflineStatus } from './lib/networkStatus';
 import { detectDeviceContext, registerNativePushNotificationsIfAvailable } from './lib/device';
 import { auth } from './lib/firebase';
 import {
@@ -115,6 +118,13 @@ export default function App() {
   const [exchangeRate, setExchangeRate] = useState<ExchangeRateInfo | null>(null);
   const [geoStatus, setGeoStatus] = useState<GeoCheckResult | null>(null);
   const [quotaExceeded, setQuotaExceeded] = useState(false);
+
+  const healthProbeUrl = useMemo(() => resolveApiUrl('/api/health'), []);
+  const {
+    isOfflineTooLong,
+    retrying: retryingConnection,
+    retryConnectionNow,
+  } = useDelayedOfflineStatus(healthProbeUrl, OFFLINE_OVERLAY_DELAY_MS);
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -596,19 +606,26 @@ export default function App() {
     !(activeModule === 'compradores' && userCtx?.buyer?.kycStatus === 'approved')
   ) {
     return (
-      <Suspense fallback={loadingFallback}>
-        <PublicStorefront
-          slug={publicStoreSlug}
-          exchangeRate={exchangeRate}
-          onExitStorefront={handleExitPublicStore}
-          onRequireBuyerLogin={(slug) => {
-            setPendingStoreSlug(slug);
-            setPublicStoreSlug(null);
-            setActiveModule('compradores');
-            syncUrl('compradores', null);
-          }}
+      <>
+        <OfflineOverlay
+          visible={isOfflineTooLong}
+          retrying={retryingConnection}
+          onRetry={() => void retryConnectionNow()}
         />
-      </Suspense>
+        <Suspense fallback={loadingFallback}>
+          <PublicStorefront
+            slug={publicStoreSlug}
+            exchangeRate={exchangeRate}
+            onExitStorefront={handleExitPublicStore}
+            onRequireBuyerLogin={(slug) => {
+              setPendingStoreSlug(slug);
+              setPublicStoreSlug(null);
+              setActiveModule('compradores');
+              syncUrl('compradores', null);
+            }}
+          />
+        </Suspense>
+      </>
     );
   }
 
@@ -622,7 +639,13 @@ export default function App() {
         : 'buyer';
 
   return (
-    <Suspense fallback={loadingFallback}>
+    <>
+      <OfflineOverlay
+        visible={isOfflineTooLong}
+        retrying={retryingConnection}
+        onRetry={() => void retryConnectionNow()}
+      />
+      <Suspense fallback={loadingFallback}>
       {quotaExceeded && (
         <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
           <span>
@@ -1282,6 +1305,7 @@ export default function App() {
           </div>
         </div>
       )}
-    </Suspense>
+      </Suspense>
+    </>
   );
 }
