@@ -1339,13 +1339,21 @@ test('Mandatory delivery photo/video proof flow enforces buyer & seller terms, r
 });
 
 test('APK/FreeWebToApk compatibility: google-services.json, sw.js, cryptoCompat, WebView Firestore/CORS, and local AI fallback', async () => {
-  // 1. google-services.json matches Firebase project & Android package
-  assert.equal(fs.existsSync('google-services.json'), true);
-  const gs = JSON.parse(fs.readFileSync('google-services.json', 'utf8'));
-  assert.equal(gs.project_info?.project_id, 'marketplaceomnicanal');
-  assert.equal(gs.project_info?.project_number, '584833272263');
-  assert.equal(gs.client?.[0]?.client_info?.android_client_info?.package_name, 'com.alexpressve.app');
-  assert.equal(gs.client?.[0]?.api_key?.[0]?.current_key, 'AIzaSyAHQaVRr2aTnhCY4tRcLsfgbHAGC8XFQ98');
+  // 1. google-services.json matches Firebase project & Android package (optional in CI if excluded from public git)
+  const hasGoogleServices = fs.existsSync('google-services.json');
+  const isCiEnv = Boolean(process.env.CI || process.env.GITHUB_ACTIONS);
+  assert.equal(hasGoogleServices || isCiEnv, true);
+  if (hasGoogleServices) {
+    const gs = JSON.parse(fs.readFileSync('google-services.json', 'utf8'));
+    assert.equal(gs.project_info?.project_id, 'marketplaceomnicanal');
+    assert.equal(gs.project_info?.project_number, '584833272263');
+    assert.equal(gs.client?.[0]?.client_info?.android_client_info?.package_name, 'com.alexpressve.app');
+    assert.equal(gs.client?.[0]?.api_key?.[0]?.current_key, 'AIzaSyAHQaVRr2aTnhCY4tRcLsfgbHAGC8XFQ98');
+  } else {
+    assert.equal(fs.existsSync('firebase-applet-config.json'), true);
+    const fbCfg = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
+    assert.equal(fbCfg.projectId, 'marketplaceomnicanal');
+  }
 
   // 2. Service Worker & cellular notification helpers
   assert.equal(fs.existsSync('public/sw.js'), true);
