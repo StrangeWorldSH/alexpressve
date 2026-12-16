@@ -97,7 +97,7 @@ function getStaticOfficialGuideNote(question: string): string | null {
 }
 
 function readInitialButtonPos(hasTopHeader: boolean): { left: number; top: number } {
-  const defaultTop = hasTopHeader ? 70 : 12;
+  const defaultTop = hasTopHeader ? 82 : 12;
   if (typeof window === 'undefined') {
     return { left: 240, top: defaultTop };
   }

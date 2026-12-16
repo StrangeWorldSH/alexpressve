@@ -1136,4 +1136,24 @@ export interface PinRecoveryMessage {
   createdAt: string;
 }
 
+export type OfflineMouthStyle = 'sad' | 'neutral' | 'none';
+
+export interface OfflineScreenConfig {
+  enabled: boolean;
+  delaySeconds: number;
+  backgroundColor: string;
+  textColor: string;
+  title: string;
+  subtitle: string;
+  buttonText: string;
+  showSadMouth: boolean;
+  mouthStyle: OfflineMouthStyle;
+  showInternetXIcon: boolean;
+  showRetryButton: boolean;
+  updatedByUid?: string;
+  updatedByName?: string;
+  updatedAt?: string;
+}
+
+
 

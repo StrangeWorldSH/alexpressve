@@ -443,7 +443,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
+      <div className="min-h-screen w-full max-w-full overflow-x-clip bg-slate-50 flex flex-col lg:flex-row">
         {/* Desktop Sidebar */}
         <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-slate-950 text-slate-200 border-r border-slate-800">
           <div className="px-5 py-5 border-b border-slate-800 flex items-center gap-3">

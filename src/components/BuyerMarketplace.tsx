@@ -943,28 +943,28 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 pb-24 lg:pb-12">
+    <div className="min-h-screen w-full max-w-full overflow-x-clip bg-slate-50 pb-24 lg:pb-12">
       {/* Top Sticky Commercial Header (Yellow + White + Kebab Menu) */}
-      <header className="safe-top sticky top-0 z-30 bg-amber-400 border-b border-amber-500/40 shadow-xs">
-        <div className="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
+      <header className="safe-top sticky top-0 z-30 w-full bg-amber-400 border-b border-amber-500/40 shadow-xs">
+        <div className="max-w-7xl mx-auto px-3 sm:px-4 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-3 min-w-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
             <img
               src="./assets/aistudio/favicon_36039323.jpeg"
               alt="AlExpressVE"
-              className="w-10 h-10 rounded-xl object-cover border border-slate-950/15 bg-white shrink-0"
+              className="w-8 h-8 sm:w-10 sm:h-10 rounded-xl object-cover border border-slate-950/15 bg-white shrink-0"
             />
-            <div>
-              <span className="font-display text-lg font-extrabold text-slate-950 leading-none block">
+            <div className="min-w-0">
+              <span className="font-display text-[15px] sm:text-lg font-extrabold text-slate-950 leading-none block truncate">
                 AlExpressVE
               </span>
-              <span className="text-[11px] font-bold text-slate-900">
+              <span className="text-[10px] sm:text-[11px] font-bold text-slate-900 truncate block">
                 Compradores · Venezuela
               </span>
             </div>
           </div>
 
           {/* Right Controls */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1 sm:gap-2 shrink-0">
             {exchangeRate && (
               <button
                 type="button"
@@ -982,7 +982,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               onClick={focusProductSearch}
               aria-label="Ir a buscar productos"
               title="Buscar productos"
-              className="p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer"
+              className="p-2 sm:p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer shrink-0"
             >
               <Search className="w-4 h-4" />
             </button>
@@ -995,11 +995,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               }}
               aria-label="Mensajes con tiendas"
               title="Mensajes con tiendas"
-              className="relative p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer"
+              className="relative p-2 sm:p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer shrink-0"
             >
               <MessageSquare className="w-4 h-4" />
               {unreadStoreChatsCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-slate-950 text-amber-400 text-[10px] font-extrabold flex items-center justify-center tabular-nums">
+                <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-slate-950 text-amber-400 text-[10px] font-extrabold flex items-center justify-center tabular-nums">
                   {unreadStoreChatsCount}
                 </span>
               )}
@@ -1009,11 +1009,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               type="button"
               onClick={onOpenNotifications}
               aria-label="Notificaciones"
-              className="relative p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer"
+              className="relative p-2 sm:p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer shrink-0"
             >
               <Bell className="w-4 h-4" />
               {unreadNotifications > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-slate-950 text-amber-400 text-[10px] font-extrabold flex items-center justify-center tabular-nums">
+                <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-slate-950 text-amber-400 text-[10px] font-extrabold flex items-center justify-center tabular-nums">
                   {unreadNotifications}
                 </span>
               )}
@@ -1022,7 +1022,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
             <button
               type="button"
               onClick={() => setTab('cart')}
-              className="relative inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-950 text-amber-400 text-xs font-extrabold cursor-pointer whitespace-nowrap"
+              className="relative inline-flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl bg-slate-950 text-amber-400 text-xs font-extrabold cursor-pointer whitespace-nowrap shrink-0"
             >
               <ShoppingCart className="w-4 h-4" />
               <span className="tabular-nums">{totalCartItemsCount}</span>
@@ -1038,13 +1038,13 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
             </button>
 
             {/* Kebab Menu (Mobile & Desktop) */}
-            <div ref={headerKebabRef} className="relative">
+            <div ref={headerKebabRef} className="relative shrink-0">
               <button
                 type="button"
                 aria-label="Abrir menú principal"
                 aria-expanded={headerKebabOpen}
                 onClick={() => setHeaderKebabOpen((v) => !v)}
-                className="p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer"
+                className="p-2 sm:p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer"
               >
                 <MoreVertical className="w-4 h-4" />
               </button>
@@ -3284,7 +3284,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       </main>
 
       {/* Mobile Bottom Nav (<= 15% height) */}
-      <nav className="safe-bottom lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 grid grid-cols-4 min-h-16">
+      <nav className="safe-bottom lg:hidden fixed bottom-0 inset-x-0 w-full max-w-full z-30 bg-white border-t border-slate-200 grid grid-cols-4 min-h-16">
         {(
           [
             ['home', 'Inicio', Home],
@@ -3297,12 +3297,12 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
             key={id}
             type="button"
             onClick={() => setTab(id)}
-            className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold cursor-pointer ${
+            className={`min-w-0 px-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold cursor-pointer ${
               tab === id ? 'text-slate-950 bg-amber-100/70' : 'text-slate-500'
             }`}
           >
-            <Icon className="w-4 h-4" />
-            <span className="truncate">{label}</span>
+            <Icon className="w-4 h-4 shrink-0" />
+            <span className="truncate max-w-full">{label}</span>
           </button>
         ))}
       </nav>

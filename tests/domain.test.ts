@@ -1654,6 +1654,20 @@ test('15-second offline detection reveals red sad-A OfflineOverlay and resets on
   assert.equal(appCode.includes('<OfflineOverlay'), true);
 });
 
+test('Mobile viewport prevents horizontal overflow white gutter and compact header fits 360px screens', () => {
+  const html = fs.readFileSync('index.html', 'utf8');
+  assert.equal(html.includes('minimum-scale=1.0'), true);
+  assert.equal(html.includes('overflow-x-clip'), true);
+
+  const css = fs.readFileSync('src/index.css', 'utf8');
+  assert.equal(css.includes('overflow-x: clip'), true);
+
+  const market = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  assert.equal(market.includes('min-h-screen w-full max-w-full overflow-x-clip'), true);
+  assert.equal(market.includes('flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1'), true);
+});
+
+
 
 
 
