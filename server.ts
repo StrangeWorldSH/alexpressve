@@ -6316,6 +6316,8 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       description?: unknown;
       category?: unknown;
       subcategory?: unknown;
+      imageUrl?: unknown;
+      barcode?: unknown;
     };
 
     const cleanTitle = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
@@ -6325,6 +6327,8 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       typeof body.category === 'string' ? body.category.trim().slice(0, 60) : '';
     const cleanSubcategory =
       typeof body.subcategory === 'string' ? body.subcategory.trim().slice(0, 80) : '';
+    const cleanImageUrl = typeof body.imageUrl === 'string' ? body.imageUrl.trim().slice(0, 500000) : '';
+    const cleanBarcode = typeof body.barcode === 'string' ? body.barcode.trim().slice(0, 64) : '';
 
     if (cleanTitle.length < 2) {
       res.status(400).json({ error: 'Indica el título del producto (mínimo 2 caracteres).' });
@@ -6344,6 +6348,9 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     if (titleUnsafe || descUnsafe || catUnsafe) {
       res.json({
         approved: false,
+        decision: 'rejected',
+        requiresHumanReview: false,
+        provider: 'human_admin',
         titleApt: !titleUnsafe,
         descriptionApt: !descUnsafe && !catUnsafe,
         imageApt: true,
@@ -6358,13 +6365,162 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       return;
     }
 
-    // La IA no verifica productos; la moderación sensible recae en el equipo de Administración.
+    const keys = getReadyGeminiKeys(true);
+    if (keys.length === 0) {
+      res.json({
+        approved: true,
+        decision: 'pending_review',
+        requiresHumanReview: true,
+        provider: 'human_admin',
+        titleApt: true,
+        descriptionApt: true,
+        imageApt: true,
+        reason:
+          'Las APIs de Gemini no están disponibles en este momento. El producto pasó a revisión humana en Consola de Administración.',
+        suggestions: [],
+        evaluatedWithAi: false,
+        skippedAi: true,
+      });
+      return;
+    }
+
+    const loadedImage = cleanImageUrl
+      ? await loadImageBase64ForVision(cleanImageUrl).catch(() => ({
+          part: null,
+          isSvgPlaceholder: false,
+          note: 'No se pudo inspeccionar la imagen.',
+        }))
+      : { part: null, isSvgPlaceholder: false, note: 'Sin imagen adjunta.' };
+
+    const promptText = [
+      'Analiza este producto que un comercio quiere publicar en AlExpressVE (marketplace venezolano apto para todo público):',
+      `- Título: ${cleanTitle}`,
+      `- Categoría: ${cleanCategory || 'General'}${cleanSubcategory ? ` / ${cleanSubcategory}` : ''}`,
+      cleanBarcode ? `- Código de barras: ${cleanBarcode}` : '',
+      `- Descripción: ${cleanDescription}`,
+      `- Estado de imagen: ${loadedImage.note}`,
+      '',
+      'Criterios de moderación:',
+      '1. Aprueba (approved: true) si es un producto comercial legítimo y apto para todo público (alimentos, víveres, electrónica, hogar, ropa, salud legal OTC sin recetas restringidas, ferretería, etc.).',
+      '2. Rechaza (approved: false) SOLO si contiene contenido sexual/NSFW, armas/municiones/explosivos, drogas ilícitas, estafas/falsificaciones evidentes, violencia o productos claramente prohibidos o engañosos.',
+      '3. Responde estrictamente en JSON válido con: approved (boolean), titleApt (boolean), descriptionApt (boolean), imageApt (boolean), reason (string breve en español), suggestions (array de strings).',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const inputParts: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; data: string; mime_type: string }
+    > = [{ type: 'text', text: promptText }];
+    if (loadedImage.part?.data && loadedImage.part?.mimeType) {
+      inputParts.push({
+        type: 'image',
+        data: loadedImage.part.data,
+        mime_type: loadedImage.part.mimeType,
+      });
+    }
+
+    const moderationJsonSchema = {
+      type: 'object',
+      properties: {
+        approved: { type: 'boolean' },
+        titleApt: { type: 'boolean' },
+        descriptionApt: { type: 'boolean' },
+        imageApt: { type: 'boolean' },
+        reason: { type: 'string' },
+        suggestions: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['approved', 'titleApt', 'descriptionApt', 'imageApt', 'reason', 'suggestions'],
+    };
+
+    for (const key of keys) {
+      if ((geminiAuthFailedUntil.get(key) || 0) > Date.now()) continue;
+      try {
+        const ai = createGeminiClient(key);
+        const interaction = await Promise.race([
+          ai.interactions.create({
+            model: GEMINI_FALLBACK_MODEL,
+            system_instruction:
+              'Eres el sistema automático de moderación de catálogo de AlExpressVE. Evalúa productos con criterio comercial justo y responde únicamente JSON válido en español.',
+            input: inputParts,
+            response_mime_type: 'application/json',
+            response_format: moderationJsonSchema,
+            store: false,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('GEMINI_MODERATION_TIMEOUT')), 12_000)
+          ),
+        ]);
+
+        const rawOutput = (interaction.output_text || '').trim();
+        if (!rawOutput) continue;
+
+        const cleanJsonStr = rawOutput
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
+          .trim();
+        const parsed = JSON.parse(cleanJsonStr) as {
+          approved?: unknown;
+          titleApt?: unknown;
+          descriptionApt?: unknown;
+          imageApt?: unknown;
+          reason?: unknown;
+          suggestions?: unknown;
+        };
+
+        geminiAuthFailedUntil.delete(key);
+        geminiCooldownUntil.delete(key);
+        geminiHealthCache.set(key, { ok: true, status: 200, expiresAt: Date.now() + 3 * 60_000 });
+
+        const approved = parsed.approved === true;
+        res.json({
+          approved,
+          decision: approved ? 'approved' : 'rejected',
+          requiresHumanReview: false,
+          provider: 'gemini',
+          titleApt: parsed.titleApt !== false,
+          descriptionApt: parsed.descriptionApt !== false,
+          imageApt: parsed.imageApt !== false,
+          reason:
+            typeof parsed.reason === 'string' && parsed.reason.trim()
+              ? parsed.reason.trim().slice(0, 340)
+              : approved
+                ? 'Producto analizado y aprobado automáticamente por Gemini.'
+                : 'Producto rechazado por incumplir las políticas comerciales de AlExpressVE.',
+          suggestions: Array.isArray(parsed.suggestions)
+            ? parsed.suggestions.map((s) => String(s).trim().slice(0, 140)).filter(Boolean).slice(0, 4)
+            : [],
+          evaluatedWithAi: true,
+        });
+        return;
+      } catch (err) {
+        const parsedErr = parseGeminiErrorDetails(err);
+        const isAuthErr =
+          parsedErr.status === 401 ||
+          parsedErr.status === 403 ||
+          (parsedErr.status === 400 &&
+            /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(parsedErr.message));
+        if (isAuthErr) {
+          geminiAuthFailedUntil.set(key, Date.now() + 60_000);
+          geminiCooldownUntil.set(key, Date.now() + 60_000);
+          geminiHealthCache.delete(key);
+        } else if (parsedErr.status === 429) {
+          geminiCooldownUntil.set(key, Date.now() + 60_000);
+        }
+      }
+    }
+
+    // Fallback: todas las APIs de Gemini están caídas o agotadas -> revisión humana administrativa
     res.json({
       approved: true,
+      decision: 'pending_review',
+      requiresHumanReview: true,
+      provider: 'human_admin',
       titleApt: true,
       descriptionApt: true,
       imageApt: true,
-      reason: 'Formato del producto válido. La supervisión de catálogo corresponde a los administradores.',
+      reason:
+        'Las APIs de Gemini no están disponibles en este momento. El producto pasó a revisión humana en Consola de Administración.',
       suggestions: [],
       evaluatedWithAi: false,
       skippedAi: true,

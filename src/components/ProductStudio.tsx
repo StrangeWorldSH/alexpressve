@@ -35,6 +35,8 @@ import {
   type VideoCameraDevice,
 } from '../lib/camera';
 import {
+  STORE_COMMISSION_PERCENT,
+  calculateSuggestedProductPrice,
   isValidProductBarcode,
   normalizeBarcodeValue,
   scoreProductSearchMatch,
@@ -104,6 +106,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [category, setCategory] = useState('');
   const [subcategory, setSubcategory] = useState('');
   const [price, setPrice] = useState('');
+  const [packageCost, setPackageCost] = useState('');
+  const [packageUnits, setPackageUnits] = useState('1');
+  const [profitPercent, setProfitPercent] = useState('20');
   const [currency, setCurrency] = useState<'USD' | 'VES'>('USD');
   const [stock, setStock] = useState('');
   const [isOffer, setIsOffer] = useState(false);
@@ -136,6 +141,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [editBarcodeScannerError, setEditBarcodeScannerError] = useState<string | null>(null);
   const [editCategory, setEditCategory] = useState('');
   const [editSubcategory, setEditSubcategory] = useState('');
+  const [editPackageCost, setEditPackageCost] = useState('');
+  const [editPackageUnits, setEditPackageUnits] = useState('1');
+  const [editProfitPercent, setEditProfitPercent] = useState('20');
   const [editPrice, setEditPrice] = useState('');
   const [editCurrency, setEditCurrency] = useState<'USD' | 'VES'>('USD');
   const [editStock, setEditStock] = useState('');
@@ -249,6 +257,62 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         setBarcodeScannerError(msg);
       } else {
         setEditBarcodeScannerError(msg);
+      }
+    }
+  };
+
+  const createPricingSummary = useMemo(() => {
+    const cost = Number(packageCost);
+    const units = Number(packageUnits) || 1;
+    const profit = Number(profitPercent);
+    if (!Number.isFinite(cost) || cost <= 0) return null;
+    return calculateSuggestedProductPrice({
+      packageCost: cost,
+      packageUnits: units,
+      profitPercent: Number.isFinite(profit) && profit >= 0 ? profit : 0,
+    });
+  }, [packageCost, packageUnits, profitPercent]);
+
+  const editPricingSummary = useMemo(() => {
+    const cost = Number(editPackageCost);
+    const units = Number(editPackageUnits) || 1;
+    const profit = Number(editProfitPercent);
+    if (!Number.isFinite(cost) || cost <= 0) return null;
+    return calculateSuggestedProductPrice({
+      packageCost: cost,
+      packageUnits: units,
+      profitPercent: Number.isFinite(profit) && profit >= 0 ? profit : 0,
+    });
+  }, [editPackageCost, editPackageUnits, editProfitPercent]);
+
+  const applyCreatePriceSuggestion = (nextCost: string, nextUnits: string, nextProfit: string) => {
+    const c = Number(nextCost);
+    const u = Number(nextUnits) || 1;
+    const p = Number(nextProfit);
+    if (Number.isFinite(c) && c > 0) {
+      const calc = calculateSuggestedProductPrice({
+        packageCost: c,
+        packageUnits: u,
+        profitPercent: Number.isFinite(p) && p >= 0 ? p : 0,
+      });
+      if (calc.suggestedPrice > 0) {
+        setPrice(calc.suggestedPrice.toFixed(2));
+      }
+    }
+  };
+
+  const applyEditPriceSuggestion = (nextCost: string, nextUnits: string, nextProfit: string) => {
+    const c = Number(nextCost);
+    const u = Number(nextUnits) || 1;
+    const p = Number(nextProfit);
+    if (Number.isFinite(c) && c > 0) {
+      const calc = calculateSuggestedProductPrice({
+        packageCost: c,
+        packageUnits: u,
+        profitPercent: Number.isFinite(p) && p >= 0 ? p : 0,
+      });
+      if (calc.suggestedPrice > 0) {
+        setEditPrice(calc.suggestedPrice.toFixed(2));
       }
     }
   };
@@ -392,6 +456,11 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         price: Number(price),
         currency,
         stock: parsedStock,
+        packageCostUsd: packageCost ? Number(packageCost) : null,
+        packageUnits: packageUnits ? Math.max(1, Math.floor(Number(packageUnits) || 1)) : 1,
+        unitCostUsd: createPricingSummary ? createPricingSummary.unitCost : null,
+        profitMarginPercent: profitPercent !== '' ? Math.max(0, Number(profitPercent) || 0) : null,
+        storeCommissionPercent: STORE_COMMISSION_PERCENT,
         isOffer,
         offerPriceUsd: parsedOffer,
         available,
@@ -406,6 +475,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       setBarcode('');
       setCategory('');
       setSubcategory('');
+      setPackageCost('');
+      setPackageUnits('1');
+      setProfitPercent('20');
       setPrice('');
       setStock('');
       setIsOffer(false);
@@ -416,11 +488,13 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       setGoogleOptions([]);
       setSelectedGoogleOption(null);
       setSearchedQuery('');
+      const geminiApproved =
+        createdRes.moderation.decision === 'approved' && createdRes.moderation.evaluatedWithAi;
       setFormFeedback({
         type: 'success',
-        text: createdRes.photoWarning
-          ? `Producto enviado a revisión de Administración. ${createdRes.photoWarning}`
-          : 'Producto enviado a revisión de Administración. Cuando sea aprobado con su código de barras será visible para los compradores.',
+        text: geminiApproved
+          ? `¡Producto analizado y aprobado automáticamente por Gemini IA! Ya está visible para los compradores.${createdRes.photoWarning ? ` (${createdRes.photoWarning})` : ''}`
+          : `Las APIs de Gemini no estuvieron disponibles en este momento, por lo que tu producto pasó a revisión humana de Administración.${createdRes.photoWarning ? ` (${createdRes.photoWarning})` : ''}`,
       });
       await onProductsChanged();
     } catch (err) {
@@ -446,6 +520,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
     setEditBarcodeScannerError(null);
     setEditCategory(p.category);
     setEditSubcategory(p.subcategory);
+    setEditPackageCost(p.packageCostUsd ? String(p.packageCostUsd) : '');
+    setEditPackageUnits(p.packageUnits ? String(p.packageUnits) : '1');
+    setEditProfitPercent(p.profitMarginPercent != null ? String(p.profitMarginPercent) : '20');
     setEditPrice(String(p.price));
     setEditCurrency(p.currency);
     setEditStock(String(p.stock));
@@ -484,7 +561,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
     setEditSaving(true);
     try {
       await stopBarcodeScanner('edit');
-      await updateProduct({
+      const updatedRes = await updateProduct({
         product: editingProduct,
         name: editName.trim(),
         description: editDescription.trim(),
@@ -494,12 +571,28 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         price: Number(editPrice),
         currency: editCurrency,
         stock: parsedStock,
+        packageCostUsd: editPackageCost ? Number(editPackageCost) : null,
+        packageUnits: editPackageUnits ? Math.max(1, Math.floor(Number(editPackageUnits) || 1)) : 1,
+        unitCostUsd: editPricingSummary ? editPricingSummary.unitCost : null,
+        profitMarginPercent: editProfitPercent !== '' ? Math.max(0, Number(editProfitPercent) || 0) : null,
+        storeCommissionPercent: STORE_COMMISSION_PERCENT,
         isOffer: editIsOffer,
         offerPriceUsd: parsedOffer,
         available: editAvailable,
         exchangeRate: exchangeRate?.rate ?? null,
       });
       setEditingProduct(null);
+      const editGeminiApproved =
+        updatedRes.moderation.decision === 'approved' && updatedRes.moderation.evaluatedWithAi;
+      setFormFeedback({
+        type: 'success',
+        text:
+          updatedRes.product.approvalStatus === 'pending_review'
+            ? 'Cambios guardados. Gemini IA no estuvo disponible, por lo que el producto pasó a revisión humana administrativa.'
+            : editGeminiApproved
+              ? 'Cambios guardados y verificados automáticamente por Gemini IA.'
+              : 'Producto actualizado correctamente.',
+      });
       await onProductsChanged();
     } catch (err) {
       if (err instanceof ProductModerationBlockedError) {
@@ -569,7 +662,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
           <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 flex items-start gap-2.5 text-xs text-slate-800">
             <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <span>
-              <strong>Validación manual por Administración:</strong> cada producto nuevo (con su código de barras, foto, título y descripción) es revisado por el equipo administrativo antes de mostrarse al público en AlExpressVE.
+              <strong>Validación automática con Gemini IA (respaldo humano):</strong> al publicar, las APIs de Gemini analizan título, descripción, código de barras e imagen; si todo está en orden se publica al instante. Si Gemini no está disponible, el producto pasa automáticamente a revisión humana por Administración.
             </span>
           </div>
 
@@ -769,10 +862,114 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
             </div>
           </div>
 
+          <div className="p-4 rounded-2xl bg-amber-50/70 border border-amber-200 space-y-3">
+            <div>
+              <h3 className="text-sm font-extrabold text-slate-950">
+                1. Costo del paquete y ganancia antes de fijar el precio
+              </h3>
+              <p className="text-xs text-slate-700 mt-0.5">
+                Indica cuánto te costó el paquete en total y qué porcentaje de ganancia deseas obtener. A tu porcentaje se le suma automáticamente el{' '}
+                <strong>{STORE_COMMISSION_PERCENT}%</strong> de comisión de la tienda (ej. si pides 20% de ganancia, se suma +20% = 40% total).
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label htmlFor="prod-pkg-cost" className="block text-xs font-bold text-slate-800">
+                  ¿Cuánto costó el paquete en total? ({currency})
+                </label>
+                <input
+                  id="prod-pkg-cost"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={packageCost}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setPackageCost(nextVal);
+                    applyCreatePriceSuggestion(nextVal, packageUnits, profitPercent);
+                  }}
+                  placeholder="Ej. 100.00"
+                  className="mt-1 w-full px-3 py-2 text-sm tabular-nums bg-white border border-slate-300 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="prod-pkg-units" className="block text-xs font-bold text-slate-800">
+                  Unidades que trae el paquete
+                </label>
+                <input
+                  id="prod-pkg-units"
+                  type="number"
+                  min="1"
+                  step="1"
+                  value={packageUnits}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setPackageUnits(nextVal);
+                    applyCreatePriceSuggestion(packageCost, nextVal, profitPercent);
+                  }}
+                  placeholder="Ej. 10"
+                  className="mt-1 w-full px-3 py-2 text-sm tabular-nums bg-white border border-slate-300 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label htmlFor="prod-profit-pct" className="block text-xs font-bold text-slate-800">
+                  Ganancia que quieres (%)
+                </label>
+                <input
+                  id="prod-profit-pct"
+                  type="number"
+                  min="0"
+                  max="500"
+                  step="0.5"
+                  value={profitPercent}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setProfitPercent(nextVal);
+                    applyCreatePriceSuggestion(packageCost, packageUnits, nextVal);
+                  }}
+                  placeholder="Ej. 20"
+                  className="mt-1 w-full px-3 py-2 text-sm tabular-nums bg-white border border-slate-300 rounded-xl"
+                />
+              </div>
+            </div>
+
+            {createPricingSummary && (
+              <div className="p-3 rounded-xl bg-white border border-amber-300 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                <div>
+                  <span className="text-slate-500 block">Costo por unidad</span>
+                  <strong className="text-slate-900 tabular-nums">
+                    {createPricingSummary.unitCost.toFixed(2)} {currency}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Tu ganancia ({createPricingSummary.profitPercent}%)</span>
+                  <strong className="text-emerald-700 tabular-nums">
+                    +{createPricingSummary.profitAmount.toFixed(2)} {currency}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Comisión tienda ({STORE_COMMISSION_PERCENT}%)</span>
+                  <strong className="text-amber-700 tabular-nums">
+                    +{createPricingSummary.commissionAmount.toFixed(2)} {currency}
+                  </strong>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Total ({createPricingSummary.totalAddedPercent}%)</span>
+                  <strong className="text-slate-950 font-extrabold tabular-nums">
+                    {createPricingSummary.suggestedPrice.toFixed(2)} {currency}
+                  </strong>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <label htmlFor="prod-price" className="block text-sm font-semibold text-slate-800">
-                Precio regular
+                Precio regular final ({currency})
               </label>
               <input
                 id="prod-price"
@@ -1177,7 +1374,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                       </span>
                     ) : (
                       <span className="absolute top-2 right-2 px-2 py-0.5 rounded-lg bg-emerald-600 text-white text-[10px] font-bold">
-                        APROBADO
+                        {p.moderatedByAi === 'gemini' ? 'APROBADO · GEMINI' : 'APROBADO'}
                       </span>
                     )}
                   </div>
@@ -1420,10 +1617,80 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 </div>
               </div>
 
+              <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2.5">
+                <p className="text-[11px] font-bold text-slate-900">
+                  Calculadora previa al precio (ganancia + {STORE_COMMISSION_PERCENT}% comisión tienda)
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label htmlFor="edit-pkg-cost" className="block text-[11px] font-semibold text-slate-700">
+                      Costo paquete ({editCurrency})
+                    </label>
+                    <input
+                      id="edit-pkg-cost"
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={editPackageCost}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setEditPackageCost(v);
+                        applyEditPriceSuggestion(v, editPackageUnits, editProfitPercent);
+                      }}
+                      placeholder="0.00"
+                      className="mt-1 w-full px-2.5 py-1.5 text-xs tabular-nums bg-white border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="edit-pkg-units" className="block text-[11px] font-semibold text-slate-700">
+                      Unidades paquete
+                    </label>
+                    <input
+                      id="edit-pkg-units"
+                      type="number"
+                      min="1"
+                      step="1"
+                      value={editPackageUnits}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setEditPackageUnits(v);
+                        applyEditPriceSuggestion(editPackageCost, v, editProfitPercent);
+                      }}
+                      className="mt-1 w-full px-2.5 py-1.5 text-xs tabular-nums bg-white border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="edit-profit-pct" className="block text-[11px] font-semibold text-slate-700">
+                      Tu ganancia (%)
+                    </label>
+                    <input
+                      id="edit-profit-pct"
+                      type="number"
+                      min="0"
+                      max="500"
+                      step="0.5"
+                      value={editProfitPercent}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setEditProfitPercent(v);
+                        applyEditPriceSuggestion(editPackageCost, editPackageUnits, v);
+                      }}
+                      className="mt-1 w-full px-2.5 py-1.5 text-xs tabular-nums bg-white border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+                {editPricingSummary && (
+                  <p className="text-[11px] text-slate-800 bg-white border border-amber-200 rounded-lg px-2.5 py-1.5 tabular-nums">
+                    Costo unitario: <strong>{editPricingSummary.unitCost.toFixed(2)}</strong> · +{editPricingSummary.profitPercent}% ganancia +{STORE_COMMISSION_PERCENT}% comisión ({editPricingSummary.totalAddedPercent}%) →{' '}
+                    <strong>{editPricingSummary.suggestedPrice.toFixed(2)} {editCurrency}</strong>
+                  </p>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label htmlFor="edit-prod-price" className="block text-xs font-semibold text-slate-800">
-                    Precio
+                    Precio final
                   </label>
                   <input
                     id="edit-prod-price"

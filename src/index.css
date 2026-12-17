@@ -50,3 +50,35 @@
     padding-bottom: env(safe-area-inset-bottom);
   }
 }
+
+:root {
+  --aev-keyboard-inset: 0px;
+  --aev-vvh: 100dvh;
+  --aev-vv-offset-top: 0px;
+}
+
+input,
+textarea,
+select,
+[contenteditable="true"] {
+  scroll-margin-top: 5.5rem;
+  scroll-margin-bottom: calc(var(--aev-keyboard-inset, 0px) + 5.5rem);
+}
+
+html.aev-keyboard-open body {
+  padding-bottom: calc(var(--aev-keyboard-inset, 0px) + 5rem);
+  transition: padding-bottom 160ms ease-out;
+}
+
+html.aev-keyboard-open nav.fixed.bottom-0,
+html.aev-keyboard-open [data-keyboard-shift="bottom"] {
+  bottom: var(--aev-keyboard-inset, 0px) !important;
+  transition: bottom 160ms ease-out;
+}
+
+html.aev-keyboard-open .fixed.inset-0 {
+  height: var(--aev-vvh, 100dvh);
+  top: var(--aev-vv-offset-top, 0px);
+  bottom: auto;
+  overflow-y: auto;
+}

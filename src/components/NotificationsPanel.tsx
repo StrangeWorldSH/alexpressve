@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bell, BellRing, Check, CheckCheck, SlidersHorizontal, X } from 'lucide-react';
+import { Check, CheckCheck, SlidersHorizontal, X } from 'lucide-react';
 import { markAllNotificationsRead, markNotificationRead } from '../lib/api';
 import {
   isCapacitorNativeApp,
@@ -12,6 +12,7 @@ import {
   requestBrowserNotificationPermission,
 } from '../lib/notifications';
 import type { NotificationEventKey, NotificationItem, NotificationPreferences } from '../types';
+import { AlExpressLogoMark } from './AlExpressLogoMark';
 
 interface NotificationsPanelProps {
   open: boolean;
@@ -77,7 +78,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
       <div className="w-full max-w-md bg-white h-full shadow-2xl flex flex-col border-l border-slate-200">
         <header className="px-5 py-4 bg-amber-400 text-slate-950 flex items-center justify-between border-b border-amber-500/40">
           <div className="flex items-center gap-2.5">
-            <Bell className="w-5 h-5" />
+            <AlExpressLogoMark className="w-9 h-9" title="Logo Notificaciones AlExpressVE" />
             <div>
               <h2 className="font-display text-base font-extrabold">Notificaciones</h2>
               <p className="text-xs font-medium text-slate-900">
@@ -121,8 +122,8 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
           {/* Web Push / APK Permission Card */}
           <div className="p-3.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-3">
             <div className="min-w-0">
-              <p className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                <BellRing className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <p className="text-xs font-bold text-slate-900 flex items-center gap-2">
+                <AlExpressLogoMark className="w-5 h-5 rounded-md" />
                 Alertas Push / Celular AlExpressVE
               </p>
               <p className="text-[11px] text-slate-500 mt-0.5">
@@ -132,7 +133,7 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
                     ? 'Bloqueadas en el sistema. Pulsa "Habilitar" para ir a Ajustes → AlExpressVE → Permisos.'
                     : pushState === 'unsupported'
                       ? 'En esta vista móvil las alertas en vivo y vibración están activas. Para push del sistema usa el APK con google-services.json o Chrome.'
-                      : 'Activa avisos instantáneos para pedidos, pagos, fiados y envíos.'}
+                      : 'Activa avisos instantáneos para pedidos, pagos, fiados, chats y envíos.'}
               </p>
             </div>
             {pushState !== 'granted' && (
@@ -163,10 +164,10 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
 
               {notifications.length === 0 ? (
                 <div className="p-8 text-center bg-white rounded-2xl border border-slate-200">
-                  <Bell className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                  <AlExpressLogoMark className="w-12 h-12 mx-auto mb-2.5 opacity-90" />
                   <p className="text-sm font-bold text-slate-800">Sin notificaciones aún</p>
                   <p className="text-xs text-slate-500 mt-1">
-                    Aquí verás cambios de estado en pagos, pedidos, verificaciones y reembolsos.
+                    Aquí verás avisos en vivo de mensajes, pedidos, pagos, tickets, strikes y verificaciones.
                   </p>
                 </div>
               ) : (
@@ -179,21 +180,26 @@ export const NotificationsPanel: React.FC<NotificationsPanelProps> = ({
                         : 'bg-amber-50/90 border-amber-300 shadow-2xs'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <h3 className="text-xs font-bold text-slate-950">{item.title}</h3>
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <AlExpressLogoMark className="w-6 h-6 rounded-lg mt-0.5" />
+                        <div className="min-w-0">
+                          <h3 className="text-xs font-bold text-slate-950">{item.title}</h3>
+                          <p className="text-xs text-slate-700 mt-1 leading-relaxed">{item.body}</p>
+                        </div>
+                      </div>
                       {!item.read && (
                         <button
                           type="button"
                           onClick={() => void markNotificationRead(item.id)}
                           title="Marcar leída"
-                          className="p-1 rounded-md hover:bg-amber-200/70 text-slate-700 cursor-pointer"
+                          className="p-1 rounded-md hover:bg-amber-200/70 text-slate-700 cursor-pointer shrink-0"
                         >
                           <Check className="w-3.5 h-3.5" />
                         </button>
                       )}
                     </div>
-                    <p className="text-xs text-slate-700 mt-1 leading-relaxed">{item.body}</p>
-                    <p className="text-[10px] font-mono text-slate-400 mt-2">
+                    <p className="text-[10px] font-mono text-slate-400 mt-2 pl-8">
                       {new Date(item.createdAt).toLocaleString('es-VE')}
                     </p>
                   </article>

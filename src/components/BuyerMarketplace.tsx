@@ -3,7 +3,6 @@ import { motion } from 'motion/react';
 import {
   AlertCircle,
   ArrowLeft,
-  Bell,
   Building2,
   Camera,
   CheckCircle2,
@@ -66,6 +65,7 @@ import {
   subscribeStoreReviews,
   updateBuyerProfile,
 } from '../lib/api';
+import { AlExpressLogoMark } from './AlExpressLogoMark';
 import {
   calculateStoreDeliveryFee,
   canBuyerCancelDirectly,
@@ -1009,9 +1009,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               type="button"
               onClick={onOpenNotifications}
               aria-label="Notificaciones"
-              className="relative p-2 sm:p-2.5 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer shrink-0"
+              className="relative p-1.5 sm:p-2 rounded-xl bg-white/90 hover:bg-white text-slate-950 cursor-pointer shrink-0"
             >
-              <Bell className="w-4 h-4" />
+              <AlExpressLogoMark className="w-5 h-5 rounded-md" />
               {unreadNotifications > 0 && (
                 <span className="absolute -top-1 -right-1 min-w-[17px] h-[17px] px-1 rounded-full bg-slate-950 text-amber-400 text-[10px] font-extrabold flex items-center justify-center tabular-nums">
                   {unreadNotifications}
@@ -1697,7 +1697,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               <h3 className="font-display text-sm font-extrabold text-slate-950 truncate">
                                 {store.storeName}
                               </h3>
-                              <VerificationBadge verified={store.verified} size="sm" />
+                              <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                <VerificationBadge verified={store.verified} size="sm" />
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold tabular-nums ${
+                                    (store.strikes ?? 0) > 0
+                                      ? 'bg-orange-100 text-orange-900 border border-orange-300'
+                                      : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  Strikes: {store.strikes ?? 0}/3
+                                </span>
+                              </div>
                             </div>
                           </div>
                           <p className="text-xs text-slate-600 line-clamp-2">{store.description}</p>
@@ -1848,6 +1859,15 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                             {activeStore.storeName}
                           </h1>
                           <VerificationBadge verified={activeStore.verified} size="md" />
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-xs font-extrabold tabular-nums ${
+                              (activeStore.strikes ?? 0) > 0
+                                ? 'bg-orange-100 text-orange-900 border border-orange-300'
+                                : 'bg-slate-100 text-slate-700 border border-slate-200'
+                            }`}
+                          >
+                            Strikes: {activeStore.strikes ?? 0}/3
+                          </span>
                         </div>
                         <p className="text-sm text-slate-700">{activeStore.description}</p>
                         <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 pt-1">
@@ -2122,7 +2142,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           <h2 className="font-display text-base font-extrabold text-slate-950 truncate">
                             {store.storeName}
                           </h2>
-                          <VerificationBadge verified={store.verified} size="sm" />
+                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                            <VerificationBadge verified={store.verified} size="sm" />
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold tabular-nums ${
+                                (store.strikes ?? 0) > 0
+                                  ? 'bg-orange-100 text-orange-900 border border-orange-300'
+                                  : 'bg-slate-100 text-slate-600'
+                              }`}
+                            >
+                              Strikes: {store.strikes ?? 0}/3
+                            </span>
+                          </div>
                           <p className="text-[11px] text-slate-500 truncate mt-1">{store.address}</p>
                         </div>
                       </div>

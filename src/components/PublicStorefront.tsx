@@ -251,6 +251,15 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center gap-2.5 text-xs">
                     <VerificationBadge verified={store.verified} size="md" />
+                    <span
+                      className={`px-2 py-0.5 rounded-md text-xs font-extrabold tabular-nums ${
+                        (store.strikes ?? 0) > 0
+                          ? 'bg-orange-100 text-orange-900 border border-orange-300'
+                          : 'bg-slate-100 text-slate-700 border border-slate-200'
+                      }`}
+                    >
+                      Strikes: {store.strikes ?? 0}/3
+                    </span>
                     <span className="text-slate-300">·</span>
                     <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
                       <Truck className="w-3.5 h-3.5 text-amber-600" />

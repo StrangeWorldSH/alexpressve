@@ -173,6 +173,9 @@ export interface MerchantAccount {
   suspended: boolean;
   suspensionReason?: string;
   suspendedUntil?: string;
+  strikes: number;
+  strikeReason?: string;
+  strikeHistory?: MerchantStrikeEntry[];
   accountStatus: 'activa' | 'suspendida' | 'eliminacion_solicitada';
   accountApprovalStatus?: AccountApprovalStatus;
   accountRejectionReason?: string;
@@ -185,6 +188,14 @@ export interface MerchantAccount {
   devices: DeviceRecord[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface MerchantStrikeEntry {
+  strikeNumber: number;
+  reason: string;
+  adminUid: string;
+  adminName: string;
+  createdAt: string;
 }
 
 export interface AccountCreationRequest {
@@ -319,6 +330,11 @@ export interface Product {
   currency: 'USD' | 'VES';
   priceUsd: number | null;
   priceVes: number | null;
+  packageCostUsd?: number | null;
+  packageUnits?: number | null;
+  unitCostUsd?: number | null;
+  profitMarginPercent?: number | null;
+  storeCommissionPercent?: number | null;
   offerPriceUsd?: number | null;
   isOffer: boolean;
   available: boolean;
@@ -331,6 +347,8 @@ export interface Product {
   imageSource: 'upload' | 'google_preset';
   googleSourceUrl?: string;
   moderatedBlocked?: boolean;
+  moderatedByAi?: 'gemini' | 'human_admin';
+  moderationSummary?: string;
   approvalStatus?: ProductApprovalStatus;
   adminApproved?: boolean;
   reviewedByUid?: string;
@@ -367,6 +385,7 @@ export interface PublicStorePreview {
   whatsappPublic: string;
   verified: boolean;
   suspended: boolean;
+  strikes: number;
   suspensionReason?: string;
   suspendedUntil?: string;
   ratingAverage: number;
@@ -388,6 +407,7 @@ export interface PublicStoreDirectoryItem {
   logoUrl: string;
   whatsappPublic: string;
   verified: boolean;
+  strikes: number;
   website: string;
   ratingAverage: number;
   ratingCount: number;
@@ -755,6 +775,9 @@ export interface HelpAssistantResponse {
 
 export interface ProductModerationResult {
   approved: boolean;
+  decision?: 'approved' | 'rejected' | 'pending_review';
+  requiresHumanReview?: boolean;
+  provider?: 'gemini' | 'human_admin';
   titleApt: boolean;
   descriptionApt: boolean;
   imageApt: boolean;

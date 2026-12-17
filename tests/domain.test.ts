@@ -433,18 +433,19 @@ test('Admin up-to-3 device limit is enforced in Firestore rules, server API, App
   assert.equal(adminCode.includes('revokeAdminAuthorizedDevice'), true);
 });
 
-test('AI is restricted strictly to ¿Necesitas ayuda? and never verifies identities, RIF, KYC, or products', () => {
+test('AI never verifies identities, RIF, or KYC and product moderation uses Gemini APIs with human fallback', () => {
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes("'human_admin_review'"), true);
   assert.equal(serverCode.includes("provider: 'human_admin_review'"), true);
   assert.equal(serverCode.includes('La IA nunca verifica identidades'), true);
   assert.equal(serverCode.includes('NO VERIFICACIÓN DE IDENTIDAD NI DATOS SENSIBLES'), true);
+  assert.equal(serverCode.includes("app.post('/api/products/moderate'"), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('submitMerchantVerificationToAdmin'), true);
   assert.equal(apiCode.includes('verifyMerchantIdentityWithAi'), false);
   assert.equal(apiCode.includes("'/api/merchant/verify-identity'"), false);
-  assert.equal(apiCode.includes("'/api/products/moderate'"), false);
+  assert.equal(apiCode.includes("'/api/products/moderate'"), true);
 
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes("activeTab === 'inspect'"), false);
@@ -686,8 +687,7 @@ test('Mandatory product barcode validation, camera scanner, and admin-only sensi
   assert.equal(studioCode.includes('Html5QrcodeSupportedFormats'), true);
   assert.equal(studioCode.includes('lector-codigo-barras-producto'), true);
   assert.equal(studioCode.includes('Abrir cámara para escanear código de barras'), true);
-  assert.equal(studioCode.includes('Validación manual por Administración'), true);
-  assert.equal(studioCode.includes('Revisión automática con IA'), false);
+  assert.equal(studioCode.includes('Validación automática con Gemini IA (respaldo humano):'), true);
 
   const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
   assert.equal(adminCode.includes('adminReviewProduct'), true);
@@ -696,7 +696,6 @@ test('Mandatory product barcode validation, camera scanner, and admin-only sensi
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('requiresHumanReview: true'), true);
-  assert.equal(serverCode.includes('evaluatedWithAi: false'), true);
   assert.equal(serverCode.includes("mode: 'human_admin_review'"), true);
 });
 
@@ -1665,6 +1664,80 @@ test('Mobile viewport prevents horizontal overflow white gutter and compact head
   const market = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
   assert.equal(market.includes('min-h-screen w-full max-w-full overflow-x-clip'), true);
   assert.equal(market.includes('flex items-center gap-2 sm:gap-2.5 min-w-0 flex-1'), true);
+});
+
+test('Pre-price package profit calculator adds seller margin plus fixed 20% store commission', async () => {
+  const { STORE_COMMISSION_PERCENT, calculateSuggestedProductPrice } = await import(
+    '../src/lib/commission.ts'
+  );
+  assert.equal(STORE_COMMISSION_PERCENT, 20);
+
+  const res = calculateSuggestedProductPrice({
+    packageCost: 100,
+    packageUnits: 10,
+    profitPercent: 20,
+  });
+  assert.equal(res.unitCost, 10);
+  assert.equal(res.profitPercent, 20);
+  assert.equal(res.storeCommissionPercent, 20);
+  assert.equal(res.totalAddedPercent, 40);
+  assert.equal(res.suggestedPrice, 14);
+
+  const studio = fs.readFileSync('src/components/ProductStudio.tsx', 'utf8');
+  assert.equal(studio.includes('id="prod-pkg-cost"'), true);
+  assert.equal(studio.includes('id="prod-profit-pct"'), true);
+  assert.equal(studio.includes('id="edit-pkg-cost"'), true);
+  assert.equal(studio.includes('id="edit-profit-pct"'), true);
+  assert.equal(studio.includes('calculateSuggestedProductPrice'), true);
+});
+
+test('Brand AlExpressLogoMark notifications, keyboard viewport shift, Gemini product review fallback, seller 3-strike tickets, and admin broadcast work together', () => {
+  const notifPanel = fs.readFileSync('src/components/NotificationsPanel.tsx', 'utf8');
+  assert.equal(notifPanel.includes('<AlExpressLogoMark'), true);
+
+  const buyerMarket = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  assert.equal(buyerMarket.includes('<AlExpressLogoMark'), true);
+  assert.equal(buyerMarket.includes('Strikes: {'), true);
+
+  const publicStore = fs.readFileSync('src/components/PublicStorefront.tsx', 'utf8');
+  assert.equal(publicStore.includes('Strikes: {store.strikes ?? 0}/3'), true);
+
+  const adminConsole = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
+  assert.equal(adminConsole.includes('adminAddMerchantStrike'), true);
+  assert.equal(adminConsole.includes('adminResetMerchantStrikes'), true);
+  assert.equal(adminConsole.includes('+1 Strike'), true);
+  assert.equal(adminConsole.includes('<AlExpressLogoMark'), true);
+
+  const merchantDash = fs.readFileSync('src/components/MerchantDashboard.tsx', 'utf8');
+  assert.equal(merchantDash.includes('isSuspendedOrMaxStrikes'), true);
+  assert.equal(merchantDash.includes('createSupportTicket'), true);
+  assert.equal(merchantDash.includes('Enviar ticket a soporte humano'), true);
+  assert.equal(merchantDash.includes('<AlExpressLogoMark'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('useKeyboardViewportAdapter'), true);
+  assert.equal(appCode.includes('<AlExpressLogoMark'), true);
+
+  const html = fs.readFileSync('index.html', 'utf8');
+  assert.equal(html.includes('interactive-widget=resizes-content'), true);
+
+  const css = fs.readFileSync('src/index.css', 'utf8');
+  assert.equal(css.includes('html.aev-keyboard-open'), true);
+  assert.equal(css.includes('--aev-keyboard-inset'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('ADMIN_BROADCAST'), true);
+  assert.equal(apiCode.includes('notifyAdminsBroadcast'), true);
+  assert.equal(apiCode.includes('adminAddMerchantStrike'), true);
+  assert.equal(apiCode.includes('moderateProductContent'), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('ai.interactions.create'), true);
+  assert.equal(serverCode.includes("decision: 'pending_review'"), true);
+
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  assert.equal(rules.includes('strikes'), true);
+  assert.equal(rules.includes('ADMIN_BROADCAST'), true);
 });
 
 

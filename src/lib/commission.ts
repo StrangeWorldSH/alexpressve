@@ -6,11 +6,53 @@ import type {
 } from '../types';
 
 export const PRODUCT_COMMISSION_RATE = 0.2;
+export const STORE_COMMISSION_PERCENT = 20;
 export const STORE_SHARE_RATE = 0.8;
 
 export function round2(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+/**
+ * Computes suggested retail price from total package cost, units per package,
+ * desired seller profit percentage, and the fixed 20% AlExpressVE store commission.
+ * Example: unitCost = 10, profitPercent = 20 -> totalAddedPercent = 40 -> finalPrice = 14.00.
+ */
+export function calculateSuggestedProductPrice(params: {
+  packageCost: number;
+  packageUnits?: number;
+  profitPercent: number;
+}): {
+  unitCost: number;
+  profitPercent: number;
+  storeCommissionPercent: number;
+  totalAddedPercent: number;
+  profitAmount: number;
+  commissionAmount: number;
+  suggestedPrice: number;
+} {
+  const safeCost = Number.isFinite(params.packageCost) ? Math.max(0, params.packageCost) : 0;
+  const rawUnits = Number(params.packageUnits ?? 1);
+  const safeUnits = Number.isFinite(rawUnits) && rawUnits >= 1 ? Math.floor(rawUnits) : 1;
+  const safeProfitPct = Number.isFinite(params.profitPercent) ? Math.max(0, params.profitPercent) : 0;
+  const storeCommissionPercent = STORE_COMMISSION_PERCENT;
+  const totalAddedPercent = round2(safeProfitPct + storeCommissionPercent);
+  const unitCost = safeCost > 0 ? round2(safeCost / safeUnits) : 0;
+  const profitAmount = round2(unitCost * (safeProfitPct / 100));
+  const commissionAmount = round2(unitCost * (storeCommissionPercent / 100));
+  const suggestedPrice =
+    unitCost > 0 ? round2(unitCost * (1 + totalAddedPercent / 100)) : 0;
+
+  return {
+    unitCost,
+    profitPercent: safeProfitPct,
+    storeCommissionPercent,
+    totalAddedPercent,
+    profitAmount,
+    commissionAmount,
+    suggestedPrice,
+  };
 }
 
 /**

@@ -126,6 +126,7 @@ import type {
   LocalAiTestResult,
   MasterPurchase,
   MerchantAccount,
+  MerchantStrikeEntry,
   MerchantVerificationRequest,
   MerchantVerificationStatus,
   NotificationEventKey,
@@ -1650,6 +1651,17 @@ function mapFirestoreMerchant(
     suspended: Boolean(data.cuenta_suspendida),
     suspensionReason: typeof data.suspension_motivo === 'string' && data.suspension_motivo ? data.suspension_motivo : undefined,
     suspendedUntil: typeof data.suspension_hasta === 'string' && data.suspension_hasta ? data.suspension_hasta : undefined,
+    strikes: Math.max(0, Math.floor(Number(data.strikes || 0))),
+    strikeReason: typeof data.strike_motivo === 'string' && data.strike_motivo ? data.strike_motivo : undefined,
+    strikeHistory: Array.isArray(data.strike_historial)
+      ? (data.strike_historial as Array<Record<string, unknown>>).map((entry, idx) => ({
+          strikeNumber: Math.max(1, Math.floor(Number(entry.strike_numero ?? entry.strikeNumber ?? idx + 1))),
+          reason: String(entry.motivo ?? entry.reason ?? ''),
+          adminUid: String(entry.admin_uid ?? entry.adminUid ?? ''),
+          adminName: String(entry.admin_nombre ?? entry.adminName ?? 'Administración'),
+          createdAt: toIsoDate(entry.fecha ?? entry.createdAt),
+        }))
+      : [],
     accountStatus:
       (data.estado_cuenta as MerchantAccount['accountStatus']) ||
       (data.cuenta_suspendida ? 'suspendida' : 'activa'),
@@ -1859,38 +1871,93 @@ export async function sendNotification(payload: {
   }
 }
 
+export async function notifyAdminsBroadcast(payload: {
+  eventKey?: NotificationEventKey;
+  title: string;
+  body: string;
+  referenceId?: string;
+}): Promise<void> {
+  await sendNotification({
+    targetUid: 'ADMIN_BROADCAST',
+    targetRole: 'admin',
+    eventKey: payload.eventKey || 'soporte_tickets',
+    title: payload.title,
+    body: payload.body,
+    linkModule: 'admin',
+    referenceId: payload.referenceId,
+  });
+}
+
+function mapNotificationDoc(id: string, x: Record<string, unknown>, fallbackUid: string): NotificationItem {
+  return {
+    id,
+    targetUid: String(x.target_uid || fallbackUid),
+    targetRole: (x.target_rol as NotificationItem['targetRole']) || 'comprador',
+    eventKey: (x.evento as NotificationEventKey) || 'pedido_confirmado',
+    title: String(x.titulo || ''),
+    body: String(x.mensaje || ''),
+    linkModule: (x.modulo as NotificationItem['linkModule']) || 'compradores',
+    referenceId: typeof x.referencia_id === 'string' ? x.referencia_id : undefined,
+    read: Boolean(x.leida),
+    createdAt: toIsoDate(x.created_at),
+  };
+}
+
 export function subscribeUserNotifications(
   uid: string,
-  cb: (items: NotificationItem[]) => void
+  cb: (items: NotificationItem[]) => void,
+  includeAdminBroadcast = false
 ): () => void {
-  const q = query(collection(db, COLLECTIONS.NOTIFICATIONS), where('target_uid', '==', uid));
-  return onSnapshot(
-    q,
+  let personalItems: NotificationItem[] = [];
+  let adminBroadcastItems: NotificationItem[] = [];
+
+  const emitMerged = () => {
+    const seen = new Set<string>();
+    const combined: NotificationItem[] = [];
+    for (const item of [...personalItems, ...adminBroadcastItems]) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      combined.push(item);
+    }
+    combined.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    cb(combined);
+  };
+
+  const qPersonal = query(collection(db, COLLECTIONS.NOTIFICATIONS), where('target_uid', '==', uid));
+  const unsubPersonal = onSnapshot(
+    qPersonal,
     (snap) => {
-      const items = snap.docs
-        .map((d) => {
-          const x = d.data() as Record<string, unknown>;
-          return {
-            id: d.id,
-            targetUid: String(x.target_uid || uid),
-            targetRole: (x.target_rol as NotificationItem['targetRole']) || 'comprador',
-            eventKey: (x.evento as NotificationEventKey) || 'pedido_confirmado',
-            title: String(x.titulo || ''),
-            body: String(x.mensaje || ''),
-            linkModule: (x.modulo as NotificationItem['linkModule']) || 'compradores',
-            referenceId: typeof x.referencia_id === 'string' ? x.referencia_id : undefined,
-            read: Boolean(x.leida),
-            createdAt: toIsoDate(x.created_at),
-          };
-        })
-        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-      cb(items);
+      personalItems = snap.docs.map((d) => mapNotificationDoc(d.id, d.data() as Record<string, unknown>, uid));
+      emitMerged();
     },
     (err) => {
       if (isExpectedAuthTeardownError(err, uid)) return;
       console.warn('Error cargando notificaciones:', err);
     }
   );
+
+  let unsubAdminBroadcast: (() => void) | null = null;
+  if (includeAdminBroadcast) {
+    const qAdmin = query(collection(db, COLLECTIONS.NOTIFICATIONS), where('target_uid', '==', 'ADMIN_BROADCAST'));
+    unsubAdminBroadcast = onSnapshot(
+      qAdmin,
+      (snap) => {
+        adminBroadcastItems = snap.docs.map((d) =>
+          mapNotificationDoc(d.id, d.data() as Record<string, unknown>, 'ADMIN_BROADCAST')
+        );
+        emitMerged();
+      },
+      (err) => {
+        if (isExpectedAuthTeardownError(err, uid)) return;
+        console.warn('Error cargando alertas globales admin:', err);
+      }
+    );
+  }
+
+  return () => {
+    unsubPersonal();
+    if (unsubAdminBroadcast) unsubAdminBroadcast();
+  };
 }
 
 export async function markNotificationRead(id: string): Promise<void> {
@@ -2287,6 +2354,12 @@ export async function registerBuyer(payload: {
     const buyer = await loadBuyerByUid(registeredUid);
     if (!buyer) throw new Error('No se pudo cargar el perfil del comprador.');
     void recordBuyerIdentifierHashes(buyer.email, buyer.phone);
+    void notifyAdminsBroadcast({
+      eventKey: 'soporte_tickets',
+      title: `Nuevo comprador registrado: ${cleanName}`,
+      body: `Cédula ${seniatCedula.normalized} (${cleanEmail}) envió su solicitud de registro.`,
+      referenceId: `comprador_${registeredUid}`,
+    });
     void writeAuditLog({
       actorName: cleanName,
       actorRole: 'comprador',
@@ -2495,6 +2568,15 @@ export async function submitBuyerKycVerification(payload: {
     kyc_updated_at: nowIso,
     updated_at: serverTimestamp(),
   });
+
+  if (nextStatus === 'pending_review') {
+    void notifyAdminsBroadcast({
+      eventKey: 'soporte_tickets',
+      title: `Nueva verificación KYC de comprador: ${payload.buyer.fullName}`,
+      body: `Cédula ${payload.buyer.cedula} espera revisión humana en Consola Administrativa.`,
+      referenceId: sessionRef.id,
+    });
+  }
 
   return { result, sessionId: sessionRef.id, nextStatus };
 }
@@ -2878,6 +2960,7 @@ export async function registerMerchant(payload: {
         estado_aprobacion: 'pending_review',
         aprobado_admin: false,
         cuenta_suspendida: false,
+        strikes: 0,
         solicitud_eliminacion: false,
         estado_cuenta: 'activa',
         delivery_habilitado: Boolean(payload.deliveryEnabled),
@@ -2924,6 +3007,7 @@ export async function registerMerchant(payload: {
         verificado: false,
         estado_aprobacion: 'pending_review',
         cuenta_suspendida: false,
+        strikes: 0,
         calificacion_promedio: 0,
         calificacion_total: 0,
         pais: 'VE',
@@ -2985,6 +3069,13 @@ export async function registerMerchant(payload: {
         targetId: `comercio_${uid}`,
         details: `Solicitud de cuenta de comercio "${cleanStore}" (${payload.docType}: ${seniat.normalized}) enviada a Consola Admin.`,
       }).catch(() => undefined);
+
+      await notifyAdminsBroadcast({
+        eventKey: 'soporte_tickets',
+        title: `Nuevo comercio registrado: ${cleanStore}`,
+        body: `${cleanSeller} (${payload.docType}: ${seniat.normalized}) envió su solicitud de comercio.`,
+        referenceId: `comercio_${uid}`,
+      });
 
       await signOut(auth).catch(() => undefined);
       return { email: cleanEmail, storeName: cleanStore, seniat, photoWarning };
@@ -3389,6 +3480,13 @@ export async function submitMerchantVerificationToAdmin(payload: {
     details: `${payload.merchant.storeName} (${payload.merchant.docType}: ${payload.merchant.docNumber}) envió recaudos a Consola Admin.`,
   });
 
+  void notifyAdminsBroadcast({
+    eventKey: 'soporte_tickets',
+    title: `Nueva verificación RIF/Cédula: ${payload.merchant.storeName}`,
+    body: `${payload.merchant.sellerName} (${payload.merchant.docType} ${payload.merchant.docNumber}) envió sus recaudos para revisión humana.`,
+    referenceId: createdReqId || user.uid,
+  });
+
   const updatedMerchant = await loadMerchantByUid(user.uid);
   return {
     result,
@@ -3701,6 +3799,11 @@ function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid = '')
     currency: p.moneda === 'VES' ? 'VES' : 'USD',
     priceUsd: rawUsd > 0 || p.moneda === 'USD' ? rawUsd : null,
     priceVes: rawVes > 0 || p.moneda === 'VES' ? rawVes : null,
+    packageCostUsd: typeof p.costo_paquete === 'number' && p.costo_paquete > 0 ? p.costo_paquete : null,
+    packageUnits: typeof p.unidades_paquete === 'number' && p.unidades_paquete >= 1 ? Math.floor(p.unidades_paquete) : null,
+    unitCostUsd: typeof p.costo_unitario === 'number' && p.costo_unitario > 0 ? p.costo_unitario : null,
+    profitMarginPercent: typeof p.porcentaje_ganancia === 'number' ? p.porcentaje_ganancia : null,
+    storeCommissionPercent: typeof p.comision_tienda_pct === 'number' ? p.comision_tienda_pct : 20,
     offerPriceUsd: typeof p.precio_oferta_usd === 'number' && p.precio_oferta_usd > 0 ? p.precio_oferta_usd : null,
     isOffer: Boolean(p.en_oferta),
     available: p.disponible !== false && !p.bloqueado_admin,
@@ -3713,6 +3816,8 @@ function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid = '')
     imageSource: p.image_source === 'google_preset' ? 'google_preset' : 'upload',
     googleSourceUrl: typeof p.google_source_url === 'string' && p.google_source_url ? p.google_source_url : undefined,
     moderatedBlocked: Boolean(p.bloqueado_admin),
+    moderatedByAi: p.moderado_por_ia === 'gemini' ? 'gemini' : p.moderado_por_ia === 'human_admin' ? 'human_admin' : undefined,
+    moderationSummary: typeof p.moderacion_resumen === 'string' && p.moderacion_resumen ? p.moderacion_resumen : undefined,
     ...(rawApproval ? { approvalStatus: rawApproval } : {}),
     ...(adminApproved !== undefined ? { adminApproved } : {}),
     ...(typeof p.revisado_por_uid === 'string' && p.revisado_por_uid ? { reviewedByUid: p.revisado_por_uid } : {}),
@@ -3945,6 +4050,7 @@ export async function moderateProductContent(payload: {
   category?: string;
   subcategory?: string;
   imageUrl?: string;
+  barcode?: string;
 }): Promise<ProductModerationResult> {
   if (!auth.currentUser) throw new Error('Inicia sesión para publicar.');
   const unsafe =
@@ -3953,6 +4059,9 @@ export async function moderateProductContent(payload: {
   if (unsafe) {
     return {
       approved: false,
+      decision: 'rejected',
+      requiresHumanReview: false,
+      provider: 'human_admin',
       titleApt: false,
       descriptionApt: false,
       imageApt: true,
@@ -3961,12 +4070,46 @@ export async function moderateProductContent(payload: {
       evaluatedWithAi: false,
     };
   }
+
+  if (!isStaticNoBackendHost()) {
+    try {
+      const serverModeration = await apiFetch<ProductModerationResult>('/api/products/moderate', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: payload.title,
+          description: payload.description,
+          category: payload.category,
+          subcategory: payload.subcategory,
+          imageUrl: payload.imageUrl,
+          barcode: payload.barcode,
+        }),
+      });
+      if (serverModeration && typeof serverModeration.approved === 'boolean') {
+        return {
+          ...serverModeration,
+          decision:
+            serverModeration.decision ||
+            (!serverModeration.approved
+              ? 'rejected'
+              : serverModeration.requiresHumanReview
+                ? 'pending_review'
+                : 'approved'),
+        };
+      }
+    } catch {
+      // If Gemini endpoint is unreachable, fall back cleanly to human admin review
+    }
+  }
+
   return {
     approved: true,
+    decision: 'pending_review',
+    requiresHumanReview: true,
+    provider: 'human_admin',
     titleApt: true,
     descriptionApt: true,
     imageApt: true,
-    reason: 'Validación básica aprobada.',
+    reason: 'APIs de Gemini no disponibles; producto enviado automáticamente a revisión humana de Administración.',
     suggestions: [],
     evaluatedWithAi: false,
     skippedAi: true,
@@ -4052,6 +4195,11 @@ export async function createProduct(payload: {
   price: number;
   currency: 'USD' | 'VES';
   stock: number;
+  packageCostUsd?: number | null;
+  packageUnits?: number | null;
+  unitCostUsd?: number | null;
+  profitMarginPercent?: number | null;
+  storeCommissionPercent?: number | null;
   isOffer?: boolean;
   offerPriceUsd?: number | null;
   available?: boolean;
@@ -4062,6 +4210,9 @@ export async function createProduct(payload: {
 }): Promise<{ product: Product; photoWarning?: string; moderation: ProductModerationResult }> {
   const user = auth.currentUser;
   if (!user) throw new Error('Inicia sesión para publicar productos.');
+  if (payload.merchant.suspended || (payload.merchant.strikes ?? 0) >= 3) {
+    throw new Error('Tu cuenta de comercio está suspendida y no puede publicar productos. Abre un ticket con soporte humano.');
+  }
 
   const cleanName = payload.name.trim().slice(0, 120);
   const cleanDescription = payload.description.trim().slice(0, 500);
@@ -4081,15 +4232,6 @@ export async function createProduct(payload: {
     throw new Error('Comercios con Cédula deben elegir una de las 7 opciones predeterminadas.');
   }
 
-  const moderation = await moderateProductContent({
-    title: cleanName,
-    description: cleanDescription,
-    category: cleanCategory,
-    subcategory: cleanSubcategory,
-    imageUrl: payload.imageUrl,
-  });
-  if (!moderation.approved) throw new ProductModerationBlockedError(moderation);
-
   let finalImageUrl = payload.imageUrl;
   let photoWarning: string | undefined;
   if (payload.imageFile && payload.imageSource === 'upload') {
@@ -4101,11 +4243,28 @@ export async function createProduct(payload: {
   }
   if (!finalImageUrl) throw new Error('Incluye una imagen válida.');
 
+  const moderation = await moderateProductContent({
+    title: cleanName,
+    description: cleanDescription,
+    category: cleanCategory,
+    subcategory: cleanSubcategory,
+    imageUrl: finalImageUrl,
+    barcode: cleanBarcode,
+  });
+  if (!moderation.approved) throw new ProductModerationBlockedError(moderation);
+
+  const approvedByGemini = moderation.decision === 'approved' && moderation.evaluatedWithAi === true;
   const rate = payload.exchangeRate && payload.exchangeRate > 0 ? payload.exchangeRate : null;
   const priceUsd =
     payload.currency === 'USD' ? payload.price : rate ? round2(payload.price / rate) : 0;
   const priceVes =
     payload.currency === 'VES' ? payload.price : rate ? round2(payload.price * rate) : 0;
+
+  const pkgCost = typeof payload.packageCostUsd === 'number' && payload.packageCostUsd > 0 ? round2(payload.packageCostUsd) : 0;
+  const pkgUnits = typeof payload.packageUnits === 'number' && payload.packageUnits >= 1 ? Math.floor(payload.packageUnits) : 1;
+  const unitCost = typeof payload.unitCostUsd === 'number' && payload.unitCostUsd > 0 ? round2(payload.unitCostUsd) : pkgCost > 0 ? round2(pkgCost / pkgUnits) : 0;
+  const profitPct = typeof payload.profitMarginPercent === 'number' && payload.profitMarginPercent >= 0 ? round2(payload.profitMarginPercent) : 0;
+  const commPct = typeof payload.storeCommissionPercent === 'number' ? payload.storeCommissionPercent : 20;
 
   const docData = {
     vendedor_uid: user.uid,
@@ -4120,6 +4279,11 @@ export async function createProduct(payload: {
     moneda: payload.currency,
     precio_usd: priceUsd,
     precio_ves: priceVes,
+    costo_paquete: pkgCost,
+    unidades_paquete: pkgUnits,
+    costo_unitario: unitCost,
+    porcentaje_ganancia: profitPct,
+    comision_tienda_pct: commPct,
     en_oferta: Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0),
     precio_oferta_usd:
       payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0
@@ -4127,11 +4291,13 @@ export async function createProduct(payload: {
         : 0,
     disponible: cleanStock > 0 ? payload.available !== false : false,
     bloqueado_admin: false,
-    estado_aprobacion: 'pending_review',
-    aprobado_admin: false,
+    estado_aprobacion: approvedByGemini ? 'approved' : 'pending_review',
+    aprobado_admin: approvedByGemini,
+    moderado_por_ia: approvedByGemini ? 'gemini' : 'human_admin',
+    moderacion_resumen: (moderation.reason || '').slice(0, 260),
     motivo_rechazo_admin: '',
-    revisado_por_uid: '',
-    revisado_por_nombre: '',
+    revisado_por_uid: approvedByGemini ? 'gemini-ia' : '',
+    revisado_por_nombre: approvedByGemini ? 'IA Gemini AlExpressVE' : '',
     tasa_usd_ves: rate ?? 0,
     stock: cleanStock,
     ventas_totales: 0,
@@ -4157,11 +4323,30 @@ export async function createProduct(payload: {
   await writeAuditLog({
     actorName: payload.merchant.storeName,
     actorRole: 'vendedor',
-    action: 'PRODUCT_SUBMITTED_FOR_ADMIN_REVIEW',
+    action: approvedByGemini ? 'PRODUCT_APPROVED_BY_GEMINI_AI' : 'PRODUCT_SUBMITTED_FOR_ADMIN_REVIEW',
     targetType: 'producto',
     targetId: ref.id,
-    details: `${cleanName} · Cód. ${cleanBarcode} · Pendiente aprobación admin`,
+    details: `${cleanName} · Cód. ${cleanBarcode} · ${approvedByGemini ? 'Aprobado por Gemini IA' : 'Pendiente revisión humana admin'}`,
   });
+
+  if (approvedByGemini) {
+    void sendNotification({
+      targetUid: user.uid,
+      targetRole: 'vendedor',
+      eventKey: 'pedido_confirmado',
+      title: `Producto publicado con Gemini IA: ${cleanName}`,
+      body: `Tu producto "${cleanName}" aprobó el análisis de Gemini y ya está publicado en la tienda.`,
+      linkModule: 'comercios',
+      referenceId: ref.id,
+    });
+  } else {
+    void notifyAdminsBroadcast({
+      eventKey: 'soporte_tickets',
+      title: `Producto para revisión humana: ${cleanName}`,
+      body: `${payload.merchant.storeName} publicó "${cleanName}". Gemini no estuvo disponible; requiere aprobación en Consola Admin.`,
+      referenceId: ref.id,
+    });
+  }
 
   return {
     photoWarning,
@@ -4180,11 +4365,16 @@ export async function updateProduct(payload: {
   price: number;
   currency: 'USD' | 'VES';
   stock: number;
+  packageCostUsd?: number | null;
+  packageUnits?: number | null;
+  unitCostUsd?: number | null;
+  profitMarginPercent?: number | null;
+  storeCommissionPercent?: number | null;
   isOffer?: boolean;
   offerPriceUsd?: number | null;
   available?: boolean;
   exchangeRate: number | null;
-}): Promise<{ product: Product }> {
+}): Promise<{ product: Product; moderation: ProductModerationResult }> {
   const user = auth.currentUser;
   if (!user) throw new Error('Inicia sesión para editar productos.');
   const cleanName = payload.name.trim().slice(0, 120);
@@ -4205,9 +4395,11 @@ export async function updateProduct(payload: {
     category: cleanCategory,
     subcategory: cleanSubcategory,
     imageUrl: payload.product.imageUrl,
+    barcode: cleanBarcode,
   });
   if (!moderation.approved) throw new ProductModerationBlockedError(moderation);
 
+  const approvedByGemini = moderation.decision === 'approved' && moderation.evaluatedWithAi === true;
   const rate = payload.exchangeRate || payload.product.exchangeRate || 0;
   const priceUsd = payload.currency === 'USD' ? payload.price : rate > 0 ? round2(payload.price / rate) : 0;
   const priceVes = payload.currency === 'VES' ? payload.price : rate > 0 ? round2(payload.price * rate) : 0;
@@ -4219,13 +4411,19 @@ export async function updateProduct(payload: {
     cleanCategory !== payload.product.category ||
     cleanSubcategory !== payload.product.subcategory;
 
-  const nextApprovalStatus: ProductApprovalStatus =
-    substantiveChange || payload.product.approvalStatus === 'rejected'
-      ? 'pending_review'
-      : payload.product.approvalStatus || 'approved';
+  let nextApprovalStatus: ProductApprovalStatus = payload.product.approvalStatus || 'approved';
+  if (substantiveChange || payload.product.approvalStatus === 'rejected' || payload.product.approvalStatus === 'pending_review') {
+    nextApprovalStatus = approvedByGemini ? 'approved' : 'pending_review';
+  }
   const nextAdminApproved = nextApprovalStatus === 'approved';
-
   const nextAvailable = cleanStock > 0 ? payload.available !== false : false;
+
+  const pkgCost = typeof payload.packageCostUsd === 'number' ? round2(Math.max(0, payload.packageCostUsd)) : payload.product.packageCostUsd ?? 0;
+  const pkgUnits = typeof payload.packageUnits === 'number' && payload.packageUnits >= 1 ? Math.floor(payload.packageUnits) : payload.product.packageUnits ?? 1;
+  const unitCost = typeof payload.unitCostUsd === 'number' ? round2(Math.max(0, payload.unitCostUsd)) : pkgCost > 0 ? round2(pkgCost / pkgUnits) : payload.product.unitCostUsd ?? 0;
+  const profitPct = typeof payload.profitMarginPercent === 'number' ? round2(Math.max(0, payload.profitMarginPercent)) : payload.product.profitMarginPercent ?? 0;
+  const commPct = typeof payload.storeCommissionPercent === 'number' ? payload.storeCommissionPercent : payload.product.storeCommissionPercent ?? 20;
+
   const updates: Record<string, unknown> = {
     nombre: cleanName,
     descripcion: cleanDescription,
@@ -4236,6 +4434,11 @@ export async function updateProduct(payload: {
     moneda: payload.currency,
     precio_usd: priceUsd,
     precio_ves: priceVes,
+    costo_paquete: pkgCost,
+    unidades_paquete: pkgUnits,
+    costo_unitario: unitCost,
+    porcentaje_ganancia: profitPct,
+    comision_tienda_pct: commPct,
     en_oferta: Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0),
     precio_oferta_usd:
       payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0
@@ -4244,7 +4447,17 @@ export async function updateProduct(payload: {
     disponible: nextAvailable,
     estado_aprobacion: nextApprovalStatus,
     aprobado_admin: nextAdminApproved,
+    moderado_por_ia: approvedByGemini ? 'gemini' : 'human_admin',
+    moderacion_resumen: (moderation.reason || '').slice(0, 260),
     ...(nextApprovalStatus === 'pending_review' ? { motivo_rechazo_admin: '' } : {}),
+    ...(nextApprovalStatus === 'approved' && approvedByGemini
+      ? {
+          bloqueado_admin: false,
+          motivo_rechazo_admin: '',
+          revisado_por_uid: 'gemini-ia',
+          revisado_por_nombre: 'IA Gemini AlExpressVE',
+        }
+      : {}),
     tasa_usd_ves: rate,
     stock: cleanStock,
     updated_at: serverTimestamp(),
@@ -4259,7 +4472,17 @@ export async function updateProduct(payload: {
     throw err;
   }
 
+  if (nextApprovalStatus === 'pending_review') {
+    void notifyAdminsBroadcast({
+      eventKey: 'soporte_tickets',
+      title: `Edición de producto para revisión humana: ${cleanName}`,
+      body: `${payload.product.storeName} actualizó "${cleanName}". Gemini no estuvo disponible; requiere aprobación admin.`,
+      referenceId: payload.product.id,
+    });
+  }
+
   return {
+    moderation,
     product: {
       ...payload.product,
       name: cleanName,
@@ -4271,11 +4494,18 @@ export async function updateProduct(payload: {
       currency: payload.currency,
       priceUsd,
       priceVes,
+      packageCostUsd: pkgCost > 0 ? pkgCost : null,
+      packageUnits: pkgUnits,
+      unitCostUsd: unitCost > 0 ? unitCost : null,
+      profitMarginPercent: profitPct,
+      storeCommissionPercent: commPct,
       isOffer: Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0),
       offerPriceUsd: payload.isOffer && payload.offerPriceUsd ? round2(payload.offerPriceUsd) : null,
       available: nextAvailable,
       approvalStatus: nextApprovalStatus,
       adminApproved: nextAdminApproved,
+      moderatedByAi: approvedByGemini ? 'gemini' : 'human_admin',
+      moderationSummary: moderation.reason,
       stock: cleanStock,
     },
   };
@@ -4315,6 +4545,7 @@ export async function listActivePublicStores(): Promise<PublicStoreDirectoryItem
           logoUrl: String(data.foto_perfil || ''),
           whatsappPublic: String(data.whatsapp_publico || ''),
           verified: Boolean(data.verificado),
+          strikes: Math.max(0, Math.floor(Number(data.strikes || 0))),
           website: String(data.pagina_web || ''),
           ratingAverage: Number(data.calificacion_promedio || 0),
           ratingCount: Number(data.calificacion_total || 0),
@@ -4369,6 +4600,7 @@ export async function loadPublicStoreBySlug(slug: string): Promise<{
       whatsappPublic: String(data.whatsapp_publico || ''),
       verified: Boolean(data.verificado),
       suspended: Boolean(data.cuenta_suspendida),
+      strikes: Math.max(0, Math.floor(Number(data.strikes || 0))),
       suspensionReason: typeof data.suspension_motivo === 'string' ? data.suspension_motivo : undefined,
       suspendedUntil: typeof data.suspension_hasta === 'string' ? data.suspension_hasta : undefined,
       ratingAverage: Number(data.calificacion_promedio || 0),
@@ -4400,6 +4632,7 @@ export async function getPublicStorePreview(
     whatsappPublic: merchant.phone,
     verified: merchant.verified,
     suspended: merchant.suspended,
+    strikes: merchant.strikes ?? 0,
     suspensionReason: merchant.suspensionReason,
     suspendedUntil: merchant.suspendedUntil,
     ratingAverage: merchant.ratingAverage,
@@ -4990,6 +5223,12 @@ export async function submitMultiStoreCheckout(payload: {
       linkModule: 'compradores',
       referenceId: masterRef.id,
     }),
+    notifyAdminsBroadcast({
+      eventKey: 'pago_recibido',
+      title: `Nuevo comprobante de pago (${payload.buyer.fullName})`,
+      body: `Ref. ${payload.paymentReference} por $${grandTotalUsd.toFixed(2)} (${payload.storeGroups.length} tienda${payload.storeGroups.length === 1 ? '' : 's'}) listo para verificar.`,
+      referenceId: masterRef.id,
+    }),
     writeAuditLog({
       actorName: payload.buyer.fullName,
       actorRole: 'comprador',
@@ -5063,6 +5302,13 @@ export async function resubmitRejectedMasterPayment(payload: {
     title: 'Nuevo comprobante enviado',
     body: `Reenviamos el comprobante Ref. ${cleanRef} para validación de administración.`,
     linkModule: 'compradores',
+    referenceId: payload.purchase.id,
+  });
+
+  void notifyAdminsBroadcast({
+    eventKey: 'pago_recibido',
+    title: `Comprobante reenviado (${payload.buyerName})`,
+    body: `Ref. ${cleanRef} para la compra #${payload.purchase.id.slice(0, 8)} lista para revisión admin.`,
     referenceId: payload.purchase.id,
   });
 
@@ -5318,6 +5564,13 @@ export async function updateSubOrderFulfillment(
       details: `Evidencia (${proofType === 'video' ? 'video' : 'foto'}) enviada a Administración · ${cleanProofNotes || 'Sin nota adicional'}`,
     });
 
+    void notifyAdminsBroadcast({
+      eventKey: 'pedido_entregado',
+      title: `Evidencia de entrega recibida: ${storeNameSafe || 'Tienda'}`,
+      body: `Pedido #${subOrder.id.slice(0, 8)} entregado con ${proofType === 'video' ? 'video' : 'foto'} para revisión admin.`,
+      referenceId: subOrder.id,
+    });
+
     try {
       await addDoc(collection(db, COLLECTIONS.ACCOUNTING_RECORDS), {
         subpedido_id: subOrder.id,
@@ -5481,6 +5734,22 @@ export async function requestPostPrepCancellation(subOrder: SubOrder, reason: st
     }
     throw err;
   }
+
+  void sendNotification({
+    targetUid: subOrder.merchantId,
+    targetRole: 'vendedor',
+    eventKey: 'pedido_cancelado',
+    title: 'Solicitud de cancelación en pedido activo',
+    body: `${subOrder.buyerName} solicitó cancelar el pedido #${subOrder.id.slice(0, 8)}: ${cleanReason}`,
+    linkModule: 'comercios',
+    referenceId: subOrder.id,
+  });
+  void notifyAdminsBroadcast({
+    eventKey: 'pedido_cancelado',
+    title: `Cancelación solicitada: #${subOrder.id.slice(0, 8)}`,
+    body: `${subOrder.buyerName} solicitó cancelar en ${subOrder.storeName}: ${cleanReason}`,
+    referenceId: subOrder.id,
+  });
 }
 
 // ======================================================
@@ -6911,6 +7180,142 @@ export async function adminRevokeVerification(
   await batch.commit();
 }
 
+export async function adminAddMerchantStrike(
+  target: {
+    id: string;
+    slug: string;
+    storeName: string;
+    strikes?: number;
+    strikeHistory?: MerchantStrikeEntry[];
+  },
+  reason: string,
+  admin: { uid: string; name: string }
+): Promise<{ nextStrikes: number; autoSuspended: boolean }> {
+  const cleanReason = reason.trim().slice(0, 260) || 'Incumplimiento de normas de AlExpressVE.';
+  if (cleanReason.length < 4) {
+    throw new Error('Indica el motivo del strike (mínimo 4 caracteres).');
+  }
+  const currentStrikes = Math.max(0, Math.floor(Number(target.strikes || 0)));
+  const nextStrikes = Math.min(10, currentStrikes + 1);
+  const autoSuspended = nextStrikes >= 3;
+  const nowIso = new Date().toISOString();
+
+  const existingHistory = Array.isArray(target.strikeHistory) ? target.strikeHistory : [];
+  const nextHistory = [
+    ...existingHistory.slice(-14).map((h) => ({
+      strike_numero: h.strikeNumber,
+      motivo: h.reason,
+      admin_uid: h.adminUid,
+      admin_nombre: h.adminName,
+      fecha: h.createdAt,
+    })),
+    {
+      strike_numero: nextStrikes,
+      motivo: cleanReason,
+      admin_uid: admin.uid,
+      admin_nombre: admin.name.slice(0, 100),
+      fecha: nowIso,
+    },
+  ];
+
+  const suspensionReason = autoSuspended
+    ? `Cuenta suspendida por acumular ${nextStrikes} strikes. Motivo último strike: ${cleanReason}`.slice(0, 280)
+    : undefined;
+
+  const merchantUpdate: Record<string, unknown> = {
+    strikes: nextStrikes,
+    strike_motivo: cleanReason,
+    strike_historial: nextHistory,
+    updated_at: serverTimestamp(),
+  };
+  const publicUpdate: Record<string, unknown> = {
+    strikes: nextStrikes,
+    updated_at: serverTimestamp(),
+  };
+
+  if (autoSuspended && suspensionReason) {
+    merchantUpdate.cuenta_suspendida = true;
+    merchantUpdate.estado_cuenta = 'suspendida';
+    merchantUpdate.suspension_motivo = suspensionReason;
+    publicUpdate.cuenta_suspendida = true;
+    publicUpdate.suspension_motivo = suspensionReason;
+  }
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), merchantUpdate);
+  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
+  const pubSnap = await getDoc(pubRef).catch(() => null);
+  if (pubSnap?.exists()) {
+    batch.update(pubRef, publicUpdate);
+  }
+  await batch.commit();
+
+  await sendNotification({
+    targetUid: target.id,
+    targetRole: 'vendedor',
+    eventKey: 'registro_aprobado_rechazado',
+    title: autoSuspended
+      ? `Cuenta suspendida (${nextStrikes}/3 strikes): ${target.storeName}`
+      : `Strike recibido (${nextStrikes}/3): ${target.storeName}`,
+    body: autoSuspended
+      ? `Has acumulado ${nextStrikes} strikes (${cleanReason}) y tu cuenta de vendedor fue suspendida. Comunícate mediante un ticket con soporte humano.`
+      : `Administración aplicó el strike #${nextStrikes} de 3: ${cleanReason}. Al llegar a 3 strikes tu cuenta será suspendida.`,
+    linkModule: 'comercios',
+    referenceId: target.id,
+  });
+
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: autoSuspended ? 'MERCHANT_STRIKE_3_SUSPENDED' : 'MERCHANT_STRIKE_ADDED',
+    targetType: 'comercio',
+    targetId: target.id,
+    details: `Strike ${nextStrikes}/3 aplicado a ${target.storeName}: ${cleanReason}`,
+  });
+
+  return { nextStrikes, autoSuspended };
+}
+
+export async function adminResetMerchantStrikes(
+  target: { id: string; slug: string; storeName: string },
+  adminName: string
+): Promise<void> {
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
+    strikes: 0,
+    strike_motivo: '',
+    updated_at: serverTimestamp(),
+  });
+  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
+  const pubSnap = await getDoc(pubRef).catch(() => null);
+  if (pubSnap?.exists()) {
+    batch.update(pubRef, {
+      strikes: 0,
+      updated_at: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+
+  await sendNotification({
+    targetUid: target.id,
+    targetRole: 'vendedor',
+    eventKey: 'registro_aprobado_rechazado',
+    title: `Strikes reiniciados (0/3): ${target.storeName}`,
+    body: `Administración reinició el historial de strikes de tu comercio "${target.storeName}".`,
+    linkModule: 'comercios',
+    referenceId: target.id,
+  });
+
+  await writeAuditLog({
+    actorName: adminName,
+    actorRole: 'admin',
+    action: 'MERCHANT_STRIKES_RESET',
+    targetType: 'comercio',
+    targetId: target.id,
+    details: `Strikes reiniciados a 0 para ${target.storeName}`,
+  });
+}
+
 export async function adminSuspendMerchant(
   target: { id: string; slug: string; storeName: string },
   reason: string,
@@ -6938,6 +7343,15 @@ export async function adminSuspendMerchant(
     });
   }
   await batch.commit();
+  await sendNotification({
+    targetUid: target.id,
+    targetRole: 'vendedor',
+    eventKey: 'registro_aprobado_rechazado',
+    title: `Cuenta suspendida: ${target.storeName}`,
+    body: `Tu tienda fue suspendida (${cleanReason}). Puedes abrir un ticket con soporte humano desde tu panel.`,
+    linkModule: 'comercios',
+    referenceId: target.id,
+  });
   await writeAuditLog({
     actorName: adminName,
     actorRole: 'admin',
@@ -6971,6 +7385,15 @@ export async function adminUnsuspendMerchant(
     });
   }
   await batch.commit();
+  await sendNotification({
+    targetUid: target.id,
+    targetRole: 'vendedor',
+    eventKey: 'registro_aprobado_rechazado',
+    title: `Cuenta reactivada: ${target.storeName}`,
+    body: `Administración levantó la suspensión de "${target.storeName}". Ya puedes operar nuevamente.`,
+    linkModule: 'comercios',
+    referenceId: target.id,
+  });
   await writeAuditLog({
     actorName: adminName,
     actorRole: 'admin',
@@ -7589,6 +8012,13 @@ export async function requestHumanSupportChat(payload: {
     created_at: serverTimestamp(),
   });
 
+  void notifyAdminsBroadcast({
+    eventKey: 'soporte_tickets',
+    title: `Nuevo chat en vivo con soporte: ${payload.displayName}`,
+    body: cleanNote.slice(0, 200),
+    referenceId: chatRef.id,
+  });
+
   return mapSupportChatDoc(chatRef.id, {
     user_uid: user.uid,
     user_rol: payload.userRole,
@@ -7716,6 +8146,25 @@ export async function sendSupportMessage(payload: {
     ultimo_mensaje: (cleanText || 'Archivo adjunto').slice(0, 380),
     updated_at: serverTimestamp(),
   });
+
+  if (payload.senderRole === 'admin') {
+    void sendNotification({
+      targetUid: payload.ownerUid,
+      targetRole: 'comprador',
+      eventKey: 'soporte_tickets',
+      title: `Nuevo mensaje de soporte (${payload.senderName})`,
+      body: (cleanText || `Adjunto: ${attachmentName || 'Imagen'}`).slice(0, 200),
+      linkModule: 'compradores',
+      referenceId: payload.chatId,
+    });
+  } else if (payload.senderRole !== 'system') {
+    void notifyAdminsBroadcast({
+      eventKey: 'soporte_tickets',
+      title: `Mensaje en chat de soporte (${payload.senderName})`,
+      body: (cleanText || `Adjunto: ${attachmentName || 'Imagen'}`).slice(0, 200),
+      referenceId: payload.chatId,
+    });
+  }
 }
 
 export async function claimSupportChatAsAdmin(
@@ -7741,6 +8190,15 @@ export async function claimSupportChatAsAdmin(
     remitente_nombre: 'Sistema AlExpressVE',
     texto: welcome,
     created_at: serverTimestamp(),
+  });
+  void sendNotification({
+    targetUid: ownerUid,
+    targetRole: 'comprador',
+    eventKey: 'soporte_tickets',
+    title: 'Soporte humano conectado',
+    body: welcome,
+    linkModule: 'compradores',
+    referenceId: chatId,
   });
 }
 
@@ -7774,6 +8232,24 @@ export async function closeSupportChat(payload: {
     ultimo_mensaje: closingText,
     updated_at: serverTimestamp(),
   });
+  if (payload.closedBy === 'admin') {
+    void sendNotification({
+      targetUid: payload.ownerUid,
+      targetRole: 'comprador',
+      eventKey: 'soporte_tickets',
+      title: 'Chat de soporte cerrado',
+      body: closingText,
+      linkModule: 'compradores',
+      referenceId: payload.chatId,
+    });
+  } else {
+    void notifyAdminsBroadcast({
+      eventKey: 'soporte_tickets',
+      title: `Chat cerrado por ${payload.actorName}`,
+      body: closingText,
+      referenceId: payload.chatId,
+    });
+  }
 }
 
 // ======================================================
@@ -7851,6 +8327,12 @@ export async function createSupportTicket(payload: {
     texto: payload.message.trim().slice(0, 2000),
     ...(attachmentUrl ? { adjunto_url: attachmentUrl, adjunto_nombre: attachmentName } : {}),
     created_at: serverTimestamp(),
+  });
+  void notifyAdminsBroadcast({
+    eventKey: 'soporte_tickets',
+    title: `Nuevo ticket (${payload.ownerRole}): ${payload.subject.trim().slice(0, 80)}`,
+    body: `${payload.ownerName}: ${payload.message.trim().slice(0, 180)}`,
+    referenceId: ticketRef.id,
   });
   return mapTicketDoc(ticketRef.id, docData);
 }
@@ -7967,8 +8449,15 @@ export async function addTicketReply(payload: {
       targetRole: payload.ticket.ownerRole,
       eventKey: 'soporte_tickets',
       title: `Respuesta en ticket #${payload.ticket.id.slice(0, 6)}`,
-      body: cleanText.slice(0, 200),
+      body: (cleanText || `Adjunto: ${attachmentName}`).slice(0, 200),
       linkModule: payload.ticket.ownerRole === 'vendedor' ? 'comercios' : 'compradores',
+      referenceId: payload.ticket.id,
+    });
+  } else {
+    void notifyAdminsBroadcast({
+      eventKey: 'soporte_tickets',
+      title: `Nueva respuesta en ticket #${payload.ticket.id.slice(0, 6)} (${payload.senderName})`,
+      body: (cleanText || `Adjunto: ${attachmentName}`).slice(0, 200),
       referenceId: payload.ticket.id,
     });
   }
@@ -7984,6 +8473,15 @@ export async function adminUpdateTicketStatus(
     admin_uid: admin.uid,
     admin_nombre: admin.name,
     updated_at: serverTimestamp(),
+  });
+  void sendNotification({
+    targetUid: ticket.ownerUid,
+    targetRole: ticket.ownerRole,
+    eventKey: 'soporte_tickets',
+    title: `Ticket #${ticket.id.slice(0, 6)}: ${status}`,
+    body: `${admin.name} actualizó el estado de tu ticket "${ticket.subject}" a ${status}.`,
+    linkModule: ticket.ownerRole === 'vendedor' ? 'comercios' : 'compradores',
+    referenceId: ticket.id,
   });
 }
 
@@ -8780,6 +9278,18 @@ export async function confirmSellerFiadoAndDeductStock(sale: DespensaSaleRecord)
     }
     throw err;
   }
+
+  if (sale.buyerUid) {
+    void sendNotification({
+      targetUid: sale.buyerUid,
+      targetRole: 'comprador',
+      eventKey: 'pedido_confirmado',
+      title: `Fiado aprobado por ${sale.storeName}`,
+      body: `${sale.storeName} confirmó tu pedido fiado (#${sale.id.slice(0, 6)}) por $${sale.totalUsd.toFixed(2)}.`,
+      linkModule: 'compradores',
+      referenceId: sale.id,
+    });
+  }
 }
 
 export async function updateDespensaDeliveryStatus(
@@ -8863,6 +9373,13 @@ export async function updateDespensaDeliveryStatus(
       targetType: 'ventas_despensa',
       targetId: sale.id,
       details: `Evidencia (${proofType === 'video' ? 'video' : 'foto'}) enviada a Administración · ${cleanProofNotes || 'Sin nota adicional'}`,
+    });
+
+    void notifyAdminsBroadcast({
+      eventKey: 'pedido_entregado',
+      title: `Evidencia de entrega Fiado: ${storeNameSafe || 'Tienda'}`,
+      body: `Registro fiado #${sale.id.slice(0, 6)} entregado con ${proofType === 'video' ? 'video' : 'foto'} para revisión admin.`,
+      referenceId: sale.id,
     });
   }
 
@@ -10043,6 +10560,13 @@ export async function openOrGetPinRecoveryRequest(payload: {
       created_at: serverTimestamp(),
     });
 
+    void notifyAdminsBroadcast({
+      eventKey: 'soporte_tickets',
+      title: `Solicitud de recuperación de PIN: ${cleanName}`,
+      body: `${cleanName} (${cleanRole} · ${cleanEmail}) olvidó su PIN y solicita los códigos de Número y Correo.`,
+      referenceId: reqRef.id,
+    });
+
     const createdSnap = await getDoc(reqRef);
     if (createdSnap.exists()) {
       return mapPinRecoveryRequestDoc(createdSnap.id, createdSnap.data() as Record<string, unknown>);
@@ -10185,6 +10709,25 @@ export async function sendPinRecoveryMessage(payload: {
       parentUpdate.estado = 'en_chat';
     }
     await updateDoc(doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, payload.requestId), parentUpdate);
+
+    if (payload.senderRole === 'admin') {
+      void sendNotification({
+        targetUid: payload.ownerUid,
+        targetRole: 'comprador',
+        eventKey: 'soporte_tickets',
+        title: `Mensaje en recuperación de PIN (${payload.senderName})`,
+        body: cleanText.slice(0, 200),
+        linkModule: 'compradores',
+        referenceId: payload.requestId,
+      });
+    } else {
+      void notifyAdminsBroadcast({
+        eventKey: 'soporte_tickets',
+        title: `Mensaje de usuario en PIN (${payload.senderName})`,
+        body: cleanText.slice(0, 200),
+        referenceId: payload.requestId,
+      });
+    }
   } catch (err) {
     if (isPermissionDenied(err)) {
       handleFirestoreError(
@@ -10249,6 +10792,16 @@ export async function adminSetPinRecoveryCodes(payload: {
         created_at: serverTimestamp(),
       }
     );
+
+    void sendNotification({
+      targetUid: payload.ownerUid,
+      targetRole: 'comprador',
+      eventKey: 'soporte_tickets',
+      title: 'Códigos de recuperación de PIN enviados',
+      body: 'El administrador configuró tus dos códigos de 4 dígitos (Número WhatsApp y Correo). Ingrésalos para cambiar tu PIN.',
+      linkModule: 'compradores',
+      referenceId: payload.requestId,
+    });
   } catch (err) {
     if (isPermissionDenied(err)) {
       handleFirestoreError(

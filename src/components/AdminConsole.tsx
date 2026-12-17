@@ -53,12 +53,14 @@ import {
 import {
   DEFAULT_CATEGORIES,
   addTicketReply,
+  adminAddMerchantStrike,
   adminConfirmStorePayout,
   adminDeleteCategory,
   adminGrantVerification,
   adminMarkDeliveryProofReviewed,
   adminProcessRefund,
   adminRemoveAdminRole,
+  adminResetMerchantStrikes,
   adminResolveCancellationRequest,
   adminReviewAccountRequest,
   adminReviewBuyerKyc,
@@ -117,6 +119,7 @@ import {
 } from '../lib/api';
 import { round2 } from '../lib/commission';
 import { detectDeviceContext } from '../lib/device';
+import { AlExpressLogoMark } from './AlExpressLogoMark';
 import type {
   AccountCreationRequest,
   AdminDeviceLockStatus,
@@ -162,6 +165,8 @@ interface AdminConsoleProps {
   onRefreshRate: () => Promise<void>;
   onLogout: () => void;
   onSwitchModule?: (mod: AppModule) => void;
+  unreadNotifications?: number;
+  onOpenNotifications?: () => void;
 }
 
 type AdminSection =
@@ -194,6 +199,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   onRefreshRate,
   onLogout,
   onSwitchModule,
+  unreadNotifications = 0,
+  onOpenNotifications,
 }) => {
   const device = detectDeviceContext();
   const [section, setSection] = useState<AdminSection>('dashboard');
@@ -238,10 +245,12 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [paymentRejectNotes, setPaymentRejectNotes] = useState<Record<string, string>>({});
   const [cancelNotes, setCancelNotes] = useState<Record<string, string>>({});
 
-  // Merchant suspension modal
+  // Merchant suspension & strike modals
   const [banTarget, setBanTarget] = useState<MerchantAccount | null>(null);
   const [banHours, setBanHours] = useState(24);
   const [banReason, setBanReason] = useState('');
+  const [strikeTarget, setStrikeTarget] = useState<MerchantAccount | null>(null);
+  const [strikeReason, setStrikeReason] = useState('');
 
   // Buyer suspension modal
   const [buyerBanTarget, setBuyerBanTarget] = useState<BuyerAccount | null>(null);
@@ -772,6 +781,21 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
+              {onOpenNotifications && (
+                <button
+                  type="button"
+                  onClick={onOpenNotifications}
+                  aria-label="Notificaciones"
+                  className="relative p-1.5 rounded-xl bg-white/85 hover:bg-white text-slate-950 border border-slate-950/15 cursor-pointer"
+                >
+                  <AlExpressLogoMark className="w-5 h-5 rounded-md" />
+                  {unreadNotifications > 0 && (
+                    <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-slate-950 text-amber-300 text-[10px] font-extrabold flex items-center justify-center tabular-nums">
+                      {unreadNotifications}
+                    </span>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void onRefreshRate()}
@@ -1083,6 +1107,17 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="font-extrabold text-sm text-slate-950">{m.storeName}</h3>
                           <VerificationBadge verified={m.verified} size="sm" />
+                          <span
+                            className={`px-2 py-0.5 rounded-md font-extrabold tabular-nums ${
+                              (m.strikes ?? 0) >= 3
+                                ? 'bg-red-100 text-red-800 border border-red-300'
+                                : (m.strikes ?? 0) > 0
+                                  ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                  : 'bg-slate-200 text-slate-700'
+                            }`}
+                          >
+                            Strikes: {m.strikes ?? 0}/3
+                          </span>
                           <span className="font-mono text-slate-600">
                             {m.docType}: {m.docNumber}
                           </span>
@@ -1094,6 +1129,11 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         <p className="text-slate-700">
                           Liquidación (privado): {m.payoutBank} · {m.payoutPhone} · {m.payoutDocument}
                         </p>
+                        {m.strikeReason && (
+                          <p className="text-red-700 font-semibold">
+                            Último strike: {m.strikeReason}
+                          </p>
+                        )}
                       </div>
 
                       <div className="flex flex-wrap gap-2 shrink-0">
@@ -1134,6 +1174,36 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             className="px-3 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 font-bold cursor-pointer"
                           >
                             Quitar verificación
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setStrikeTarget(m);
+                            setStrikeReason('');
+                          }}
+                          className="px-3 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white font-bold cursor-pointer"
+                        >
+                          +1 Strike
+                        </button>
+                        {(m.strikes ?? 0) > 0 && (
+                          <button
+                            type="button"
+                            disabled={busyId === m.id}
+                            onClick={async () => {
+                              setBusyId(m.id);
+                              try {
+                                await adminResetMerchantStrikes(m, adminName);
+                                showToast('success', `Strikes reiniciados a 0/3 para ${m.storeName}.`);
+                              } catch (err) {
+                                showToast('error', err instanceof Error ? err.message : 'No se pudieron reiniciar los strikes.');
+                              } finally {
+                                setBusyId(null);
+                              }
+                            }}
+                            className="px-3 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-900 font-bold cursor-pointer"
+                          >
+                            Reiniciar strikes
                           </button>
                         )}
                         {!m.suspended ? (
@@ -3876,6 +3946,61 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               </button>
               <button type="submit" className="px-4 py-2 rounded-xl bg-red-600 text-white font-bold cursor-pointer">
                 Suspender
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Aplicar Strike a Comercio */}
+      {strikeTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                const res = await adminAddMerchantStrike(strikeTarget, strikeReason, {
+                  uid: adminUid,
+                  name: adminName,
+                });
+                showToast(
+                  'success',
+                  res.autoSuspended
+                    ? `${strikeTarget.storeName} alcanzó 3/3 strikes y quedó suspendida.`
+                    : `Strike aplicado a ${strikeTarget.storeName} (${res.nextStrikes}/3).`
+                );
+                setStrikeTarget(null);
+                setStrikeReason('');
+              } catch (err) {
+                showToast('error', err instanceof Error ? err.message : 'No se pudo aplicar el strike.');
+              }
+            }}
+            className="w-full max-w-md aev-card p-6 space-y-3 text-xs"
+          >
+            <h3 className="font-display text-base font-extrabold text-slate-950">
+              Aplicar strike a {strikeTarget.storeName}
+            </h3>
+            <p className="text-slate-600">
+              Strikes actuales: <strong>{strikeTarget.strikes ?? 0}/3</strong>. Al llegar a 3 strikes, la cuenta se suspende automáticamente y deberá comunicarse por ticket con soporte humano.
+            </p>
+            <textarea
+              required
+              rows={3}
+              value={strikeReason}
+              onChange={(e) => setStrikeReason(e.target.value)}
+              placeholder="Motivo del strike visible para el comercio y soporte..."
+              className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setStrikeTarget(null)}
+                className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-xl bg-orange-600 text-white font-bold cursor-pointer">
+                Aplicar strike ({Math.min(3, (strikeTarget.strikes ?? 0) + 1)}/3)
               </button>
             </div>
           </form>

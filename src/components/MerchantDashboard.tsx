@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { MotionConfig } from 'motion/react';
 import {
   AlertCircle,
-  Bell,
   Camera,
   CheckCircle2,
   Copy,
@@ -16,18 +15,22 @@ import {
   MoreVertical,
   Package,
   RefreshCw,
+  Send,
   Settings,
   ShieldAlert,
   ShieldCheck,
   ShoppingBag,
   ShoppingBasket,
   Store,
+  Ticket,
   TrendingUp,
   Truck,
   X,
   XCircle,
 } from 'lucide-react';
 import {
+  addTicketReply,
+  createSupportTicket,
   getProducts,
   getPublicStorePreview,
   mapFirebaseError,
@@ -35,6 +38,8 @@ import {
   subscribeMerchantPayouts,
   subscribeMerchantStoreChats,
   subscribeMerchantSubOrders,
+  subscribeTicketReplies,
+  subscribeUserTickets,
   updateProfile,
   updateSubOrderFulfillment,
 } from '../lib/api';
@@ -53,7 +58,10 @@ import type {
   StorePayoutRecord,
   SubOrder,
   SubOrderStatus,
+  SupportTicket,
+  SupportTicketMessage,
 } from '../types';
+import { AlExpressLogoMark } from './AlExpressLogoMark';
 import { DeliveryProofModal } from './DeliveryProofModal';
 import { DespensaPanel } from './DespensaPanel';
 import { IdentityVerificationPanel } from './IdentityVerificationPanel';
@@ -144,6 +152,18 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [previewReceipt, setPreviewReceipt] = useState<{ url: string; title: string; mediaType?: 'image' | 'video' } | null>(null);
   const [deliveryProofTarget, setDeliveryProofTarget] = useState<SubOrder | null>(null);
 
+  // Suspension / Strikes human support tickets
+  const [merchantTickets, setMerchantTickets] = useState<SupportTicket[]>([]);
+  const [selectedTicketId, setSelectedTicketId] = useState('');
+  const [ticketReplies, setTicketReplies] = useState<SupportTicketMessage[]>([]);
+  const [ticketSubject, setTicketSubject] = useState('Apelación de strikes / cuenta suspendida');
+  const [ticketMessage, setTicketMessage] = useState('');
+  const [ticketReplyText, setTicketReplyText] = useState('');
+  const [ticketBusy, setTicketBusy] = useState(false);
+  const [ticketFeedback, setTicketFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const isSuspendedOrMaxStrikes = merchant.suspended || (merchant.strikes ?? 0) >= 3;
+
   useEffect(() => {
     setAddress(merchant.address || '');
     setStoreLocation(merchant.location);
@@ -172,6 +192,23 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
       setView('inicio');
     }
   }, [merchant.verified, view]);
+
+  useEffect(() => {
+    if (!isSuspendedOrMaxStrikes && (merchant.strikes ?? 0) === 0) return;
+    const unsub = subscribeUserTickets(merchant.id, (rows) => {
+      setMerchantTickets(rows);
+      setSelectedTicketId((prev) => (prev && rows.some((t) => t.id === prev) ? prev : rows[0]?.id || ''));
+    });
+    return () => unsub();
+  }, [merchant.id, isSuspendedOrMaxStrikes, merchant.strikes]);
+
+  useEffect(() => {
+    if (!selectedTicketId) {
+      setTicketReplies([]);
+      return;
+    }
+    return subscribeTicketReplies(selectedTicketId, setTicketReplies);
+  }, [selectedTicketId]);
 
   const loadProducts = useCallback(async () => {
     try {
@@ -558,9 +595,9 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                     type="button"
                     onClick={onOpenNotifications}
                     aria-label="Notificaciones"
-                    className="relative p-2 rounded-xl bg-white/85 hover:bg-white text-slate-950 border border-slate-950/15 cursor-pointer"
+                    className="relative p-1.5 rounded-xl bg-white/85 hover:bg-white text-slate-950 border border-slate-950/15 cursor-pointer"
                   >
-                    <Bell className="w-4 h-4" />
+                    <AlExpressLogoMark className="w-5 h-5 rounded-md" />
                     {unreadNotifications > 0 && (
                       <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-slate-950 text-amber-300 text-[10px] font-extrabold flex items-center justify-center tabular-nums">
                         {unreadNotifications}
@@ -656,12 +693,194 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                 </button>
               </div>
             )}
-            {merchant.suspended && (
-              <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-950">
-                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+            {(merchant.strikes ?? 0) > 0 && !isSuspendedOrMaxStrikes && (
+              <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 flex items-start gap-2.5 text-xs text-amber-950">
+                <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                 <div>
-                  <p className="font-bold">Tienda suspendida</p>
-                  <p className="mt-0.5">{merchant.suspensionReason || 'La tienda permanece oculta para compradores.'}</p>
+                  <p className="font-bold">
+                    Advertencia de cuenta: {merchant.strikes ?? 0}/3 strikes acumulados
+                  </p>
+                  <p className="mt-0.5">
+                    {merchant.strikeReason
+                      ? `Último motivo: ${merchant.strikeReason}. `
+                      : ''}
+                    Al acumular 3 strikes, tu cuenta de vendedor será suspendida automáticamente.
+                  </p>
+                </div>
+              </div>
+            )}
+            {isSuspendedOrMaxStrikes && (
+              <div className="p-5 rounded-3xl bg-red-50 border-2 border-red-300 space-y-4 text-xs text-red-950">
+                <div className="flex items-start gap-3">
+                  <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="font-display text-sm font-extrabold">
+                      Cuenta suspendida ({merchant.strikes ?? 0}/3 strikes)
+                    </p>
+                    <p>
+                      {merchant.suspensionReason ||
+                        merchant.strikeReason ||
+                        'La tienda acumuló 3 strikes o fue suspendida y permanece bloqueada hasta revisión de soporte humano.'}
+                    </p>
+                    <p className="font-semibold text-red-800">
+                      Comunícate mediante un ticket con soporte humano abajo para revisar tu caso.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 bg-white rounded-2xl p-4 border border-red-200 text-slate-900">
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!ticketSubject.trim() || !ticketMessage.trim()) return;
+                      setTicketBusy(true);
+                      setTicketFeedback(null);
+                      try {
+                        const created = await createSupportTicket({
+                          ownerRole: 'vendedor',
+                          ownerName: merchant.storeName || merchant.sellerName,
+                          ownerEmail: merchant.email,
+                          subject: ticketSubject.trim(),
+                          category: 'verificacion',
+                          priority: 'alta',
+                          message: ticketMessage.trim(),
+                        });
+                        setSelectedTicketId(created.id);
+                        setTicketMessage('');
+                        setTicketFeedback({
+                          type: 'success',
+                          text: 'Ticket enviado a soporte humano. Un administrador revisará tu suspensión.',
+                        });
+                      } catch (err) {
+                        setTicketFeedback({
+                          type: 'error',
+                          text: mapFirebaseError(err),
+                        });
+                      } finally {
+                        setTicketBusy(false);
+                      }
+                    }}
+                    className="space-y-2.5"
+                  >
+                    <p className="font-bold text-slate-950 flex items-center gap-1.5">
+                      <Ticket className="w-4 h-4 text-red-600" />
+                      Abrir ticket con soporte humano
+                    </p>
+                    <input
+                      type="text"
+                      required
+                      value={ticketSubject}
+                      onChange={(e) => setTicketSubject(e.target.value)}
+                      placeholder="Asunto del ticket"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                    />
+                    <textarea
+                      required
+                      rows={3}
+                      value={ticketMessage}
+                      onChange={(e) => setTicketMessage(e.target.value)}
+                      placeholder="Explica tu situación y solicita revisión humana de tus strikes/suspensión..."
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                    />
+                    {ticketFeedback && (
+                      <p
+                        className={`text-[11px] font-semibold ${
+                          ticketFeedback.type === 'success' ? 'text-emerald-700' : 'text-red-700'
+                        }`}
+                      >
+                        {ticketFeedback.text}
+                      </p>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={ticketBusy}
+                      className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      {ticketBusy ? 'Enviando...' : 'Enviar ticket a soporte humano'}
+                    </button>
+                  </form>
+
+                  <div className="space-y-2.5 flex flex-col">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-bold text-slate-950">Tus tickets ({merchantTickets.length})</p>
+                      {merchantTickets.length > 0 && (
+                        <select
+                          value={selectedTicketId}
+                          onChange={(e) => setSelectedTicketId(e.target.value)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 text-[11px] bg-white max-w-[200px]"
+                        >
+                          {merchantTickets.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.subject} ({t.status})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+
+                    {selectedTicketId ? (
+                      <>
+                        <div className="flex-1 max-h-40 overflow-y-auto space-y-1.5 p-2.5 rounded-xl bg-slate-50 border border-slate-200">
+                          {ticketReplies.length === 0 ? (
+                            <p className="text-[11px] text-slate-500">Esperando respuesta de soporte humano...</p>
+                          ) : (
+                            ticketReplies.map((r) => (
+                              <div
+                                key={r.id}
+                                className={`p-2 rounded-lg text-[11px] ${
+                                  r.senderRole === 'admin'
+                                    ? 'bg-amber-100 text-slate-950'
+                                    : 'bg-white border border-slate-200 text-slate-800'
+                                }`}
+                              >
+                                <p className="font-bold">
+                                  {r.senderRole === 'admin' ? 'Soporte Humano' : r.senderName}
+                                </p>
+                                <p className="whitespace-pre-wrap">{r.text}</p>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            const activeTicket = merchantTickets.find((t) => t.id === selectedTicketId);
+                            if (!ticketReplyText.trim() || !activeTicket) return;
+                            try {
+                              await addTicketReply({
+                                ticket: activeTicket,
+                                senderRole: 'vendedor',
+                                senderName: merchant.storeName || merchant.sellerName,
+                                text: ticketReplyText.trim(),
+                              });
+                              setTicketReplyText('');
+                            } catch (err) {
+                              setTicketFeedback({ type: 'error', text: mapFirebaseError(err) });
+                            }
+                          }}
+                          className="flex gap-2"
+                        >
+                          <input
+                            type="text"
+                            value={ticketReplyText}
+                            onChange={(e) => setTicketReplyText(e.target.value)}
+                            placeholder="Responder en este ticket..."
+                            className="flex-1 px-3 py-1.5 rounded-xl border border-slate-300 text-xs"
+                          />
+                          <button
+                            type="submit"
+                            className="px-3 py-1.5 rounded-xl bg-slate-950 text-amber-300 font-bold inline-flex items-center gap-1 cursor-pointer"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                          </button>
+                        </form>
+                      </>
+                    ) : (
+                      <p className="text-[11px] text-slate-500">
+                        Envía tu primer ticket para iniciar atención con un administrador humano.
+                      </p>
+                    )}
+                  </div>
                 </div>
               </div>
             )}
@@ -710,7 +929,20 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                       className="w-16 h-16 rounded-2xl object-cover border border-amber-300 shrink-0"
                     />
                     <div>
-                      <VerificationBadge verified={merchant.verified} size="md" />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <VerificationBadge verified={merchant.verified} size="md" />
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-extrabold tabular-nums ${
+                            (merchant.strikes ?? 0) >= 3
+                              ? 'bg-red-100 text-red-800 border border-red-300'
+                              : (merchant.strikes ?? 0) > 0
+                                ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                : 'bg-slate-100 text-slate-700 border border-slate-200'
+                          }`}
+                        >
+                          Strikes: {merchant.strikes ?? 0}/3
+                        </span>
+                      </div>
                       <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-950 mt-1">
                         {merchant.storeName}
                       </h1>

@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithEmailAndPassword, type User } from 'firebase/auth';
-import { AlertCircle, ArrowLeft, BellRing, KeyRound, Lock, ShieldCheck, Store, UserCheck, X } from 'lucide-react';
+import { AlertCircle, ArrowLeft, KeyRound, Lock, ShieldCheck, Store, UserCheck, X } from 'lucide-react';
+import { AlExpressLogoMark } from './components/AlExpressLogoMark';
 import { AppPermissionsModal } from './components/AppPermissionsModal';
 import { HelpAssistant } from './components/HelpAssistant';
 import { NotificationsPanel } from './components/NotificationsPanel';
@@ -51,6 +52,7 @@ import {
   verifyUserPin,
   type DetectedUserContext,
 } from './lib/api';
+import { useKeyboardViewportAdapter } from './lib/keyboardViewport';
 import { OFFLINE_OVERLAY_DELAY_MS, useDelayedOfflineStatus } from './lib/networkStatus';
 import { detectDeviceContext, registerNativePushNotificationsIfAvailable } from './lib/device';
 import { auth } from './lib/firebase';
@@ -99,6 +101,7 @@ function readStoreSlugFromUrl(): string | null {
 }
 
 export default function App() {
+  useKeyboardViewportAdapter();
   const [activeModule, setActiveModule] = useState<AppModule>(() => readDefaultModule());
   const [publicStoreSlug, setPublicStoreSlug] = useState<string | null>(() => readStoreSlugFromUrl());
   const [pendingStoreSlug, setPendingStoreSlug] = useState<string | null>(() => readStoreSlugFromUrl());
@@ -420,29 +423,33 @@ export default function App() {
     const uid = firebaseUser?.uid;
     if (!uid) return;
     void registerNativePushNotificationsIfAvailable();
-    const unsub = subscribeUserNotifications(uid, (items) => {
-      setNotifications(items);
-      if (seenNotificationIdsRef.current === null) {
-        seenNotificationIdsRef.current = new Set(items.map((n) => n.id));
-        return;
-      }
-      const seen = seenNotificationIdsRef.current;
-      for (const item of items) {
-        if (!seen.has(item.id)) {
-          seen.add(item.id);
-          if (!item.read) {
-            triggerBrowserPushNotification(
-              item.title,
-              item.body,
-              buyerPrefsRef.current,
-              item.eventKey
-            );
+    const unsub = subscribeUserNotifications(
+      uid,
+      (items) => {
+        setNotifications(items);
+        if (seenNotificationIdsRef.current === null) {
+          seenNotificationIdsRef.current = new Set(items.map((n) => n.id));
+          return;
+        }
+        const seen = seenNotificationIdsRef.current;
+        for (const item of items) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            if (!item.read) {
+              triggerBrowserPushNotification(
+                item.title,
+                item.body,
+                buyerPrefsRef.current,
+                item.eventKey
+              );
+            }
           }
         }
-      }
-    });
+      },
+      Boolean(userCtx?.isAdmin)
+    );
     return () => unsub();
-  }, [firebaseUser?.uid]);
+  }, [firebaseUser?.uid, userCtx?.isAdmin]);
 
   // Prevent signed-in non-admin users (especially on Android back/tab restore) from getting stranded on unauthorized admin screen
   useEffect(() => {
@@ -986,6 +993,8 @@ export default function App() {
             deviceLockInfo={adminDeviceLock.info}
             exchangeRate={exchangeRate}
             onRefreshRate={() => refreshRate(true)}
+            unreadNotifications={unreadNotifications}
+            onOpenNotifications={() => setNotificationsOpen(true)}
             onLogout={() => void handleLogout()}
             onSwitchModule={handleSwitchModule}
           />
@@ -1278,9 +1287,7 @@ export default function App() {
       {!shouldRequirePinGate && liveToast && (
         <div className="fixed top-3 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-1.5rem)] max-w-md pointer-events-auto">
           <div className="rounded-2xl bg-slate-950 text-white border border-amber-400/70 shadow-2xl p-3.5 flex items-start gap-3">
-            <span className="w-8 h-8 rounded-xl bg-amber-400 text-slate-950 flex items-center justify-center shrink-0">
-              <BellRing className="w-4 h-4" />
-            </span>
+            <AlExpressLogoMark className="w-9 h-9 rounded-xl shrink-0" />
             <button
               type="button"
               onClick={() => {
