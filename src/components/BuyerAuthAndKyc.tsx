@@ -7,6 +7,7 @@ import {
   Camera,
   CheckCircle2,
   Clock,
+  Eye,
   IdCard,
   KeyRound,
   Loader2,
@@ -66,6 +67,7 @@ import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 interface BuyerAuthAndKycProps {
   buyer: BuyerAccount | null;
   onAuthenticated: (buyer: BuyerAccount) => void;
+  onEnterAsGuest?: () => void;
   onSwitchToMerchant: () => void;
 }
 
@@ -91,6 +93,7 @@ const inputCls =
 export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
   buyer,
   onAuthenticated,
+  onEnterAsGuest,
   onSwitchToMerchant,
 }) => {
   const [mode, setMode] = useState<'welcome' | 'login' | 'register'>('welcome');
@@ -961,6 +964,19 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                         <UserCheck className="w-4 h-4 text-amber-600" />
                         Crear cuenta nueva (+18)
                       </button>
+                      {onEnterAsGuest && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setKebabOpen(false);
+                            onEnterAsGuest();
+                          }}
+                          className="w-full text-left px-3 py-2.5 rounded-xl font-bold text-slate-900 hover:bg-amber-50 flex items-center gap-2 cursor-pointer"
+                        >
+                          <Eye className="w-4 h-4 text-amber-600" />
+                          Iniciar sesión como invitado
+                        </button>
+                      )}
                       <div className="border-t border-slate-100 my-1" />
                       <button
                         type="button"
@@ -1042,23 +1058,36 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                     )}
                   </div>
 
-                  <button
-                    type="submit"
-                    disabled={checkingIdentifier || !welcomeIdentifier.trim()}
-                    className="w-full py-3.5 px-6 rounded-2xl aev-btn-primary text-sm sm:text-base inline-flex items-center justify-center gap-2 shadow-sm"
-                  >
-                    {checkingIdentifier ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        Verificando en la base de datos...
-                      </>
-                    ) : (
-                      <>
-                        Continuar
-                        <ArrowRight className="w-4 h-4" />
-                      </>
+                  <div className="space-y-2.5">
+                    <button
+                      type="submit"
+                      disabled={checkingIdentifier || !welcomeIdentifier.trim()}
+                      className="w-full py-3.5 px-6 rounded-2xl aev-btn-primary text-sm sm:text-base inline-flex items-center justify-center gap-2 shadow-sm"
+                    >
+                      {checkingIdentifier ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          Verificando en la base de datos...
+                        </>
+                      ) : (
+                        <>
+                          Continuar
+                          <ArrowRight className="w-4 h-4" />
+                        </>
+                      )}
+                    </button>
+
+                    {onEnterAsGuest && (
+                      <button
+                        type="button"
+                        onClick={onEnterAsGuest}
+                        className="w-full py-3 px-6 rounded-2xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs sm:text-sm font-extrabold inline-flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors"
+                      >
+                        <Eye className="w-4 h-4" />
+                        Iniciar sesión como invitado
+                      </button>
                     )}
-                  </button>
+                  </div>
 
                   <div className="pt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
                     <div className="flex items-center gap-3">
@@ -1118,10 +1147,10 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                     </div>
                     <div>
                       <p className="text-xs font-extrabold text-slate-950">
-                        Compradores verificados (+18)
+                        Modo invitado y cuentas verificadas (+18)
                       </p>
                       <p className="text-[11px] text-slate-600 mt-0.5">
-                        Sin compras como invitado ni inicio con Google. Validamos identidad para proteger pagos y reembolsos.
+                        Explora tiendas y búsquedas al instante como invitado (compras y reseñas simuladas), o verifica tu identidad para compras reales.
                       </p>
                     </div>
                   </div>
@@ -1182,7 +1211,7 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                     </div>
                   </div>
                   <p className="text-sm font-medium text-slate-950 leading-relaxed">
-                    Compra en múltiples tiendas de Venezuela desde un solo carrito seguro. Sin cuentas anónimas ni compras como invitado: verificamos la identidad de todos nuestros compradores (+18 años).
+                    Explora tiendas y búsquedas en Venezuela como invitado con compras y reseñas simuladas, o ingresa con tu cuenta verificada (+18 años) para pedidos reales.
                   </p>
                 </div>
 
@@ -1228,6 +1257,17 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {onEnterAsGuest && (
+                  <button
+                    type="button"
+                    onClick={onEnterAsGuest}
+                    className="w-full py-3 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 text-xs font-extrabold text-amber-300 inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Eye className="w-4 h-4" />
+                    Iniciar sesión como invitado
+                  </button>
+                )}
 
                 <button
                   type="button"

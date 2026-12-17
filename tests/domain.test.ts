@@ -1899,3 +1899,35 @@ test('Signed-in buyers and sellers can change both password and 6-digit security
   assert.equal(settingsCode.includes('<AccountSecurityPanel roleLabel="comercio"'), true);
 });
 
+test('Guest session ("Iniciar sesión como invitado") enables full marketplace search/stores with simulated purchases and reviews only', () => {
+  const buyerAuthCode = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
+  assert.equal(buyerAuthCode.includes('onEnterAsGuest'), true);
+  assert.equal(buyerAuthCode.includes('Iniciar sesión como invitado'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('guestBuyerActive'), true);
+  assert.equal(appCode.includes('guestBuyerAccount'), true);
+  assert.equal(appCode.includes('onEnterAsGuest={() => setGuestBuyerActive(true)}'), true);
+  assert.equal(appCode.includes('onExitGuest={() => setGuestBuyerActive(false)}'), true);
+  assert.equal(
+    appCode.includes("userCtx?.buyer && userCtx.buyer.kycStatus === 'approved' ? userCtx.buyer : null"),
+    true
+  );
+
+  const chatCode = fs.readFileSync('src/components/StoreChatModal.tsx', 'utf8');
+  assert.equal(chatCode.includes('isGuest?: boolean'), true);
+  assert.equal(chatCode.includes('if (isGuest)'), true);
+  assert.equal(chatCode.includes('aev_guest_chat_'), true);
+
+  const marketCode = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  assert.equal(marketCode.includes('isGuest?: boolean'), true);
+  assert.equal(marketCode.includes('onExitGuest?: () => void'), true);
+  assert.equal(marketCode.includes('GUEST_ORDERS_KEY'), true);
+  assert.equal(marketCode.includes('GUEST_REVIEWS_KEY'), true);
+  assert.equal(marketCode.includes('handleSimulateOrderDelivery'), true);
+  assert.equal(marketCode.includes('Simular entrega'), true);
+  assert.equal(marketCode.includes('Publicar reseña simulada'), true);
+  assert.equal(marketCode.includes('Simular Pago Móvil y compra'), true);
+  assert.equal(marketCode.includes('Simular Transferencia y compra'), true);
+  assert.equal(marketCode.includes('Simular Fiado (Modo invitado)'), true);
+});

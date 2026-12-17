@@ -25,6 +25,7 @@ export interface StoreChatTarget {
 
 interface StoreChatModalProps {
   buyer: BuyerAccount;
+  isGuest?: boolean;
   initialTarget: StoreChatTarget | null;
   threads: StoreChatThread[];
   onClose: () => void;
@@ -45,6 +46,7 @@ function formatMessageTime(iso: string): string {
 
 export const StoreChatModal: React.FC<StoreChatModalProps> = ({
   buyer,
+  isGuest = false,
   initialTarget,
   threads,
   onClose,
@@ -98,6 +100,17 @@ export const StoreChatModal: React.FC<StoreChatModalProps> = ({
       setMessages([]);
       return;
     }
+    if (isGuest) {
+      try {
+        const raw = localStorage.getItem(`aev_guest_chat_${activeChatId}`);
+        setMessages(raw ? (JSON.parse(raw) as StoreChatMessage[]) : []);
+      } catch {
+        setMessages([]);
+      }
+      setLoadingMessages(false);
+      setErrorMsg(null);
+      return;
+    }
     setLoadingMessages(true);
     setErrorMsg(null);
     const unsub = subscribeStoreChatMessages(
@@ -112,13 +125,14 @@ export const StoreChatModal: React.FC<StoreChatModalProps> = ({
       }
     );
     return () => unsub();
-  }, [activeChatId]);
+  }, [activeChatId, isGuest]);
 
   useEffect(() => {
+    if (isGuest) return;
     if (activeThread && activeThread.unreadBuyer > 0) {
       void markStoreChatRead(activeThread.id, 'comprador');
     }
-  }, [activeThread?.id, activeThread?.unreadBuyer]);
+  }, [activeThread?.id, activeThread?.unreadBuyer, isGuest]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -131,6 +145,41 @@ export const StoreChatModal: React.FC<StoreChatModalProps> = ({
     if (!selectedTarget || sending) return;
     const text = draft.trim();
     if (!text) return;
+
+    if (isGuest) {
+      const nowIso = new Date().toISOString();
+      const guestMsg: StoreChatMessage = {
+        id: `sim_msg_${Date.now()}`,
+        chatId: activeChatId,
+        buyerUid: buyer.id,
+        merchantId: selectedTarget.merchantId,
+        senderUid: buyer.id,
+        senderRole: 'comprador',
+        senderName: 'Invitado',
+        text,
+        createdAt: nowIso,
+      };
+      const autoReply: StoreChatMessage = {
+        id: `sim_rep_${Date.now() + 1}`,
+        chatId: activeChatId,
+        buyerUid: buyer.id,
+        merchantId: selectedTarget.merchantId,
+        senderUid: selectedTarget.merchantId,
+        senderRole: 'vendedor',
+        senderName: selectedTarget.storeName,
+        text: `Vista previa en modo invitado: tu mensaje para ${selectedTarget.storeName} se simuló localmente. Inicia sesión con una cuenta verificada para conversar en tiempo real.`,
+        createdAt: nowIso,
+      };
+      const next = [...messages, guestMsg, autoReply];
+      setMessages(next);
+      try {
+        localStorage.setItem(`aev_guest_chat_${activeChatId}`, JSON.stringify(next));
+      } catch {
+        // ignore storage quota
+      }
+      setDraft('');
+      return;
+    }
 
     setSending(true);
     setErrorMsg(null);

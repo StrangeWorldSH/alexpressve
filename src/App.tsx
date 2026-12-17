@@ -73,6 +73,7 @@ import {
   verifyUserPin,
   type DetectedUserContext,
 } from './lib/api';
+import { defaultNotificationPreferences } from './lib/commission';
 import { useKeyboardViewportAdapter } from './lib/keyboardViewport';
 import { OFFLINE_OVERLAY_DELAY_MS, useDelayedOfflineStatus } from './lib/networkStatus';
 import { detectDeviceContext, registerNativePushNotificationsIfAvailable } from './lib/device';
@@ -86,6 +87,7 @@ import {
 import type {
   AdminDeviceLockStatus,
   AppModule,
+  BuyerAccount,
   ExchangeRateInfo,
   GeoCheckResult,
   GlobalBannerConfig,
@@ -134,6 +136,31 @@ export default function App() {
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [userCtx, setUserCtx] = useState<DetectedUserContext | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(true);
+  const [guestBuyerActive, setGuestBuyerActive] = useState(false);
+  const [guestBuyerAccount, setGuestBuyerAccount] = useState<BuyerAccount>(() => ({
+    id: 'guest_invitado_ve',
+    role: 'comprador',
+    cedula: 'Invitado',
+    fullName: 'Invitado AlExpressVE',
+    birthDate: '1995-01-01',
+    phone: '04120000000',
+    address: 'Caracas, Venezuela',
+    location: { lat: 10.4806, lng: -66.9036, country: 'VE', source: 'map_click' },
+    refundPagoMovil: {
+      bankName: 'Pago Móvil Simulado',
+      phone: '04120000000',
+      documentId: 'V-00000000',
+      holderName: 'Invitado AlExpressVE',
+    },
+    email: 'invitado@alexpressve.demo',
+    kycStatus: 'approved',
+    kycAttempts: 0,
+    biometricConsentAccepted: false,
+    notificationPrefs: defaultNotificationPreferences(),
+    suspended: false,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  }));
   // In-memory only: intentionally NOT saved to localStorage/sessionStorage so closing the app always re-prompts for the 6-digit PIN
   const [pinGate, setPinGate] = useState<{
     uid: string | null;
@@ -393,6 +420,7 @@ export default function App() {
           new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 7000)),
         ]);
         if (active && !isRegistrationAuthTransition() && detected) {
+          setGuestBuyerActive(false);
           setUserCtx(detected);
         }
       } catch {
@@ -616,6 +644,7 @@ export default function App() {
     await logoutFirebase();
     setFirebaseUser(null);
     setUserCtx(null);
+    setGuestBuyerActive(false);
     setPinGate({ uid: null, status: 'idle', error: null });
     setPinRecoveryOpen(false);
     setNotifications([]);
@@ -694,7 +723,7 @@ export default function App() {
     !checkingAuth &&
     !shouldRequirePinGate &&
     publicStoreSlug &&
-    !(activeModule === 'compradores' && userCtx?.buyer?.kycStatus === 'approved')
+    !(activeModule === 'compradores' && (userCtx?.buyer?.kycStatus === 'approved' || guestBuyerActive))
   ) {
     return (
       <>
@@ -1466,7 +1495,7 @@ export default function App() {
             onSwitchModule={handleSwitchModule}
           />
         )
-      ) : !userCtx?.buyer || userCtx.buyer.kycStatus !== 'approved' ? (
+      ) : !guestBuyerActive && (!userCtx?.buyer || userCtx.buyer.kycStatus !== 'approved') ? (
         <div className="min-h-screen flex flex-col">
           {(userCtx?.isAdmin || userCtx?.merchant) && (
             <div className="bg-slate-950 text-amber-300 px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
@@ -1498,6 +1527,7 @@ export default function App() {
           <BuyerAuthAndKyc
             buyer={userCtx?.buyer || null}
             onAuthenticated={(authenticatedBuyer) => {
+              setGuestBuyerActive(false);
               if (auth.currentUser) {
                 setFirebaseUser(auth.currentUser);
               }
@@ -1515,23 +1545,34 @@ export default function App() {
                     }
               );
             }}
+            onEnterAsGuest={() => setGuestBuyerActive(true)}
             onSwitchToMerchant={() => handleSwitchModule('comercios')}
           />
         </div>
       ) : (
         <BuyerMarketplace
-          key={userCtx.buyer.id}
-          buyer={userCtx.buyer}
-          onBuyerUpdated={(updatedBuyer) =>
-            setUserCtx((prev) => (prev ? { ...prev, buyer: updatedBuyer } : prev))
+          key={userCtx?.buyer?.kycStatus === 'approved' ? userCtx.buyer.id : 'guest_invitado_ve'}
+          buyer={
+            userCtx?.buyer && userCtx.buyer.kycStatus === 'approved'
+              ? userCtx.buyer
+              : guestBuyerAccount
           }
+          isGuest={!(userCtx?.buyer && userCtx.buyer.kycStatus === 'approved')}
+          onBuyerUpdated={(updatedBuyer) => {
+            if (userCtx?.buyer && userCtx.buyer.kycStatus === 'approved') {
+              setUserCtx((prev) => (prev ? { ...prev, buyer: updatedBuyer } : prev));
+            } else {
+              setGuestBuyerAccount(updatedBuyer);
+            }
+          }}
+          onExitGuest={() => setGuestBuyerActive(false)}
           exchangeRate={exchangeRate}
           onRefreshRate={() => void refreshRate(true)}
           unreadNotifications={unreadNotifications}
           onOpenNotifications={() => setNotificationsOpen(true)}
           initialStoreSlug={publicStoreSlug || pendingStoreSlug}
-          canAccessMerchant={Boolean(userCtx.merchant)}
-          canAccessAdmin={userCtx.isAdmin}
+          canAccessMerchant={Boolean(userCtx?.merchant)}
+          canAccessAdmin={Boolean(userCtx?.isAdmin)}
           onSwitchModule={handleSwitchModule}
         />
       )}
@@ -1680,7 +1721,9 @@ export default function App() {
             docType={userCtx?.merchant?.docType}
             isAndroid={device.isAndroid}
             merchant={userCtx?.merchant}
-            buyer={userCtx?.buyer}
+            buyer={
+              userCtx?.buyer && userCtx.buyer.kycStatus === 'approved' ? userCtx.buyer : null
+            }
           />
 
           <AppPermissionsModal />

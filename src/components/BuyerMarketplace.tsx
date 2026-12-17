@@ -11,10 +11,12 @@ import {
   Coffee,
   CreditCard,
   ExternalLink,
+  Eye,
   Flame,
   Heart,
   History,
   Home,
+  KeyRound,
   LayoutGrid,
   Loader2,
   LogOut,
@@ -85,6 +87,7 @@ import { AlExpressLogoMark } from './AlExpressLogoMark';
 import {
   calculateCartItemEffectivePricing,
   calculateStoreDeliveryFee,
+  calculateSubOrderFinancials,
   canBuyerCancelDirectly,
   formatLocalDateTimeInput,
   haversineDistanceKm,
@@ -152,6 +155,8 @@ interface BuyerMarketplaceProps {
   canAccessMerchant: boolean;
   canAccessAdmin: boolean;
   onSwitchModule: (mod: AppModule) => void;
+  isGuest?: boolean;
+  onExitGuest?: () => void;
 }
 
 type BuyerTab = 'home' | 'stores' | 'favorites' | 'raffles' | 'cart' | 'orders' | 'profile';
@@ -174,6 +179,44 @@ function effectiveUnitPriceUsd(p: Product): number {
   return 0;
 }
 
+const GUEST_ORDERS_KEY = 'aev_guest_orders_v1';
+const GUEST_FAVORITES_KEY = 'aev_guest_favorites_v1';
+const GUEST_REVIEWS_KEY = 'aev_guest_reviews_v1';
+const GUEST_RAFFLES_KEY = 'aev_guest_raffle_entries_v1';
+
+interface GuestOrdersBundle {
+  purchases: MasterPurchase[];
+  subOrders: SubOrder[];
+  fiadoOrders: DespensaSaleRecord[];
+  refunds: RefundRecord[];
+}
+
+function readLocalJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLocalJson(key: string, value: unknown): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+async function fileToPreviewDataUrl(file: File): Promise<string> {
+  return await new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => resolve('');
+    reader.readAsDataURL(file);
+  });
+}
+
 export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   buyer,
   onBuyerUpdated,
@@ -185,6 +228,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   canAccessMerchant,
   canAccessAdmin,
   onSwitchModule,
+  isGuest = false,
+  onExitGuest,
 }) => {
   const [tab, setTab] = useState<BuyerTab>('home');
   const [headerKebabOpen, setHeaderKebabOpen] = useState(false);
@@ -265,6 +310,12 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [fiadoOrders, setFiadoOrders] = useState<DespensaSaleRecord[]>([]);
   const [refunds, setRefunds] = useState<RefundRecord[]>([]);
   const [ordersSubTab, setOrdersSubTab] = useState<'activos' | 'historial' | 'reembolsos'>('activos');
+  const [guestReviews, setGuestReviews] = useState<VerifiedReview[]>(() =>
+    isGuest ? readLocalJson<VerifiedReview[]>(GUEST_REVIEWS_KEY, []) : []
+  );
+  const [guestRaffleEntries, setGuestRaffleEntries] = useState<RaffleEntryRecord[]>(() =>
+    isGuest ? readLocalJson<RaffleEntryRecord[]>(GUEST_RAFFLES_KEY, []) : []
+  );
 
   // Checkout state
   const [paymentMethods, setPaymentMethods] = useState<PaymentMethodsConfig | null>(null);
@@ -397,11 +448,48 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     }
   };
 
+  const persistGuestOrders = (next: Partial<GuestOrdersBundle>) => {
+    const bundle: GuestOrdersBundle = {
+      purchases: next.purchases ?? purchases,
+      subOrders: next.subOrders ?? subOrders,
+      fiadoOrders: next.fiadoOrders ?? fiadoOrders,
+      refunds: next.refunds ?? refunds,
+    };
+    writeLocalJson(GUEST_ORDERS_KEY, bundle);
+  };
+
   useEffect(() => {
     const onSubError = (err: unknown) => {
       setSubError(mapFirebaseError(err));
     };
     const unsubCat = subscribeCategories(setCategories);
+    const unsubRaffles = subscribeAllRaffles(setRaffles, onSubError);
+    void refreshCatalog();
+
+    if (isGuest) {
+      const savedOrders = readLocalJson<GuestOrdersBundle>(GUEST_ORDERS_KEY, {
+        purchases: [],
+        subOrders: [],
+        fiadoOrders: [],
+        refunds: [],
+      });
+      setPurchases(savedOrders.purchases || []);
+      setSubOrders(savedOrders.subOrders || []);
+      setFiadoOrders(savedOrders.fiadoOrders || []);
+      setRefunds(savedOrders.refunds || []);
+      setFavorites(readLocalJson<FavoriteItemRecord[]>(GUEST_FAVORITES_KEY, []));
+      setGuestReviews(readLocalJson<VerifiedReview[]>(GUEST_REVIEWS_KEY, []));
+      setGuestRaffleEntries(readLocalJson<RaffleEntryRecord[]>(GUEST_RAFFLES_KEY, []));
+      setStoreChats([]);
+      setSubError(null);
+      return () => {
+        unsubCat();
+        unsubRaffles();
+      };
+    }
+
+    setGuestReviews([]);
+    setGuestRaffleEntries([]);
     const unsubOrders = subscribeBuyerPurchasesAndSubOrders(
       buyer.id,
       (data) => {
@@ -414,9 +502,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     const unsubRefunds = subscribeBuyerRefunds(buyer.id, setRefunds, onSubError);
     const unsubStoreChats = subscribeBuyerStoreChats(buyer.id, setStoreChats, onSubError);
     const unsubFavorites = subscribeBuyerFavorites(buyer.id, setFavorites);
-    const unsubRaffles = subscribeAllRaffles(setRaffles, onSubError);
-
-    void refreshCatalog();
     void syncCurrentUserIp(buyer.id, 'comprador');
 
     return () => {
@@ -428,7 +513,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       unsubFavorites();
       unsubRaffles();
     };
-  }, [buyer.id]);
+  }, [buyer.id, isGuest]);
 
   useEffect(() => {
     if (!selectedRaffle?.id) {
@@ -637,6 +722,47 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     [favorites]
   );
 
+  const displayedStoreReviews = useMemo(() => {
+    if (!activeStore) return activeStoreReviews;
+    const localForStore = isGuest
+      ? guestReviews.filter((r) => r.merchantId === activeStore.merchantId)
+      : [];
+    const merged = [...localForStore];
+    for (const r of activeStoreReviews) {
+      if (!merged.some((m) => m.id === r.id)) {
+        merged.push(r);
+      }
+    }
+    return merged.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  }, [activeStore, activeStoreReviews, guestReviews, isGuest]);
+
+  const activeStoreRatingSummary = useMemo(() => {
+    if (!activeStore) return { count: 0, average: 0 };
+    const localForStore = isGuest
+      ? guestReviews.filter((r) => r.merchantId === activeStore.merchantId)
+      : [];
+    const baseCount = activeStore.ratingCount || 0;
+    const baseTotal = (activeStore.ratingAverage || 0) * baseCount;
+    const localTotal = localForStore.reduce((acc, r) => acc + r.rating, 0);
+    const count = baseCount + localForStore.length;
+    const average = count > 0 ? round2((baseTotal + localTotal) / count) : 0;
+    return { count, average };
+  }, [activeStore, guestReviews, isGuest]);
+
+  const displayedRaffleEntries = useMemo(() => {
+    if (!selectedRaffle) return selectedRaffleEntries;
+    const localForRaffle = isGuest
+      ? guestRaffleEntries.filter((e) => e.raffleId === selectedRaffle.id)
+      : [];
+    const merged = [...selectedRaffleEntries];
+    for (const entry of localForRaffle) {
+      if (!merged.some((m) => m.number === entry.number)) {
+        merged.push(entry);
+      }
+    }
+    return merged;
+  }, [selectedRaffle, selectedRaffleEntries, guestRaffleEntries, isGuest]);
+
   const handleToggleFavorite = async (payload: {
     kind: 'producto' | 'tienda';
     targetId: string;
@@ -645,6 +771,35 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     targetSlug?: string;
     imageUrl?: string;
   }) => {
+    if (isGuest) {
+      const exists = favorites.some(
+        (f) => f.kind === payload.kind && f.targetId === payload.targetId
+      );
+      const next = exists
+        ? favorites.filter((f) => !(f.kind === payload.kind && f.targetId === payload.targetId))
+        : [
+            {
+              id: `sim_fav_${payload.kind}_${payload.targetId}`,
+              buyerUid: buyer.id,
+              kind: payload.kind,
+              targetId: payload.targetId,
+              merchantId: payload.merchantId,
+              targetName: payload.targetName,
+              targetSlug: payload.targetSlug,
+              imageUrl: payload.imageUrl,
+              createdAt: new Date().toISOString(),
+            },
+            ...favorites,
+          ];
+      setFavorites(next);
+      writeLocalJson(GUEST_FAVORITES_KEY, next);
+      showToast(
+        exists
+          ? `Eliminado de Favoritos (invitado): ${payload.targetName}.`
+          : `Guardado en Favoritos (invitado): ${payload.targetName}.`
+      );
+      return;
+    }
     try {
       const res = await toggleBuyerFavorite(payload);
       showToast(
@@ -659,7 +814,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
   useEffect(() => {
     if (!activeStore?.merchantId) return;
-    const mine = activeStoreReviews.find((r) => r.buyerUid === buyer.id);
+    const mine = displayedStoreReviews.find((r) => r.buyerUid === buyer.id);
     if (mine) {
       setObsRating(mine.rating);
       setObsComment(mine.comment);
@@ -667,7 +822,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setObsRating(5);
       setObsComment('');
     }
-  }, [activeStore?.merchantId, activeStoreReviews, buyer.id]);
+  }, [activeStore?.merchantId, displayedStoreReviews, buyer.id]);
 
   const addToCart = (product: Product) => {
     if (product.stock <= 0 || !product.available) {
@@ -1084,6 +1239,32 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       showToast('Selecciona un número libre de la cuadrícula.');
       return;
     }
+    if (isGuest) {
+      const taken = displayedRaffleEntries.some((entry) => entry.number === selectedRaffleNumber);
+      if (taken) {
+        showToast(`El número #${selectedRaffleNumber} ya está ocupado.`);
+        return;
+      }
+      const simEntry: RaffleEntryRecord = {
+        id: `sim_rifa_${Date.now().toString(36)}`,
+        raffleId: selectedRaffle.id,
+        merchantId: selectedRaffle.merchantId,
+        number: selectedRaffleNumber,
+        buyerUid: buyer.id,
+        buyerAlias: 'Invitado (Simulación)',
+        paymentReference: rafflePayRef.trim() || 'SIM-INVITADO',
+        createdAt: new Date().toISOString(),
+      };
+      const next = [...guestRaffleEntries, simEntry];
+      setGuestRaffleEntries(next);
+      writeLocalJson(GUEST_RAFFLES_KEY, next);
+      showToast(
+        `Participación simulada (modo invitado): apartaste el #${selectedRaffleNumber} en "${selectedRaffle.title}".`
+      );
+      setSelectedRaffleNumber(null);
+      setRafflePayRef('');
+      return;
+    }
     setRaffleBusy(true);
     try {
       await participateInRaffle({
@@ -1105,6 +1286,76 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const executeFiadoSubmission = async () => {
     setCheckoutError(null);
     setSubmittingCheckout(true);
+    if (isGuest) {
+      const nowIso = new Date().toISOString();
+      const rate = exchangeRate?.rate || 0;
+      const simulatedFiados: DespensaSaleRecord[] = groupedCart.map((g, idx) => ({
+        id: `sim_fiado_${Date.now().toString(36)}_${idx}`,
+        merchantId: g.merchantId,
+        storeName: g.storeName,
+        origin: 'comprador_online',
+        buyerUid: buyer.id,
+        customerName: buyer.fullName,
+        customerPhone: buyer.phone,
+        customerCedula: buyer.cedula,
+        customerEmail: buyer.email,
+        requiresDelivery: true,
+        deliveryAddress: checkoutAddress,
+        deliveryLocation: checkoutLoc,
+        deliveryZoneLabel: g.deliveryZoneLabel,
+        deliveryStatus: 'pendiente_despacho',
+        productsSubtotalUsd: g.productsSubtotalUsd,
+        deliveryCostUsd: g.deliveryCostUsd,
+        paymentType: 'fiado',
+        paymentMethodNote: 'Simulación Fiado (Modo invitado)',
+        paymentVerified: false,
+        stockDeducted: true,
+        buyerConfirmed: true,
+        buyerConfirmedAt: nowIso,
+        status: 'fiado_pendiente',
+        items: g.items.map((it) => {
+          const pricing = calculateCartItemEffectivePricing({
+            unitPriceUsd: it.unitPriceUsd,
+            quantity: it.quantity,
+            bulkDiscountMinQty: it.bulkDiscountMinQty,
+            bulkDiscountPercent: it.bulkDiscountPercent,
+          });
+          return {
+            productId: it.productId,
+            name: it.productName,
+            category: 'Catálogo',
+            quantity: it.quantity,
+            unitPriceUsd: pricing.effectiveUnitPriceUsd,
+            unitPriceVes: rate > 0 ? round2(pricing.effectiveUnitPriceUsd * rate) : 0,
+            subtotalUsd: pricing.lineSubtotalUsd,
+            subtotalVes: rate > 0 ? round2(pricing.lineSubtotalUsd * rate) : 0,
+            imageUrl: it.imageUrl,
+          };
+        }),
+        totalItemsCount: g.items.reduce((a, b) => a + b.quantity, 0),
+        totalUsd: round2(g.productsSubtotalUsd + g.deliveryCostUsd),
+        totalVes: rate > 0 ? round2((g.productsSubtotalUsd + g.deliveryCostUsd) * rate) : 0,
+        exchangeRate: rate,
+        notes: fiadoNotes.trim() || 'Pedido simulado como invitado',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      }));
+      const nextFiados = [...simulatedFiados, ...fiadoOrders];
+      setFiadoOrders(nextFiados);
+      persistGuestOrders({ fiadoOrders: nextFiados });
+      setCart([]);
+      setFiadoNotes('');
+      setPendingFiadoConfirm(false);
+      setFiadoConfirmAck(false);
+      setCheckoutStarted(false);
+      setPayMethod('pago_movil');
+      setCheckoutSuccess(
+        `Solicitud de Fiado simulada en modo invitado (${simulatedFiados.length} tienda${simulatedFiados.length > 1 ? 's' : ''}). No se registró ningún cargo ni deuda real.`
+      );
+      setSubmittingCheckout(false);
+      setTab('orders');
+      return;
+    }
     try {
       const res = await submitBuyerFiadoCheckout({
         buyer,
@@ -1134,6 +1385,25 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   };
 
   const handleConfirmExistingFiado = async (fiado: DespensaSaleRecord) => {
+    if (isGuest) {
+      const nowIso = new Date().toISOString();
+      const nextFiados = fiadoOrders.map((f) =>
+        f.id === fiado.id
+          ? {
+              ...f,
+              buyerConfirmed: true,
+              buyerConfirmedAt: nowIso,
+              stockDeducted: true,
+              status: 'fiado_pendiente' as const,
+              updatedAt: nowIso,
+            }
+          : f
+      );
+      setFiadoOrders(nextFiados);
+      persistGuestOrders({ fiadoOrders: nextFiados });
+      showToast('Solicitud de Fiado simulada confirmada en modo invitado.');
+      return;
+    }
     setConfirmingFiadoId(fiado.id);
     try {
       await confirmBuyerFiadoRequest(fiado, buyer);
@@ -1144,6 +1414,24 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     } finally {
       setConfirmingFiadoId(null);
     }
+  };
+
+  const handleSimulateOrderDelivery = (so: SubOrder) => {
+    if (!isGuest) return;
+    const nowIso = new Date().toISOString();
+    const nextSubs = subOrders.map((s) =>
+      s.id === so.id
+        ? {
+            ...s,
+            status: 'Entregado' as SubOrderStatus,
+            paymentStatus: 'approved' as const,
+            updatedAt: nowIso,
+          }
+        : s
+    );
+    setSubOrders(nextSubs);
+    persistGuestOrders({ subOrders: nextSubs });
+    showToast('Entrega simulada completada. Ahora puedes dejar una reseña simulada.');
   };
 
   const handleCheckoutSubmit = async (e: React.FormEvent) => {
@@ -1175,6 +1463,103 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       }
       setFiadoConfirmAck(false);
       setPendingFiadoConfirm(true);
+      return;
+    }
+
+    if (isGuest) {
+      setSubmittingCheckout(true);
+      try {
+        const nowIso = new Date().toISOString();
+        const masterId = `sim_comp_${Date.now().toString(36)}`;
+        const rate = exchangeRate?.rate || 0;
+        const rateSource = exchangeRate?.source || 'Tasa BCV';
+        const proofUrl = proofFile ? await fileToPreviewDataUrl(proofFile) : '';
+        const newSubOrders: SubOrder[] = groupedCart.map((g, idx) => {
+          const fin = calculateSubOrderFinancials(g.productsSubtotalUsd, g.deliveryCostUsd, rate);
+          return {
+            id: `sim_ped_${Date.now().toString(36)}_${idx}`,
+            masterPurchaseId: masterId,
+            buyerUid: buyer.id,
+            buyerName: buyer.fullName,
+            buyerPhone: buyer.phone,
+            merchantId: g.merchantId,
+            storeSlug: g.storeSlug,
+            storeName: g.storeName,
+            deliveryAddress: checkoutAddress,
+            deliveryLocation: checkoutLoc,
+            deliveryZoneLabel: g.deliveryZoneLabel,
+            items: g.items.map((it) => {
+              const pricing = calculateCartItemEffectivePricing({
+                unitPriceUsd: it.unitPriceUsd,
+                quantity: it.quantity,
+                bulkDiscountMinQty: it.bulkDiscountMinQty,
+                bulkDiscountPercent: it.bulkDiscountPercent,
+              });
+              return {
+                productId: it.productId,
+                name: it.productName,
+                quantity: it.quantity,
+                unitPriceUsd: pricing.effectiveUnitPriceUsd,
+                subtotalUsd: pricing.lineSubtotalUsd,
+                imageUrl: it.imageUrl,
+              };
+            }),
+            productsSubtotalUsd: fin.productsSubtotalUsd,
+            deliveryCostUsd: fin.deliveryCostUsd,
+            alExpressCommissionUsd: fin.alExpressCommissionUsd,
+            storeNetProductsUsd: fin.storeNetProductsUsd,
+            totalChargeUsd: fin.totalChargeUsd,
+            exchangeRate: rate,
+            rateSource,
+            paymentStatus: 'submitted',
+            status: 'Comprobante enviado',
+            payoutStatus: 'Pendiente de entrega',
+            archived: false,
+            reviewed: false,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+        });
+        const newPurchase: MasterPurchase = {
+          id: masterId,
+          buyerUid: buyer.id,
+          buyerName: buyer.fullName,
+          buyerPhone: buyer.phone,
+          deliveryAddress: checkoutAddress,
+          deliveryLocation: checkoutLoc,
+          paymentMethod: payMethod,
+          paymentBankOrigin: payBankOrigin.trim() || 'Banco simulado (Invitado)',
+          paymentReference: payReference.trim() || `SIM-${Date.now().toString().slice(-6)}`,
+          paymentDateTime: payDateTime,
+          paymentProofUrl: proofUrl,
+          paymentStatus: 'submitted',
+          productsSubtotalUsd: cartProductsTotalUsd,
+          deliveryTotalUsd: cartDeliveryTotalUsd,
+          grandTotalUsd: cartGrandTotalUsd,
+          grandTotalVes: cartGrandTotalVes,
+          exchangeRate: rate,
+          rateSource,
+          subOrderIds: newSubOrders.map((s) => s.id),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        const nextPurchases = [newPurchase, ...purchases];
+        const nextSubs = [...newSubOrders, ...subOrders];
+        setPurchases(nextPurchases);
+        setSubOrders(nextSubs);
+        persistGuestOrders({ purchases: nextPurchases, subOrders: nextSubs });
+        setCart([]);
+        setPayReference('');
+        setProofFile(null);
+        setPayDateTime(formatLocalDateTimeInput());
+        setCheckoutStarted(false);
+        setCheckoutSuccess(
+          `Compra simulada (modo invitado) #${masterId.slice(0, 10)} con ${newSubOrders.length} subpedido(s). Puedes pulsar "Simular entrega" para probar la reseña simulada.`
+        );
+        setTab('orders');
+      } finally {
+        setSubmittingCheckout(false);
+      }
       return;
     }
 
@@ -1222,6 +1607,53 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const handleCancelOrderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!cancelTarget) return;
+    if (isGuest) {
+      const nowIso = new Date().toISOString();
+      const direct = canBuyerCancelDirectly(cancelTarget.status);
+      const nextSubs = subOrders.map((s) =>
+        s.id === cancelTarget.id
+          ? {
+              ...s,
+              status: (direct ? 'Cancelado' : s.status) as SubOrderStatus,
+              archived: direct,
+              cancellationRequested: true,
+              cancellationReason: cancelReason.trim() || 'Cancelación simulada por invitado',
+              cancellationStatus: direct ? ('approved' as const) : ('requested' as const),
+              updatedAt: nowIso,
+            }
+          : s
+      );
+      const nextRefunds = direct
+        ? [
+            {
+              id: `sim_reem_${Date.now().toString(36)}`,
+              masterPurchaseId: cancelTarget.masterPurchaseId,
+              subOrderId: cancelTarget.id,
+              buyerUid: buyer.id,
+              buyerName: buyer.fullName,
+              merchantId: cancelTarget.merchantId,
+              storeName: cancelTarget.storeName,
+              amountUsd: cancelTarget.totalChargeUsd,
+              currency: 'VES' as const,
+              amountPaid: round2(cancelTarget.totalChargeUsd * (cancelTarget.exchangeRate || 1)),
+              exchangeRate: cancelTarget.exchangeRate || 1,
+              reason: cancelReason.trim() || 'Cancelación simulada (modo invitado)',
+              buyerRefundPagoMovil: buyer.refundPagoMovil,
+              status: 'Pendiente' as const,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            },
+            ...refunds,
+          ]
+        : refunds;
+      setSubOrders(nextSubs);
+      setRefunds(nextRefunds);
+      persistGuestOrders({ subOrders: nextSubs, refunds: nextRefunds });
+      setCancelTarget(null);
+      setCancelReason('');
+      showToast('Cancelación y reembolso simulados en modo invitado.');
+      return;
+    }
     setActionBusy(true);
     try {
       if (canBuyerCancelDirectly(cancelTarget.status)) {
@@ -1243,6 +1675,43 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const handleReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reviewTarget) return;
+    if (isGuest) {
+      setActionBusy(true);
+      try {
+        const urls = (
+          await Promise.all(reviewFiles.slice(0, 3).map((f) => fileToPreviewDataUrl(f)))
+        ).filter(Boolean);
+        const nowIso = new Date().toISOString();
+        const simReview: VerifiedReview = {
+          id: `sim_rev_${Date.now().toString(36)}`,
+          subOrderId: reviewTarget.id,
+          buyerUid: buyer.id,
+          buyerAlias: 'Invitado (Reseña simulada)',
+          merchantId: reviewTarget.merchantId,
+          storeSlug: reviewTarget.storeSlug,
+          productId: reviewTarget.items[0]?.productId,
+          rating: reviewRating,
+          comment: reviewComment.trim(),
+          imageUrls: urls,
+          createdAt: nowIso,
+        };
+        const nextReviews = [simReview, ...guestReviews];
+        setGuestReviews(nextReviews);
+        writeLocalJson(GUEST_REVIEWS_KEY, nextReviews);
+        const nextSubs = subOrders.map((s) =>
+          s.id === reviewTarget.id ? { ...s, reviewed: true, updatedAt: nowIso } : s
+        );
+        setSubOrders(nextSubs);
+        persistGuestOrders({ subOrders: nextSubs });
+        setReviewTarget(null);
+        setReviewComment('');
+        setReviewFiles([]);
+        showToast('¡Reseña simulada publicada! Visible para ti en la tienda durante esta sesión.');
+      } finally {
+        setActionBusy(false);
+      }
+      return;
+    }
     setActionBusy(true);
     try {
       await submitVerifiedReview({
@@ -1266,6 +1735,27 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const handleNoDeliveryRatingSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeStore) return;
+    if (isGuest) {
+      const nowIso = new Date().toISOString();
+      const simId = `sim_obs_${activeStore.merchantId}`;
+      const simReview: VerifiedReview = {
+        id: simId,
+        subOrderId: simId,
+        buyerUid: buyer.id,
+        buyerAlias: 'Invitado (Reseña simulada)',
+        merchantId: activeStore.merchantId,
+        storeSlug: activeStore.slug,
+        rating: obsRating,
+        comment: obsComment.trim(),
+        imageUrls: [],
+        createdAt: nowIso,
+      };
+      const nextReviews = [simReview, ...guestReviews.filter((r) => r.id !== simId)];
+      setGuestReviews(nextReviews);
+      writeLocalJson(GUEST_REVIEWS_KEY, nextReviews);
+      showToast('¡Reseña simulada guardada en esta tienda (solo visible en modo invitado)!');
+      return;
+    }
     setSubmittingObsRating(true);
     try {
       await submitNoDeliveryStoreRating({
@@ -1289,6 +1779,26 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
   const handleSaveBuyerProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isGuest) {
+      const updatedGuest: BuyerAccount = {
+        ...buyer,
+        phone: editPhone,
+        address: editAddress,
+        location: editLoc,
+        refundPagoMovil: {
+          bankName: editPmBank,
+          phone: editPmPhone,
+          documentId: editPmDoc,
+          holderName: editPmHolder,
+        },
+        updatedAt: new Date().toISOString(),
+      };
+      onBuyerUpdated(updatedGuest);
+      setCheckoutAddress(updatedGuest.address);
+      setCheckoutLoc(updatedGuest.location);
+      showToast('Ubicación y dirección temporales actualizadas para esta sesión de invitado.');
+      return;
+    }
     setSavingProfile(true);
     try {
       const updated = await updateBuyerProfile(buyer.id, {
@@ -1316,6 +1826,31 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const handleResubmitPaymentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!resubmitTarget) return;
+    if (isGuest) {
+      const nowIso = new Date().toISOString();
+      const proofUrl = resubFile ? await fileToPreviewDataUrl(resubFile) : resubmitTarget.paymentProofUrl;
+      const nextPurchases = purchases.map((p) =>
+        p.id === resubmitTarget.id
+          ? {
+              ...p,
+              paymentMethod: resubMethod,
+              paymentBankOrigin: resubBank,
+              paymentReference: resubRef,
+              paymentDateTime: resubDate,
+              paymentProofUrl: proofUrl,
+              paymentStatus: 'submitted' as const,
+              updatedAt: nowIso,
+            }
+          : p
+      );
+      setPurchases(nextPurchases);
+      persistGuestOrders({ purchases: nextPurchases });
+      setResubmitTarget(null);
+      setResubFile(null);
+      setResubRef('');
+      showToast('Comprobante simulado actualizado en modo invitado.');
+      return;
+    }
     if (!resubFile) {
       showToast('Adjunta la nueva captura del comprobante de pago.');
       return;
@@ -1360,7 +1895,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 AlExpressVE
               </span>
               <span className="text-[10px] sm:text-[11px] font-bold text-slate-900 truncate block">
-                Compradores · Venezuela
+                {isGuest ? 'Modo invitado · Venezuela' : 'Compradores · Venezuela'}
               </span>
             </div>
           </div>
@@ -1435,8 +1970,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               onClick={() => setTab('profile')}
               className="hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/90 hover:bg-white text-slate-950 text-xs font-bold cursor-pointer whitespace-nowrap"
             >
-              <User className="w-3.5 h-3.5" />
-              <span>{buyer.fullName.split(' ')[0]}</span>
+              {isGuest ? <Eye className="w-3.5 h-3.5" /> : <User className="w-3.5 h-3.5" />}
+              <span>{isGuest ? 'Invitado' : buyer.fullName.split(' ')[0]}</span>
             </button>
 
             {/* Kebab Menu (Mobile & Desktop) */}
@@ -1589,17 +2124,31 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     </button>
                   )}
                   <div className="border-t border-slate-100 my-1" />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHeaderKebabOpen(false);
-                      void logoutFirebase();
-                    }}
-                    className="w-full text-left px-3 py-2.5 rounded-xl font-bold text-red-700 hover:bg-red-50 flex items-center gap-2 cursor-pointer"
-                  >
-                    <LogOut className="w-4 h-4" />
-                    Cerrar sesión
-                  </button>
+                  {isGuest ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHeaderKebabOpen(false);
+                        onExitGuest?.();
+                      }}
+                      className="w-full text-left px-3 py-2.5 rounded-xl font-bold text-slate-950 bg-amber-100 hover:bg-amber-200 flex items-center gap-2 cursor-pointer"
+                    >
+                      <KeyRound className="w-4 h-4 text-amber-800" />
+                      Iniciar sesión / Registrarme
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHeaderKebabOpen(false);
+                        void logoutFirebase();
+                      }}
+                      className="w-full text-left px-3 py-2.5 rounded-xl font-bold text-red-700 hover:bg-red-50 flex items-center gap-2 cursor-pointer"
+                    >
+                      <LogOut className="w-4 h-4" />
+                      Cerrar sesión
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1697,8 +2246,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 <div className="space-y-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-950 text-amber-300 text-[11px] font-extrabold uppercase tracking-wider">
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                      Comprador Verificado (+18)
+                      {isGuest ? <Eye className="w-3.5 h-3.5" /> : <ShieldCheck className="w-3.5 h-3.5" />}
+                      {isGuest ? 'Modo invitado · Compras y reseñas simuladas' : 'Comprador Verificado (+18)'}
                     </span>
                     <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/85 text-slate-900 text-[11px] font-bold">
                       <MapPin className="w-3 h-3 text-amber-700" />
@@ -1706,18 +2255,36 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     </span>
                   </div>
                   <h1 className="font-display text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-950">
-                    ¡Hola, {buyer.fullName.split(' ')[0]}! Tu espacio de compras en Venezuela
+                    {isGuest
+                      ? '¡Bienvenido, Invitado! Explora AlExpressVE en Venezuela'
+                      : `¡Hola, ${buyer.fullName.split(' ')[0]}! Tu espacio de compras en Venezuela`}
                   </h1>
                   <p className="text-xs sm:text-sm font-medium text-slate-900/90 max-w-2xl">
-                    Sigue tus pedidos, revisa ofertas verificadas cerca de ti y busca cualquier producto debajo.
+                    {isGuest
+                      ? 'Navega, busca productos y explora tiendas reales al instante. Las compras, entregas, rifas y reseñas funcionan de forma simulada.'
+                      : 'Sigue tus pedidos, revisa ofertas verificadas cerca de ti y busca cualquier producto debajo.'}
                   </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  {isGuest && onExitGuest && (
+                    <button
+                      type="button"
+                      onClick={onExitGuest}
+                      className="px-4 py-2.5 rounded-xl bg-slate-950 text-amber-300 hover:bg-slate-800 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    >
+                      <KeyRound className="w-4 h-4" />
+                      Iniciar sesión / Crear cuenta
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setTab('orders')}
-                    className="px-4 py-2.5 rounded-xl bg-slate-950 text-amber-300 hover:bg-slate-800 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className={`px-4 py-2.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                      isGuest
+                        ? 'bg-white text-slate-950 hover:bg-amber-50 border border-slate-950/15'
+                        : 'bg-slate-950 text-amber-300 hover:bg-slate-800'
+                    }`}
                   >
                     <PackageCheck className="w-4 h-4" />
                     Mis pedidos ({totalActiveOrdersCount})
@@ -2505,8 +3072,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           </span>
                           <span className="inline-flex items-center gap-1 font-bold text-slate-900">
                             <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-500" />
-                            {activeStore.ratingAverage > 0
-                              ? `${activeStore.ratingAverage.toFixed(1)} (${activeStore.ratingCount} reseñas)`
+                            {activeStoreRatingSummary.average > 0
+                              ? `${activeStoreRatingSummary.average.toFixed(1)} (${activeStoreRatingSummary.count} reseñas)`
                               : 'Sin valoraciones aún'}
                           </span>
                         </div>
@@ -2672,29 +3239,38 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   )}
                 </section>
 
-                {/* Reviews & No-Delivery Store Rating Form */}
+                {/* Reviews & Store Rating Form */}
                 <section className="aev-card p-6 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h2 className="font-display text-base font-extrabold text-slate-950">
-                      Valoraciones de la tienda ({activeStoreReviews.length})
+                      Valoraciones de la tienda ({displayedStoreReviews.length})
                     </h2>
-                    {!isStoreDeliveryAvailable(activeStore.deliveryEnabled, activeStore.deliveryConfig) && (
-                      <span className="px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px] font-bold text-slate-700">
-                        Modo observación · Calificación abierta a compradores registrados
+                    {isGuest ? (
+                      <span className="px-2.5 py-1 rounded-lg bg-amber-100 border border-amber-300 text-[11px] font-bold text-amber-950">
+                        Modo invitado · Reseña simulada local
                       </span>
+                    ) : (
+                      !isStoreDeliveryAvailable(activeStore.deliveryEnabled, activeStore.deliveryConfig) && (
+                        <span className="px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px] font-bold text-slate-700">
+                          Modo observación · Calificación abierta a compradores registrados
+                        </span>
+                      )
                     )}
                   </div>
 
-                  {!isStoreDeliveryAvailable(activeStore.deliveryEnabled, activeStore.deliveryConfig) && (
+                  {(isGuest ||
+                    !isStoreDeliveryAvailable(activeStore.deliveryEnabled, activeStore.deliveryConfig)) && (
                     <form
                       onSubmit={handleNoDeliveryRatingSubmit}
                       className="p-4 rounded-xl bg-amber-50/70 border border-amber-200 space-y-3"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="text-xs font-extrabold text-slate-950">
-                          {activeStoreReviews.some((r) => r.buyerUid === buyer.id)
-                            ? 'Actualizar tu calificación de esta tienda'
-                            : 'Calificar esta tienda (sin delivery)'}
+                          {isGuest
+                            ? 'Escribir una reseña simulada para esta tienda'
+                            : displayedStoreReviews.some((r) => r.buyerUid === buyer.id)
+                              ? 'Actualizar tu calificación de esta tienda'
+                              : 'Calificar esta tienda (sin delivery)'}
                         </p>
                         <div className="flex items-center gap-1">
                           {[1, 2, 3, 4, 5].map((n) => (
@@ -2721,7 +3297,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         maxLength={600}
                         value={obsComment}
                         onChange={(e) => setObsComment(e.target.value)}
-                        placeholder="Comparte tu experiencia observando el catálogo, precios o atención de esta tienda..."
+                        placeholder={
+                          isGuest
+                            ? 'Escribe tu comentario para simular cómo queda una reseña en la tienda...'
+                            : 'Comparte tu experiencia observando el catálogo, precios o atención de esta tienda...'
+                        }
                         className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
                       />
                       <div className="flex justify-end">
@@ -2735,26 +3315,37 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           ) : (
                             <Star className="w-3.5 h-3.5 text-amber-400" />
                           )}
-                          {activeStoreReviews.some((r) => r.buyerUid === buyer.id)
-                            ? 'Actualizar calificación'
-                            : 'Publicar calificación'}
+                          {isGuest
+                            ? 'Publicar reseña simulada'
+                            : displayedStoreReviews.some((r) => r.buyerUid === buyer.id)
+                              ? 'Actualizar calificación'
+                              : 'Publicar calificación'}
                         </button>
                       </div>
                     </form>
                   )}
 
-                  {activeStoreReviews.length === 0 ? (
+                  {displayedStoreReviews.length === 0 ? (
                     <p className="text-xs text-slate-500">
-                      {isStoreDeliveryAvailable(activeStore.deliveryEnabled, activeStore.deliveryConfig)
-                        ? 'Solo los compradores con entrega confirmada pueden dejar reseñas verificadas.'
-                        : 'Aún no hay calificaciones para esta tienda. Sé el primero en calificar arriba.'}
+                      {isGuest
+                        ? 'Aún no hay reseñas. Puedes publicar una reseña simulada arriba.'
+                        : isStoreDeliveryAvailable(activeStore.deliveryEnabled, activeStore.deliveryConfig)
+                          ? 'Solo los compradores con entrega confirmada pueden dejar reseñas verificadas.'
+                          : 'Aún no hay calificaciones para esta tienda. Sé el primero en calificar arriba.'}
                     </p>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {activeStoreReviews.map((r) => (
+                      {displayedStoreReviews.map((r) => (
                         <article key={r.id} className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-                          <div className="flex items-center justify-between">
-                            <span className="text-xs font-bold text-slate-900">{r.buyerAlias}</span>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-900">
+                              {r.buyerAlias}
+                              {r.id.startsWith('sim_') && (
+                                <span className="ml-1.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-extrabold">
+                                  Simulada
+                                </span>
+                              )}
+                            </span>
                             <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-600 tabular-nums">
                               {'★'.repeat(r.rating)}
                             </span>
@@ -3181,7 +3772,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 {raffles
                   .filter((r) => r.status !== 'cancelada')
                   .map((rf) => {
-                    const pct = Math.min(100, Math.round((rf.soldCount / Math.max(1, rf.totalNumbers)) * 100));
+                    const guestExtraCount = isGuest
+                      ? guestRaffleEntries.filter((e) => e.raffleId === rf.id).length
+                      : 0;
+                    const effectiveSoldCount = rf.soldCount + guestExtraCount;
+                    const pct = Math.min(100, Math.round((effectiveSoldCount / Math.max(1, rf.totalNumbers)) * 100));
                     return (
                       <article key={rf.id} className="aev-card overflow-hidden flex flex-col justify-between">
                         <div>
@@ -3228,7 +3823,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               <div className="flex justify-between text-[11px] font-mono text-slate-600">
                                 <span>Números tomados</span>
                                 <span className="font-bold text-slate-950 tabular-nums">
-                                  {rf.soldCount} / {rf.totalNumbers}
+                                  {effectiveSoldCount} / {rf.totalNumbers}
                                 </span>
                               </div>
                               <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
@@ -3465,6 +4060,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   )}
                 </div>
 
+                {isGuest && (
+                  <div className="p-3.5 rounded-xl bg-amber-100/80 border border-amber-300 text-xs text-amber-950 flex items-start gap-2.5">
+                    <Eye className="w-4 h-4 text-amber-800 shrink-0 mt-0.5" />
+                    <div>
+                      <p className="font-extrabold">Modo invitado activo · Compra simulada</p>
+                      <p className="mt-0.5">
+                        Puedes probar todo el proceso (Pago Móvil, Transferencia o Fiado) sin realizar pagos reales ni enviar datos personales a las tiendas.
+                      </p>
+                    </div>
+                  </div>
+                )}
+
                 <form onSubmit={handleCheckoutSubmit} className="space-y-4">
                   <div>
                     <div className="flex items-center justify-between gap-2">
@@ -3517,7 +4124,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         className="w-full py-3.5 rounded-xl aev-btn-primary text-sm font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <ShoppingBag className="w-4 h-4" />
-                        Realizar
+                        {isGuest ? 'Realizar (Simulación)' : 'Realizar'}
                       </button>
                       <p className="text-[11px] text-center text-slate-500">
                         Al pulsar <strong>Realizar</strong> podrás elegir entre <strong>Pago Móvil</strong>, <strong>Transferencia</strong> o <strong>Fiado</strong> (si la tienda tiene entrega activa).
@@ -3620,18 +4227,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           <div className="grid grid-cols-2 gap-2">
                             <input
                               type="text"
-                              required
+                              required={!isGuest}
                               value={payBankOrigin}
                               onChange={(e) => setPayBankOrigin(e.target.value)}
-                              placeholder="Banco emisor"
+                              placeholder={isGuest ? 'Banco emisor (opcional)' : 'Banco emisor'}
                               className="px-3 py-2 text-xs border border-slate-300 rounded-xl"
                             />
                             <input
                               type="text"
-                              required
+                              required={!isGuest}
                               value={payReference}
                               onChange={(e) => setPayReference(e.target.value)}
-                              placeholder="N° de referencia"
+                              placeholder={isGuest ? 'N° referencia (opcional)' : 'N° de referencia'}
                               className="px-3 py-2 text-xs border border-slate-300 rounded-xl font-mono"
                             />
                           </div>
@@ -3639,7 +4246,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                             <label className="block text-xs font-bold text-slate-700">Fecha y hora del Pago Móvil</label>
                             <input
                               type="datetime-local"
-                              required
+                              required={!isGuest}
                               value={payDateTime}
                               onChange={(e) => setPayDateTime(e.target.value)}
                               className="mt-1 w-full px-3 py-2 text-xs border border-slate-300 rounded-xl"
@@ -3647,7 +4254,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           </div>
                           <div>
                             <label className="block text-xs font-bold text-slate-700 mb-1">
-                              Captura del comprobante *
+                              {isGuest ? 'Captura del comprobante (opcional en invitado)' : 'Captura del comprobante *'}
                             </label>
                             <label className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-dashed border-slate-400 bg-slate-50 hover:bg-amber-50 text-xs font-bold cursor-pointer">
                               <Upload className="w-4 h-4 text-amber-600" />
@@ -3690,18 +4297,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           <div className="grid grid-cols-2 gap-2">
                             <input
                               type="text"
-                              required
+                              required={!isGuest}
                               value={payBankOrigin}
                               onChange={(e) => setPayBankOrigin(e.target.value)}
-                              placeholder="Banco emisor"
+                              placeholder={isGuest ? 'Banco emisor (opcional)' : 'Banco emisor'}
                               className="px-3 py-2 text-xs border border-slate-300 rounded-xl"
                             />
                             <input
                               type="text"
-                              required
+                              required={!isGuest}
                               value={payReference}
                               onChange={(e) => setPayReference(e.target.value)}
-                              placeholder="N° de referencia"
+                              placeholder={isGuest ? 'N° referencia (opcional)' : 'N° de referencia'}
                               className="px-3 py-2 text-xs border border-slate-300 rounded-xl font-mono"
                             />
                           </div>
@@ -3709,7 +4316,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                             <label className="block text-xs font-bold text-slate-700">Fecha y hora de la transferencia</label>
                             <input
                               type="datetime-local"
-                              required
+                              required={!isGuest}
                               value={payDateTime}
                               onChange={(e) => setPayDateTime(e.target.value)}
                               className="mt-1 w-full px-3 py-2 text-xs border border-slate-300 rounded-xl"
@@ -3717,7 +4324,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           </div>
                           <div>
                             <label className="block text-xs font-bold text-slate-700 mb-1">
-                              Captura del comprobante *
+                              {isGuest ? 'Captura del comprobante (opcional en invitado)' : 'Captura del comprobante *'}
                             </label>
                             <label className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl border border-dashed border-slate-400 bg-slate-50 hover:bg-amber-50 text-xs font-bold cursor-pointer">
                               <Upload className="w-4 h-4 text-amber-600" />
@@ -3741,8 +4348,14 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               Fiado directo al Almacén del vendedor (entrega en tu casa)
                             </p>
                             <p className="text-slate-300 leading-relaxed">
-                              Se enviarán todos tus datos al vendedor en su sección{' '}
-                              <strong className="text-white">Almacén / Despensa → Fiados</strong> para que lleve los productos hasta tu domicilio:
+                              {isGuest
+                                ? 'Simularás una solicitud de Fiado local para ver cómo queda registrada en Mis pedidos:'
+                                : (
+                                  <>
+                                    Se enviarán todos tus datos al vendedor en su sección{' '}
+                                    <strong className="text-white">Almacén / Despensa → Fiados</strong> para que lleve los productos hasta tu domicilio:
+                                  </>
+                                )}
                             </p>
                             <div className="p-3 rounded-lg bg-slate-900 border border-slate-800 space-y-1 text-[11px]">
                               <p>
@@ -3823,11 +4436,17 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                           ? payMethod === 'fiado'
                             ? 'Confirmando Fiado...'
                             : 'Registrando compra...'
-                          : payMethod === 'fiado'
-                            ? 'Solicitar Fiado (requiere tu confirmación)'
-                            : payMethod === 'transferencia'
-                              ? 'Confirmar transferencia y enviar comprobante'
-                              : 'Confirmar Pago Móvil y enviar comprobante'}
+                          : isGuest
+                            ? payMethod === 'fiado'
+                              ? 'Simular Fiado (Modo invitado)'
+                              : payMethod === 'transferencia'
+                                ? 'Simular Transferencia y compra'
+                                : 'Simular Pago Móvil y compra'
+                            : payMethod === 'fiado'
+                              ? 'Solicitar Fiado (requiere tu confirmación)'
+                              : payMethod === 'transferencia'
+                                ? 'Confirmar transferencia y enviar comprobante'
+                                : 'Confirmar Pago Móvil y enviar comprobante'}
                       </button>
                     </div>
                   )}
@@ -3847,9 +4466,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               </div>
             )}
 
+            {isGuest && (
+              <div className="p-3.5 rounded-xl bg-amber-100/80 border border-amber-300 text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-2 font-semibold">
+                  <Eye className="w-4 h-4 text-amber-800 shrink-0" />
+                  Modo invitado: tus pedidos, entregas, reembolsos y reseñas son simulaciones locales guardadas en tu dispositivo.
+                </span>
+              </div>
+            )}
+
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h1 className="font-display text-xl font-extrabold text-slate-950">
-                Mis pedidos y reembolsos
+                {isGuest ? 'Pedidos y reseñas simulados (invitado)' : 'Mis pedidos y reembolsos'}
               </h1>
               <div className="flex items-center gap-1.5 bg-white p-1 rounded-xl border border-slate-200">
                 <button
@@ -4249,13 +4877,23 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                             <RotateCcw className="w-3.5 h-3.5 text-amber-700" />
                             Volver a pedir
                           </button>
+                          {isGuest && so.status !== 'Entregado' && so.status !== 'Recepción confirmada' && !so.archived && (
+                            <button
+                              type="button"
+                              onClick={() => handleSimulateOrderDelivery(so)}
+                              className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <PackageCheck className="w-3.5 h-3.5" />
+                              Simular entrega
+                            </button>
+                          )}
                           {(so.status === 'Entregado' || so.status === 'Recepción confirmada') && !so.reviewed && (
                             <button
                               type="button"
                               onClick={() => setReviewTarget(so)}
                               className="px-4 py-2 rounded-xl aev-btn-primary text-xs cursor-pointer"
                             >
-                              Calificar tienda y producto ★
+                              {isGuest ? 'Dejar reseña simulada ★' : 'Calificar tienda y producto ★'}
                             </button>
                           )}
                           {(directCancelAllowed || postPrepRequestAllowed) && (
@@ -4325,24 +4963,41 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
           <div className="max-w-3xl mx-auto space-y-5">
             <div className="aev-card p-6 flex flex-wrap items-center justify-between gap-4">
               <div>
-                <h1 className="font-display text-xl font-extrabold text-slate-950">{buyer.fullName}</h1>
+                <h1 className="font-display text-xl font-extrabold text-slate-950">
+                  {isGuest ? 'Sesión de Invitado' : buyer.fullName}
+                </h1>
                 <p className="text-xs font-mono text-slate-600">
-                  Cédula {buyer.cedula} · {buyer.email} · Identidad KYC aprobada
+                  {isGuest
+                    ? 'Navegación completa · Compras, rifas y reseñas simuladas localmente'
+                    : `Cédula ${buyer.cedula} · ${buyer.email} · Identidad KYC aprobada`}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => void logoutFirebase()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-900 cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                Cerrar sesión
-              </button>
+              {isGuest ? (
+                <button
+                  type="button"
+                  onClick={() => onExitGuest?.()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs font-extrabold cursor-pointer"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  Iniciar sesión o crear cuenta (+18)
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void logoutFirebase()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-900 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Cerrar sesión
+                </button>
+              )}
             </div>
 
             <form onSubmit={handleSaveBuyerProfile} className="aev-card p-6 space-y-4">
               <h2 className="font-display text-base font-extrabold text-slate-950">
-                Dirección, teléfono y Pago Móvil privado (reembolsos)
+                {isGuest
+                  ? 'Ubicación y dirección temporal para calcular delivery (invitado)'
+                  : 'Dirección, teléfono y Pago Móvil privado (reembolsos)'}
               </h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
@@ -4367,43 +5022,49 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
               <VenezuelaMapPicker value={editLoc} onChange={(l) => l && setEditLoc(l)} title="Tu ubicación GPS en Venezuela" />
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
-                <input
-                  type="text"
-                  value={editPmBank}
-                  onChange={(e) => setEditPmBank(e.target.value)}
-                  placeholder="Banco Pago Móvil"
-                  className="px-3 py-2 text-xs border border-slate-300 rounded-xl"
-                />
-                <input
-                  type="tel"
-                  value={editPmPhone}
-                  onChange={(e) => setEditPmPhone(e.target.value)}
-                  placeholder="Teléfono Pago Móvil"
-                  className="px-3 py-2 text-xs border border-slate-300 rounded-xl"
-                />
-                <input
-                  type="text"
-                  value={editPmDoc}
-                  onChange={(e) => setEditPmDoc(e.target.value)}
-                  placeholder="Cédula Pago Móvil"
-                  className="px-3 py-2 text-xs border border-slate-300 rounded-xl"
-                />
-                <input
-                  type="text"
-                  value={editPmHolder}
-                  onChange={(e) => setEditPmHolder(e.target.value)}
-                  placeholder="Titular Pago Móvil"
-                  className="px-3 py-2 text-xs border border-slate-300 rounded-xl"
-                />
-              </div>
+              {!isGuest && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
+                  <input
+                    type="text"
+                    value={editPmBank}
+                    onChange={(e) => setEditPmBank(e.target.value)}
+                    placeholder="Banco Pago Móvil"
+                    className="px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                  />
+                  <input
+                    type="tel"
+                    value={editPmPhone}
+                    onChange={(e) => setEditPmPhone(e.target.value)}
+                    placeholder="Teléfono Pago Móvil"
+                    className="px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                  />
+                  <input
+                    type="text"
+                    value={editPmDoc}
+                    onChange={(e) => setEditPmDoc(e.target.value)}
+                    placeholder="Cédula Pago Móvil"
+                    className="px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                  />
+                  <input
+                    type="text"
+                    value={editPmHolder}
+                    onChange={(e) => setEditPmHolder(e.target.value)}
+                    placeholder="Titular Pago Móvil"
+                    className="px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                  />
+                </div>
+              )}
 
               <button type="submit" disabled={savingProfile} className="px-5 py-2.5 rounded-xl aev-btn-dark text-xs cursor-pointer">
-                {savingProfile ? 'Guardando...' : 'Guardar cambios'}
+                {savingProfile
+                  ? 'Guardando...'
+                  : isGuest
+                    ? 'Guardar ubicación temporal'
+                    : 'Guardar cambios'}
               </button>
             </form>
 
-            <AccountSecurityPanel roleLabel="comprador" />
+            {!isGuest && <AccountSecurityPanel roleLabel="comprador" />}
 
             <div className="aev-card p-6 flex flex-wrap items-center justify-between gap-4">
               <div>
@@ -4500,7 +5161,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
           <form onSubmit={handleReviewSubmit} className="w-full max-w-md aev-card p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="font-display text-base font-extrabold text-slate-950">
-                Valorar compra en {reviewTarget.storeName}
+                {isGuest
+                  ? `Reseña simulada · ${reviewTarget.storeName}`
+                  : `Valorar compra en ${reviewTarget.storeName}`}
               </h3>
               <button type="button" onClick={() => setReviewTarget(null)} className="p-1 cursor-pointer">
                 <X className="w-4 h-4" />
@@ -4539,7 +5202,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               />
             </div>
             <button type="submit" disabled={actionBusy} className="w-full py-2.5 rounded-xl aev-btn-dark text-xs cursor-pointer">
-              {actionBusy ? 'Publicando reseña...' : 'Publicar reseña verificada'}
+              {actionBusy
+                ? 'Publicando reseña...'
+                : isGuest
+                  ? 'Publicar reseña simulada'
+                  : 'Publicar reseña verificada'}
             </button>
           </form>
         </div>
@@ -4882,7 +5549,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
 
             <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5 max-h-72 overflow-y-auto p-1">
               {Array.from({ length: selectedRaffle.totalNumbers }, (_, idx) => idx + 1).map((num) => {
-                const taken = selectedRaffleEntries.find((e) => e.number === num);
+                const taken = displayedRaffleEntries.find((e) => e.number === num);
                 const isMine = taken?.buyerUid === buyer.id;
                 const isWinner = selectedRaffle.winnerNumber === num;
                 const isSelected = selectedRaffleNumber === num;
@@ -4919,7 +5586,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         selectedRaffle.ticketPriceUsd > 0
                           ? `$${selectedRaffle.ticketPriceUsd.toFixed(2)} USD`
                           : 'Participación gratuita'
-                      })`
+                      })${isGuest ? ' · Simulación' : ''}`
                     : 'Toca cualquier número libre arriba para apartarlo.'}
                 </p>
                 {selectedRaffle.ticketPriceUsd > 0 && (
@@ -4944,7 +5611,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     disabled={!selectedRaffleNumber || raffleBusy}
                     className="px-4 py-2 rounded-xl aev-btn-dark text-xs font-extrabold disabled:opacity-45 cursor-pointer"
                   >
-                    {raffleBusy ? 'Apartando...' : `Participar con #${selectedRaffleNumber || '?'}`}
+                    {raffleBusy
+                      ? 'Apartando...'
+                      : isGuest
+                        ? `Simular participación #${selectedRaffleNumber || '?'}`
+                        : `Participar con #${selectedRaffleNumber || '?'}`}
                   </button>
                 </div>
               </div>
@@ -4956,6 +5627,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       {chatModalOpen && (
         <StoreChatModal
           buyer={buyer}
+          isGuest={isGuest}
           initialTarget={chatInitialTarget}
           threads={storeChats}
           onClose={() => setChatModalOpen(false)}
