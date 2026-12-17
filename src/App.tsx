@@ -1,6 +1,20 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithEmailAndPassword, type User } from 'firebase/auth';
-import { AlertCircle, ArrowLeft, KeyRound, Lock, ShieldCheck, Store, UserCheck, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Ban,
+  KeyRound,
+  Lock,
+  Megaphone,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Store,
+  Ticket,
+  UserCheck,
+  X,
+} from 'lucide-react';
 import { AlExpressLogoMark } from './components/AlExpressLogoMark';
 import { AppPermissionsModal } from './components/AppPermissionsModal';
 import { HelpAssistant } from './components/HelpAssistant';
@@ -31,20 +45,27 @@ const PublicStorefront = lazy(() =>
   import('./components/PublicStorefront').then((m) => ({ default: m.PublicStorefront }))
 );
 import {
+  addTicketReply,
   checkUserPinConfigured,
   checkVenezuelaGeo,
   completePasswordResetWithOobCode,
   createOrUpdateUserPin,
+  createSupportTicket,
   detectUserContext,
+  fetchClientIpInfo,
   getExchangeRate,
   isRegistrationAuthTransition,
   logoutFirebase,
   mapFirebaseError,
   resolveApiUrl,
   subscribeBuyerProfile,
+  subscribeGlobalBanner,
+  subscribeIpBlockStatus,
   subscribeMerchantProfile,
   subscribeRegistrationAuthTransition,
+  subscribeTicketReplies,
   subscribeUserNotifications,
+  subscribeUserTickets,
   updateBuyerNotificationPrefs,
   verifyOrBindAdminDevice,
   verifyPasswordResetOobCode,
@@ -67,7 +88,11 @@ import type {
   AppModule,
   ExchangeRateInfo,
   GeoCheckResult,
+  GlobalBannerConfig,
+  IpBlockRecord,
   NotificationItem,
+  SupportTicket,
+  SupportTicketMessage,
 } from './types';
 
 function readDefaultModule(): AppModule {
@@ -133,6 +158,23 @@ export default function App() {
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [liveToast, setLiveToast] = useState<InAppNotificationToast | null>(null);
   const seenNotificationIdsRef = useRef<Set<string> | null>(null);
+
+  // Global announcement banner & IP block enforcement
+  const [globalBanner, setGlobalBanner] = useState<GlobalBannerConfig | null>(null);
+  const [dismissedBannerAt, setDismissedBannerAt] = useState('');
+  const [clientIpInfo, setClientIpInfo] = useState<{ ip: string; ipKey: string; ipMask: string } | null>(null);
+  const [blockedIpRecord, setBlockedIpRecord] = useState<IpBlockRecord | null>(null);
+  const [ipLoginEmail, setIpLoginEmail] = useState('');
+  const [ipLoginPassword, setIpLoginPassword] = useState('');
+  const [ipAuthBusy, setIpAuthBusy] = useState(false);
+  const [ipAuthError, setIpAuthError] = useState<string | null>(null);
+  const [ipTickets, setIpTickets] = useState<SupportTicket[]>([]);
+  const [selectedIpTicketId, setSelectedIpTicketId] = useState('');
+  const [ipTicketReplies, setIpTicketReplies] = useState<SupportTicketMessage[]>([]);
+  const [ipAppealText, setIpAppealText] = useState('');
+  const [ipReplyText, setIpReplyText] = useState('');
+  const [ipTicketBusy, setIpTicketBusy] = useState(false);
+  const [ipTicketFeedback, setIpTicketFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Admin login form state
   const [adminEmail, setAdminEmail] = useState('');
@@ -256,6 +298,48 @@ export default function App() {
     window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
     return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
   }, []);
+
+  // Global Announcement Banner + Current IP Block Subscription
+  useEffect(() => {
+    const unsubBanner = subscribeGlobalBanner(setGlobalBanner);
+    let active = true;
+    void fetchClientIpInfo().then((info) => {
+      if (active) setClientIpInfo(info);
+    });
+    return () => {
+      active = false;
+      unsubBanner();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!clientIpInfo?.ipKey || clientIpInfo.ipKey === 'ip_browser_client') {
+      setBlockedIpRecord(null);
+      return;
+    }
+    return subscribeIpBlockStatus(clientIpInfo.ipKey, setBlockedIpRecord);
+  }, [clientIpInfo?.ipKey]);
+
+  useEffect(() => {
+    const uid = firebaseUser?.uid;
+    if (!blockedIpRecord?.active || !uid) {
+      setIpTickets([]);
+      setSelectedIpTicketId('');
+      return;
+    }
+    return subscribeUserTickets(uid, (rows) => {
+      setIpTickets(rows);
+      setSelectedIpTicketId((prev) => (prev && rows.some((t) => t.id === prev) ? prev : rows[0]?.id || ''));
+    });
+  }, [blockedIpRecord?.active, firebaseUser?.uid]);
+
+  useEffect(() => {
+    if (!selectedIpTicketId) {
+      setIpTicketReplies([]);
+      return;
+    }
+    return subscribeTicketReplies(selectedIpTicketId, setIpTicketReplies);
+  }, [selectedIpTicketId]);
 
   // Real-time USD/VES exchange rate polling every 25s + visibility focus
   useEffect(() => {
@@ -645,6 +729,285 @@ export default function App() {
           : 'auth'
         : 'buyer';
 
+  const isIpBlockedForUser = Boolean(blockedIpRecord?.active && !userCtx?.isAdmin);
+
+  if (!checkingAuth && isIpBlockedForUser && blockedIpRecord) {
+    const activeIpTicket = ipTickets.find((t) => t.id === selectedIpTicketId) || null;
+    const ownerName =
+      userCtx?.merchant?.storeName ||
+      userCtx?.buyer?.fullName ||
+      firebaseUser?.displayName ||
+      firebaseUser?.email ||
+      'Usuario';
+    const ownerRole: 'comprador' | 'vendedor' =
+      userCtx?.merchant && !userCtx?.buyer ? 'vendedor' : 'comprador';
+
+    return (
+      <>
+        <OfflineOverlay
+          visible={isOfflineTooLong}
+          retrying={retryingConnection}
+          onRetry={() => void retryConnectionNow()}
+        />
+        <div className="min-h-screen bg-slate-950 text-slate-900 flex items-center justify-center p-4 sm:p-6">
+          <div className="w-full max-w-2xl bg-white rounded-3xl border-2 border-rose-300 shadow-2xl overflow-hidden">
+            <header className="bg-rose-600 text-white px-6 py-5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <span className="p-2.5 rounded-2xl bg-white/15 shrink-0">
+                  <Ban className="w-6 h-6" />
+                </span>
+                <div>
+                  <h1 className="font-display text-lg font-extrabold">
+                    Acceso restringido · IP bloqueada
+                  </h1>
+                  <p className="text-xs text-rose-100 font-mono">
+                    IP: {blockedIpRecord.ipMask}
+                  </p>
+                </div>
+              </div>
+              {firebaseUser && (
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-bold cursor-pointer"
+                >
+                  Cerrar sesión
+                </button>
+              )}
+            </header>
+
+            <div className="p-6 space-y-5 text-xs">
+              <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-950 space-y-1.5">
+                <p className="font-extrabold flex items-center gap-1.5">
+                  <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+                  Tu conexión ha sido bloqueada preventivamente por el equipo de seguridad
+                </p>
+                <p>
+                  <strong>Motivo registrado:</strong> {blockedIpRecord.reason}
+                </p>
+                <p className="text-rose-800">
+                  Si consideras que se trata de un error, abre un ticket de asistencia aquí abajo. Un administrador humano revisará tu caso y podrá desbloquear tu IP al instante.
+                </p>
+              </div>
+
+              {!firebaseUser ? (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setIpAuthError(null);
+                    setIpAuthBusy(true);
+                    try {
+                      await signInWithEmailAndPassword(
+                        auth,
+                        ipLoginEmail.trim().toLowerCase(),
+                        ipLoginPassword
+                      );
+                    } catch (err) {
+                      setIpAuthError(mapFirebaseError(err));
+                    } finally {
+                      setIpAuthBusy(false);
+                    }
+                  }}
+                  className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3"
+                >
+                  <p className="font-extrabold text-slate-950">
+                    Inicia sesión con tu cuenta para enviar tu ticket de asistencia
+                  </p>
+                  {ipAuthError && (
+                    <p className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 font-semibold">
+                      {ipAuthError}
+                    </p>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <input
+                      type="email"
+                      required
+                      value={ipLoginEmail}
+                      onChange={(e) => setIpLoginEmail(e.target.value)}
+                      placeholder="Tu correo electrónico"
+                      className="px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                    />
+                    <PasswordInput
+                      required
+                      value={ipLoginPassword}
+                      onChange={(e) => setIpLoginPassword(e.target.value)}
+                      placeholder="Tu contraseña"
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={ipAuthBusy}
+                    className="px-4 py-2 aev-btn-dark text-xs disabled:opacity-50"
+                  >
+                    {ipAuthBusy ? 'Ingresando...' : 'Ingresar para abrir ticket'}
+                  </button>
+                </form>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (ipAppealText.trim().length < 8) {
+                        setIpTicketFeedback({
+                          type: 'error',
+                          text: 'Explica brevemente tu caso (mínimo 8 caracteres).',
+                        });
+                        return;
+                      }
+                      setIpTicketBusy(true);
+                      setIpTicketFeedback(null);
+                      try {
+                        const created = await createSupportTicket({
+                          ownerRole,
+                          ownerName,
+                          ownerEmail: firebaseUser.email || '',
+                          subject: `Revisión de bloqueo IP (${blockedIpRecord.ipMask})`,
+                          category: 'soporte_tecnico',
+                          priority: 'alta',
+                          message: `${ipAppealText.trim()} [IP: ${blockedIpRecord.ipKey}]`,
+                        });
+                        setSelectedIpTicketId(created.id);
+                        setIpAppealText('');
+                        setIpTicketFeedback({
+                          type: 'success',
+                          text: 'Ticket enviado a soporte humano. Cuando el administrador desbloquee tu IP, recuperarás acceso automáticamente.',
+                        });
+                      } catch (err) {
+                        setIpTicketFeedback({
+                          type: 'error',
+                          text: mapFirebaseError(err),
+                        });
+                      } finally {
+                        setIpTicketBusy(false);
+                      }
+                    }}
+                    className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-2.5"
+                  >
+                    <p className="font-extrabold text-slate-950 flex items-center gap-1.5">
+                      <Ticket className="w-4 h-4 text-rose-600" />
+                      Ticket de asistencia (Desbloqueo IP)
+                    </p>
+                    <textarea
+                      required
+                      rows={4}
+                      value={ipAppealText}
+                      onChange={(e) => setIpAppealText(e.target.value)}
+                      placeholder="Explica por qué el bloqueo fue un error o confirma tu identidad para revisión..."
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                    />
+                    {ipTicketFeedback && (
+                      <p
+                        className={`font-semibold ${
+                          ipTicketFeedback.type === 'success' ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        {ipTicketFeedback.text}
+                      </p>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={ipTicketBusy}
+                      className="w-full py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-extrabold cursor-pointer disabled:opacity-50"
+                    >
+                      {ipTicketBusy ? 'Enviando...' : 'Enviar ticket de asistencia'}
+                    </button>
+                  </form>
+
+                  <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 flex flex-col gap-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-extrabold text-slate-950">
+                        Tus tickets ({ipTickets.length})
+                      </p>
+                      {ipTickets.length > 0 && (
+                        <select
+                          value={selectedIpTicketId}
+                          onChange={(e) => setSelectedIpTicketId(e.target.value)}
+                          className="px-2 py-1 rounded-lg bg-white border border-slate-300 text-[11px] max-w-[170px]"
+                        >
+                          {ipTickets.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {t.subject}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                    {activeIpTicket ? (
+                      <>
+                        <div className="flex-1 max-h-40 overflow-y-auto space-y-1.5 p-2 rounded-xl bg-white border border-slate-200">
+                          {ipTicketReplies.map((r) => (
+                            <div
+                              key={r.id}
+                              className={`p-2 rounded-lg text-[11px] ${
+                                r.senderRole === 'admin'
+                                  ? 'bg-amber-100 text-slate-950'
+                                  : 'bg-slate-100 text-slate-800'
+                              }`}
+                            >
+                              <p className="font-bold">
+                                {r.senderRole === 'admin' ? 'Soporte Humano' : r.senderName}
+                              </p>
+                              <p className="whitespace-pre-wrap">{r.text}</p>
+                            </div>
+                          ))}
+                        </div>
+                        <form
+                          onSubmit={async (e) => {
+                            e.preventDefault();
+                            if (!ipReplyText.trim()) return;
+                            try {
+                              await addTicketReply({
+                                ticket: activeIpTicket,
+                                senderRole: ownerRole,
+                                senderName: ownerName,
+                                text: ipReplyText.trim(),
+                              });
+                              setIpReplyText('');
+                            } catch (err) {
+                              setIpTicketFeedback({
+                                type: 'error',
+                                text: mapFirebaseError(err),
+                              });
+                            }
+                          }}
+                          className="flex gap-1.5"
+                        >
+                          <input
+                            type="text"
+                            value={ipReplyText}
+                            onChange={(e) => setIpReplyText(e.target.value)}
+                            placeholder="Responder a soporte..."
+                            className="flex-1 px-2.5 py-1.5 bg-white border border-slate-300 rounded-xl"
+                          />
+                          <button
+                            type="submit"
+                            className="px-3 py-1.5 rounded-xl bg-slate-950 text-amber-300 font-bold cursor-pointer"
+                          >
+                            <Send className="w-3.5 h-3.5" />
+                          </button>
+                        </form>
+                      </>
+                    ) : (
+                      <p className="text-slate-500 my-auto text-center py-6">
+                        Aún no tienes tickets activos. Envía uno a la izquierda para solicitar el desbloqueo.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  const showGlobalBanner =
+    Boolean(globalBanner?.active) &&
+    Boolean(globalBanner?.message?.trim() || globalBanner?.title?.trim()) &&
+    (globalBanner?.level !== 'info' || dismissedBannerAt !== (globalBanner?.updatedAt || 'active'));
+
   return (
     <>
       <OfflineOverlay
@@ -652,6 +1015,36 @@ export default function App() {
         retrying={retryingConnection}
         onRetry={() => void retryConnectionNow()}
       />
+      {showGlobalBanner && globalBanner && (
+        <div
+          role="status"
+          className={`px-4 py-2.5 text-xs border-b flex items-center justify-between gap-3 ${
+            globalBanner.level === 'urgent'
+              ? 'bg-red-600 text-white border-red-700'
+              : globalBanner.level === 'warning'
+                ? 'bg-amber-400 text-slate-950 border-amber-500'
+                : 'bg-slate-950 text-amber-200 border-slate-800'
+          }`}
+        >
+          <div className="max-w-6xl mx-auto flex items-center gap-2.5 flex-1 min-w-0">
+            <Megaphone className="w-4 h-4 shrink-0" />
+            <p className="truncate sm:whitespace-normal font-medium">
+              {globalBanner.title && <strong className="font-extrabold mr-1.5">{globalBanner.title}:</strong>}
+              <span>{globalBanner.message}</span>
+            </p>
+          </div>
+          {globalBanner.level === 'info' && (
+            <button
+              type="button"
+              onClick={() => setDismissedBannerAt(globalBanner.updatedAt || 'active')}
+              aria-label="Ocultar aviso"
+              className="p-1 rounded-lg hover:bg-white/15 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
       <Suspense fallback={loadingFallback}>
       {quotaExceeded && (
         <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
@@ -676,6 +1069,7 @@ export default function App() {
         <>
           <PinSecurityGate
             mode={resolvedPinGateMode}
+            userUid={activeSignedInUid}
             userEmail={userCtx?.email || firebaseUser?.email || null}
             userLabel={
               userCtx?.merchant?.storeName ||
@@ -692,6 +1086,15 @@ export default function App() {
                   : userCtx?.buyer
                     ? 'Comprador'
                     : null
+            }
+            userRole={
+              userCtx?.isAdmin
+                ? 'admin'
+                : userCtx?.merchant
+                  ? 'vendedor'
+                  : userCtx?.buyer
+                    ? 'comprador'
+                    : 'usuario'
             }
             errorMessage={pinGate.error}
             onRetryCheck={() => setPinCheckNonce((n) => n + 1)}

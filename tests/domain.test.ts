@@ -1740,9 +1740,140 @@ test('Brand AlExpressLogoMark notifications, keyboard viewport shift, Gemini pro
   assert.equal(rules.includes('ADMIN_BROADCAST'), true);
 });
 
+test('Store fuzzy search, Venezuela open/closed schedule, bulk discount pricing, active strike expiration, raffles, global banner, and IP blocking work together', async () => {
+  const {
+    scoreStoreSearchMatch,
+    isStoreOpenNow,
+    calculateCartItemEffectivePricing,
+    isStrikeEntryActive,
+    countActiveMerchantStrikes,
+  } = await import('../src/lib/commission.ts');
 
+  // 1) Typo-tolerant store search
+  const storeSample = {
+    storeName: 'Bodegón La Esquina',
+    slug: 'bodegon-la-esquina',
+    address: 'Av. Bolívar, Valencia',
+    description: 'Víveres y charcutería',
+  };
+  const exactRes = scoreStoreSearchMatch(storeSample, 'bodegon la esquina');
+  assert.equal(exactRes.fuzzyMatch, false);
+  assert.ok(exactRes.score >= 200);
 
+  const typoRes = scoreStoreSearchMatch(storeSample, 'bodegn eskna');
+  assert.equal(typoRes.fuzzyMatch, true);
+  assert.ok(typoRes.score > 0);
 
+  const noMatch = scoreStoreSearchMatch(storeSample, 'ferreteria zulia');
+  assert.equal(noMatch.score, 0);
 
+  // 2) Store schedule (UTC-4 Venezuela clock)
+  const monday10amVe = new Date('2026-06-15T14:00:00Z'); // Monday 10:00 AM VET
+  const monday11pmVe = new Date('2026-06-16T03:00:00Z'); // Monday 23:00 VET
+  const sundayNoonVe = new Date('2026-06-14T16:00:00Z'); // Sunday 12:00 VET
+  const schedule = [
+    { day: 'Lun' as const, open: true, from: '08:00', to: '20:00' },
+    { day: 'Dom' as const, open: false, from: '08:00', to: '14:00' },
+  ];
+  assert.equal(isStoreOpenNow(schedule, monday10amVe).isOpen, true);
+  assert.equal(isStoreOpenNow(schedule, monday11pmVe).isOpen, false);
+  assert.equal(isStoreOpenNow(schedule, sundayNoonVe).isOpen, false);
 
+  const overnightSchedule = [{ day: 'Lun' as const, open: true, from: '20:00', to: '04:00' }];
+  assert.equal(isStoreOpenNow(overnightSchedule, monday11pmVe).isOpen, true);
 
+  // 3) Bulk quantity pricing
+  const belowMin = calculateCartItemEffectivePricing({
+    unitPriceUsd: 10,
+    quantity: 4,
+    bulkDiscountMinQty: 5,
+    bulkDiscountPercent: 20,
+  });
+  assert.equal(belowMin.discountAppliedPercent, 0);
+  assert.equal(belowMin.lineSubtotalUsd, 40);
+  assert.equal(belowMin.savedUsd, 0);
+
+  const qualified = calculateCartItemEffectivePricing({
+    unitPriceUsd: 10,
+    quantity: 5,
+    bulkDiscountMinQty: 5,
+    bulkDiscountPercent: 20,
+  });
+  assert.equal(qualified.discountAppliedPercent, 20);
+  assert.equal(qualified.effectiveUnitPriceUsd, 8);
+  assert.equal(qualified.lineSubtotalUsd, 40);
+  assert.equal(qualified.savedUsd, 10);
+
+  // 4) Strike history expiration & active count
+  const refMs = Date.parse('2026-08-01T12:00:00Z');
+  const history = [
+    {
+      strikeNumber: 1,
+      reason: 'Demora',
+      adminUid: 'a1',
+      adminName: 'Admin',
+      createdAt: '2026-05-01T12:00:00Z',
+      expiresAt: '2026-07-01T12:00:00Z', // expired before Aug 1
+    },
+    {
+      strikeNumber: 2,
+      reason: 'Falta de stock',
+      adminUid: 'a1',
+      adminName: 'Admin',
+      createdAt: '2026-07-15T12:00:00Z',
+      expiresAt: '2026-09-15T12:00:00Z', // active
+    },
+    {
+      strikeNumber: 3,
+      reason: 'Limpiado',
+      adminUid: 'a1',
+      adminName: 'Admin',
+      createdAt: '2026-07-20T12:00:00Z',
+      expired: true,
+      clearedByName: 'Admin',
+      clearedAt: '2026-07-22T12:00:00Z',
+    },
+  ];
+  assert.equal(isStrikeEntryActive(history[0], refMs), false);
+  assert.equal(isStrikeEntryActive(history[1], refMs), true);
+  assert.equal(isStrikeEntryActive(history[2], refMs), false);
+  assert.equal(countActiveMerchantStrikes(history, 3, refMs), 1);
+
+  // 5) Feature contracts across codebase
+  const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
+  for (const col of [
+    'favoritos_compradores',
+    'rifas_alexpress',
+    'participaciones',
+    'ips_bloqueadas',
+    'alertas_antifraude',
+  ]) {
+    assert.equal(rulesCode.includes(col), true, `firestore.rules missing ${col}`);
+  }
+  assert.equal(rulesCode.includes('total_numeros >= 50'), true);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  for (const fn of [
+    'createMerchantRaffle',
+    'participateInRaffle',
+    'drawMerchantRaffleWinner',
+    'bulkUpdateMerchantProducts',
+    'adminBlockIp',
+    'adminUnblockIp',
+    'adminSaveGlobalBanner',
+    'reportAntifraudAlert',
+  ]) {
+    assert.equal(apiCode.includes(fn), true, `api.ts missing ${fn}`);
+  }
+
+  const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
+  assert.equal(adminCode.includes('Bloquear IP'), true);
+  assert.equal(adminCode.includes('Desbloquear IP'), true);
+  assert.equal(adminCode.includes('adminCleanupExpiredMerchantStrikes'), true);
+  assert.equal(adminCode.includes('adminSaveGlobalBanner'), true);
+
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('subscribeIpBlockStatus'), true);
+  assert.equal(appCode.includes('subscribeGlobalBanner'), true);
+  assert.equal(appCode.includes('Acceso restringido · IP bloqueada'), true);
+});

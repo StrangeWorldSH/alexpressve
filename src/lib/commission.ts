@@ -1,7 +1,9 @@
 import type {
   DeliveryConfig,
+  MerchantStrikeEntry,
   NotificationPreferences,
   StoreLocation,
+  StoreScheduleDay,
   SubOrderStatus,
 } from '../types';
 
@@ -315,6 +317,9 @@ export function defaultNotificationPreferences(): NotificationPreferences {
     reembolso_procesado: true,
     transferencia_comercio: true,
     soporte_tickets: true,
+    rifa_resultado: true,
+    alerta_stock: true,
+    alerta_antifraude: true,
   };
 }
 
@@ -433,4 +438,208 @@ export function formatLocalDateTimeInput(date: Date = new Date()): string {
   const min = String(date.getMinutes()).padStart(2, '0');
   return `${formatLocalDateKey(date)}T${h}:${min}`;
 }
+
+export function levenshteinDistance(a: string, b: string): number {
+  const left = normalizeSearchText(a).replace(/\s+/g, '');
+  const right = normalizeSearchText(b).replace(/\s+/g, '');
+  if (!left) return right.length;
+  if (!right) return left.length;
+  const rows = left.length + 1;
+  const cols = right.length + 1;
+  const dp: number[][] = Array.from({ length: rows }, () => Array(cols).fill(0));
+  for (let i = 0; i < rows; i += 1) dp[i][0] = i;
+  for (let j = 0; j < cols; j += 1) dp[0][j] = j;
+  for (let i = 1; i < rows; i += 1) {
+    for (let j = 1; j < cols; j += 1) {
+      const cost = left[i - 1] === right[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + cost
+      );
+    }
+  }
+  return dp[left.length][right.length];
+}
+
+export function scoreStoreSearchMatch(
+  store: {
+    storeName?: string;
+    slug?: string;
+    description?: string;
+    address?: string;
+  },
+  rawQuery: string
+): { score: number; fuzzyMatch: boolean } {
+  const cleanQuery = normalizeSearchText(rawQuery);
+  if (!cleanQuery) return { score: 1, fuzzyMatch: false };
+
+  const name = normalizeSearchText(store.storeName || '');
+  const slug = normalizeSearchText((store.slug || '').replace(/-/g, ' '));
+  const address = normalizeSearchText(store.address || '');
+  const description = normalizeSearchText(store.description || '');
+  const combined = `${name} ${slug} ${address} ${description}`;
+  const tokens = cleanQuery.split(' ').filter(Boolean);
+
+  if (name === cleanQuery) return { score: 300, fuzzyMatch: false };
+  if (name.startsWith(cleanQuery)) return { score: 220, fuzzyMatch: false };
+  if (name.includes(cleanQuery)) return { score: 160, fuzzyMatch: false };
+
+  const allTokensExact = tokens.every((t) => combined.includes(t));
+  if (allTokensExact) {
+    let score = 90;
+    for (const t of tokens) {
+      if (name.includes(t)) score += 30;
+      else if (address.includes(t)) score += 15;
+    }
+    return { score, fuzzyMatch: false };
+  }
+
+  // Fuzzy fallback for misspellings / typos ("si se equivoca, busca tiendas parecidas")
+  const nameWords = name.split(' ').filter(Boolean);
+  let bestScore = 0;
+  const fullDist = levenshteinDistance(cleanQuery, name);
+  const maxLen = Math.max(cleanQuery.replace(/\s+/g, '').length, name.replace(/\s+/g, '').length, 1);
+  const fullRatio = 1 - fullDist / maxLen;
+  if (fullRatio >= 0.45) {
+    bestScore = Math.max(bestScore, Math.round(fullRatio * 85));
+  }
+
+  for (const qTok of tokens) {
+    if (qTok.length < 2) continue;
+    for (const w of nameWords) {
+      const dist = levenshteinDistance(qTok, w);
+      const limit = qTok.length <= 4 ? 1 : qTok.length <= 7 ? 2 : 3;
+      if (dist <= limit) {
+        bestScore = Math.max(bestScore, 55 - dist * 10);
+      }
+    }
+  }
+
+  return bestScore > 0 ? { score: bestScore, fuzzyMatch: true } : { score: 0, fuzzyMatch: false };
+}
+
+function getVenezuelaClockParts(now: Date): { dayKey: StoreScheduleDay['day']; minutes: number } {
+  const utcMs = now.getTime() - 4 * 60 * 60 * 1000;
+  const veDate = new Date(utcMs);
+  const dayNames: StoreScheduleDay['day'][] = ['Dom', 'Lun', 'Mar', 'Mie', 'Jue', 'Vie', 'Sab'];
+  return {
+    dayKey: dayNames[veDate.getUTCDay()] || 'Lun',
+    minutes: veDate.getUTCHours() * 60 + veDate.getUTCMinutes(),
+  };
+}
+
+function parseHHMMToMinutes(hhmm: string): number | null {
+  const m = /^(\d{1,2}):(\d{2})$/.exec((hhmm || '').trim());
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (!Number.isFinite(h) || !Number.isFinite(min) || h < 0 || h > 23 || min < 0 || min > 59) {
+    return null;
+  }
+  return h * 60 + min;
+}
+
+export function isStoreOpenNow(
+  schedule?: StoreScheduleDay[] | null,
+  now: Date = new Date()
+): { isOpen: boolean; label: string } {
+  if (!Array.isArray(schedule) || schedule.length === 0) {
+    return { isOpen: true, label: 'Abierta ahora' };
+  }
+  const { dayKey, minutes } = getVenezuelaClockParts(now);
+  const today = schedule.find((d) => d.day === dayKey);
+  if (!today) {
+    return { isOpen: true, label: 'Abierta ahora' };
+  }
+  if (!today.open) {
+    return { isOpen: false, label: `Cerrada hoy (${dayKey})` };
+  }
+  const fromMin = parseHHMMToMinutes(today.from);
+  const toMin = parseHHMMToMinutes(today.to);
+  if (fromMin === null || toMin === null) {
+    return { isOpen: true, label: 'Abierta ahora' };
+  }
+  if (fromMin === toMin) {
+    return { isOpen: true, label: 'Abierta 24 horas' };
+  }
+  const isOpen =
+    toMin > fromMin
+      ? minutes >= fromMin && minutes <= toMin
+      : minutes >= fromMin || minutes <= toMin;
+  return isOpen
+    ? { isOpen: true, label: `Abierta ahora · cierra ${today.to}` }
+    : {
+        isOpen: false,
+        label:
+          minutes < fromMin
+            ? `Cerrada ahora · abre ${today.from}`
+            : `Cerrada ahora · cerró ${today.to}`,
+      };
+}
+
+export function calculateCartItemEffectivePricing(params: {
+  unitPriceUsd: number;
+  quantity: number;
+  bulkDiscountMinQty?: number | null;
+  bulkDiscountPercent?: number | null;
+}): {
+  effectiveUnitPriceUsd: number;
+  lineSubtotalUsd: number;
+  discountAppliedPercent: number;
+  savedUsd: number;
+} {
+  const baseUnit = Math.max(0, round2(params.unitPriceUsd));
+  const qty = Math.max(1, Math.floor(params.quantity || 1));
+  const minQty = Number(params.bulkDiscountMinQty || 0);
+  const discPct = Number(params.bulkDiscountPercent || 0);
+  const qualifies =
+    Number.isFinite(minQty) &&
+    minQty >= 2 &&
+    Number.isFinite(discPct) &&
+    discPct > 0 &&
+    discPct <= 80 &&
+    qty >= minQty;
+
+  if (!qualifies) {
+    return {
+      effectiveUnitPriceUsd: baseUnit,
+      lineSubtotalUsd: round2(baseUnit * qty),
+      discountAppliedPercent: 0,
+      savedUsd: 0,
+    };
+  }
+  const effectiveUnit = round2(baseUnit * (1 - discPct / 100));
+  const lineSubtotal = round2(effectiveUnit * qty);
+  const regularSubtotal = round2(baseUnit * qty);
+  return {
+    effectiveUnitPriceUsd: effectiveUnit,
+    lineSubtotalUsd: lineSubtotal,
+    discountAppliedPercent: round2(discPct),
+    savedUsd: Math.max(0, round2(regularSubtotal - lineSubtotal)),
+  };
+}
+
+export function isStrikeEntryActive(
+  entry: MerchantStrikeEntry,
+  nowMs: number = Date.now()
+): boolean {
+  if (entry.expired || entry.clearedAt) return false;
+  if (!entry.expiresAt) return true;
+  const expMs = Date.parse(entry.expiresAt);
+  if (!Number.isFinite(expMs)) return true;
+  return expMs > nowMs;
+}
+
+export function countActiveMerchantStrikes(
+  history?: MerchantStrikeEntry[] | null,
+  fallbackCount = 0,
+  nowMs: number = Date.now()
+): number {
+  if (!Array.isArray(history) || history.length === 0) {
+    return Math.max(0, Math.floor(Number(fallbackCount || 0)));
+  }
+  return history.filter((e) => isStrikeEntryActive(e, nowMs)).length;
+}
+
 

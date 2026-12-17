@@ -49,6 +49,11 @@ export const COLLECTIONS = {
   USER_SECURITY_PINS: 'seguridad_pin_usuarios',
   PIN_RECOVERY_REQUESTS: 'seguridad_pin_recuperacion',
   PIN_RECOVERY_MESSAGES: 'mensajes',
+  RAFFLES: 'rifas_alexpress',
+  RAFFLE_ENTRIES: 'participaciones',
+  FAVORITES: 'favoritos_compradores',
+  BLOCKED_IPS: 'seguridad_ips_bloqueadas',
+  ANTIFRAUD_ALERTS: 'alertas_antifraude',
 } as const;
 
 export const CLOUDINARY_CONFIG = {

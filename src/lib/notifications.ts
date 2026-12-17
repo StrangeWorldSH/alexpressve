@@ -58,6 +58,18 @@ export const NOTIFICATION_EVENT_LABELS: Record<
     title: 'Soporte y tickets',
     description: 'Respuestas en chat en vivo o tickets de soporte.',
   },
+  alerta_antifraude: {
+    title: 'Alertas antifraude y seguridad',
+    description: 'Intentos fallidos de PIN o actividad sospechosa detectada.',
+  },
+  alerta_stock: {
+    title: 'Alertas de stock bajo',
+    description: 'Avisos cuando un producto alcanza su umbral mínimo de inventario.',
+  },
+  rifa_resultado: {
+    title: 'Resultados de rifas',
+    description: 'Aviso de número ganador o resultado final en rifas participadas.',
+  },
 };
 
 export interface InAppNotificationToast {

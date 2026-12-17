@@ -240,6 +240,7 @@ service cloud.firestore {
         && data.consentimiento_biometrico is bool
         && data.cuenta_suspendida is bool
         && data.pais == 'VE'
+        && (!('ultimo_ip' in data) || (data.ultimo_ip is string && data.ultimo_ip.size() <= 80))
         && data.created_at is timestamp
         && data.updated_at is timestamp;
     }
@@ -351,7 +352,8 @@ service cloud.firestore {
         && (!('rif_cedula' in changed) || (data.rif_cedula is string && data.rif_cedula.size() >= 4 && data.rif_cedula.size() <= 30))
         && (!('seniat_status' in changed) || (data.seniat_status is string && data.seniat_status.size() >= 4 && data.seniat_status.size() <= 50))
         && (!('seniat_razon_social' in changed) || (data.seniat_razon_social is string && data.seniat_razon_social.size() <= 200))
-        && (!('tipo_comercio' in changed) || data.tipo_comercio in ['SUPERMERCADO_GRANDE', 'PEQUENO_NEGOCIO']);
+        && (!('tipo_comercio' in changed) || data.tipo_comercio in ['SUPERMERCADO_GRANDE', 'PEQUENO_NEGOCIO'])
+        && (!('ultimo_ip' in changed) || (data.ultimo_ip is string && data.ultimo_ip.size() <= 80));
     }
 
     function isValidAccountRequest(data) {
@@ -531,6 +533,10 @@ service cloud.firestore {
         && (!('comision_tienda_pct' in data) || ((data.comision_tienda_pct is int || data.comision_tienda_pct is float) && data.comision_tienda_pct >= 0 && data.comision_tienda_pct <= 100))
         && (!('moderado_por_ia' in data) || data.moderado_por_ia in ['gemini', 'human_admin'])
         && (!('moderacion_resumen' in data) || (data.moderacion_resumen is string && data.moderacion_resumen.size() <= 400))
+        && (!('alerta_stock_minimo' in data) || (data.alerta_stock_minimo is int && data.alerta_stock_minimo >= 0 && data.alerta_stock_minimo <= 100000))
+        && (!('combo_resumen' in data) || (data.combo_resumen is string && data.combo_resumen.size() <= 200))
+        && (!('descuento_cantidad_min' in data) || data.descuento_cantidad_min == null || (data.descuento_cantidad_min is int && data.descuento_cantidad_min >= 2 && data.descuento_cantidad_min <= 1000))
+        && (!('descuento_cantidad_pct' in data) || data.descuento_cantidad_pct == null || ((data.descuento_cantidad_pct is int || data.descuento_cantidad_pct is float) && data.descuento_cantidad_pct >= 0 && data.descuento_cantidad_pct <= 80))
         && data.image_source in ['upload', 'google_preset']
         && data.created_at is timestamp
         && data.updated_at is timestamp;
@@ -994,12 +1000,12 @@ service cloud.firestore {
 
     // 0b. Platform Configuration (public safe config + restricted admin payment security vault)
     match /configuracion_alexpress/{configId} {
-      allow get: if configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'ia_local']
+      allow get: if configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'ia_local', 'aviso_global']
         || (isSignedIn() && configId == 'soporte_estado')
         || isAdmin();
       allow list: if isAdmin();
       allow create, update: if isAdmin() && (
-        (configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'soporte_estado'] && incoming().updated_at == request.time)
+        (configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'soporte_estado', 'aviso_global'] && incoming().updated_at == request.time)
         || (
           configId == 'ia_local'
           && isValidLocalAiConfigDoc(incoming())
@@ -1122,7 +1128,7 @@ service cloud.firestore {
               'pago_movil_reembolso', 'kyc_estado', 'kyc_intentos', 'kyc_proveedor',
               'kyc_resumen', 'kyc_motivo_rechazo', 'kyc_updated_at',
               'consentimiento_biometrico', 'consentimiento_fecha', 'biometria_retencion_hasta',
-              'notificaciones_preferencias', 'updated_at'
+              'notificaciones_preferencias', 'ultimo_ip', 'updated_at'
             ])
           ) || (
             isAdmin()
@@ -1219,7 +1225,7 @@ service cloud.firestore {
               'secret_key_hash', 'secret_key_version', 'solicitud_eliminacion',
               'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
               'tipo_documento', 'rif_cedula', 'seniat_status', 'seniat_razon_social', 'tipo_comercio',
-              'updated_at'
+              'ultimo_ip', 'updated_at'
             ])
             && (
               existing().get('suspension_motivo', '') == ''
@@ -2275,6 +2281,152 @@ service cloud.firestore {
           );
         allow update, delete: if false;
       }
+    }
+
+    // 18. Buyer Favorites (no PII)
+    match /favoritos_compradores/{favId} {
+      allow get: if isSignedIn() && isValidId(favId) && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(favId)
+        && incoming().keys().hasAll([
+          'comprador_uid', 'tipo', 'target_id', 'vendedor_uid', 'target_nombre', 'created_at'
+        ])
+        && incoming().keys().hasOnly([
+          'comprador_uid', 'tipo', 'target_id', 'vendedor_uid', 'target_nombre', 'target_slug', 'imagen_url', 'created_at'
+        ])
+        && incoming().comprador_uid == request.auth.uid
+        && incoming().tipo in ['producto', 'tienda']
+        && isValidId(incoming().target_id)
+        && isValidId(incoming().vendedor_uid)
+        && incoming().target_nombre is string && incoming().target_nombre.size() >= 1 && incoming().target_nombre.size() <= 140
+        && incoming().created_at == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(favId) && (existing().comprador_uid == request.auth.uid || isAdmin());
+    }
+
+    // 19. Product Raffles (any non-suspended merchant verified or unverified, min 50 numbers, custom image)
+    match /rifas_alexpress/{raffleId} {
+      allow get: if isValidId(raffleId);
+      allow list: if true;
+      allow create: if isSignedIn()
+        && isValidId(raffleId)
+        && incoming().keys().hasAll([
+          'vendedor_uid', 'nombre_tienda', 'slug_tienda', 'tienda_verificada',
+          'titulo', 'descripcion', 'productos_texto', 'productos_ids', 'imagen_url',
+          'total_numeros', 'precio_boleto_usd', 'numeros_vendidos', 'estado',
+          'created_at', 'updated_at'
+        ])
+        && incoming().vendedor_uid == request.auth.uid
+        && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+        && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
+        && incoming().nombre_tienda is string && incoming().nombre_tienda.size() >= 2 && incoming().nombre_tienda.size() <= 120
+        && incoming().titulo is string && incoming().titulo.size() >= 4 && incoming().titulo.size() <= 140
+        && incoming().descripcion is string && incoming().descripcion.size() <= 500
+        && incoming().productos_texto is string && incoming().productos_texto.size() >= 3 && incoming().productos_texto.size() <= 600
+        && incoming().productos_ids is list && incoming().productos_ids.size() <= 20
+        && incoming().imagen_url is string && incoming().imagen_url.size() >= 5 && incoming().imagen_url.size() <= 500000
+        && incoming().total_numeros is int && incoming().total_numeros >= 50 && incoming().total_numeros <= 1000
+        && (incoming().precio_boleto_usd is int || incoming().precio_boleto_usd is float)
+        && incoming().precio_boleto_usd >= 0 && incoming().precio_boleto_usd <= 10000
+        && incoming().numeros_vendidos == 0
+        && incoming().estado == 'activa'
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isSignedIn()
+        && isValidId(raffleId)
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().created_at == existing().created_at
+        && incoming().total_numeros == existing().total_numeros
+        && incoming().updated_at == request.time
+        && (
+          (
+            existing().vendedor_uid == request.auth.uid
+            && incoming().estado in ['activa', 'finalizada', 'cancelada']
+            && (!('numero_ganador' in incoming()) || incoming().numero_ganador == null || (incoming().numero_ganador is int && incoming().numero_ganador >= 1 && incoming().numero_ganador <= existing().total_numeros))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'numero_ganador', 'ganador_uid', 'ganador_nombre', 'sorteo_at', 'updated_at'
+            ])
+          ) || (
+            isNotSuspendedBuyer(request.auth.uid)
+            && existing().estado == 'activa'
+            && incoming().estado == 'activa'
+            && incoming().numeros_vendidos is int
+            && incoming().numeros_vendidos >= existing().numeros_vendidos
+            && incoming().numeros_vendidos <= existing().total_numeros
+            && incoming().diff(existing()).affectedKeys().hasOnly(['numeros_vendidos', 'updated_at'])
+          ) || isAdmin()
+        );
+      allow delete: if isAdmin() && isValidId(raffleId);
+
+      match /participaciones/{entryId} {
+        allow get: if isValidId(raffleId) && isValidId(entryId);
+        allow list: if isValidId(raffleId);
+        allow create: if isSignedIn()
+          && isValidId(raffleId)
+          && isValidId(entryId)
+          && entryId.matches('^num_[0-9]{1,4}$')
+          && incoming().keys().hasAll([
+            'rifa_id', 'vendedor_uid', 'numero', 'comprador_uid', 'comprador_alias', 'created_at'
+          ])
+          && incoming().keys().hasOnly([
+            'rifa_id', 'vendedor_uid', 'numero', 'comprador_uid', 'comprador_alias', 'referencia_pago', 'created_at'
+          ])
+          && incoming().rifa_id == raffleId
+          && incoming().comprador_uid == request.auth.uid
+          && incoming().comprador_alias is string && incoming().comprador_alias.size() >= 1 && incoming().comprador_alias.size() <= 80
+          && exists(/databases/$(database)/documents/rifas_alexpress/$(raffleId))
+          && get(/databases/$(database)/documents/rifas_alexpress/$(raffleId)).data.estado == 'activa'
+          && incoming().numero is int
+          && incoming().numero >= 1
+          && incoming().numero <= get(/databases/$(database)/documents/rifas_alexpress/$(raffleId)).data.total_numeros
+          && incoming().created_at == request.time
+          && isNotSuspendedBuyer(request.auth.uid);
+        allow update, delete: if isAdmin() && isValidId(raffleId) && isValidId(entryId);
+      }
+    }
+
+    // 20. Blocked IPs (Zero PII, point get allowed so client checks block state immediately)
+    match /seguridad_ips_bloqueadas/{ipId} {
+      allow get: if isValidId(ipId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(ipId)
+        && incoming().keys().hasAll(['ip_key', 'ip_mask', 'activo', 'motivo', 'created_at', 'updated_at'])
+        && incoming().ip_key == ipId
+        && incoming().ip_mask is string && incoming().ip_mask.size() >= 3 && incoming().ip_mask.size() <= 80
+        && incoming().activo is bool
+        && incoming().motivo is string && incoming().motivo.size() >= 3 && incoming().motivo.size() <= 350
+        && incoming().updated_at == request.time;
+      allow delete: if isAdmin() && isValidId(ipId);
+    }
+
+    // 21. Antifraud Security Alerts (Admin read/update, signed-in failed PIN / rejected payment reporting)
+    match /alertas_antifraude/{alertId} {
+      allow get, list: if isAdmin();
+      allow create: if isSignedIn()
+        && isValidId(alertId)
+        && incoming().keys().hasAll([
+          'tipo', 'usuario_uid', 'ip_key', 'intentos', 'detalles', 'resuelta', 'created_at'
+        ])
+        && incoming().tipo in ['pin_fallido', 'comprobante_rechazado', 'acceso_sospechoso']
+        && isValidId(incoming().usuario_uid)
+        && incoming().intentos is int && incoming().intentos >= 1 && incoming().intentos <= 100
+        && incoming().detalles is string && incoming().detalles.size() >= 3 && incoming().detalles.size() <= 400
+        && incoming().resuelta == false
+        && incoming().created_at == request.time;
+      allow update: if isAdmin()
+        && isValidId(alertId)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['resuelta', 'resuelta_por_nombre']);
+      allow delete: if isAdmin() && isValidId(alertId);
     }
   }
 }

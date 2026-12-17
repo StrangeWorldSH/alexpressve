@@ -2864,6 +2864,40 @@ async function createApp() {
     next();
   };
 
+  function maskIpDisplay(ip: string): string {
+    const clean = (ip || '').trim();
+    if (!clean || clean === 'unknown') return 'desconocida';
+    if (clean.includes('.')) {
+      const parts = clean.split('.');
+      if (parts.length === 4) {
+        return `${parts[0]}.${parts[1]}.*.*`;
+      }
+    }
+    if (clean.includes(':')) {
+      const segs = clean.split(':').filter(Boolean);
+      return `${segs.slice(0, 2).join(':')}:*:*:*`;
+    }
+    return `${clean.slice(0, 6)}***`;
+  }
+
+  function toServerIpKey(ip: string): string {
+    const norm = (ip || 'unknown').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+    return `ip_${norm || 'unknown'}`;
+  }
+
+  app.get('/api/security/ip-status', (req, res) => {
+    const ip = getClientIp(req);
+    const ipKey = toServerIpKey(ip);
+    const ipMask = maskIpDisplay(ip);
+    res.json({
+      ok: true,
+      ip,
+      ipKey,
+      ipMask,
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   app.post('/api/security/verify-turnstile', async (req, res) => {
     const rawToken =
       typeof req.body?.['cf-turnstile-response'] === 'string'

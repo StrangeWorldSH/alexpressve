@@ -17,14 +17,17 @@ import {
   EyeOff,
   FileArchive,
   FolderTree,
+  Globe,
   Headset,
   IdCard,
   KeyRound,
   Landmark,
   LayoutDashboard,
   Loader2,
+  Lock,
   LockOpen,
   LogOut,
+  Megaphone,
   MoreVertical,
   Package,
   Paperclip,
@@ -54,6 +57,8 @@ import {
   DEFAULT_CATEGORIES,
   addTicketReply,
   adminAddMerchantStrike,
+  adminBlockIp,
+  adminCleanupExpiredMerchantStrikes,
   adminConfirmStorePayout,
   adminDeleteCategory,
   adminGrantVerification,
@@ -61,6 +66,7 @@ import {
   adminProcessRefund,
   adminRemoveAdminRole,
   adminResetMerchantStrikes,
+  adminResolveAntifraudAlert,
   adminResolveCancellationRequest,
   adminReviewAccountRequest,
   adminReviewBuyerKyc,
@@ -69,6 +75,7 @@ import {
   adminRevokeVerification,
   adminSaveAdminRole,
   adminSaveExchangeRateConfig,
+  adminSaveGlobalBanner,
   adminSeedDefaultCategories,
   adminSetProductBlocked,
   adminStartStorePayout,
@@ -76,6 +83,7 @@ import {
   adminSetPinRecoveryCodes,
   adminSuspendBuyer,
   adminSuspendMerchant,
+  adminUnblockIp,
   adminUnsuspendBuyer,
   adminUnsuspendMerchant,
   adminUpdateTicketStatus,
@@ -97,6 +105,7 @@ import {
   subscribeAdminsForAdmin,
   subscribeAiQuestionsForAdmin,
   subscribeAllAdminDeviceRecords,
+  subscribeAllBlockedIpsForAdmin,
   subscribeAllBuyersForAdmin,
   subscribeAllKycSessionsForAdmin,
   subscribeAllMasterPurchasesForAdmin,
@@ -107,17 +116,20 @@ import {
   subscribeAllSubOrdersForAdmin,
   subscribeAllSupportChatsForAdmin,
   subscribeAllTicketsForAdmin,
+  subscribeAntifraudAlertsForAdmin,
   subscribeAuditLogs,
   subscribeCategories,
   subscribeDeliveryProofsForAdmin,
+  subscribeGlobalBanner,
   subscribeMerchantVerificationsForAdmin,
   subscribePinRecoveryMessages,
   subscribePinRecoveryRequestsForAdmin,
   subscribePrimaryAdminDeviceLock,
   subscribeSupportMessages,
   subscribeTicketReplies,
+  toIpDocKey,
 } from '../lib/api';
-import { round2 } from '../lib/commission';
+import { countActiveMerchantStrikes, isStrikeEntryActive, round2 } from '../lib/commission';
 import { detectDeviceContext } from '../lib/device';
 import { AlExpressLogoMark } from './AlExpressLogoMark';
 import type {
@@ -125,6 +137,7 @@ import type {
   AdminDeviceLockStatus,
   AdminUserRecord,
   AiQuestionLog,
+  AntifraudAlertRecord,
   AppModule,
   AuditLogEntry,
   BuyerAccount,
@@ -132,6 +145,8 @@ import type {
   CategoryRecord,
   DeliveryProofRecord,
   ExchangeRateInfo,
+  GlobalBannerConfig,
+  IpBlockRecord,
   LegalAccountingRecord,
   MasterPurchase,
   MerchantAccount,
@@ -183,6 +198,7 @@ type AdminSection =
   | 'reembolsos'
   | 'cancelaciones'
   | 'soporte'
+  | 'antifraude'
   | 'ia_logs'
   | 'ia_local'
   | 'notificaciones'
@@ -251,6 +267,25 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [banReason, setBanReason] = useState('');
   const [strikeTarget, setStrikeTarget] = useState<MerchantAccount | null>(null);
   const [strikeReason, setStrikeReason] = useState('');
+  const [strikeExpireDays, setStrikeExpireDays] = useState<number>(60);
+
+  // Antifraud, IP Block & Global Banner states
+  const [antifraudAlerts, setAntifraudAlerts] = useState<AntifraudAlertRecord[]>([]);
+  const [blockedIps, setBlockedIps] = useState<IpBlockRecord[]>([]);
+  const [ipBlockModal, setIpBlockModal] = useState<{
+    ipOrKey: string;
+    reason: string;
+    targetUid?: string;
+    targetEmail?: string;
+    targetName?: string;
+  } | null>(null);
+  const [manualBlockIp, setManualBlockIp] = useState('');
+  const [manualBlockReason, setManualBlockReason] = useState('');
+
+  const [globalBannerActive, setGlobalBannerActive] = useState(false);
+  const [globalBannerLevel, setGlobalBannerLevel] = useState<'info' | 'warning' | 'urgent'>('info');
+  const [globalBannerTitle, setGlobalBannerTitle] = useState('');
+  const [globalBannerMsg, setGlobalBannerMsg] = useState('');
 
   // Buyer suspension modal
   const [buyerBanTarget, setBuyerBanTarget] = useState<BuyerAccount | null>(null);
@@ -365,6 +400,16 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       subscribePrimaryAdminDeviceLock(adminUid, setPrimaryDeviceLock, onSubError),
       subscribeAllAdminDeviceRecords(setAllAdminDeviceRecords, onSubError),
       subscribePinRecoveryRequestsForAdmin(setPinRecoveries, onSubError),
+      subscribeAntifraudAlertsForAdmin(setAntifraudAlerts, onSubError),
+      subscribeAllBlockedIpsForAdmin(setBlockedIps, onSubError),
+      subscribeGlobalBanner((banner: GlobalBannerConfig | null) => {
+        if (banner) {
+          setGlobalBannerActive(banner.active);
+          setGlobalBannerLevel(banner.level);
+          setGlobalBannerTitle(banner.title);
+          setGlobalBannerMsg(banner.message);
+        }
+      }),
       subscribeAuditLogs(setAuditLogs, onSubError),
       subscribeAccountingRecords(setAccountingRecords, onSubError),
     ];
@@ -483,6 +528,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
         (r) => r.status !== 'verificado_cerrado' && r.status !== 'cerrado_admin'
       ).length,
     [pinRecoveries]
+  );
+  const unresolvedAlertsCount = useMemo(
+    () => antifraudAlerts.filter((a) => !a.resolved).length,
+    [antifraudAlerts]
+  );
+  const activeBlockedIpsCount = useMemo(
+    () => blockedIps.filter((b) => b.active).length,
+    [blockedIps]
   );
   const onlineAdminsCount = useMemo(() => {
     const threshold = Date.now() - 3 * 60 * 1000;
@@ -665,6 +718,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'reembolsos', label: '10. Reembolsos', icon: <RotateCcw className="w-4 h-4 shrink-0" />, badge: pendingRefundsCount },
     { id: 'cancelaciones', label: '11. Cancelaciones', icon: <XCircle className="w-4 h-4 shrink-0" />, badge: cancelRequests.length },
     { id: 'soporte', label: '12. Soporte y Tickets', icon: <Headset className="w-4 h-4 shrink-0" />, badge: waitingChatsCount + openTicketsCount },
+    { id: 'antifraude', label: '12b. Antifraude e IPs', icon: <ShieldAlert className="w-4 h-4 shrink-0" />, badge: unresolvedAlertsCount + activeBlockedIpsCount },
     { id: 'ia_logs', label: '13. Consultas Ayuda IA', icon: <Bot className="w-4 h-4 shrink-0" /> },
     { id: 'ia_local', label: '14. IA Local', icon: <Cpu className="w-4 h-4 shrink-0" /> },
     { id: 'notificaciones', label: '15. Notificaciones', icon: <Bell className="w-4 h-4 shrink-0" /> },
@@ -1029,8 +1083,55 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           Pago Móvil Reembolso (privado): {b.refundPagoMovil.bankName} · {b.refundPagoMovil.phone} ·{' '}
                           {b.refundPagoMovil.documentId} ({b.refundPagoMovil.holderName})
                         </p>
+                        {b.lastIp && (
+                          <p className="font-mono text-[11px] text-slate-500">
+                            Última IP: {b.lastIp}
+                          </p>
+                        )}
                       </div>
-                      <div className="shrink-0">
+                      <div className="flex flex-wrap gap-2 shrink-0">
+                        {(() => {
+                          const buyerIpKey = b.lastIp ? toIpDocKey(b.lastIp) : '';
+                          const activeIpBlock = blockedIps.find(
+                            (rec) => rec.active && ((buyerIpKey && rec.ipKey === buyerIpKey) || rec.targetUid === b.id)
+                          );
+                          return activeIpBlock ? (
+                            <button
+                              type="button"
+                              disabled={busyId === `unblock_${activeIpBlock.ipKey}`}
+                              onClick={async () => {
+                                setBusyId(`unblock_${activeIpBlock.ipKey}`);
+                                try {
+                                  await adminUnblockIp(activeIpBlock.ipKey, adminActor);
+                                  showToast('success', `IP ${activeIpBlock.ipMask} desbloqueada.`);
+                                } catch (err) {
+                                  showToast('error', err instanceof Error ? err.message : 'No se pudo desbloquear la IP.');
+                                } finally {
+                                  setBusyId(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-900 font-bold cursor-pointer"
+                            >
+                              <LockOpen className="w-3.5 h-3.5" /> Desbloquear IP
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setIpBlockModal({
+                                  ipOrKey: b.lastIp || '',
+                                  reason: '',
+                                  targetUid: b.id,
+                                  targetEmail: b.email,
+                                  targetName: b.fullName,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-300 font-bold cursor-pointer"
+                            >
+                              <Ban className="w-3.5 h-3.5" /> Bloquear IP
+                            </button>
+                          );
+                        })()}
                         {!b.suspended ? (
                           <button
                             type="button"
@@ -1098,25 +1199,34 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       m.docNumber.toLowerCase().includes(q) ||
                       m.email.toLowerCase().includes(q)
                   )
-                  .map((m) => (
+                  .map((m) => {
+                    const activeStrikesCount = countActiveMerchantStrikes(m.strikeHistory, m.strikes ?? 0);
+                    const hasExpiredPendingCleanup =
+                      Array.isArray(m.strikeHistory) &&
+                      m.strikeHistory.some((st) => !st.expired && !isStrikeEntryActive(st));
+                    const merchantIpKey = m.lastIp ? toIpDocKey(m.lastIp) : '';
+                    const activeMerchantIpBlock = blockedIps.find(
+                      (rec) => rec.active && ((merchantIpKey && rec.ipKey === merchantIpKey) || rec.targetUid === m.id)
+                    );
+                    return (
                     <div
                       key={m.id}
                       className="p-4 rounded-2xl border border-slate-200 bg-slate-50 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs"
                     >
-                      <div className="space-y-1">
+                      <div className="space-y-1 flex-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="font-extrabold text-sm text-slate-950">{m.storeName}</h3>
                           <VerificationBadge verified={m.verified} size="sm" />
                           <span
                             className={`px-2 py-0.5 rounded-md font-extrabold tabular-nums ${
-                              (m.strikes ?? 0) >= 3
+                              activeStrikesCount >= 3
                                 ? 'bg-red-100 text-red-800 border border-red-300'
-                                : (m.strikes ?? 0) > 0
+                                : activeStrikesCount > 0
                                   ? 'bg-amber-100 text-amber-900 border border-amber-300'
                                   : 'bg-slate-200 text-slate-700'
                             }`}
                           >
-                            Strikes: {m.strikes ?? 0}/3
+                            Strikes: {activeStrikesCount}/3
                           </span>
                           <span className="font-mono text-slate-600">
                             {m.docType}: {m.docNumber}
@@ -1129,10 +1239,41 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         <p className="text-slate-700">
                           Liquidación (privado): {m.payoutBank} · {m.payoutPhone} · {m.payoutDocument}
                         </p>
+                        {m.lastIp && (
+                          <p className="font-mono text-[11px] text-slate-500">
+                            Última IP: {m.lastIp}
+                          </p>
+                        )}
                         {m.strikeReason && (
                           <p className="text-red-700 font-semibold">
                             Último strike: {m.strikeReason}
                           </p>
+                        )}
+                        {Array.isArray(m.strikeHistory) && m.strikeHistory.length > 0 && (
+                          <div className="mt-2 p-2.5 rounded-xl bg-white border border-slate-200 space-y-1">
+                            <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                              Historial de strikes ({m.strikeHistory.length})
+                            </p>
+                            {m.strikeHistory.map((st, idx) => {
+                              const isActive = isStrikeEntryActive(st);
+                              return (
+                                <div key={`${m.id}_st_${idx}`} className="flex flex-wrap items-center justify-between gap-2 text-[11px] border-t border-slate-100 pt-1 first:border-t-0 first:pt-0">
+                                  <span className={isActive ? 'text-slate-800 font-semibold' : 'text-slate-400 line-through'}>
+                                    #{st.strikeNumber} · {st.reason} ({new Date(st.createdAt).toLocaleDateString('es-VE')})
+                                  </span>
+                                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${isActive ? 'bg-amber-100 text-amber-900' : 'bg-slate-100 text-slate-500'}`}>
+                                    {!isActive
+                                      ? st.clearedByName
+                                        ? `Limpiado por ${st.clearedByName}`
+                                        : 'Vencido'
+                                      : st.expiresAt
+                                        ? `Vence ${new Date(st.expiresAt).toLocaleDateString('es-VE')}`
+                                        : 'Permanente'}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
                         )}
                       </div>
 
@@ -1181,12 +1322,38 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           onClick={() => {
                             setStrikeTarget(m);
                             setStrikeReason('');
+                            setStrikeExpireDays(60);
                           }}
                           className="px-3 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white font-bold cursor-pointer"
                         >
                           +1 Strike
                         </button>
-                        {(m.strikes ?? 0) > 0 && (
+                        {(hasExpiredPendingCleanup || (m.strikeHistory && m.strikeHistory.some((st) => isStrikeEntryActive(st) && st.expiresAt))) && (
+                          <button
+                            type="button"
+                            disabled={busyId === `clean_${m.id}`}
+                            onClick={async () => {
+                              setBusyId(`clean_${m.id}`);
+                              try {
+                                const res = await adminCleanupExpiredMerchantStrikes(m, adminName);
+                                showToast(
+                                  'success',
+                                  res.unsuspended
+                                    ? `Strikes vencidos limpiados y ${m.storeName} reactivada (${res.activeStrikes}/3).`
+                                    : `Strikes vencidos revisados para ${m.storeName}. Activos: ${res.activeStrikes}/3.`
+                                );
+                              } catch (err) {
+                                showToast('error', err instanceof Error ? err.message : 'No se pudieron limpiar los strikes vencidos.');
+                              } finally {
+                                setBusyId(null);
+                              }
+                            }}
+                            className="px-3 py-2 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-900 font-bold cursor-pointer"
+                          >
+                            Limpiar vencidos
+                          </button>
+                        )}
+                        {activeStrikesCount > 0 && (
                           <button
                             type="button"
                             disabled={busyId === m.id}
@@ -1204,6 +1371,42 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             className="px-3 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-900 font-bold cursor-pointer"
                           >
                             Reiniciar strikes
+                          </button>
+                        )}
+                        {activeMerchantIpBlock ? (
+                          <button
+                            type="button"
+                            disabled={busyId === `unblock_${activeMerchantIpBlock.ipKey}`}
+                            onClick={async () => {
+                              setBusyId(`unblock_${activeMerchantIpBlock.ipKey}`);
+                              try {
+                                await adminUnblockIp(activeMerchantIpBlock.ipKey, adminActor);
+                                showToast('success', `IP ${activeMerchantIpBlock.ipMask} desbloqueada.`);
+                              } catch (err) {
+                                showToast('error', err instanceof Error ? err.message : 'No se pudo desbloquear la IP.');
+                              } finally {
+                                setBusyId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-emerald-100 hover:bg-emerald-200 text-emerald-900 font-bold cursor-pointer"
+                          >
+                            <LockOpen className="w-3.5 h-3.5" /> Desbloquear IP
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setIpBlockModal({
+                                ipOrKey: m.lastIp || '',
+                                reason: '',
+                                targetUid: m.id,
+                                targetEmail: m.email,
+                                targetName: m.storeName,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-300 font-bold cursor-pointer"
+                          >
+                            <Ban className="w-3.5 h-3.5" /> Bloquear IP
                           </button>
                         )}
                         {!m.suspended ? (
@@ -1240,7 +1443,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         )}
                       </div>
                     </div>
-                  ))}
+                  );
+                  })}
               </div>
             </section>
           )}
@@ -2999,6 +3203,55 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           </select>
                         </div>
 
+                        {(() => {
+                          const combinedText = `${selectedTicket.subject} ${ticketReplies.map((r) => r.text).join(' ')}`;
+                          const ipMatch = /\[IP:\s*(ip_[a-zA-Z0-9_-]+)\]/i.exec(combinedText);
+                          const matchedBlock = blockedIps.find(
+                            (b) =>
+                              b.active &&
+                              ((ipMatch && b.ipKey === ipMatch[1]) ||
+                                (selectedTicket.ownerUid && b.targetUid === selectedTicket.ownerUid) ||
+                                (selectedTicket.ownerEmail && b.targetEmail === selectedTicket.ownerEmail))
+                          );
+                          if (!matchedBlock) return null;
+                          return (
+                            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <div>
+                                <p className="font-extrabold text-rose-950">
+                                  Este ticket corresponde a una IP bloqueada: <span className="font-mono">{matchedBlock.ipMask}</span>
+                                </p>
+                                <p className="text-[11px] text-rose-800">
+                                  Motivo del bloqueo: {matchedBlock.reason}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={busyId === `ticket_unblock_${matchedBlock.ipKey}`}
+                                onClick={async () => {
+                                  setBusyId(`ticket_unblock_${matchedBlock.ipKey}`);
+                                  try {
+                                    await adminUnblockIp(matchedBlock.ipKey, adminActor);
+                                    await addTicketReply({
+                                      ticket: selectedTicket,
+                                      senderRole: 'admin',
+                                      senderName: adminName,
+                                      text: `Tu IP (${matchedBlock.ipMask}) fue desbloqueada tras revisar tu ticket de asistencia.`,
+                                    });
+                                    showToast('success', `IP ${matchedBlock.ipMask} desbloqueada correctamente.`);
+                                  } catch (err) {
+                                    showToast('error', err instanceof Error ? err.message : 'No se pudo desbloquear la IP.');
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                <LockOpen className="w-3.5 h-3.5" /> Desbloquear IP ahora
+                              </button>
+                            </div>
+                          );
+                        })()}
+
                         <div className="space-y-2 max-h-72 overflow-y-auto text-xs">
                           {ticketReplies.map((r) => (
                             <div
@@ -3069,6 +3322,266 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 </div>
               )}
             </section>
+          )}
+
+          {/* 12b. ANTIFRAUDE E IPS BLOQUEADAS */}
+          {section === 'antifraude' && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 tabular-nums">
+                <div className="aev-card p-5">
+                  <p className="text-xs font-bold text-slate-500">Alertas antifraude pendientes</p>
+                  <p className="text-3xl font-extrabold text-rose-700 mt-1">{unresolvedAlertsCount}</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    PIN fallido (3+ intentos) o comprobantes rechazados repetidos
+                  </p>
+                </div>
+                <div className="aev-card p-5">
+                  <p className="text-xs font-bold text-slate-500">IPs bloqueadas activas</p>
+                  <p className="text-3xl font-extrabold text-slate-950 mt-1">{activeBlockedIpsCount}</p>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Los usuarios bloqueados solo ven el formulario de ticket para apelar si fue un error.
+                  </p>
+                </div>
+              </div>
+
+              {/* Bloqueo manual por IP */}
+              <section className="aev-card p-6 space-y-4">
+                <div className="flex items-center gap-2">
+                  <Globe className="w-4 h-4 text-rose-700" />
+                  <h2 className="font-display text-base font-extrabold text-slate-950">
+                    Bloquear IP manualmente
+                  </h2>
+                </div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setBusyId('manual_ip_block');
+                    try {
+                      await adminBlockIp({
+                        ipOrKey: manualBlockIp,
+                        reason: manualBlockReason,
+                        admin: adminActor,
+                      });
+                      setManualBlockIp('');
+                      setManualBlockReason('');
+                      showToast('success', 'Dirección IP bloqueada correctamente.');
+                    } catch (err) {
+                      showToast('error', err instanceof Error ? err.message : 'No se pudo bloquear la IP.');
+                    } finally {
+                      setBusyId(null);
+                    }
+                  }}
+                  className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end text-xs"
+                >
+                  <div>
+                    <label className="block font-bold text-slate-800">IP o clave IP</label>
+                    <input
+                      type="text"
+                      required
+                      value={manualBlockIp}
+                      onChange={(e) => setManualBlockIp(e.target.value)}
+                      placeholder="Ej. 190.201.44.12 o ip_..."
+                      className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block font-bold text-slate-800">Motivo del bloqueo</label>
+                    <input
+                      type="text"
+                      required
+                      value={manualBlockReason}
+                      onChange={(e) => setManualBlockReason(e.target.value)}
+                      placeholder="Ej. Comprobantes falsos o intentos sospechosos"
+                      className="mt-1 w-full px-3 py-2 border border-slate-300 rounded-xl"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busyId === 'manual_ip_block'}
+                    className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    <Ban className="w-3.5 h-3.5" /> Bloquear IP
+                  </button>
+                </form>
+              </section>
+
+              {/* Alertas antifraude */}
+              <section className="aev-card p-6 space-y-4">
+                <h2 className="font-display text-lg font-extrabold text-slate-950">
+                  Alertas antifraude ({antifraudAlerts.length})
+                </h2>
+                {antifraudAlerts.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-6 text-center">No hay alertas antifraude registradas.</p>
+                ) : (
+                  <div className="space-y-3">
+                    {antifraudAlerts.map((al) => {
+                      const alreadyBlocked = blockedIps.some((b) => b.active && b.ipKey === al.ipKey);
+                      return (
+                        <div
+                          key={al.id}
+                          className={`p-4 rounded-2xl border text-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
+                            al.resolved ? 'bg-slate-50 border-slate-200 opacity-80' : 'bg-rose-50/60 border-rose-200'
+                          }`}
+                        >
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white font-extrabold uppercase text-[10px]">
+                                {al.type.replace(/_/g, ' ')}
+                              </span>
+                              <span className="font-extrabold text-sm text-slate-950">
+                                {al.userName} ({al.userRole})
+                              </span>
+                              <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700">
+                                IP: {al.ipMask || al.ipKey || 'N/D'}
+                              </span>
+                              <span className="text-[11px] font-bold text-rose-800">
+                                Intentos: {al.attempts}
+                              </span>
+                              {al.resolved && (
+                                <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 font-bold text-[10px]">
+                                  Resuelta {al.resolvedByName ? `por ${al.resolvedByName}` : ''}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-slate-700">{al.details}</p>
+                            <p className="text-[11px] text-slate-500">
+                              {al.userEmail} · {al.createdAt ? new Date(al.createdAt).toLocaleString('es-VE') : ''}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap gap-2 shrink-0">
+                            {al.ipKey && al.ipKey !== 'unknown' && !alreadyBlocked && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setIpBlockModal({
+                                    ipOrKey: al.ipKey,
+                                    reason: al.details,
+                                    targetUid: al.userUid,
+                                    targetEmail: al.userEmail,
+                                    targetName: al.userName,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 font-bold cursor-pointer"
+                              >
+                                <Ban className="w-3.5 h-3.5" /> Bloquear IP
+                              </button>
+                            )}
+                            {alreadyBlocked && (
+                              <span className="px-2.5 py-1.5 rounded-xl bg-rose-100 text-rose-900 font-bold">
+                                IP ya bloqueada
+                              </span>
+                            )}
+                            {!al.resolved && (
+                              <button
+                                type="button"
+                                disabled={busyId === `res_alert_${al.id}`}
+                                onClick={async () => {
+                                  setBusyId(`res_alert_${al.id}`);
+                                  try {
+                                    await adminResolveAntifraudAlert(al.id, adminName);
+                                    showToast('success', 'Alerta antifraude marcada como resuelta.');
+                                  } catch (err) {
+                                    showToast('error', err instanceof Error ? err.message : 'No se pudo marcar como resuelta.');
+                                  } finally {
+                                    setBusyId(null);
+                                  }
+                                }}
+                                className="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                              >
+                                Marcar resuelta
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              {/* IPs bloqueadas */}
+              <section className="aev-card p-6 space-y-4">
+                <h2 className="font-display text-lg font-extrabold text-slate-950">
+                  Historial y desbloqueo de IPs ({blockedIps.length})
+                </h2>
+                {blockedIps.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-6 text-center">No hay direcciones IP bloqueadas.</p>
+                ) : (
+                  <div className="space-y-3">
+                    {blockedIps.map((bIp) => (
+                      <div
+                        key={bIp.id}
+                        className="p-4 rounded-2xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono font-extrabold text-sm text-slate-950">{bIp.ipMask}</span>
+                            <span className="font-mono text-[10px] text-slate-500">({bIp.ipKey})</span>
+                            <span
+                              className={`px-2 py-0.5 rounded-md font-bold text-[10px] ${
+                                bIp.active ? 'bg-rose-100 text-rose-900' : 'bg-emerald-100 text-emerald-900'
+                              }`}
+                            >
+                              {bIp.active ? 'Bloqueada' : 'Desbloqueada'}
+                            </span>
+                          </div>
+                          {(bIp.targetName || bIp.targetEmail) && (
+                            <p className="text-slate-700 font-semibold">
+                              Usuario asociado: {bIp.targetName || 'N/D'} {bIp.targetEmail ? `(${bIp.targetEmail})` : ''}
+                            </p>
+                          )}
+                          <p className="text-slate-700">Motivo: {bIp.reason}</p>
+                          <p className="text-[11px] text-slate-500">
+                            Bloqueado por {bIp.blockedByName || 'Admin'}
+                            {!bIp.active && bIp.unblockedByName
+                              ? ` · Desbloqueado por ${bIp.unblockedByName}`
+                              : ''}
+                          </p>
+                        </div>
+                        <div className="shrink-0">
+                          {bIp.active ? (
+                            <button
+                              type="button"
+                              disabled={busyId === `unblock_${bIp.ipKey}`}
+                              onClick={async () => {
+                                setBusyId(`unblock_${bIp.ipKey}`);
+                                try {
+                                  await adminUnblockIp(bIp.ipKey, adminActor);
+                                  showToast('success', `IP ${bIp.ipMask} desbloqueada.`);
+                                } catch (err) {
+                                  showToast('error', err instanceof Error ? err.message : 'No se pudo desbloquear la IP.');
+                                } finally {
+                                  setBusyId(null);
+                                }
+                              }}
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              <LockOpen className="w-3.5 h-3.5" /> Desbloquear IP
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setIpBlockModal({
+                                  ipOrKey: bIp.ipKey,
+                                  reason: bIp.reason,
+                                  targetUid: bIp.targetUid,
+                                  targetEmail: bIp.targetEmail,
+                                  targetName: bIp.targetName,
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-amber-300 font-bold cursor-pointer"
+                            >
+                              <Lock className="w-3.5 h-3.5" /> Volver a bloquear
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
           )}
 
           {/* 13. CONSULTAS DE "¿NECESITAS AYUDA?" */}
@@ -3149,54 +3662,137 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           {/* 14. IA LOCAL (CONSOLA DIRECTA CON CAMPO DE TEXTO) */}
           {section === 'ia_local' && <LocalAiConsolePanel onNotify={showToast} />}
 
-          {/* 15. NOTIFICACIONES */}
+          {/* 15. NOTIFICACIONES Y BANNER GLOBAL */}
           {section === 'notificaciones' && (
-            <section className="aev-card p-6 max-w-2xl space-y-4">
-              <h2 className="font-display text-lg font-extrabold text-slate-950">Enviar notificaciones</h2>
-              <form onSubmit={handleSendBroadcast} className="space-y-3 text-xs">
-                <div>
-                  <label className="block font-bold text-slate-800">Destinatario</label>
-                  <select
-                    value={notifAudience}
-                    onChange={(e) => setNotifAudience(e.target.value as typeof notifAudience)}
-                    className="mt-1 w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl"
-                  >
-                    <option value="all_buyers">Todos los compradores ({buyers.length})</option>
-                    <option value="all_merchants">Todos los comercios ({merchants.length})</option>
-                    <option value="uid">Usuario específico (UID)</option>
-                  </select>
-                </div>
-                {notifAudience === 'uid' && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+              <section className="aev-card p-6 space-y-4">
+                <h2 className="font-display text-lg font-extrabold text-slate-950">Enviar notificaciones</h2>
+                <form onSubmit={handleSendBroadcast} className="space-y-3 text-xs">
+                  <div>
+                    <label className="block font-bold text-slate-800">Destinatario</label>
+                    <select
+                      value={notifAudience}
+                      onChange={(e) => setNotifAudience(e.target.value as typeof notifAudience)}
+                      className="mt-1 w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl"
+                    >
+                      <option value="all_buyers">Todos los compradores ({buyers.length})</option>
+                      <option value="all_merchants">Todos los comercios ({merchants.length})</option>
+                      <option value="uid">Usuario específico (UID)</option>
+                    </select>
+                  </div>
+                  {notifAudience === 'uid' && (
+                    <input
+                      type="text"
+                      required
+                      value={notifTargetUid}
+                      onChange={(e) => setNotifTargetUid(e.target.value)}
+                      placeholder="UID de Firebase Auth del destinatario"
+                      className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
+                    />
+                  )}
                   <input
                     type="text"
                     required
-                    value={notifTargetUid}
-                    onChange={(e) => setNotifTargetUid(e.target.value)}
-                    placeholder="UID de Firebase Auth del destinatario"
-                    className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
+                    value={notifTitle}
+                    onChange={(e) => setNotifTitle(e.target.value)}
+                    placeholder="Título del aviso"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl"
                   />
-                )}
-                <input
-                  type="text"
-                  required
-                  value={notifTitle}
-                  onChange={(e) => setNotifTitle(e.target.value)}
-                  placeholder="Título del aviso"
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl"
-                />
-                <textarea
-                  rows={3}
-                  required
-                  value={notifBody}
-                  onChange={(e) => setNotifBody(e.target.value)}
-                  placeholder="Mensaje..."
-                  className="w-full px-3 py-2 border border-slate-300 rounded-xl"
-                />
-                <button type="submit" disabled={busyId === 'notif'} className="px-5 py-2.5 aev-btn-primary">
-                  Enviar notificación ahora
-                </button>
-              </form>
-            </section>
+                  <textarea
+                    rows={3}
+                    required
+                    value={notifBody}
+                    onChange={(e) => setNotifBody(e.target.value)}
+                    placeholder="Mensaje..."
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                  />
+                  <button type="submit" disabled={busyId === 'notif'} className="px-5 py-2.5 aev-btn-primary">
+                    Enviar notificación ahora
+                  </button>
+                </form>
+              </section>
+
+              <section className="aev-card p-6 space-y-4">
+                <div className="flex items-center gap-2">
+                  <Megaphone className="w-5 h-5 text-amber-600" />
+                  <div>
+                    <h2 className="font-display text-lg font-extrabold text-slate-950">
+                      Banner de aviso global (en tiempo real)
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Se muestra automáticamente en la parte superior a todos los usuarios conectados.
+                    </p>
+                  </div>
+                </div>
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setBusyId('global_banner');
+                    try {
+                      await adminSaveGlobalBanner(
+                        {
+                          active: globalBannerActive,
+                          level: globalBannerLevel,
+                          title: globalBannerTitle,
+                          message: globalBannerMsg,
+                        },
+                        adminActor
+                      );
+                      showToast(
+                        'success',
+                        globalBannerActive ? 'Banner global activado y publicado.' : 'Banner global desactivado.'
+                      );
+                    } catch (err) {
+                      showToast('error', err instanceof Error ? err.message : 'No se pudo guardar el banner global.');
+                    } finally {
+                      setBusyId(null);
+                    }
+                  }}
+                  className="space-y-3 text-xs"
+                >
+                  <label className="flex items-center gap-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200 font-bold text-slate-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={globalBannerActive}
+                      onChange={(e) => setGlobalBannerActive(e.target.checked)}
+                      className="w-4 h-4 accent-amber-500"
+                    />
+                    Mostrar banner global activo en toda la app
+                  </label>
+                  <div>
+                    <label className="block font-bold text-slate-800">Nivel de prioridad</label>
+                    <select
+                      value={globalBannerLevel}
+                      onChange={(e) => setGlobalBannerLevel(e.target.value as 'info' | 'warning' | 'urgent')}
+                      className="mt-1 w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl"
+                    >
+                      <option value="info">Informativo (azul · descartable)</option>
+                      <option value="warning">Preventivo (ámbar · fijo)</option>
+                      <option value="urgent">Urgente (rojo · fijo)</option>
+                    </select>
+                  </div>
+                  <input
+                    type="text"
+                    required={globalBannerActive}
+                    value={globalBannerTitle}
+                    onChange={(e) => setGlobalBannerTitle(e.target.value)}
+                    placeholder="Título corto (Ej. Mantenimiento bancario o Promo nacional)"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                  />
+                  <textarea
+                    rows={3}
+                    required={globalBannerActive}
+                    value={globalBannerMsg}
+                    onChange={(e) => setGlobalBannerMsg(e.target.value)}
+                    placeholder="Mensaje completo para compradores y vendedores..."
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+                  />
+                  <button type="submit" disabled={busyId === 'global_banner'} className="px-5 py-2.5 aev-btn-dark">
+                    {busyId === 'global_banner' ? 'Guardando...' : 'Guardar banner global'}
+                  </button>
+                </form>
+              </section>
+            </div>
           )}
 
           {/* 16. PIN (RECUPERACIÓN DE PIN Y CÓDIGOS OCULTOS DE 4 DÍGITOS) */}
@@ -3959,10 +4555,15 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
             onSubmit={async (e) => {
               e.preventDefault();
               try {
-                const res = await adminAddMerchantStrike(strikeTarget, strikeReason, {
-                  uid: adminUid,
-                  name: adminName,
-                });
+                const res = await adminAddMerchantStrike(
+                  strikeTarget,
+                  strikeReason,
+                  {
+                    uid: adminUid,
+                    name: adminName,
+                  },
+                  strikeExpireDays
+                );
                 showToast(
                   'success',
                   res.autoSuspended
@@ -3981,8 +4582,21 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               Aplicar strike a {strikeTarget.storeName}
             </h3>
             <p className="text-slate-600">
-              Strikes actuales: <strong>{strikeTarget.strikes ?? 0}/3</strong>. Al llegar a 3 strikes, la cuenta se suspende automáticamente y deberá comunicarse por ticket con soporte humano.
+              Strikes activos: <strong>{countActiveMerchantStrikes(strikeTarget.strikeHistory, strikeTarget.strikes ?? 0)}/3</strong>. Al llegar a 3 strikes activos, la cuenta se suspende automáticamente y deberá comunicarse por ticket con soporte humano.
             </p>
+            <div>
+              <label className="block font-bold text-slate-800 mb-1">Vigencia / vencimiento del strike</label>
+              <select
+                value={strikeExpireDays}
+                onChange={(e) => setStrikeExpireDays(Number(e.target.value))}
+                className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl"
+              >
+                <option value={30}>Expira en 30 días</option>
+                <option value={60}>Expira en 60 días</option>
+                <option value={90}>Expira en 90 días</option>
+                <option value={0}>Permanente (sin vencimiento)</option>
+              </select>
+            </div>
             <textarea
               required
               rows={3}
@@ -4000,7 +4614,81 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 Cancelar
               </button>
               <button type="submit" className="px-4 py-2 rounded-xl bg-orange-600 text-white font-bold cursor-pointer">
-                Aplicar strike ({Math.min(3, (strikeTarget.strikes ?? 0) + 1)}/3)
+                Aplicar strike ({Math.min(3, countActiveMerchantStrikes(strikeTarget.strikeHistory, strikeTarget.strikes ?? 0) + 1)}/3)
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Bloquear IP */}
+      {ipBlockModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setBusyId('modal_ip_block');
+              try {
+                await adminBlockIp({
+                  ipOrKey: ipBlockModal.ipOrKey,
+                  reason: ipBlockModal.reason,
+                  targetUid: ipBlockModal.targetUid,
+                  targetEmail: ipBlockModal.targetEmail,
+                  targetName: ipBlockModal.targetName,
+                  admin: adminActor,
+                });
+                showToast('success', `IP bloqueada correctamente.`);
+                setIpBlockModal(null);
+              } catch (err) {
+                showToast('error', err instanceof Error ? err.message : 'No se pudo bloquear la IP.');
+              } finally {
+                setBusyId(null);
+              }
+            }}
+            className="w-full max-w-md aev-card p-6 space-y-3 text-xs"
+          >
+            <h3 className="font-display text-base font-extrabold text-slate-950">
+              Bloquear IP {ipBlockModal.targetName ? `· ${ipBlockModal.targetName}` : ''}
+            </h3>
+            <p className="text-slate-600">
+              Al bloquear esta IP, los usuarios desde esa conexión solo verán la pantalla de bloqueo con acceso a ticket de asistencia para solicitar desbloqueo.
+            </p>
+            <div>
+              <label className="block font-bold text-slate-800 mb-1">Dirección IP o clave IP *</label>
+              <input
+                type="text"
+                required
+                value={ipBlockModal.ipOrKey}
+                onChange={(e) => setIpBlockModal((prev) => (prev ? { ...prev, ipOrKey: e.target.value } : null))}
+                placeholder="Ej. 190.201.44.12 o ip_190_201_44_12"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl font-mono"
+              />
+            </div>
+            <div>
+              <label className="block font-bold text-slate-800 mb-1">Motivo del bloqueo *</label>
+              <textarea
+                required
+                rows={3}
+                value={ipBlockModal.reason}
+                onChange={(e) => setIpBlockModal((prev) => (prev ? { ...prev, reason: e.target.value } : null))}
+                placeholder="Describe el motivo del bloqueo IP..."
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setIpBlockModal(null)}
+                className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={busyId === 'modal_ip_block'}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer disabled:opacity-50"
+              >
+                Confirmar bloqueo IP
               </button>
             </div>
           </form>

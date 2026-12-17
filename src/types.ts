@@ -76,7 +76,10 @@ export type NotificationEventKey =
   | 'pedido_cancelado'
   | 'reembolso_procesado'
   | 'transferencia_comercio'
-  | 'soporte_tickets';
+  | 'soporte_tickets'
+  | 'rifa_resultado'
+  | 'alerta_stock'
+  | 'alerta_antifraude';
 
 export type NotificationPreferences = Record<NotificationEventKey, boolean>;
 
@@ -105,6 +108,7 @@ export interface BuyerAccount {
   accountApprovalStatus?: AccountApprovalStatus;
   accountRejectionReason?: string;
   notificationPrefs: NotificationPreferences;
+  lastIp?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -186,6 +190,7 @@ export interface MerchantAccount {
   ratingAverage: number;
   ratingCount: number;
   devices: DeviceRecord[];
+  lastIp?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -196,6 +201,10 @@ export interface MerchantStrikeEntry {
   adminUid: string;
   adminName: string;
   createdAt: string;
+  expiresAt?: string;
+  expired?: boolean;
+  clearedByName?: string;
+  clearedAt?: string;
 }
 
 export interface AccountCreationRequest {
@@ -340,6 +349,10 @@ export interface Product {
   available: boolean;
   exchangeRate: number | null;
   stock: number;
+  minStockAlert?: number;
+  comboSummary?: string;
+  bulkDiscountMinQty?: number | null;
+  bulkDiscountPercent?: number | null;
   salesCount?: number;
   ratingAverage?: number;
   ratingCount?: number;
@@ -404,6 +417,7 @@ export interface PublicStoreDirectoryItem {
   deliveryEnabled: boolean;
   deliveryConfig: DeliveryConfig;
   scheduleSummary: string;
+  schedule?: StoreScheduleDay[];
   logoUrl: string;
   whatsappPublic: string;
   verified: boolean;
@@ -423,6 +437,9 @@ export interface CartItem {
   unitPriceUsd: number;
   quantity: number;
   maxStock: number;
+  comboSummary?: string;
+  bulkDiscountMinQty?: number | null;
+  bulkDiscountPercent?: number | null;
 }
 
 export type SubOrderStatus =
@@ -1178,5 +1195,91 @@ export interface OfflineScreenConfig {
   updatedAt?: string;
 }
 
+export interface GlobalBannerConfig {
+  active: boolean;
+  title: string;
+  message: string;
+  level: 'info' | 'warning' | 'urgent';
+  updatedByUid?: string;
+  updatedByName?: string;
+  updatedAt?: string;
+}
 
+export interface FavoriteItemRecord {
+  id: string;
+  buyerUid: string;
+  kind: 'producto' | 'tienda';
+  targetId: string;
+  merchantId: string;
+  targetName: string;
+  targetSlug?: string;
+  imageUrl?: string;
+  createdAt: string;
+}
 
+export interface RaffleRecord {
+  id: string;
+  merchantId: string;
+  storeName: string;
+  storeSlug: string;
+  storeVerified: boolean;
+  title: string;
+  description: string;
+  productsText: string;
+  productIds: string[];
+  imageUrl: string;
+  totalNumbers: number;
+  ticketPriceUsd: number;
+  soldCount: number;
+  status: 'activa' | 'finalizada' | 'cancelada';
+  winnerNumber?: number | null;
+  winnerBuyerUid?: string | null;
+  winnerBuyerName?: string | null;
+  drawnAt?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RaffleEntryRecord {
+  id: string;
+  raffleId: string;
+  merchantId: string;
+  number: number;
+  buyerUid: string;
+  buyerAlias: string;
+  paymentReference?: string;
+  createdAt: string;
+}
+
+export interface IpBlockRecord {
+  id: string;
+  ipKey: string;
+  ipMask: string;
+  active: boolean;
+  reason: string;
+  targetUid?: string;
+  targetEmail?: string;
+  targetName?: string;
+  blockedByUid?: string;
+  blockedByName?: string;
+  unblockedByName?: string;
+  unblockedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AntifraudAlertRecord {
+  id: string;
+  type: 'pin_fallido' | 'comprobante_rechazado' | 'acceso_sospechoso';
+  userUid: string;
+  userEmail: string;
+  userName: string;
+  userRole: string;
+  ipKey: string;
+  ipMask: string;
+  attempts: number;
+  details: string;
+  resolved: boolean;
+  resolvedByName?: string;
+  createdAt: string;
+}

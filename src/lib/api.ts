@@ -49,11 +49,14 @@ import {
   storage,
 } from './firebase';
 import {
+  calculateCartItemEffectivePricing,
   calculateSubOrderFinancials,
   canBuyerCancelDirectly,
+  countActiveMerchantStrikes,
   defaultNotificationPreferences,
   isAdult18Plus,
   isStoreDeliveryAvailable,
+  isStoreOpenNow,
   isValidProductBarcode,
   isValidSubOrderTransition,
   normalizeBarcodeValue,
@@ -93,6 +96,7 @@ import type {
   AiProviderId,
   AiProviderRuntimeSummary,
   AiQuestionLog,
+  AntifraudAlertRecord,
   AuditLogEntry,
   BuyerAccount,
   BuyerKycSession,
@@ -113,13 +117,16 @@ import type {
   DocType,
   ExchangeRateInfo,
   ExternalAiProviderId,
+  FavoriteItemRecord,
   GeoAddressAnalysis,
   GeoCheckResult,
   GeoSearchResult,
+  GlobalBannerConfig,
   GoogleImageOption,
   HelpAssistantResponse,
   HelpChatMessage,
   IdentityVerificationResult,
+  IpBlockRecord,
   LegalAccountingRecord,
   LocalAiChatResponse,
   LocalAiStateSummary,
@@ -146,6 +153,8 @@ import type {
   ProductModerationResult,
   PublicStoreDirectoryItem,
   PublicStorePreview,
+  RaffleEntryRecord,
+  RaffleRecord,
   RefundRecord,
   SeniatVerificationResult,
   StoreChatMessage,
@@ -1651,7 +1660,23 @@ function mapFirestoreMerchant(
     suspended: Boolean(data.cuenta_suspendida),
     suspensionReason: typeof data.suspension_motivo === 'string' && data.suspension_motivo ? data.suspension_motivo : undefined,
     suspendedUntil: typeof data.suspension_hasta === 'string' && data.suspension_hasta ? data.suspension_hasta : undefined,
-    strikes: Math.max(0, Math.floor(Number(data.strikes || 0))),
+    strikes: (() => {
+      const mappedHistory: MerchantStrikeEntry[] = Array.isArray(data.strike_historial)
+        ? (data.strike_historial as Array<Record<string, unknown>>).map((entry, idx) => ({
+            strikeNumber: Math.max(1, Math.floor(Number(entry.strike_numero ?? entry.strikeNumber ?? idx + 1))),
+            reason: String(entry.motivo ?? entry.reason ?? ''),
+            adminUid: String(entry.admin_uid ?? entry.adminUid ?? ''),
+            adminName: String(entry.admin_nombre ?? entry.adminName ?? 'Administración'),
+            createdAt: toIsoDate(entry.fecha ?? entry.createdAt),
+            expiresAt: typeof entry.vence_at === 'string' && entry.vence_at ? entry.vence_at : undefined,
+            expired: Boolean(entry.expirado),
+            clearedByName: typeof entry.limpiado_por === 'string' && entry.limpiado_por ? entry.limpiado_por : undefined,
+            clearedAt: typeof entry.limpiado_at === 'string' && entry.limpiado_at ? entry.limpiado_at : undefined,
+          }))
+        : [];
+      const fallback = Math.max(0, Math.floor(Number(data.strikes || 0)));
+      return mappedHistory.length > 0 ? countActiveMerchantStrikes(mappedHistory, fallback) : fallback;
+    })(),
     strikeReason: typeof data.strike_motivo === 'string' && data.strike_motivo ? data.strike_motivo : undefined,
     strikeHistory: Array.isArray(data.strike_historial)
       ? (data.strike_historial as Array<Record<string, unknown>>).map((entry, idx) => ({
@@ -1660,6 +1685,10 @@ function mapFirestoreMerchant(
           adminUid: String(entry.admin_uid ?? entry.adminUid ?? ''),
           adminName: String(entry.admin_nombre ?? entry.adminName ?? 'Administración'),
           createdAt: toIsoDate(entry.fecha ?? entry.createdAt),
+          expiresAt: typeof entry.vence_at === 'string' && entry.vence_at ? entry.vence_at : undefined,
+          expired: Boolean(entry.expirado),
+          clearedByName: typeof entry.limpiado_por === 'string' && entry.limpiado_por ? entry.limpiado_por : undefined,
+          clearedAt: typeof entry.limpiado_at === 'string' && entry.limpiado_at ? entry.limpiado_at : undefined,
         }))
       : [],
     accountStatus:
@@ -1684,6 +1713,7 @@ function mapFirestoreMerchant(
     ratingAverage: Number(data.calificacion_promedio || 0),
     ratingCount: Number(data.calificacion_total || 0),
     devices,
+    lastIp: typeof data.ultimo_ip === 'string' && data.ultimo_ip ? data.ultimo_ip : undefined,
     createdAt: toIsoDate(data.created_at),
     updatedAt: toIsoDate(data.updated_at),
   };
@@ -1736,6 +1766,7 @@ function mapFirestoreBuyer(uid: string, d: Record<string, unknown>): BuyerAccoun
         ? d.aprobacion_motivo
         : undefined,
     notificationPrefs: { ...defaultNotificationPreferences(), ...prefsRaw },
+    lastIp: typeof d.ultimo_ip === 'string' && d.ultimo_ip ? d.ultimo_ip : undefined,
     createdAt: toIsoDate(d.created_at),
     updatedAt: toIsoDate(d.updated_at),
   };
@@ -3809,6 +3840,19 @@ function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid = '')
     available: p.disponible !== false && !p.bloqueado_admin,
     exchangeRate: rawRate > 0 ? rawRate : null,
     stock: rawStock,
+    minStockAlert:
+      typeof p.alerta_stock_minimo === 'number' && Number.isFinite(p.alerta_stock_minimo)
+        ? Math.max(0, Math.floor(p.alerta_stock_minimo))
+        : 5,
+    comboSummary: typeof p.combo_resumen === 'string' && p.combo_resumen.trim() ? p.combo_resumen.trim() : undefined,
+    bulkDiscountMinQty:
+      typeof p.descuento_cantidad_min === 'number' && p.descuento_cantidad_min >= 2
+        ? Math.floor(p.descuento_cantidad_min)
+        : null,
+    bulkDiscountPercent:
+      typeof p.descuento_cantidad_pct === 'number' && p.descuento_cantidad_pct > 0
+        ? p.descuento_cantidad_pct
+        : null,
     salesCount: Number(p.ventas_totales || 0),
     ratingAverage: Number(p.calificacion_promedio || 0),
     ratingCount: Number(p.calificacion_total || 0),
@@ -4195,6 +4239,10 @@ export async function createProduct(payload: {
   price: number;
   currency: 'USD' | 'VES';
   stock: number;
+  minStockAlert?: number;
+  comboSummary?: string;
+  bulkDiscountMinQty?: number | null;
+  bulkDiscountPercent?: number | null;
   packageCostUsd?: number | null;
   packageUnits?: number | null;
   unitCostUsd?: number | null;
@@ -4220,6 +4268,19 @@ export async function createProduct(payload: {
   const cleanCategory = payload.category.trim().slice(0, 60);
   const cleanSubcategory = payload.subcategory.trim().slice(0, 80);
   const cleanStock = Math.floor(Number(payload.stock));
+  const cleanMinStock =
+    typeof payload.minStockAlert === 'number' && Number.isFinite(payload.minStockAlert)
+      ? Math.max(0, Math.min(100000, Math.floor(payload.minStockAlert)))
+      : 5;
+  const cleanCombo = (payload.comboSummary || '').trim().slice(0, 200);
+  const cleanBulkMin =
+    typeof payload.bulkDiscountMinQty === 'number' && payload.bulkDiscountMinQty >= 2
+      ? Math.min(1000, Math.floor(payload.bulkDiscountMinQty))
+      : null;
+  const cleanBulkPct =
+    cleanBulkMin && typeof payload.bulkDiscountPercent === 'number' && payload.bulkDiscountPercent > 0
+      ? Math.min(80, round2(payload.bulkDiscountPercent))
+      : null;
 
   if (cleanName.length < 2) throw new Error('El nombre del producto debe tener al menos 2 caracteres.');
   if (cleanDescription.length < 5) throw new Error('La descripción debe tener al menos 5 caracteres.');
@@ -4300,6 +4361,10 @@ export async function createProduct(payload: {
     revisado_por_nombre: approvedByGemini ? 'IA Gemini AlExpressVE' : '',
     tasa_usd_ves: rate ?? 0,
     stock: cleanStock,
+    alerta_stock_minimo: cleanMinStock,
+    combo_resumen: cleanCombo,
+    descuento_cantidad_min: cleanBulkMin,
+    descuento_cantidad_pct: cleanBulkPct,
     ventas_totales: 0,
     calificacion_promedio: 0,
     calificacion_total: 0,
@@ -4365,6 +4430,10 @@ export async function updateProduct(payload: {
   price: number;
   currency: 'USD' | 'VES';
   stock: number;
+  minStockAlert?: number;
+  comboSummary?: string;
+  bulkDiscountMinQty?: number | null;
+  bulkDiscountPercent?: number | null;
   packageCostUsd?: number | null;
   packageUnits?: number | null;
   unitCostUsd?: number | null;
@@ -4384,6 +4453,28 @@ export async function updateProduct(payload: {
   const cleanCategory = payload.category.trim().slice(0, 60);
   const cleanSubcategory = payload.subcategory.trim().slice(0, 80);
   const cleanStock = Math.floor(Number(payload.stock));
+  const cleanMinStock =
+    typeof payload.minStockAlert === 'number' && Number.isFinite(payload.minStockAlert)
+      ? Math.max(0, Math.min(100000, Math.floor(payload.minStockAlert)))
+      : payload.product.minStockAlert ?? 5;
+  const cleanCombo =
+    payload.comboSummary !== undefined
+      ? payload.comboSummary.trim().slice(0, 200)
+      : payload.product.comboSummary || '';
+  const cleanBulkMin =
+    payload.bulkDiscountMinQty !== undefined
+      ? typeof payload.bulkDiscountMinQty === 'number' && payload.bulkDiscountMinQty >= 2
+        ? Math.min(1000, Math.floor(payload.bulkDiscountMinQty))
+        : null
+      : payload.product.bulkDiscountMinQty ?? null;
+  const cleanBulkPct =
+    cleanBulkMin && payload.bulkDiscountPercent !== undefined
+      ? typeof payload.bulkDiscountPercent === 'number' && payload.bulkDiscountPercent > 0
+        ? Math.min(80, round2(payload.bulkDiscountPercent))
+        : null
+      : cleanBulkMin
+        ? payload.product.bulkDiscountPercent ?? null
+        : null;
 
   if (!isValidProductBarcode(cleanBarcode)) {
     throw new Error('Escanea o ingresa un código de barras válido (4 a 64 caracteres).');
@@ -4417,6 +4508,7 @@ export async function updateProduct(payload: {
   }
   const nextAdminApproved = nextApprovalStatus === 'approved';
   const nextAvailable = cleanStock > 0 ? payload.available !== false : false;
+  const offerActive = Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0);
 
   const pkgCost = typeof payload.packageCostUsd === 'number' ? round2(Math.max(0, payload.packageCostUsd)) : payload.product.packageCostUsd ?? 0;
   const pkgUnits = typeof payload.packageUnits === 'number' && payload.packageUnits >= 1 ? Math.floor(payload.packageUnits) : payload.product.packageUnits ?? 1;
@@ -4439,11 +4531,8 @@ export async function updateProduct(payload: {
     costo_unitario: unitCost,
     porcentaje_ganancia: profitPct,
     comision_tienda_pct: commPct,
-    en_oferta: Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0),
-    precio_oferta_usd:
-      payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0
-        ? round2(payload.offerPriceUsd)
-        : 0,
+    en_oferta: offerActive,
+    precio_oferta_usd: offerActive && payload.offerPriceUsd ? round2(payload.offerPriceUsd) : 0,
     disponible: nextAvailable,
     estado_aprobacion: nextApprovalStatus,
     aprobado_admin: nextAdminApproved,
@@ -4460,6 +4549,10 @@ export async function updateProduct(payload: {
       : {}),
     tasa_usd_ves: rate,
     stock: cleanStock,
+    alerta_stock_minimo: cleanMinStock,
+    combo_resumen: cleanCombo,
+    descuento_cantidad_min: cleanBulkMin,
+    descuento_cantidad_pct: cleanBulkPct,
     updated_at: serverTimestamp(),
   };
 
@@ -4481,6 +4574,28 @@ export async function updateProduct(payload: {
     });
   }
 
+  if (cleanStock <= cleanMinStock) {
+    void sendNotification({
+      targetUid: user.uid,
+      targetRole: 'vendedor',
+      eventKey: 'alerta_stock',
+      title: `Stock bajo: ${cleanName}`,
+      body: `Quedan ${cleanStock} unidad(es) de "${cleanName}" (mínimo configurado: ${cleanMinStock}). Repón tu inventario pronto.`,
+      linkModule: 'comercios',
+      referenceId: payload.product.id,
+    });
+  }
+
+  if (offerActive && !payload.product.isOffer) {
+    void notifyStoreFavoritesOnOffer({
+      merchantId: payload.product.merchantId,
+      storeName: payload.product.storeName,
+      productId: payload.product.id,
+      productName: cleanName,
+      offerPriceUsd: payload.offerPriceUsd || priceUsd,
+    });
+  }
+
   return {
     moderation,
     product: {
@@ -4499,14 +4614,18 @@ export async function updateProduct(payload: {
       unitCostUsd: unitCost > 0 ? unitCost : null,
       profitMarginPercent: profitPct,
       storeCommissionPercent: commPct,
-      isOffer: Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0),
-      offerPriceUsd: payload.isOffer && payload.offerPriceUsd ? round2(payload.offerPriceUsd) : null,
+      isOffer: offerActive,
+      offerPriceUsd: offerActive && payload.offerPriceUsd ? round2(payload.offerPriceUsd) : null,
       available: nextAvailable,
       approvalStatus: nextApprovalStatus,
       adminApproved: nextAdminApproved,
       moderatedByAi: approvedByGemini ? 'gemini' : 'human_admin',
       moderationSummary: moderation.reason,
       stock: cleanStock,
+      minStockAlert: cleanMinStock,
+      comboSummary: cleanCombo || undefined,
+      bulkDiscountMinQty: cleanBulkMin,
+      bulkDiscountPercent: cleanBulkPct,
     },
   };
 }
@@ -4542,6 +4661,7 @@ export async function listActivePublicStores(): Promise<PublicStoreDirectoryItem
           deliveryEnabled: Boolean(data.delivery_habilitado),
           deliveryConfig: parseDeliveryConfig(data),
           scheduleSummary: String(data.horarios_resumen || 'Lun - Sáb: 8:00 AM - 6:00 PM'),
+          schedule: parseStoreSchedule(data),
           logoUrl: String(data.foto_perfil || ''),
           whatsappPublic: String(data.whatsapp_publico || ''),
           verified: Boolean(data.verificado),
@@ -4989,6 +5109,12 @@ export async function submitMultiStoreCheckout(payload: {
         `La tienda "${g.storeName}" no tiene delivery activo. No se pueden procesar compras; solo observar y calificar.`
       );
     }
+    const openStatus = isStoreOpenNow(parseStoreSchedule(sData));
+    if (!openStatus.isOpen) {
+      throw new Error(
+        `La tienda "${g.storeName}" se encuentra ${openStatus.label.toLowerCase()}. Vuelve cuando esté abierta para hacer tu pedido.`
+      );
+    }
   }
 
   const proofUrl = await uploadAsset(payload.proofFile, user.uid, 'comprobante');
@@ -5024,7 +5150,15 @@ export async function submitMultiStoreCheckout(payload: {
           merchantId: g.merchantId,
           storeSlug: g.storeSlug,
           productsSubtotalUsd: round2(
-            g.items.reduce((acc, item) => acc + item.unitPriceUsd * item.quantity, 0)
+            g.items.reduce((acc, item) => {
+              const p = calculateCartItemEffectivePricing({
+                unitPriceUsd: item.unitPriceUsd,
+                quantity: item.quantity,
+                bulkDiscountMinQty: item.bulkDiscountMinQty,
+                bulkDiscountPercent: item.bulkDiscountPercent,
+              });
+              return acc + p.lineSubtotalUsd;
+            }, 0)
           ),
           deliveryCostUsd: g.deliveryCostUsd,
         })),
@@ -5056,9 +5190,13 @@ export async function submitMultiStoreCheckout(payload: {
     const subRef = subOrderRefs[i];
     const productsUsd = round2(
       group.items.reduce((acc, item) => {
-        const unit = Number.isFinite(Number(item.unitPriceUsd)) ? Math.max(0, Number(item.unitPriceUsd)) : 0;
-        const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
-        return acc + unit * qty;
+        const p = calculateCartItemEffectivePricing({
+          unitPriceUsd: Number.isFinite(Number(item.unitPriceUsd)) ? Math.max(0, Number(item.unitPriceUsd)) : 0,
+          quantity: Math.max(1, Math.floor(Number(item.quantity) || 1)),
+          bulkDiscountMinQty: item.bulkDiscountMinQty,
+          bulkDiscountPercent: item.bulkDiscountPercent,
+        });
+        return acc + p.lineSubtotalUsd;
       }, 0)
     );
     const rawFin =
@@ -5087,14 +5225,19 @@ export async function submitMultiStoreCheckout(payload: {
       ubicacion_lng: payload.deliveryLocation.lng,
       zona_delivery: group.deliveryZoneLabel,
       productos: group.items.map((it) => {
-        const unit = Number.isFinite(Number(it.unitPriceUsd)) ? Math.max(0, round2(Number(it.unitPriceUsd))) : 0;
         const qty = Math.max(1, Math.floor(Number(it.quantity) || 1));
+        const p = calculateCartItemEffectivePricing({
+          unitPriceUsd: Number.isFinite(Number(it.unitPriceUsd)) ? Math.max(0, Number(it.unitPriceUsd)) : 0,
+          quantity: qty,
+          bulkDiscountMinQty: it.bulkDiscountMinQty,
+          bulkDiscountPercent: it.bulkDiscountPercent,
+        });
         return {
           producto_id: it.productId,
           nombre: (it.productName || 'Producto').trim().slice(0, 140) || 'Producto',
           cantidad: qty,
-          precio_usd: unit,
-          subtotal_usd: round2(unit * qty),
+          precio_usd: p.effectiveUnitPriceUsd,
+          subtotal_usd: p.lineSubtotalUsd,
           imagen_url: it.imageUrl || '',
         };
       }),
@@ -5152,6 +5295,14 @@ export async function submitMultiStoreCheckout(payload: {
     qtyByProductId.set(it.productId, (qtyByProductId.get(it.productId) || 0) + Math.max(1, Math.floor(it.quantity)));
   }
 
+  const lowStockWarnings: Array<{
+    merchantId: string;
+    productId: string;
+    productName: string;
+    nextStock: number;
+    minStock: number;
+  }> = [];
+
   try {
     await withTimeout(
       runTransaction(db, async (tx) => {
@@ -5181,6 +5332,19 @@ export async function submitMultiStoreCheckout(payload: {
             );
           }
           const nextStock = currentStock - qtyNeeded;
+          const minStock =
+            typeof pData.alerta_stock_minimo === 'number' && Number.isFinite(pData.alerta_stock_minimo)
+              ? Math.max(0, Math.floor(pData.alerta_stock_minimo))
+              : 5;
+          if (nextStock <= minStock) {
+            lowStockWarnings.push({
+              merchantId: String(pData.vendedor_uid || ''),
+              productId: pid,
+              productName: String(pData.nombre || 'Producto'),
+              nextStock,
+              minStock,
+            });
+          }
           const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
           updates.push({
             ref: doc(db, COLLECTIONS.PRODUCTS, pid),
@@ -5229,6 +5393,19 @@ export async function submitMultiStoreCheckout(payload: {
       body: `Ref. ${payload.paymentReference} por $${grandTotalUsd.toFixed(2)} (${payload.storeGroups.length} tienda${payload.storeGroups.length === 1 ? '' : 's'}) listo para verificar.`,
       referenceId: masterRef.id,
     }),
+    ...lowStockWarnings
+      .filter((w) => w.merchantId)
+      .map((w) =>
+        sendNotification({
+          targetUid: w.merchantId,
+          targetRole: 'vendedor',
+          eventKey: 'alerta_stock',
+          title: `Stock bajo: ${w.productName}`,
+          body: `Quedan ${w.nextStock} unidad(es) de "${w.productName}" (alerta configurada en ${w.minStock}).`,
+          linkModule: 'comercios',
+          referenceId: w.productId,
+        })
+      ),
     writeAuditLog({
       actorName: payload.buyer.fullName,
       actorRole: 'comprador',
@@ -6261,6 +6438,28 @@ export async function adminVerifyMasterPayment(
         referenceId: so.id,
       });
     }
+  } else {
+    try {
+      const buyerSnap = await getDocs(
+        query(collection(db, COLLECTIONS.MASTER_PURCHASES), where('comprador_uid', '==', purchase.buyerUid))
+      );
+      const rejectedCount = buyerSnap.docs.filter(
+        (d) => (d.data() as Record<string, unknown>).estado_pago === 'rejected'
+      ).length;
+      if (rejectedCount >= 2) {
+        await reportAntifraudAlert({
+          type: 'comprobante_rechazado',
+          userUid: purchase.buyerUid,
+          userEmail: '',
+          userName: purchase.buyerName,
+          userRole: 'comprador',
+          attempts: rejectedCount,
+          details: `Comprador ${purchase.buyerName} acumula ${rejectedCount} comprobantes rechazados (Ref. ${purchase.paymentReference}).`,
+        });
+      }
+    } catch {
+      // ignore antifraud aggregation errors
+    }
   }
 
   await writeAuditLog({
@@ -7189,25 +7388,33 @@ export async function adminAddMerchantStrike(
     strikeHistory?: MerchantStrikeEntry[];
   },
   reason: string,
-  admin: { uid: string; name: string }
+  admin: { uid: string; name: string },
+  expireDays = 60
 ): Promise<{ nextStrikes: number; autoSuspended: boolean }> {
   const cleanReason = reason.trim().slice(0, 260) || 'Incumplimiento de normas de AlExpressVE.';
   if (cleanReason.length < 4) {
     throw new Error('Indica el motivo del strike (mínimo 4 caracteres).');
   }
-  const currentStrikes = Math.max(0, Math.floor(Number(target.strikes || 0)));
-  const nextStrikes = Math.min(10, currentStrikes + 1);
+  const existingHistory = Array.isArray(target.strikeHistory) ? target.strikeHistory : [];
+  const activeExisting = countActiveMerchantStrikes(existingHistory, target.strikes ?? 0);
+  const nextStrikes = Math.min(10, activeExisting + 1);
   const autoSuspended = nextStrikes >= 3;
   const nowIso = new Date().toISOString();
+  const safeDays = Number.isFinite(expireDays) ? Math.floor(expireDays) : 60;
+  const expiresAtIso =
+    safeDays > 0 ? new Date(Date.now() + safeDays * 86_400_000).toISOString() : '';
 
-  const existingHistory = Array.isArray(target.strikeHistory) ? target.strikeHistory : [];
   const nextHistory = [
-    ...existingHistory.slice(-14).map((h) => ({
+    ...existingHistory.slice(-19).map((h) => ({
       strike_numero: h.strikeNumber,
       motivo: h.reason,
       admin_uid: h.adminUid,
       admin_nombre: h.adminName,
       fecha: h.createdAt,
+      ...(h.expiresAt ? { vence_at: h.expiresAt } : {}),
+      ...(h.expired ? { expirado: true } : {}),
+      ...(h.clearedByName ? { limpiado_por: h.clearedByName } : {}),
+      ...(h.clearedAt ? { limpiado_at: h.clearedAt } : {}),
     })),
     {
       strike_numero: nextStrikes,
@@ -7215,6 +7422,8 @@ export async function adminAddMerchantStrike(
       admin_uid: admin.uid,
       admin_nombre: admin.name.slice(0, 100),
       fecha: nowIso,
+      ...(expiresAtIso ? { vence_at: expiresAtIso } : {}),
+      expirado: false,
     },
   ];
 
@@ -7259,7 +7468,7 @@ export async function adminAddMerchantStrike(
       : `Strike recibido (${nextStrikes}/3): ${target.storeName}`,
     body: autoSuspended
       ? `Has acumulado ${nextStrikes} strikes (${cleanReason}) y tu cuenta de vendedor fue suspendida. Comunícate mediante un ticket con soporte humano.`
-      : `Administración aplicó el strike #${nextStrikes} de 3: ${cleanReason}. Al llegar a 3 strikes tu cuenta será suspendida.`,
+      : `Administración aplicó el strike #${nextStrikes} de 3: ${cleanReason}.${expiresAtIso ? ` Vence el ${new Date(expiresAtIso).toLocaleDateString('es-VE')}.` : ''} Al llegar a 3 strikes activos tu cuenta será suspendida.`,
     linkModule: 'comercios',
     referenceId: target.id,
   });
@@ -7276,14 +7485,120 @@ export async function adminAddMerchantStrike(
   return { nextStrikes, autoSuspended };
 }
 
+export async function adminCleanupExpiredMerchantStrikes(
+  target: {
+    id: string;
+    slug: string;
+    storeName: string;
+    suspended?: boolean;
+    strikeHistory?: MerchantStrikeEntry[];
+  },
+  adminName: string,
+  clearIndex?: number
+): Promise<{ activeStrikes: number; unsuspended: boolean }> {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const existing = Array.isArray(target.strikeHistory) ? target.strikeHistory : [];
+  const nextMapped: MerchantStrikeEntry[] = existing.map((entry, idx) => {
+    const expiredByDate = Boolean(entry.expiresAt && Date.parse(entry.expiresAt) <= nowMs);
+    const shouldExpire = clearIndex === idx || expiredByDate;
+    if (!shouldExpire || entry.expired) return entry;
+    return {
+      ...entry,
+      expired: true,
+      clearedByName: adminName,
+      clearedAt: nowIso,
+    };
+  });
+
+  const activeStrikes = countActiveMerchantStrikes(nextMapped, 0, nowMs);
+  const nextHistoryPayload = nextMapped.map((h) => ({
+    strike_numero: h.strikeNumber,
+    motivo: h.reason,
+    admin_uid: h.adminUid,
+    admin_nombre: h.adminName,
+    fecha: h.createdAt,
+    ...(h.expiresAt ? { vence_at: h.expiresAt } : {}),
+    expirado: Boolean(h.expired),
+    ...(h.clearedByName ? { limpiado_por: h.clearedByName } : {}),
+    ...(h.clearedAt ? { limpiado_at: h.clearedAt } : {}),
+  }));
+
+  const unsuspended = Boolean(target.suspended && activeStrikes < 3);
+  const merchantUpdate: Record<string, unknown> = {
+    strikes: activeStrikes,
+    strike_historial: nextHistoryPayload,
+    updated_at: serverTimestamp(),
+  };
+  const publicUpdate: Record<string, unknown> = {
+    strikes: activeStrikes,
+    updated_at: serverTimestamp(),
+  };
+  if (unsuspended) {
+    merchantUpdate.cuenta_suspendida = false;
+    merchantUpdate.estado_cuenta = 'activa';
+    merchantUpdate.suspension_motivo = '';
+    publicUpdate.cuenta_suspendida = false;
+    publicUpdate.suspension_motivo = '';
+  }
+
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), merchantUpdate);
+  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
+  const pubSnap = await getDoc(pubRef).catch(() => null);
+  if (pubSnap?.exists()) {
+    batch.update(pubRef, publicUpdate);
+  }
+  await batch.commit();
+
+  await sendNotification({
+    targetUid: target.id,
+    targetRole: 'vendedor',
+    eventKey: 'registro_aprobado_rechazado',
+    title: `Strikes actualizados (${activeStrikes}/3): ${target.storeName}`,
+    body: unsuspended
+      ? `Se limpiaron strikes vencidos de "${target.storeName}" y tu tienda fue reactivada (${activeStrikes}/3 activos).`
+      : `Administración actualizó el historial de strikes de "${target.storeName}". Activos: ${activeStrikes}/3.`,
+    linkModule: 'comercios',
+    referenceId: target.id,
+  });
+
+  await writeAuditLog({
+    actorName: adminName,
+    actorRole: 'admin',
+    action: 'MERCHANT_STRIKES_CLEANED',
+    targetType: 'comercio',
+    targetId: target.id,
+    details: `Historial de strikes limpiado para ${target.storeName}. Activos restantes: ${activeStrikes}/3.`,
+  });
+
+  return { activeStrikes, unsuspended };
+}
+
 export async function adminResetMerchantStrikes(
-  target: { id: string; slug: string; storeName: string },
+  target: { id: string; slug: string; storeName: string; strikeHistory?: MerchantStrikeEntry[] },
   adminName: string
 ): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const clearedHistory = Array.isArray(target.strikeHistory)
+    ? target.strikeHistory.map((h) => ({
+        strike_numero: h.strikeNumber,
+        motivo: h.reason,
+        admin_uid: h.adminUid,
+        admin_nombre: h.adminName,
+        fecha: h.createdAt,
+        ...(h.expiresAt ? { vence_at: h.expiresAt } : {}),
+        expirado: true,
+        limpiado_por: h.clearedByName || adminName,
+        limpiado_at: h.clearedAt || nowIso,
+      }))
+    : [];
+
   const batch = writeBatch(db);
   batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
     strikes: 0,
     strike_motivo: '',
+    strike_historial: clearedHistory,
     updated_at: serverTimestamp(),
   });
   const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
@@ -9279,6 +9594,30 @@ export async function confirmSellerFiadoAndDeductStock(sale: DespensaSaleRecord)
     throw err;
   }
 
+  for (const item of sale.items) {
+    try {
+      const pSnap = await getDoc(doc(db, COLLECTIONS.PRODUCTS, item.productId));
+      if (!pSnap.exists()) continue;
+      const pData = pSnap.data() as Record<string, unknown>;
+      const remStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
+      const minStock =
+        typeof pData.alerta_stock_minimo === 'number' ? Math.max(0, Math.floor(pData.alerta_stock_minimo)) : 5;
+      if (remStock <= minStock) {
+        void sendNotification({
+          targetUid: sale.merchantId,
+          targetRole: 'vendedor',
+          eventKey: 'alerta_stock',
+          title: `Stock bajo: ${item.name}`,
+          body: `Quedan ${remStock} unidad(es) de "${item.name}" después de confirmar el pedido fiado.`,
+          linkModule: 'comercios',
+          referenceId: item.productId,
+        });
+      }
+    } catch {
+      // ignore non-critical alert error
+    }
+  }
+
   if (sale.buyerUid) {
     void sendNotification({
       targetUid: sale.buyerUid,
@@ -10928,6 +11267,853 @@ export async function adminClosePinRecoveryRequest(
     throw new Error(mapFirebaseError(err));
   }
 }
+
+// ============================================================================
+// IP BLOCKING, ANTIFRAUD ALERTS, GLOBAL BANNER, FAVORITES, RAFFLES & BULK EDIT
+// ============================================================================
+
+export function toIpDocKey(rawIpOrKey: string): string {
+  const trimmed = (rawIpOrKey || '').trim();
+  if (!trimmed) return 'ip_unknown';
+  if (/^ip_[a-zA-Z0-9_-]{2,64}$/.test(trimmed)) return trimmed;
+  const clean = trimmed.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 60);
+  return `ip_${clean || 'unknown'}`;
+}
+
+export function maskIpForDisplay(ip: string): string {
+  const clean = (ip || '').trim();
+  if (!clean || clean === 'unknown') return 'desconocida';
+  if (clean.includes('.')) {
+    const parts = clean.split('.');
+    if (parts.length === 4) return `${parts[0]}.${parts[1]}.*.*`;
+  }
+  if (clean.includes(':')) {
+    const segs = clean.split(':').filter(Boolean);
+    return `${segs.slice(0, 2).join(':')}:*:*:*`;
+  }
+  return `${clean.slice(0, 6)}***`;
+}
+
+let cachedClientIpInfo: { ip: string; ipKey: string; ipMask: string; fetchedAt: number } | null = null;
+
+export async function fetchClientIpInfo(force = false): Promise<{
+  ip: string;
+  ipKey: string;
+  ipMask: string;
+}> {
+  if (!force && cachedClientIpInfo && Date.now() - cachedClientIpInfo.fetchedAt < 60_000) {
+    return {
+      ip: cachedClientIpInfo.ip,
+      ipKey: cachedClientIpInfo.ipKey,
+      ipMask: cachedClientIpInfo.ipMask,
+    };
+  }
+  const fallback = {
+    ip: 'browser-client',
+    ipKey: 'ip_browser_client',
+    ipMask: 'browser-client',
+  };
+  if (isStaticNoBackendHost() && isBackendCurrentlyOffline()) {
+    return fallback;
+  }
+  try {
+    const res = await apiFetch<{ ok: boolean; ip?: string; ipKey?: string; ipMask?: string }>(
+      '/api/security/ip-status'
+    );
+    const ip = (res.ip || '').trim() || 'browser-client';
+    const ipKey = toIpDocKey(res.ipKey || ip);
+    const ipMask = (res.ipMask || '').trim() || maskIpForDisplay(ip);
+    cachedClientIpInfo = { ip, ipKey, ipMask, fetchedAt: Date.now() };
+    return { ip, ipKey, ipMask };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function syncCurrentUserIp(
+  uid: string,
+  role: 'comprador' | 'vendedor'
+): Promise<string> {
+  if (!uid || !auth.currentUser || auth.currentUser.uid !== uid) return '';
+  try {
+    const info = await fetchClientIpInfo();
+    if (!info.ip || info.ip === 'browser-client') return info.ipKey;
+    const colName = role === 'comprador' ? COLLECTIONS.BUYERS : COLLECTIONS.MERCHANTS;
+    await updateDoc(doc(db, colName, uid), {
+      ultimo_ip: info.ip.slice(0, 80),
+      updated_at: serverTimestamp(),
+    });
+    return info.ipKey;
+  } catch {
+    return '';
+  }
+}
+
+function mapIpBlockDoc(id: string, d: Record<string, unknown>): IpBlockRecord {
+  return {
+    id,
+    ipKey: String(d.ip_key || id),
+    ipMask: String(d.ip_mask || id),
+    active: Boolean(d.activo),
+    reason: String(d.motivo || 'Bloqueo preventivo de seguridad.'),
+    targetUid: typeof d.target_uid === 'string' ? d.target_uid : undefined,
+    targetEmail: typeof d.target_email === 'string' ? d.target_email : undefined,
+    targetName: typeof d.target_nombre === 'string' ? d.target_nombre : undefined,
+    blockedByUid: typeof d.bloqueado_por_uid === 'string' ? d.bloqueado_por_uid : undefined,
+    blockedByName: typeof d.bloqueado_por_nombre === 'string' ? d.bloqueado_por_nombre : undefined,
+    unblockedByName: typeof d.desbloqueado_por_nombre === 'string' ? d.desbloqueado_por_nombre : undefined,
+    unblockedAt: typeof d.desbloqueado_at === 'string' ? d.desbloqueado_at : undefined,
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+export function subscribeIpBlockStatus(
+  ipKey: string,
+  onUpdate: (record: IpBlockRecord | null) => void
+): () => void {
+  const safeKey = toIpDocKey(ipKey);
+  return onSnapshot(
+    doc(db, COLLECTIONS.BLOCKED_IPS, safeKey),
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const mapped = mapIpBlockDoc(snap.id, snap.data() as Record<string, unknown>);
+      onUpdate(mapped.active ? mapped : null);
+    },
+    () => {
+      onUpdate(null);
+    }
+  );
+}
+
+export function subscribeAllBlockedIpsForAdmin(
+  onUpdate: (items: IpBlockRecord[]) => void,
+  onError?: (error: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.BLOCKED_IPS),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapIpBlockDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      onUpdate(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function adminBlockIp(params: {
+  ipOrKey: string;
+  reason: string;
+  targetUid?: string;
+  targetEmail?: string;
+  targetName?: string;
+  admin: { uid: string; name: string };
+}): Promise<IpBlockRecord> {
+  const raw = params.ipOrKey.trim();
+  if (!raw || raw === 'unknown') {
+    throw new Error('Ingresa una dirección IP o clave IP válida para bloquear.');
+  }
+  const ipKey = toIpDocKey(raw);
+  const ipMask = raw.startsWith('ip_') ? raw : maskIpForDisplay(raw);
+  const cleanReason =
+    params.reason.trim().slice(0, 340) || 'Actividad sospechosa detectada por administración.';
+  if (cleanReason.length < 3) {
+    throw new Error('Indica el motivo del bloqueo IP (mínimo 3 caracteres).');
+  }
+  const ref = doc(db, COLLECTIONS.BLOCKED_IPS, ipKey);
+  const existingSnap = await getDoc(ref).catch(() => null);
+  const payload = {
+    ip_key: ipKey,
+    ip_mask: ipMask.slice(0, 80),
+    activo: true,
+    motivo: cleanReason,
+    ...(params.targetUid ? { target_uid: params.targetUid.slice(0, 128) } : {}),
+    ...(params.targetEmail ? { target_email: params.targetEmail.slice(0, 150) } : {}),
+    ...(params.targetName ? { target_nombre: params.targetName.slice(0, 120) } : {}),
+    bloqueado_por_uid: params.admin.uid,
+    bloqueado_por_nombre: params.admin.name.slice(0, 100),
+    desbloqueado_por_nombre: '',
+    desbloqueado_at: '',
+    created_at: existingSnap?.exists()
+      ? (existingSnap.data() as Record<string, unknown>).created_at || serverTimestamp()
+      : serverTimestamp(),
+    updated_at: serverTimestamp(),
+  };
+
+  await setDoc(ref, payload);
+  await writeAuditLog({
+    actorName: params.admin.name,
+    actorRole: 'admin',
+    action: 'IP_BLOCKED',
+    targetType: 'ip_seguridad',
+    targetId: ipKey,
+    details: `IP bloqueada (${ipMask}): ${cleanReason}`,
+  });
+  return mapIpBlockDoc(ipKey, { ...payload, created_at: new Date(), updated_at: new Date() });
+}
+
+export async function adminUnblockIp(
+  ipOrKey: string,
+  admin: { uid: string; name: string }
+): Promise<void> {
+  const ipKey = toIpDocKey(ipOrKey);
+  const nowIso = new Date().toISOString();
+  await updateDoc(doc(db, COLLECTIONS.BLOCKED_IPS, ipKey), {
+    activo: false,
+    desbloqueado_por_nombre: admin.name.slice(0, 100),
+    desbloqueado_at: nowIso,
+    updated_at: serverTimestamp(),
+  });
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: 'IP_UNBLOCKED',
+    targetType: 'ip_seguridad',
+    targetId: ipKey,
+    details: `IP desbloqueada por ${admin.name}`,
+  });
+}
+
+export async function reportAntifraudAlert(params: {
+  type: AntifraudAlertRecord['type'];
+  userUid: string;
+  userEmail: string;
+  userName: string;
+  userRole: string;
+  attempts: number;
+  details: string;
+}): Promise<void> {
+  if (!auth.currentUser) return;
+  try {
+    const ipInfo = await fetchClientIpInfo();
+    const docData = {
+      tipo: params.type,
+      usuario_uid: params.userUid.slice(0, 128),
+      usuario_email: params.userEmail.slice(0, 150),
+      usuario_nombre: (params.userName || 'Usuario').slice(0, 120),
+      usuario_rol: (params.userRole || 'usuario').slice(0, 40),
+      ip_key: ipInfo.ipKey,
+      ip_mask: ipInfo.ipMask,
+      attempts: undefined,
+      intentos: Math.max(1, Math.min(100, Math.floor(params.attempts || 1))),
+      detalles: params.details.trim().slice(0, 390) || 'Alerta de seguridad detectada.',
+      resuelta: false,
+      created_at: serverTimestamp(),
+    };
+    delete (docData as Record<string, unknown>).attempts;
+    const ref = await addDoc(collection(db, COLLECTIONS.ANTIFRAUD_ALERTS), docData);
+    void notifyAdminsBroadcast({
+      eventKey: 'alerta_antifraude',
+      title: `Alerta antifraude: ${params.type.replace(/_/g, ' ')}`,
+      body: `${params.userName || params.userEmail} (${ipInfo.ipMask}) · ${params.details.slice(0, 180)}`,
+      referenceId: ref.id,
+    });
+  } catch {
+    // Non-blocking antifraud telemetry
+  }
+}
+
+export function subscribeAntifraudAlertsForAdmin(
+  onUpdate: (alerts: AntifraudAlertRecord[]) => void,
+  onError?: (error: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.ANTIFRAUD_ALERTS),
+    (snap) => {
+      const list: AntifraudAlertRecord[] = snap.docs
+        .map((d) => {
+          const x = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            type: (x.tipo as AntifraudAlertRecord['type']) || 'acceso_sospechoso',
+            userUid: String(x.usuario_uid || ''),
+            userEmail: String(x.usuario_email || ''),
+            userName: String(x.usuario_nombre || 'Usuario'),
+            userRole: String(x.usuario_rol || 'usuario'),
+            ipKey: String(x.ip_key || ''),
+            ipMask: String(x.ip_mask || ''),
+            attempts: Math.max(1, Math.floor(Number(x.intentos || 1))),
+            details: String(x.detalles || ''),
+            resolved: Boolean(x.resuelta),
+            resolvedByName: typeof x.resuelta_por_nombre === 'string' ? x.resuelta_por_nombre : undefined,
+            createdAt: toIsoDate(x.created_at),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onUpdate(list);
+    },
+    (err) => {
+      onError?.(err);
+    }
+  );
+}
+
+export async function adminResolveAntifraudAlert(alertId: string, adminName: string): Promise<void> {
+  await updateDoc(doc(db, COLLECTIONS.ANTIFRAUD_ALERTS, alertId), {
+    resuelta: true,
+    resuelta_por_nombre: adminName.slice(0, 100),
+  });
+}
+
+// --- Global Announcement Banner (`configuracion_alexpress/aviso_global`) ---
+
+export function subscribeGlobalBanner(
+  onUpdate: (banner: GlobalBannerConfig | null) => void
+): () => void {
+  return onSnapshot(
+    doc(db, COLLECTIONS.CONFIG, 'aviso_global'),
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const d = snap.data() as Record<string, unknown>;
+      onUpdate({
+        active: Boolean(d.activo),
+        title: String(d.titulo || ''),
+        message: String(d.mensaje || ''),
+        level: d.nivel === 'warning' || d.nivel === 'urgent' ? d.nivel : 'info',
+        updatedByUid: typeof d.updated_by_uid === 'string' ? d.updated_by_uid : undefined,
+        updatedByName: typeof d.updated_by_nombre === 'string' ? d.updated_by_nombre : undefined,
+        updatedAt: toIsoDate(d.updated_at),
+      });
+    },
+    () => {
+      onUpdate(null);
+    }
+  );
+}
+
+export async function adminSaveGlobalBanner(
+  banner: { active: boolean; title: string; message: string; level: 'info' | 'warning' | 'urgent' },
+  admin: { uid: string; name: string }
+): Promise<void> {
+  const payload = {
+    activo: Boolean(banner.active),
+    titulo: banner.title.trim().slice(0, 120),
+    mensaje: banner.message.trim().slice(0, 420),
+    nivel: banner.level,
+    updated_by_uid: admin.uid,
+    updated_by_nombre: admin.name.slice(0, 100),
+    updated_at: serverTimestamp(),
+  };
+  await setDoc(doc(db, COLLECTIONS.CONFIG, 'aviso_global'), payload);
+  await writeAuditLog({
+    actorName: admin.name,
+    actorRole: 'admin',
+    action: banner.active ? 'GLOBAL_BANNER_ENABLED' : 'GLOBAL_BANNER_DISABLED',
+    targetType: 'configuracion',
+    targetId: 'aviso_global',
+    details: banner.active ? `${payload.titulo}: ${payload.mensaje}` : 'Aviso global desactivado',
+  });
+}
+
+// --- Buyer Favorites & Offer Alerts (`favoritos_compradores`) ---
+
+export function subscribeBuyerFavorites(
+  buyerUid: string,
+  onUpdate: (favorites: FavoriteItemRecord[]) => void
+): () => void {
+  if (!buyerUid) {
+    onUpdate([]);
+    return () => {};
+  }
+  const q = query(collection(db, COLLECTIONS.FAVORITES), where('comprador_uid', '==', buyerUid));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => {
+          const x = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            buyerUid: String(x.comprador_uid || buyerUid),
+            kind: (x.tipo === 'tienda' ? 'tienda' : 'producto') as FavoriteItemRecord['kind'],
+            targetId: String(x.target_id || ''),
+            merchantId: String(x.vendedor_uid || ''),
+            targetName: String(x.target_nombre || ''),
+            targetSlug: typeof x.target_slug === 'string' && x.target_slug ? x.target_slug : undefined,
+            imageUrl: typeof x.imagen_url === 'string' && x.imagen_url ? x.imagen_url : undefined,
+            createdAt: toIsoDate(x.created_at),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onUpdate(list);
+    },
+    () => {
+      onUpdate([]);
+    }
+  );
+}
+
+export async function toggleBuyerFavorite(payload: {
+  kind: 'producto' | 'tienda';
+  targetId: string;
+  merchantId: string;
+  targetName: string;
+  targetSlug?: string;
+  imageUrl?: string;
+}): Promise<{ saved: boolean }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Inicia sesión para guardar favoritos.');
+  const favId = `${user.uid}_${payload.kind}_${payload.targetId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+  const ref = doc(db, COLLECTIONS.FAVORITES, favId);
+  const existing = await getDoc(ref).catch(() => null);
+  if (existing?.exists()) {
+    await deleteDoc(ref);
+    return { saved: false };
+  }
+  await setDoc(ref, {
+    comprador_uid: user.uid,
+    tipo: payload.kind,
+    target_id: payload.targetId,
+    vendedor_uid: payload.merchantId,
+    target_nombre: payload.targetName.trim().slice(0, 140) || 'Favorito',
+    ...(payload.targetSlug ? { target_slug: payload.targetSlug.slice(0, 100) } : {}),
+    ...(payload.imageUrl ? { imagen_url: payload.imageUrl.slice(0, 500000) } : {}),
+    created_at: serverTimestamp(),
+  });
+  return { saved: true };
+}
+
+async function notifyStoreFavoritesOnOffer(params: {
+  merchantId: string;
+  storeName: string;
+  productId: string;
+  productName: string;
+  offerPriceUsd: number;
+}): Promise<void> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, COLLECTIONS.FAVORITES), where('vendedor_uid', '==', params.merchantId))
+    );
+    const seenBuyers = new Set<string>();
+    for (const d of snap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      const buyerUid = String(data.comprador_uid || '');
+      const targetId = String(data.target_id || '');
+      if (!buyerUid || seenBuyers.has(buyerUid)) continue;
+      if (data.tipo === 'tienda' || targetId === params.productId) {
+        seenBuyers.add(buyerUid);
+        void sendNotification({
+          targetUid: buyerUid,
+          targetRole: 'comprador',
+          eventKey: 'alerta_stock',
+          title: `¡Oferta en tu favorito ${params.storeName}!`,
+          body: `"${params.productName}" ahora está en oferta por $${params.offerPriceUsd.toFixed(2)}.`,
+          linkModule: 'compradores',
+          referenceId: params.productId,
+        });
+      }
+    }
+  } catch {
+    // non-critical offer broadcast
+  }
+}
+
+// --- Raffles (`rifas_alexpress` & `participaciones`, any store verified or not, >= 50 numbers, custom image) ---
+
+function mapRaffleDoc(id: string, d: Record<string, unknown>): RaffleRecord {
+  return {
+    id,
+    merchantId: String(d.vendedor_uid || ''),
+    storeName: String(d.nombre_tienda || 'Tienda'),
+    storeSlug: String(d.slug_tienda || ''),
+    storeVerified: Boolean(d.tienda_verificada),
+    title: String(d.titulo || ''),
+    description: String(d.descripcion || ''),
+    productsText: String(d.productos_texto || ''),
+    productIds: Array.isArray(d.productos_ids) ? d.productos_ids.map((v) => String(v)) : [],
+    imageUrl: String(d.imagen_url || ''),
+    totalNumbers: Math.max(50, Math.floor(Number(d.total_numeros || 50))),
+    ticketPriceUsd: round2(Math.max(0, Number(d.precio_boleto_usd || 0))),
+    soldCount: Math.max(0, Math.floor(Number(d.numeros_vendidos || 0))),
+    status: (d.estado === 'finalizada' || d.estado === 'cancelada' ? d.estado : 'activa') as RaffleRecord['status'],
+    winnerNumber: typeof d.numero_ganador === 'number' ? d.numero_ganador : null,
+    winnerBuyerUid: typeof d.ganador_uid === 'string' && d.ganador_uid ? d.ganador_uid : null,
+    winnerBuyerName: typeof d.ganador_nombre === 'string' && d.ganador_nombre ? d.ganador_nombre : null,
+    drawnAt: typeof d.sorteo_at === 'string' && d.sorteo_at ? d.sorteo_at : null,
+    createdAt: toIsoDate(d.created_at),
+    updatedAt: toIsoDate(d.updated_at),
+  };
+}
+
+export async function createMerchantRaffle(payload: {
+  merchant: MerchantAccount;
+  title: string;
+  description: string;
+  productsText: string;
+  productIds?: string[];
+  imageUrl?: string;
+  imageFile?: File | null;
+  totalNumbers: number;
+  ticketPriceUsd: number;
+}): Promise<RaffleRecord> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== payload.merchant.id) {
+    throw new Error('Inicia sesión como comercio para crear una rifa.');
+  }
+  if (payload.merchant.suspended || (payload.merchant.strikes ?? 0) >= 3) {
+    throw new Error('Tu cuenta está suspendida y no puede crear rifas.');
+  }
+  const cleanTitle = payload.title.trim().slice(0, 140);
+  const cleanDesc = payload.description.trim().slice(0, 500);
+  const cleanProductsText = payload.productsText.trim().slice(0, 600);
+  const cleanTotal = Math.floor(Number(payload.totalNumbers || 0));
+  const cleanPrice = round2(Math.max(0, Number(payload.ticketPriceUsd || 0)));
+
+  if (cleanTitle.length < 4) throw new Error('El título de la rifa debe tener al menos 4 caracteres.');
+  if (cleanProductsText.length < 3) throw new Error('Indica qué productos incluye la rifa.');
+  if (!Number.isFinite(cleanTotal) || cleanTotal < 50 || cleanTotal > 1000) {
+    throw new Error('La rifa debe tener un mínimo de 50 números (máximo 1000).');
+  }
+
+  let finalImg = (payload.imageUrl || '').trim();
+  if (payload.imageFile) {
+    try {
+      finalImg = await uploadAsset(payload.imageFile, user.uid, 'producto');
+    } catch {
+      finalImg = await normalizeImageFileToDataUrl(payload.imageFile, 900, 180000);
+    }
+  }
+  if (!finalImg) {
+    throw new Error('Sube o pega una imagen personalizada para la rifa.');
+  }
+
+  const docData = {
+    vendedor_uid: user.uid,
+    nombre_tienda: payload.merchant.storeName.slice(0, 120),
+    slug_tienda: payload.merchant.slug.slice(0, 100),
+    tienda_verificada: Boolean(payload.merchant.verified),
+    titulo: cleanTitle,
+    descripcion: cleanDesc,
+    productos_texto: cleanProductsText,
+    productos_ids: (payload.productIds || []).slice(0, 20),
+    imagen_url: finalImg.slice(0, 500000),
+    total_numeros: cleanTotal,
+    precio_boleto_usd: cleanPrice,
+    numeros_vendidos: 0,
+    estado: 'activa',
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  };
+
+  const ref = await addDoc(collection(db, COLLECTIONS.RAFFLES), docData);
+  await writeAuditLog({
+    actorName: payload.merchant.storeName,
+    actorRole: 'vendedor',
+    action: 'RAFFLE_CREATED',
+    targetType: 'rifa',
+    targetId: ref.id,
+    details: `${cleanTitle} (${cleanTotal} números · $${cleanPrice.toFixed(2)} c/u)`,
+  });
+
+  return mapRaffleDoc(ref.id, { ...docData, created_at: new Date(), updated_at: new Date() });
+}
+
+export function subscribeAllRaffles(
+  onUpdate: (raffles: RaffleRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  return onSnapshot(
+    collection(db, COLLECTIONS.RAFFLES),
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapRaffleDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onUpdate(list);
+    },
+    (err) => onError?.(err)
+  );
+}
+
+export function subscribeMerchantRaffles(
+  merchantId: string,
+  onUpdate: (raffles: RaffleRecord[]) => void
+): () => void {
+  const q = query(collection(db, COLLECTIONS.RAFFLES), where('vendedor_uid', '==', merchantId));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => mapRaffleDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      onUpdate(list);
+    },
+    () => onUpdate([])
+  );
+}
+
+export function subscribeRaffleEntries(
+  raffleId: string,
+  onUpdate: (entries: RaffleEntryRecord[]) => void
+): () => void {
+  if (!raffleId) {
+    onUpdate([]);
+    return () => {};
+  }
+  return onSnapshot(
+    collection(db, COLLECTIONS.RAFFLES, raffleId, COLLECTIONS.RAFFLE_ENTRIES),
+    (snap) => {
+      const list: RaffleEntryRecord[] = snap.docs
+        .map((d) => {
+          const x = d.data() as Record<string, unknown>;
+          return {
+            id: d.id,
+            raffleId: String(x.rifa_id || raffleId),
+            merchantId: String(x.vendedor_uid || ''),
+            number: Math.max(1, Math.floor(Number(x.numero || 1))),
+            buyerUid: String(x.comprador_uid || ''),
+            buyerAlias: String(x.comprador_alias || 'Participante'),
+            paymentReference: typeof x.referencia_pago === 'string' && x.referencia_pago ? x.referencia_pago : undefined,
+            createdAt: toIsoDate(x.created_at),
+          };
+        })
+        .sort((a, b) => a.number - b.number);
+      onUpdate(list);
+    },
+    () => onUpdate([])
+  );
+}
+
+export async function participateInRaffle(payload: {
+  raffle: RaffleRecord;
+  number: number;
+  buyerAlias: string;
+  paymentReference?: string;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Inicia sesión como comprador para participar en la rifa.');
+  const num = Math.floor(Number(payload.number));
+  if (!Number.isFinite(num) || num < 1 || num > payload.raffle.totalNumbers) {
+    throw new Error(`Elige un número válido entre 1 y ${payload.raffle.totalNumbers}.`);
+  }
+  const entryId = `num_${num}`;
+  const raffleRef = doc(db, COLLECTIONS.RAFFLES, payload.raffle.id);
+  const entryRef = doc(db, COLLECTIONS.RAFFLES, payload.raffle.id, COLLECTIONS.RAFFLE_ENTRIES, entryId);
+  const cleanAlias = payload.buyerAlias.trim().slice(0, 80) || 'Comprador AlExpressVE';
+  const cleanRef = (payload.paymentReference || '').trim().slice(0, 60);
+
+  await runTransaction(db, async (tx) => {
+    const rSnap = await tx.get(raffleRef);
+    if (!rSnap.exists()) throw new Error('Esta rifa ya no existe.');
+    const rData = rSnap.data() as Record<string, unknown>;
+    if (rData.estado !== 'activa') throw new Error('Esta rifa ya fue finalizada o cancelada.');
+    const eSnap = await tx.get(entryRef);
+    if (eSnap.exists()) {
+      throw new Error(`El número #${num} ya fue tomado. Elige otro disponible.`);
+    }
+    const sold = Math.max(0, Math.floor(Number(rData.numeros_vendidos || 0)));
+    const total = Math.max(50, Math.floor(Number(rData.total_numeros || 50)));
+    tx.set(entryRef, {
+      rifa_id: payload.raffle.id,
+      vendedor_uid: payload.raffle.merchantId,
+      numero: num,
+      comprador_uid: user.uid,
+      comprador_alias: cleanAlias,
+      ...(cleanRef ? { referencia_pago: cleanRef } : {}),
+      created_at: serverTimestamp(),
+    });
+    tx.update(raffleRef, {
+      numeros_vendidos: Math.min(total, sold + 1),
+      updated_at: serverTimestamp(),
+    });
+  });
+
+  void sendNotification({
+    targetUid: payload.raffle.merchantId,
+    targetRole: 'vendedor',
+    eventKey: 'rifa_resultado',
+    title: `Nuevo número reservado (#${num}) en rifa`,
+    body: `${cleanAlias} tomó el número #${num} en "${payload.raffle.title}".`,
+    linkModule: 'comercios',
+    referenceId: payload.raffle.id,
+  });
+}
+
+export async function drawMerchantRaffleWinner(payload: {
+  raffle: RaffleRecord;
+  winnerNumber: number;
+}): Promise<{ winnerBuyerUid: string | null; winnerBuyerName: string; notifiedCount: number }> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== payload.raffle.merchantId) {
+    throw new Error('Solo el comercio creador puede elegir el número ganador.');
+  }
+  const winNum = Math.floor(Number(payload.winnerNumber));
+  if (!Number.isFinite(winNum) || winNum < 1 || winNum > payload.raffle.totalNumbers) {
+    throw new Error(`Número ganador inválido (debe estar entre 1 y ${payload.raffle.totalNumbers}).`);
+  }
+
+  const entriesSnap = await getDocs(
+    collection(db, COLLECTIONS.RAFFLES, payload.raffle.id, COLLECTIONS.RAFFLE_ENTRIES)
+  );
+  const entries = entriesSnap.docs.map((d) => {
+    const x = d.data() as Record<string, unknown>;
+    return {
+      number: Math.max(1, Math.floor(Number(x.numero || 0))),
+      buyerUid: String(x.comprador_uid || ''),
+      buyerAlias: String(x.comprador_alias || 'Participante'),
+    };
+  });
+
+  const winnerEntry = entries.find((e) => e.number === winNum) || null;
+  const nowIso = new Date().toISOString();
+  await updateDoc(doc(db, COLLECTIONS.RAFFLES, payload.raffle.id), {
+    estado: 'finalizada',
+    numero_ganador: winNum,
+    ganador_uid: winnerEntry?.buyerUid || '',
+    ganador_nombre: winnerEntry?.buyerAlias || `Número #${winNum} (sin comprador asignado)`,
+    sorteo_at: nowIso,
+    updated_at: serverTimestamp(),
+  });
+
+  const winnerUid = winnerEntry?.buyerUid || null;
+  const loserUids = new Set<string>();
+  for (const e of entries) {
+    if (e.buyerUid && e.buyerUid !== winnerUid) {
+      loserUids.add(e.buyerUid);
+    }
+  }
+
+  const notifications: Promise<void>[] = [];
+  if (winnerUid) {
+    notifications.push(
+      sendNotification({
+        targetUid: winnerUid,
+        targetRole: 'comprador',
+        eventKey: 'rifa_resultado',
+        title: `🎉 ¡Ganaste la rifa "${payload.raffle.title}"!`,
+        body: `¡Felicidades ${winnerEntry?.buyerAlias}! Tu número #${winNum} fue elegido ganador en ${payload.raffle.storeName}. Premio: ${payload.raffle.productsText}.`,
+        linkModule: 'compradores',
+        referenceId: payload.raffle.id,
+      })
+    );
+  }
+  for (const uid of loserUids) {
+    notifications.push(
+      sendNotification({
+        targetUid: uid,
+        targetRole: 'comprador',
+        eventKey: 'rifa_resultado',
+        title: `Resultado rifa: ${payload.raffle.title}`,
+        body: `El número ganador fue el #${winNum}. Esta vez no ganaste, pero no te desanimes, ¡tendrás más suerte para la próxima!`,
+        linkModule: 'compradores',
+        referenceId: payload.raffle.id,
+      })
+    );
+  }
+  await Promise.allSettled(notifications);
+
+  await writeAuditLog({
+    actorName: payload.raffle.storeName,
+    actorRole: 'vendedor',
+    action: 'RAFFLE_DRAWN',
+    targetType: 'rifa',
+    targetId: payload.raffle.id,
+    details: `Ganador #${winNum} (${winnerEntry?.buyerAlias || 'vacante'}) · ${notifications.length} notificaciones enviadas`,
+  });
+
+  return {
+    winnerBuyerUid: winnerUid,
+    winnerBuyerName: winnerEntry?.buyerAlias || 'Sin asignar',
+    notifiedCount: notifications.length,
+  };
+}
+
+export async function cancelMerchantRaffle(raffle: RaffleRecord): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== raffle.merchantId) {
+    throw new Error('No autorizado.');
+  }
+  await updateDoc(doc(db, COLLECTIONS.RAFFLES, raffle.id), {
+    estado: 'cancelada',
+    updated_at: serverTimestamp(),
+  });
+}
+
+// --- Fast Bulk Product Editor (`bulkUpdateMerchantProducts`) ---
+
+export async function bulkUpdateMerchantProducts(
+  updates: Array<{
+    product: Product;
+    stock: number;
+    minStockAlert: number;
+    priceUsd: number;
+    profitMarginPercent?: number | null;
+    available: boolean;
+  }>,
+  merchant: MerchantAccount,
+  exchangeRate: number | null
+): Promise<number> {
+  const user = auth.currentUser;
+  if (!user || user.uid !== merchant.id) {
+    throw new Error('Debes iniciar sesión como propietario de la tienda.');
+  }
+  if (updates.length === 0) return 0;
+
+  const rate = exchangeRate && exchangeRate > 0 ? exchangeRate : null;
+  const batch = writeBatch(db);
+  const lowStockAlerts: Array<{ id: string; name: string; stock: number; min: number }> = [];
+
+  for (const row of updates) {
+    const cleanStock = Math.max(0, Math.min(1000000, Math.floor(Number(row.stock || 0))));
+    const cleanMin = Math.max(0, Math.min(100000, Math.floor(Number(row.minStockAlert ?? 5))));
+    const cleanUsd = round2(Math.max(0.01, Number(row.priceUsd || row.product.priceUsd || row.product.price || 1)));
+    const nextVes = rate ? round2(cleanUsd * rate) : row.product.priceVes ?? 0;
+    const nextAvailable = cleanStock > 0 ? row.available : false;
+
+    batch.update(doc(db, COLLECTIONS.PRODUCTS, row.product.id), {
+      precio: cleanUsd,
+      moneda: 'USD',
+      precio_usd: cleanUsd,
+      precio_ves: nextVes,
+      stock: cleanStock,
+      alerta_stock_minimo: cleanMin,
+      ...(typeof row.profitMarginPercent === 'number'
+        ? { porcentaje_ganancia: Math.max(0, round2(row.profitMarginPercent)) }
+        : {}),
+      disponible: nextAvailable,
+      ...(rate ? { tasa_usd_ves: rate } : {}),
+      updated_at: serverTimestamp(),
+    });
+
+    if (cleanStock <= cleanMin) {
+      lowStockAlerts.push({ id: row.product.id, name: row.product.name, stock: cleanStock, min: cleanMin });
+    }
+  }
+
+  await batch.commit();
+
+  for (const item of lowStockAlerts.slice(0, 5)) {
+    void sendNotification({
+      targetUid: user.uid,
+      targetRole: 'vendedor',
+      eventKey: 'alerta_stock',
+      title: `Stock bajo: ${item.name}`,
+      body: `Quedan ${item.stock} unidad(es) de "${item.name}" (alerta mínima: ${item.min}).`,
+      linkModule: 'comercios',
+      referenceId: item.id,
+    });
+  }
+
+  await writeAuditLog({
+    actorName: merchant.storeName,
+    actorRole: 'vendedor',
+    action: 'PRODUCTS_BULK_UPDATED',
+    targetType: 'producto',
+    targetId: merchant.id,
+    details: `Edición rápida de ${updates.length} producto(s).`,
+  });
+
+  return updates.length;
+}
+
 
 
 

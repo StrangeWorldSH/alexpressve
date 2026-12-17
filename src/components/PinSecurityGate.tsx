@@ -13,13 +13,16 @@ import {
   RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
+import { reportAntifraudAlert } from '../lib/api';
 import { isValidSixDigitPin } from '../lib/cryptoCompat';
 
 export interface PinSecurityGateProps {
   mode: 'checking' | 'create' | 'unlock' | 'error';
+  userUid?: string | null;
   userEmail: string | null;
   userLabel?: string | null;
   roleLabel?: string | null;
+  userRole?: string | null;
   errorMessage?: string | null;
   onRetryCheck?: () => void;
   onCreatePin: (pin: string) => Promise<void>;
@@ -35,9 +38,11 @@ const COOLDOWN_SECONDS = 30;
 
 export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
   mode,
+  userUid,
   userEmail,
   userLabel,
   roleLabel,
+  userRole,
   errorMessage,
   onRetryCheck,
   onCreatePin,
@@ -130,6 +135,20 @@ export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
             const nextAttempts = failedAttempts + 1;
             setFailedAttempts(nextAttempts);
             setPinInput('');
+            if (userUid && (nextAttempts === 3 || nextAttempts >= MAX_FAILED_ATTEMPTS)) {
+              void reportAntifraudAlert({
+                type: 'pin_fallido',
+                userUid,
+                userEmail: userEmail || '',
+                userName: userLabel || userEmail || 'Usuario',
+                userRole: userRole || roleLabel || 'usuario',
+                attempts: nextAttempts,
+                details:
+                  nextAttempts >= MAX_FAILED_ATTEMPTS
+                    ? `Cuenta bloqueada temporalmente por ${MAX_FAILED_ATTEMPTS} intentos fallidos de PIN.`
+                    : `Se detectaron ${nextAttempts} intentos fallidos consecutivos de PIN.`,
+              });
+            }
             if (nextAttempts >= MAX_FAILED_ATTEMPTS) {
               setCooldownLeft(COOLDOWN_SECONDS);
               setFailedAttempts(0);
@@ -165,6 +184,11 @@ export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
       onPinSetupComplete,
       onPinUnlockComplete,
       onVerifyPin,
+      roleLabel,
+      userEmail,
+      userLabel,
+      userRole,
+      userUid,
     ]
   );
 

@@ -21,7 +21,7 @@ import {
   resolveProductImageSrc,
   subscribeStoreReviews,
 } from '../lib/api';
-import { isStoreDeliveryAvailable } from '../lib/commission';
+import { isStoreDeliveryAvailable, isStoreOpenNow } from '../lib/commission';
 import type { ExchangeRateInfo, Product, PublicStorePreview, VerifiedReview } from '../types';
 import { VerificationBadge } from './VerificationBadge';
 
@@ -107,6 +107,11 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
 
   const storeDeliveryOk = useMemo(
     () => Boolean(store && isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)),
+    [store]
+  );
+
+  const storeOpenStatus = useMemo(
+    () => (store ? isStoreOpenNow(store.schedule) : { isOpen: true, label: 'Abierta ahora' }),
     [store]
   );
 
@@ -261,6 +266,17 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                       Strikes: {store.strikes ?? 0}/3
                     </span>
                     <span className="text-slate-300">·</span>
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-extrabold border ${
+                        storeOpenStatus.isOpen
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          : 'bg-rose-50 text-rose-800 border-rose-200'
+                      }`}
+                    >
+                      <Clock className="w-3 h-3" />
+                      {storeOpenStatus.label}
+                    </span>
+                    <span className="text-slate-300">·</span>
                     <span className="inline-flex items-center gap-1 font-semibold text-slate-700">
                       <Truck className="w-3.5 h-3.5 text-amber-600" />
                       {deliveryLabel}
@@ -412,6 +428,16 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                             {p.category} · {p.subcategory}
                           </p>
                           <h2 className="font-bold text-base text-slate-950 line-clamp-2">{p.name}</h2>
+                          {p.comboSummary && (
+                            <p className="text-[11px] font-bold text-amber-900 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
+                              Combo: {p.comboSummary}
+                            </p>
+                          )}
+                          {p.bulkDiscountMinQty && p.bulkDiscountPercent ? (
+                            <p className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                              -{p.bulkDiscountPercent}% desde {p.bulkDiscountMinQty} uds.
+                            </p>
+                          ) : null}
                           {p.description && (
                             <p className="text-xs text-slate-600 line-clamp-2">{p.description}</p>
                           )}

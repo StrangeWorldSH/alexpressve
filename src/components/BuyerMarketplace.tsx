@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { motion } from 'motion/react';
 import {
   AlertCircle,
@@ -11,6 +12,7 @@ import {
   CreditCard,
   ExternalLink,
   Flame,
+  Heart,
   History,
   Home,
   LayoutGrid,
@@ -25,6 +27,8 @@ import {
   Phone,
   Plus,
   RefreshCw,
+  RotateCcw,
+  ScanBarcode,
   Search,
   ShieldCheck,
   Shirt,
@@ -35,6 +39,7 @@ import {
   Star,
   Store,
   Tag,
+  Ticket,
   Trash2,
   Truck,
   Upload,
@@ -50,6 +55,7 @@ import {
   loadPublicStoreBySlug,
   logoutFirebase,
   mapFirebaseError,
+  participateInRaffle,
   requestPostPrepCancellation,
   resolveProductImageSrc,
   resubmitRejectedMasterPayment,
@@ -57,24 +63,38 @@ import {
   submitMultiStoreCheckout,
   submitNoDeliveryStoreRating,
   submitVerifiedReview,
+  subscribeAllRaffles,
   subscribeBuyerDespensaFiados,
+  subscribeBuyerFavorites,
   subscribeBuyerPurchasesAndSubOrders,
   subscribeBuyerRefunds,
   subscribeBuyerStoreChats,
   subscribeCategories,
+  subscribeRaffleEntries,
   subscribeStoreReviews,
+  syncCurrentUserIp,
+  toggleBuyerFavorite,
   updateBuyerProfile,
 } from '../lib/api';
+import {
+  listVideoCameras,
+  mapCameraErrorToSpanish,
+  type VideoCameraDevice,
+} from '../lib/camera';
 import { AlExpressLogoMark } from './AlExpressLogoMark';
 import {
+  calculateCartItemEffectivePricing,
   calculateStoreDeliveryFee,
   canBuyerCancelDirectly,
   formatLocalDateTimeInput,
   haversineDistanceKm,
   isStoreDeliveryAvailable,
+  isStoreOpenNow,
+  normalizeBarcodeValue,
   normalizeSearchText,
   round2,
   scoreProductSearchMatch,
+  scoreStoreSearchMatch,
 } from '../lib/commission';
 import type {
   AppModule,
@@ -83,10 +103,13 @@ import type {
   CategoryRecord,
   DespensaSaleRecord,
   ExchangeRateInfo,
+  FavoriteItemRecord,
   MasterPurchase,
   Product,
   PublicStoreDirectoryItem,
   PublicStorePreview,
+  RaffleEntryRecord,
+  RaffleRecord,
   RefundRecord,
   StoreChatThread,
   StoreLocation,
@@ -99,7 +122,23 @@ import { StoreChatModal, type StoreChatTarget } from './StoreChatModal';
 import { TermsModal } from './TermsModal';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 import { VerificationBadge } from './VerificationBadge';
-import { openAppPermissionsPrompt } from '../lib/device';
+import {
+  openAppPermissionsPrompt,
+  requestNativeCameraPermissionIfAvailable,
+} from '../lib/device';
+
+const BUYER_BARCODE_FORMATS = [
+  Html5QrcodeSupportedFormats.EAN_13,
+  Html5QrcodeSupportedFormats.EAN_8,
+  Html5QrcodeSupportedFormats.UPC_A,
+  Html5QrcodeSupportedFormats.UPC_E,
+  Html5QrcodeSupportedFormats.CODE_128,
+  Html5QrcodeSupportedFormats.CODE_39,
+  Html5QrcodeSupportedFormats.CODE_93,
+  Html5QrcodeSupportedFormats.ITF,
+  Html5QrcodeSupportedFormats.CODABAR,
+  Html5QrcodeSupportedFormats.QR_CODE,
+];
 
 interface BuyerMarketplaceProps {
   buyer: BuyerAccount;
@@ -114,7 +153,7 @@ interface BuyerMarketplaceProps {
   onSwitchModule: (mod: AppModule) => void;
 }
 
-type BuyerTab = 'home' | 'stores' | 'cart' | 'orders' | 'profile';
+type BuyerTab = 'home' | 'stores' | 'favorites' | 'raffles' | 'cart' | 'orders' | 'profile';
 
 const ORDER_STEPS: SubOrderStatus[] = [
   'Comprobante enviado',
@@ -157,9 +196,30 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [storeSearchQuery, setStoreSearchQuery] = useState('');
   const [storeProductQuery, setStoreProductQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('Todas');
   const [sortBy, setSortBy] = useState<'featured' | 'price_asc' | 'price_desc' | 'popular'>('featured');
+  const [filterOpenNow, setFilterOpenNow] = useState(false);
+  const [filterFreeDelivery, setFilterFreeDelivery] = useState(false);
+  const [filterTopRated, setFilterTopRated] = useState(false);
+  const [filterZeroStrikes, setFilterZeroStrikes] = useState(false);
+
+  // Favorites & Raffles
+  const [favorites, setFavorites] = useState<FavoriteItemRecord[]>([]);
+  const [raffles, setRaffles] = useState<RaffleRecord[]>([]);
+  const [selectedRaffle, setSelectedRaffle] = useState<RaffleRecord | null>(null);
+  const [selectedRaffleEntries, setSelectedRaffleEntries] = useState<RaffleEntryRecord[]>([]);
+  const [selectedRaffleNumber, setSelectedRaffleNumber] = useState<number | null>(null);
+  const [rafflePayRef, setRafflePayRef] = useState('');
+  const [raffleBusy, setRaffleBusy] = useState(false);
+
+  // Barcode camera scanner modal for buyers
+  const [barcodeScannerOpen, setBarcodeScannerOpen] = useState(false);
+  const [barcodeScannerError, setBarcodeScannerError] = useState<string | null>(null);
+  const [barcodeCameras, setBarcodeCameras] = useState<VideoCameraDevice[]>([]);
+  const [barcodeCameraId, setBarcodeCameraId] = useState('');
+  const buyerScannerRef = useRef<Html5Qrcode | null>(null);
 
   const focusProductSearch = () => {
     setTab('home');
@@ -352,8 +412,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     const unsubFiados = subscribeBuyerDespensaFiados(buyer.id, setFiadoOrders, onSubError);
     const unsubRefunds = subscribeBuyerRefunds(buyer.id, setRefunds, onSubError);
     const unsubStoreChats = subscribeBuyerStoreChats(buyer.id, setStoreChats, onSubError);
+    const unsubFavorites = subscribeBuyerFavorites(buyer.id, setFavorites);
+    const unsubRaffles = subscribeAllRaffles(setRaffles, onSubError);
 
     void refreshCatalog();
+    void syncCurrentUserIp(buyer.id, 'comprador');
 
     return () => {
       unsubCat();
@@ -361,8 +424,95 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       unsubFiados();
       unsubRefunds();
       unsubStoreChats();
+      unsubFavorites();
+      unsubRaffles();
     };
   }, [buyer.id]);
+
+  useEffect(() => {
+    if (!selectedRaffle?.id) {
+      setSelectedRaffleEntries([]);
+      setSelectedRaffleNumber(null);
+      return;
+    }
+    return subscribeRaffleEntries(selectedRaffle.id, setSelectedRaffleEntries);
+  }, [selectedRaffle?.id]);
+
+  const stopBuyerBarcodeScanner = async () => {
+    if (buyerScannerRef.current) {
+      const inst = buyerScannerRef.current;
+      buyerScannerRef.current = null;
+      try {
+        await inst.stop();
+      } catch {
+        // ignore stop error
+      }
+      try {
+        inst.clear();
+      } catch {
+        // ignore clear error
+      }
+    }
+    setBarcodeScannerOpen(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (buyerScannerRef.current) {
+        void buyerScannerRef.current.stop().catch(() => undefined);
+      }
+    };
+  }, []);
+
+  const startBuyerBarcodeScanner = async (preferredCamId?: string) => {
+    if (buyerScannerRef.current) {
+      try {
+        await buyerScannerRef.current.stop();
+      } catch {
+        // ignore
+      }
+      try {
+        buyerScannerRef.current.clear();
+      } catch {
+        // ignore
+      }
+      buyerScannerRef.current = null;
+    }
+    setBarcodeScannerError(null);
+    setBarcodeScannerOpen(true);
+
+    try {
+      await requestNativeCameraPermissionIfAvailable();
+      const cams = await listVideoCameras();
+      setBarcodeCameras(cams);
+      await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+      await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
+      const el = document.getElementById('lector-codigo-comprador');
+      if (!el) throw new Error('No se pudo inicializar el visor de la cámara.');
+      const scanner = new Html5Qrcode('lector-codigo-comprador', {
+        formatsToSupport: BUYER_BARCODE_FORMATS,
+        verbose: false,
+      });
+      buyerScannerRef.current = scanner;
+      const camCfg: string | MediaTrackConstraints =
+        preferredCamId || barcodeCameraId ? preferredCamId || barcodeCameraId : { facingMode: 'environment' };
+      await scanner.start(
+        camCfg,
+        { fps: 12, qrbox: { width: 250, height: 140 }, aspectRatio: 1.6 },
+        (decodedText) => {
+          const code = normalizeBarcodeValue(decodedText);
+          if (!code) return;
+          setSearchQuery(code);
+          setTab('home');
+          void stopBuyerBarcodeScanner();
+          showToast(`Código escaneado: ${code}`);
+        },
+        () => undefined
+      );
+    } catch (err) {
+      setBarcodeScannerError(mapCameraErrorToSpanish(err));
+    }
+  };
 
   // Reconcile persisted cart against live product stock, availability & prices
   useEffect(() => {
@@ -387,7 +537,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         if (
           clampedQty !== item.quantity ||
           live.stock !== item.maxStock ||
-          (livePrice > 0 && Math.abs(livePrice - item.unitPriceUsd) > 0.005)
+          (livePrice > 0 && Math.abs(livePrice - item.unitPriceUsd) > 0.005) ||
+          live.comboSummary !== item.comboSummary ||
+          live.bulkDiscountMinQty !== item.bulkDiscountMinQty ||
+          live.bulkDiscountPercent !== item.bulkDiscountPercent
         ) {
           changed = true;
           next.push({
@@ -396,6 +549,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
             maxStock: live.stock,
             unitPriceUsd: livePrice > 0 ? livePrice : item.unitPriceUsd,
             imageUrl: live.imageUrl || item.imageUrl,
+            comboSummary: live.comboSummary,
+            bulkDiscountMinQty: live.bulkDiscountMinQty ?? null,
+            bulkDiscountPercent: live.bulkDiscountPercent ?? null,
           });
         } else {
           next.push(item);
@@ -463,6 +619,43 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     return isStoreDeliveryAvailable(found.deliveryEnabled, found.deliveryConfig);
   };
 
+  const getMerchantOpenStatus = (merchantId: string) => {
+    if (activeStore && activeStore.merchantId === merchantId) {
+      return isStoreOpenNow(activeStore.schedule);
+    }
+    const found = storeByMerchantMap.get(merchantId);
+    return isStoreOpenNow(found?.schedule);
+  };
+
+  const favoriteProductIds = useMemo(
+    () => new Set(favorites.filter((f) => f.kind === 'producto').map((f) => f.targetId)),
+    [favorites]
+  );
+  const favoriteStoreMerchantIds = useMemo(
+    () => new Set(favorites.filter((f) => f.kind === 'tienda').map((f) => f.targetId)),
+    [favorites]
+  );
+
+  const handleToggleFavorite = async (payload: {
+    kind: 'producto' | 'tienda';
+    targetId: string;
+    merchantId: string;
+    targetName: string;
+    targetSlug?: string;
+    imageUrl?: string;
+  }) => {
+    try {
+      const res = await toggleBuyerFavorite(payload);
+      showToast(
+        res.saved
+          ? `Guardado en Favoritos: ${payload.targetName}. Te avisaremos cuando tenga ofertas.`
+          : `Eliminado de Favoritos: ${payload.targetName}.`
+      );
+    } catch (err) {
+      showToast(mapFirebaseError(err));
+    }
+  };
+
   useEffect(() => {
     if (!activeStore?.merchantId) return;
     const mine = activeStoreReviews.find((r) => r.buyerUid === buyer.id);
@@ -485,6 +678,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       (activeStore && activeStore.merchantId === product.merchantId ? activeStore : undefined);
     if (!storeMeta || !isStoreDeliveryAvailable(storeMeta.deliveryEnabled, storeMeta.deliveryConfig)) {
       showToast('Esta tienda no tiene delivery activo. Solo puedes observar su catálogo y calificar.');
+      return;
+    }
+    const openStatus = isStoreOpenNow(storeMeta.schedule);
+    if (!openStatus.isOpen) {
+      showToast(`${storeMeta.storeName} está cerrada ahora (${openStatus.label}).`);
       return;
     }
     const unitPrice = effectiveUnitPriceUsd(product);
@@ -515,10 +713,98 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
           unitPriceUsd: unitPrice,
           quantity: 1,
           maxStock: product.stock,
+          comboSummary: product.comboSummary,
+          bulkDiscountMinQty: product.bulkDiscountMinQty ?? null,
+          bulkDiscountPercent: product.bulkDiscountPercent ?? null,
         },
       ];
     });
     showToast(`"${product.name}" agregado al carrito.`);
+  };
+
+  const handleReorderSubOrder = (so: SubOrder) => {
+    const productMap = new Map(products.map((p) => [p.id, p]));
+    let addedCount = 0;
+    let skippedClosed = 0;
+    let skippedUnavailable = 0;
+    const itemsToAdd: Array<{ product: Product; qty: number }> = [];
+
+    for (const item of so.items) {
+      const live = productMap.get(item.productId);
+      if (!live || !live.available || live.stock <= 0) {
+        skippedUnavailable += 1;
+        continue;
+      }
+      const storeMeta = storeByMerchantMap.get(live.merchantId);
+      if (!storeMeta || !isStoreDeliveryAvailable(storeMeta.deliveryEnabled, storeMeta.deliveryConfig)) {
+        skippedUnavailable += 1;
+        continue;
+      }
+      if (!isStoreOpenNow(storeMeta.schedule).isOpen) {
+        skippedClosed += 1;
+        continue;
+      }
+      const unitPrice = effectiveUnitPriceUsd(live);
+      if (unitPrice <= 0) {
+        skippedUnavailable += 1;
+        continue;
+      }
+      const qty = Math.min(live.stock, Math.max(1, item.quantity));
+      itemsToAdd.push({ product: live, qty });
+      addedCount += 1;
+    }
+
+    if (itemsToAdd.length === 0) {
+      if (skippedClosed > 0) {
+        showToast(`La tienda ${so.storeName} se encuentra cerrada en este horario.`);
+      } else {
+        showToast('Ninguno de los productos de este pedido está disponible actualmente.');
+      }
+      return;
+    }
+
+    setCart((prev) => {
+      const next = [...prev];
+      for (const { product, qty } of itemsToAdd) {
+        const storeMeta = storeByMerchantMap.get(product.merchantId);
+        const unitPrice = effectiveUnitPriceUsd(product);
+        const idx = next.findIndex((it) => it.productId === product.id);
+        if (idx >= 0) {
+          next[idx] = {
+            ...next[idx],
+            quantity: Math.min(product.stock, next[idx].quantity + qty),
+            maxStock: product.stock,
+            unitPriceUsd: unitPrice,
+            comboSummary: product.comboSummary,
+            bulkDiscountMinQty: product.bulkDiscountMinQty ?? null,
+            bulkDiscountPercent: product.bulkDiscountPercent ?? null,
+          };
+        } else {
+          next.push({
+            productId: product.id,
+            merchantId: product.merchantId,
+            storeSlug: product.storeSlug || storeMeta?.slug || product.merchantId,
+            storeName: product.storeName || storeMeta?.storeName || 'Tienda',
+            productName: product.name,
+            imageUrl: product.imageUrl,
+            unitPriceUsd: unitPrice,
+            quantity: qty,
+            maxStock: product.stock,
+            comboSummary: product.comboSummary,
+            bulkDiscountMinQty: product.bulkDiscountMinQty ?? null,
+            bulkDiscountPercent: product.bulkDiscountPercent ?? null,
+          });
+        }
+      }
+      return next;
+    });
+
+    setTab('cart');
+    if (skippedUnavailable > 0) {
+      showToast(`Se agregaron ${addedCount} producto(s) al carrito (${skippedUnavailable} sin stock).`);
+    } else {
+      showToast(`Pedido anterior de ${so.storeName} cargado en tu carrito.`);
+    }
   };
 
   const updateCartQty = (productId: string, delta: number) => {
@@ -540,6 +826,15 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   // Filtered products & sorted stores
   const activeStoreIds = useMemo(() => new Set(stores.map((s) => s.merchantId)), [stores]);
 
+  const storePassesQuickFilters = (store: PublicStoreDirectoryItem | undefined): boolean => {
+    if (!store) return !filterOpenNow && !filterFreeDelivery && !filterTopRated && !filterZeroStrikes;
+    if (filterOpenNow && !isStoreOpenNow(store.schedule).isOpen) return false;
+    if (filterFreeDelivery && store.deliveryConfig?.mode !== 'free') return false;
+    if (filterTopRated && (store.ratingAverage || 0) < 4) return false;
+    if (filterZeroStrikes && (store.strikes ?? 0) > 0) return false;
+    return true;
+  };
+
   const visibleProducts = useMemo(() => {
     const cleanCategory = normalizeSearchText(selectedCategory);
     const hasCategory = selectedCategory !== 'Todas' && cleanCategory.length > 0;
@@ -549,6 +844,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       .filter((p) => {
         if (activeStoreIds.size > 0 && !activeStoreIds.has(p.merchantId)) return false;
         if (hasCategory && normalizeSearchText(p.category) !== cleanCategory) return false;
+        const st = storeByMerchantMap.get(p.merchantId);
+        if (!storePassesQuickFilters(st)) return false;
         return true;
       })
       .map((p) => ({
@@ -581,7 +878,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         .map((e) => e.product);
     }
     return scored.map((e) => e.product);
-  }, [products, activeStoreIds, selectedCategory, searchQuery, sortBy]);
+  }, [
+    products,
+    activeStoreIds,
+    storeByMerchantMap,
+    selectedCategory,
+    searchQuery,
+    sortBy,
+    filterOpenNow,
+    filterFreeDelivery,
+    filterTopRated,
+    filterZeroStrikes,
+  ]);
 
   const trendingProducts = useMemo(
     () => [...visibleProducts].sort((a, b) => (b.salesCount || 0) - (a.salesCount || 0)).slice(0, 8),
@@ -593,17 +901,29 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     [visibleProducts]
   );
 
-  const isFilteringCatalog = Boolean(searchQuery.trim() || selectedCategory !== 'Todas' || sortBy !== 'featured');
+  const hasQuickFilters = filterOpenNow || filterFreeDelivery || filterTopRated || filterZeroStrikes;
+  const isFilteringCatalog = Boolean(
+    searchQuery.trim() || selectedCategory !== 'Todas' || sortBy !== 'featured' || hasQuickFilters
+  );
   const recommendedProducts = useMemo(
     () => (isFilteringCatalog ? visibleProducts : visibleProducts.slice(0, 16)),
     [visibleProducts, isFilteringCatalog]
   );
+
+  const barcodeComparisonMatches = useMemo(() => {
+    const clean = normalizeBarcodeValue(searchQuery);
+    if (!clean || clean.length < 4) return [];
+    return visibleProducts.filter(
+      (p) => normalizeBarcodeValue(p.barcode || '').toLowerCase() === clean.toLowerCase()
+    );
+  }, [visibleProducts, searchQuery]);
 
   const nearbyStores = useMemo(() => {
     const cleanQ = normalizeSearchText(searchQuery);
     const tokens = cleanQ.split(' ').filter(Boolean);
     return stores
       .filter((s) => {
+        if (!storePassesQuickFilters(s)) return false;
         if (tokens.length === 0) return true;
         const hay = normalizeSearchText(`${s.storeName} ${s.address} ${s.description}`);
         return tokens.every((t) => hay.includes(t));
@@ -613,7 +933,55 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         distanceKm: s.location ? haversineDistanceKm(buyer.location, s.location) : 999,
       }))
       .sort((a, b) => a.distanceKm - b.distanceKm);
-  }, [stores, buyer.location, searchQuery]);
+  }, [
+    stores,
+    buyer.location,
+    searchQuery,
+    filterOpenNow,
+    filterFreeDelivery,
+    filterTopRated,
+    filterZeroStrikes,
+  ]);
+
+  const directoryStoresResult = useMemo(() => {
+    const rawQ = storeSearchQuery.trim();
+    const entries = stores
+      .filter((s) => storePassesQuickFilters(s))
+      .map((store) => {
+        const match = scoreStoreSearchMatch(store, rawQ);
+        const distanceKm = store.location ? haversineDistanceKm(buyer.location, store.location) : 999;
+        return {
+          store,
+          distanceKm,
+          score: match.score,
+          fuzzyMatch: match.fuzzyMatch,
+        };
+      })
+      .filter((entry) => entry.score > 0);
+
+    entries.sort((a, b) => {
+      if (rawQ) {
+        if (a.fuzzyMatch !== b.fuzzyMatch) return a.fuzzyMatch ? 1 : -1;
+        if (b.score !== a.score) return b.score - a.score;
+      }
+      if (filterTopRated && b.store.ratingAverage !== a.store.ratingAverage) {
+        return b.store.ratingAverage - a.store.ratingAverage;
+      }
+      return a.distanceKm - b.distanceKm;
+    });
+
+    const hasExactMatch = !rawQ || entries.some((e) => !e.fuzzyMatch);
+    const showingFuzzyOnly = Boolean(rawQ) && !hasExactMatch && entries.length > 0;
+    return { entries, showingFuzzyOnly };
+  }, [
+    stores,
+    storeSearchQuery,
+    buyer.location,
+    filterOpenNow,
+    filterFreeDelivery,
+    filterTopRated,
+    filterZeroStrikes,
+  ]);
 
   const activeStoreFilteredProducts = useMemo(() => {
     if (!activeStore) return [];
@@ -625,7 +993,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       .map((x) => x.p);
   }, [activeStore, storeProductQuery]);
 
-  // Multi-store cart grouping & delivery calculation
+  // Multi-store cart grouping & delivery calculation (including bulk quantity discounts)
   const groupedCart = useMemo(() => {
     const map = new Map<string, CartItem[]>();
     for (const item of cart) {
@@ -636,7 +1004,15 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     return Array.from(map.entries()).map(([merchantId, items]) => {
       const store = stores.find((s) => s.merchantId === merchantId);
       const productsSubtotalUsd = round2(
-        items.reduce((acc, it) => acc + it.unitPriceUsd * it.quantity, 0)
+        items.reduce((acc, it) => {
+          const calc = calculateCartItemEffectivePricing({
+            unitPriceUsd: it.unitPriceUsd,
+            quantity: it.quantity,
+            bulkDiscountMinQty: it.bulkDiscountMinQty,
+            bulkDiscountPercent: it.bulkDiscountPercent,
+          });
+          return acc + calc.lineSubtotalUsd;
+        }, 0)
       );
       const delivery = calculateStoreDeliveryFee({
         deliveryEnabled: store ? store.deliveryEnabled : false,
@@ -694,11 +1070,36 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const activeFiadoOrders = fiadoOrders.filter((f) => !f.paymentVerified);
   const verifiedFiadoOrders = fiadoOrders.filter((f) => f.paymentVerified);
   const totalActiveOrdersCount = activeSubOrders.length + activeFiadoOrders.length;
+  const activeRafflesCount = raffles.filter((r) => r.status === 'activa').length;
   const unreadStoreChatsCount = useMemo(
     () => storeChats.reduce((acc, t) => acc + t.unreadBuyer, 0),
     [storeChats]
   );
   const totalCartItemsCount = cart.reduce((a, b) => a + b.quantity, 0);
+
+  const handleParticipateInRaffle = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRaffle || !selectedRaffleNumber) {
+      showToast('Selecciona un número libre de la cuadrícula.');
+      return;
+    }
+    setRaffleBusy(true);
+    try {
+      await participateInRaffle({
+        raffle: selectedRaffle,
+        number: selectedRaffleNumber,
+        buyerAlias: buyer.fullName,
+        paymentReference: rafflePayRef,
+      });
+      showToast(`¡Listo! Tomaste el número #${selectedRaffleNumber} en "${selectedRaffle.title}".`);
+      setSelectedRaffleNumber(null);
+      setRafflePayRef('');
+    } catch (err) {
+      showToast(mapFirebaseError(err));
+    } finally {
+      setRaffleBusy(false);
+    }
+  };
 
   const executeFiadoSubmission = async () => {
     setCheckoutError(null);
@@ -1075,7 +1476,45 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     }`}
                   >
                     <Store className="w-4 h-4 text-amber-600" />
-                    Tiendas verificadas
+                    Tiendas ({stores.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHeaderKebabOpen(false);
+                      setTab('favorites');
+                    }}
+                    className={`w-full text-left px-3 py-2.5 rounded-xl font-bold flex items-center justify-between gap-2 cursor-pointer ${
+                      tab === 'favorites' ? 'bg-amber-100 text-slate-950' : 'text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Heart className="w-4 h-4 text-rose-600" />
+                      Favoritos
+                    </span>
+                    <span className="text-[10px] font-mono font-bold text-slate-500 tabular-nums">
+                      {favorites.length}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHeaderKebabOpen(false);
+                      setTab('raffles');
+                    }}
+                    className={`w-full text-left px-3 py-2.5 rounded-xl font-bold flex items-center justify-between gap-2 cursor-pointer ${
+                      tab === 'raffles' ? 'bg-amber-100 text-slate-950' : 'text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Ticket className="w-4 h-4 text-amber-600" />
+                      Rifas de tiendas
+                    </span>
+                    {activeRafflesCount > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold tabular-nums">
+                        {activeRafflesCount}
+                      </span>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -1174,6 +1613,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 [
                   ['home', 'Inicio', Home],
                   ['stores', 'Tiendas', Store],
+                  ['favorites', `Favoritos (${favorites.length})`, Heart],
+                  ['raffles', `Rifas (${activeRafflesCount})`, Ticket],
                   ['cart', `Carrito (${totalCartItemsCount})`, ShoppingCart],
                   ['orders', `Mis pedidos (${totalActiveOrdersCount})`, PackageCheck],
                   ['profile', 'Mi perfil', User],
@@ -1474,7 +1915,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     type="search"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="¿Qué estás buscando hoy? Ej. harina, teléfono, zapatos, oferta..."
+                    placeholder="¿Qué estás buscando hoy? Ej. harina, código de barras, oferta..."
                     className="w-full pl-12 pr-12 py-3.5 rounded-2xl bg-slate-50 border-2 border-slate-200 text-sm text-slate-950 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-amber-500 focus:ring-4 focus:ring-amber-400/20"
                   />
                   {searchQuery && (
@@ -1488,6 +1929,14 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     </button>
                   )}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => void startBuyerBarcodeScanner()}
+                  className="px-4 py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                >
+                  <ScanBarcode className="w-4 h-4" />
+                  Escanear código
+                </button>
                 <select
                   aria-label="Ordenar productos"
                   value={sortBy}
@@ -1502,6 +1951,105 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   <option value="popular">Más vendidos</option>
                 </select>
               </div>
+
+              {/* Quick Filters + Shortcuts to Favorites & Raffles */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setFilterOpenNow((v) => !v)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
+                      filterOpenNow
+                        ? 'bg-emerald-600 border-emerald-700 text-white'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Clock className="w-3.5 h-3.5" />
+                    Abiertas ahora
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFilterFreeDelivery((v) => !v)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
+                      filterFreeDelivery
+                        ? 'bg-amber-400 border-amber-500 text-slate-950'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Truck className="w-3.5 h-3.5" />
+                    Delivery gratis
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFilterTopRated((v) => !v)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
+                      filterTopRated
+                        ? 'bg-amber-400 border-amber-500 text-slate-950'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Star className="w-3.5 h-3.5" />
+                    Mejor calificación
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFilterZeroStrikes((v) => !v)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
+                      filterZeroStrikes
+                        ? 'bg-slate-950 border-slate-950 text-amber-300'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    0 strikes
+                  </button>
+                  {hasQuickFilters && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFilterOpenNow(false);
+                        setFilterFreeDelivery(false);
+                        setFilterTopRated(false);
+                        setFilterZeroStrikes(false);
+                      }}
+                      className="text-xs font-bold text-slate-500 hover:text-slate-900 underline cursor-pointer"
+                    >
+                      Quitar filtros rápidos
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setTab('favorites')}
+                    className="px-3 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-xs font-extrabold text-rose-900 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Heart className="w-3.5 h-3.5 text-rose-600" />
+                    Favoritos ({favorites.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTab('raffles')}
+                    className="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 border border-amber-300 text-xs font-extrabold text-slate-950 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Ticket className="w-3.5 h-3.5 text-amber-700" />
+                    Rifas ({activeRafflesCount})
+                  </button>
+                </div>
+              </div>
+
+              {barcodeComparisonMatches.length > 1 && (
+                <div className="p-3.5 rounded-2xl bg-sky-50 border border-sky-200 text-xs text-sky-950 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold inline-flex items-center gap-1.5">
+                    <ScanBarcode className="w-4 h-4 text-sky-700" />
+                    Comparativa para código <span className="font-mono">{searchQuery}</span>: encontrado en{' '}
+                    {barcodeComparisonMatches.length} tiendas desde $
+                    {Math.min(...barcodeComparisonMatches.map((p) => effectiveUnitPriceUsd(p))).toFixed(2)} hasta $
+                    {Math.max(...barcodeComparisonMatches.map((p) => effectiveUnitPriceUsd(p))).toFixed(2)} USD.
+                  </span>
+                </div>
+              )}
             </section>
 
             {/* 3. CATEGORÍAS (DIRECTLY BELOW SEARCH) */}
@@ -1649,6 +2197,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                             product={p}
                             rateNum={rateNum}
                             storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
+                            storeOpen={getMerchantOpenStatus(p.merchantId).isOpen}
+                            isFavorited={favoriteProductIds.has(p.id)}
+                            onToggleFavorite={() =>
+                              void handleToggleFavorite({
+                                kind: 'producto',
+                                targetId: p.id,
+                                merchantId: p.merchantId,
+                                targetName: p.name,
+                                targetSlug: p.storeSlug,
+                                imageUrl: p.imageUrl,
+                              })
+                            }
                             onAdd={() => addToCart(p)}
                             onOpenStore={() =>
                               void openStoreDetail(
@@ -1681,52 +2241,64 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                       </button>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                      {nearbyStores.slice(0, 4).map(({ store, distanceKm }) => (
-                        <article
-                          key={store.slug}
-                          onClick={() => void openStoreDetail(store.slug)}
-                          className="aev-card p-4 hover:border-amber-400 transition-all cursor-pointer flex flex-col justify-between gap-3"
-                        >
-                          <div className="flex items-start gap-3">
-                            <img
-                              src={store.logoUrl || './assets/aistudio/favicon_36039323.jpeg'}
-                              alt={store.storeName}
-                              className="w-12 h-12 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
-                            />
-                            <div className="min-w-0 flex-1">
-                              <h3 className="font-display text-sm font-extrabold text-slate-950 truncate">
-                                {store.storeName}
-                              </h3>
-                              <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                                <VerificationBadge verified={store.verified} size="sm" />
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold tabular-nums ${
-                                    (store.strikes ?? 0) > 0
-                                      ? 'bg-orange-100 text-orange-900 border border-orange-300'
-                                      : 'bg-slate-100 text-slate-600'
-                                  }`}
-                                >
-                                  Strikes: {store.strikes ?? 0}/3
-                                </span>
+                      {nearbyStores.slice(0, 4).map(({ store, distanceKm }) => {
+                        const openStatus = isStoreOpenNow(store.schedule);
+                        return (
+                          <article
+                            key={store.slug}
+                            onClick={() => void openStoreDetail(store.slug)}
+                            className="aev-card p-4 hover:border-amber-400 transition-all cursor-pointer flex flex-col justify-between gap-3"
+                          >
+                            <div className="flex items-start gap-3">
+                              <img
+                                src={store.logoUrl || './assets/aistudio/favicon_36039323.jpeg'}
+                                alt={store.storeName}
+                                className="w-12 h-12 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <h3 className="font-display text-sm font-extrabold text-slate-950 truncate">
+                                  {store.storeName}
+                                </h3>
+                                <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                  <VerificationBadge verified={store.verified} size="sm" />
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${
+                                      openStatus.isOpen
+                                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                        : 'bg-rose-50 text-rose-800 border border-rose-200'
+                                    }`}
+                                  >
+                                    {openStatus.isOpen ? 'Abierta' : 'Cerrada'}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold tabular-nums ${
+                                      (store.strikes ?? 0) > 0
+                                        ? 'bg-orange-100 text-orange-900 border border-orange-300'
+                                        : 'bg-slate-100 text-slate-600'
+                                    }`}
+                                  >
+                                    Strikes: {store.strikes ?? 0}/3
+                                  </span>
+                                </div>
                               </div>
                             </div>
-                          </div>
-                          <p className="text-xs text-slate-600 line-clamp-2">{store.description}</p>
-                          <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-100">
-                            <span className="font-mono font-bold tabular-nums">
-                              {distanceKm < 900 ? `~${distanceKm} km` : 'Venezuela'}
-                              {' · '}
-                              {isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)
-                                ? 'Con delivery'
-                                : 'Sin delivery'}
-                            </span>
-                            <span className="inline-flex items-center gap-1 font-bold text-amber-700">
-                              <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-500" />
-                              {store.ratingAverage > 0 ? store.ratingAverage.toFixed(1) : 'Nuevo'}
-                            </span>
-                          </div>
-                        </article>
-                      ))}
+                            <p className="text-xs text-slate-600 line-clamp-2">{store.description}</p>
+                            <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-100">
+                              <span className="font-mono font-bold tabular-nums">
+                                {distanceKm < 900 ? `~${distanceKm} km` : 'Venezuela'}
+                                {' · '}
+                                {isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)
+                                  ? 'Con delivery'
+                                  : 'Sin delivery'}
+                              </span>
+                              <span className="inline-flex items-center gap-1 font-bold text-amber-700">
+                                <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-500" />
+                                {store.ratingAverage > 0 ? store.ratingAverage.toFixed(1) : 'Nuevo'}
+                              </span>
+                            </div>
+                          </article>
+                        );
+                      })}
                     </div>
                   </section>
                 )}
@@ -1747,6 +2319,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               product={p}
                               rateNum={rateNum}
                               storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
+                              storeOpen={getMerchantOpenStatus(p.merchantId).isOpen}
+                              isFavorited={favoriteProductIds.has(p.id)}
+                              onToggleFavorite={() =>
+                                void handleToggleFavorite({
+                                  kind: 'producto',
+                                  targetId: p.id,
+                                  merchantId: p.merchantId,
+                                  targetName: p.name,
+                                  targetSlug: p.storeSlug,
+                                  imageUrl: p.imageUrl,
+                                })
+                              }
                               onAdd={() => addToCart(p)}
                               onOpenStore={() =>
                                 void openStoreDetail(
@@ -1773,6 +2357,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               product={p}
                               rateNum={rateNum}
                               storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
+                              storeOpen={getMerchantOpenStatus(p.merchantId).isOpen}
+                              isFavorited={favoriteProductIds.has(p.id)}
+                              onToggleFavorite={() =>
+                                void handleToggleFavorite({
+                                  kind: 'producto',
+                                  targetId: p.id,
+                                  merchantId: p.merchantId,
+                                  targetName: p.name,
+                                  targetSlug: p.storeSlug,
+                                  imageUrl: p.imageUrl,
+                                })
+                              }
                               onAdd={() => addToCart(p)}
                               onOpenStore={() =>
                                 void openStoreDetail(
@@ -1807,6 +2403,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                               product={p}
                               rateNum={rateNum}
                               storeDeliveryEnabled={isMerchantDeliveryEnabled(p.merchantId)}
+                              storeOpen={getMerchantOpenStatus(p.merchantId).isOpen}
+                              isFavorited={favoriteProductIds.has(p.id)}
+                              onToggleFavorite={() =>
+                                void handleToggleFavorite({
+                                  kind: 'producto',
+                                  targetId: p.id,
+                                  merchantId: p.merchantId,
+                                  targetName: p.name,
+                                  targetSlug: p.storeSlug,
+                                  imageUrl: p.imageUrl,
+                                })
+                              }
                               onAdd={() => addToCart(p)}
                               onOpenStore={() =>
                                 void openStoreDetail(
@@ -1859,6 +2467,21 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                             {activeStore.storeName}
                           </h1>
                           <VerificationBadge verified={activeStore.verified} size="md" />
+                          {(() => {
+                            const openStatus = isStoreOpenNow(activeStore.schedule);
+                            return (
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-extrabold border ${
+                                  openStatus.isOpen
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : 'bg-rose-50 text-rose-800 border-rose-200'
+                                }`}
+                              >
+                                <Clock className="w-3 h-3" />
+                                {openStatus.label}
+                              </span>
+                            );
+                          })()}
                           <span
                             className={`px-2 py-0.5 rounded-md text-xs font-extrabold tabular-nums ${
                               (activeStore.strikes ?? 0) > 0
@@ -1890,6 +2513,31 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleToggleFavorite({
+                            kind: 'tienda',
+                            targetId: activeStore.merchantId,
+                            merchantId: activeStore.merchantId,
+                            targetName: activeStore.storeName,
+                            targetSlug: activeStore.slug,
+                            imageUrl: activeStore.logoUrl,
+                          })
+                        }
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-extrabold cursor-pointer ${
+                          favoriteStoreMerchantIds.has(activeStore.merchantId)
+                            ? 'bg-rose-600 border-rose-700 text-white'
+                            : 'bg-white border-rose-200 text-rose-700 hover:bg-rose-50'
+                        }`}
+                      >
+                        <Heart
+                          className={`w-3.5 h-3.5 ${
+                            favoriteStoreMerchantIds.has(activeStore.merchantId) ? 'fill-white' : ''
+                          }`}
+                        />
+                        {favoriteStoreMerchantIds.has(activeStore.merchantId) ? 'Tienda favorita' : 'Guardar tienda'}
+                      </button>
                       <a
                         href={
                           activeStore.location
@@ -2004,6 +2652,18 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                             activeStore.deliveryEnabled,
                             activeStore.deliveryConfig
                           )}
+                          storeOpen={isStoreOpenNow(activeStore.schedule).isOpen}
+                          isFavorited={favoriteProductIds.has(p.id)}
+                          onToggleFavorite={() =>
+                            void handleToggleFavorite({
+                              kind: 'producto',
+                              targetId: p.id,
+                              merchantId: p.merchantId,
+                              targetName: p.name,
+                              targetSlug: activeStore.slug,
+                              imageUrl: p.imageUrl,
+                            })
+                          }
                           onAdd={() => addToCart(p)}
                         />
                       ))}
@@ -2122,58 +2782,485 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     </button>
                   </div>
                 )}
-                <h1 className="font-display text-xl font-extrabold text-slate-950">
-                  Tiendas activas en Venezuela ({nearbyStores.length})
-                </h1>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {nearbyStores.map(({ store, distanceKm }) => (
-                    <article
-                      key={store.slug}
-                      onClick={() => void openStoreDetail(store.slug)}
-                      className="aev-card p-5 hover:border-amber-400 cursor-pointer space-y-3"
+
+                <div className="aev-card p-4 sm:p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h1 className="font-display text-xl font-extrabold text-slate-950">
+                      Tiendas activas en Venezuela ({directoryStoresResult.entries.length})
+                    </h1>
+                    {storeSearchQuery.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => setStoreSearchQuery('')}
+                        className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
+                      >
+                        Limpiar búsqueda
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-amber-600 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="search"
+                      value={storeSearchQuery}
+                      onChange={(e) => setStoreSearchQuery(e.target.value)}
+                      placeholder="Buscar tienda por nombre, ciudad o especialidad (incluso si escribes parecido)..."
+                      className="w-full pl-10 pr-10 py-3 rounded-xl bg-slate-50 border border-slate-300 text-xs text-slate-950 focus:bg-white focus:border-amber-500 focus:outline-none"
+                    />
+                    {storeSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setStoreSearchQuery('')}
+                        aria-label="Borrar búsqueda de tienda"
+                        className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setFilterOpenNow((v) => !v)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
+                        filterOpenNow
+                          ? 'bg-emerald-600 border-emerald-700 text-white'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
                     >
-                      <div className="flex items-start gap-3.5">
-                        <img
-                          src={store.logoUrl || './assets/aistudio/favicon_36039323.jpeg'}
-                          alt={store.storeName}
-                          className="w-14 h-14 rounded-xl object-cover border border-slate-200 shrink-0"
-                        />
-                        <div className="min-w-0 flex-1">
-                          <h2 className="font-display text-base font-extrabold text-slate-950 truncate">
-                            {store.storeName}
-                          </h2>
-                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                            <VerificationBadge verified={store.verified} size="sm" />
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold tabular-nums ${
-                                (store.strikes ?? 0) > 0
-                                  ? 'bg-orange-100 text-orange-900 border border-orange-300'
-                                  : 'bg-slate-100 text-slate-600'
-                              }`}
-                            >
-                              Strikes: {store.strikes ?? 0}/3
-                            </span>
-                          </div>
-                          <p className="text-[11px] text-slate-500 truncate mt-1">{store.address}</p>
-                        </div>
-                      </div>
-                      <p className="text-xs text-slate-600 line-clamp-2">{store.description}</p>
-                      <div className="flex items-center justify-between text-xs pt-2 border-t border-slate-100">
-                        <span className="font-mono text-slate-600 tabular-nums">
-                          {distanceKm < 900 ? `~${distanceKm} km` : 'Venezuela'}
-                          {' · '}
-                          {isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)
-                            ? 'Con delivery'
-                            : 'Solo ver y calificar'}
-                        </span>
-                        <span className="font-bold text-slate-950">Explorar tienda →</span>
-                      </div>
-                    </article>
-                  ))}
+                      <Clock className="w-3.5 h-3.5" />
+                      Abiertas ahora
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFilterFreeDelivery((v) => !v)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
+                        filterFreeDelivery
+                          ? 'bg-amber-400 border-amber-500 text-slate-950'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Truck className="w-3.5 h-3.5" />
+                      Delivery gratis
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFilterTopRated((v) => !v)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
+                        filterTopRated
+                          ? 'bg-amber-400 border-amber-500 text-slate-950'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Star className="w-3.5 h-3.5" />
+                      Mejor calificación
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFilterZeroStrikes((v) => !v)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
+                        filterZeroStrikes
+                          ? 'bg-slate-950 border-slate-950 text-amber-300'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      0 strikes
+                    </button>
+                  </div>
+
+                  {directoryStoresResult.showingFuzzyOnly && (
+                    <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs font-semibold text-amber-950 flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-amber-700 shrink-0" />
+                      Mostrando tiendas con nombre parecido a «{storeSearchQuery.trim()}».
+                    </div>
+                  )}
                 </div>
+
+                {directoryStoresResult.entries.length === 0 ? (
+                  <div className="aev-card p-10 text-center space-y-2 text-xs text-slate-600">
+                    <Store className="w-9 h-9 text-slate-300 mx-auto" />
+                    <p className="font-bold text-slate-800">No encontramos tiendas con esos filtros.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStoreSearchQuery('');
+                        setFilterOpenNow(false);
+                        setFilterFreeDelivery(false);
+                        setFilterTopRated(false);
+                        setFilterZeroStrikes(false);
+                      }}
+                      className="px-4 py-2 rounded-xl aev-btn-primary text-xs cursor-pointer"
+                    >
+                      Ver todas las tiendas
+                    </button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {directoryStoresResult.entries.map(({ store, distanceKm, fuzzyMatch }) => {
+                      const openStatus = isStoreOpenNow(store.schedule);
+                      const isFav = favoriteStoreMerchantIds.has(store.merchantId);
+                      return (
+                        <article
+                          key={store.slug}
+                          onClick={() => void openStoreDetail(store.slug)}
+                          className="aev-card p-5 hover:border-amber-400 cursor-pointer space-y-3"
+                        >
+                          <div className="flex items-start gap-3.5">
+                            <img
+                              src={store.logoUrl || './assets/aistudio/favicon_36039323.jpeg'}
+                              alt={store.storeName}
+                              className="w-14 h-14 rounded-xl object-cover border border-slate-200 shrink-0"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-start justify-between gap-2">
+                                <h2 className="font-display text-base font-extrabold text-slate-950 truncate">
+                                  {store.storeName}
+                                </h2>
+                                <button
+                                  type="button"
+                                  aria-label={isFav ? 'Quitar tienda de favoritos' : 'Guardar tienda en favoritos'}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleToggleFavorite({
+                                      kind: 'tienda',
+                                      targetId: store.merchantId,
+                                      merchantId: store.merchantId,
+                                      targetName: store.storeName,
+                                      targetSlug: store.slug,
+                                      imageUrl: store.logoUrl,
+                                    });
+                                  }}
+                                  className="p-1.5 rounded-lg hover:bg-rose-50 text-rose-600 cursor-pointer shrink-0"
+                                >
+                                  <Heart className={`w-4 h-4 ${isFav ? 'fill-rose-600' : ''}`} />
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                <VerificationBadge verified={store.verified} size="sm" />
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold ${
+                                    openStatus.isOpen
+                                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                      : 'bg-rose-50 text-rose-800 border border-rose-200'
+                                  }`}
+                                >
+                                  {openStatus.isOpen ? 'Abierta ahora' : 'Cerrada ahora'}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold tabular-nums ${
+                                    (store.strikes ?? 0) > 0
+                                      ? 'bg-orange-100 text-orange-900 border border-orange-300'
+                                      : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  Strikes: {store.strikes ?? 0}/3
+                                </span>
+                                {fuzzyMatch && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">
+                                    Nombre parecido
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-500 truncate mt-1">{store.address}</p>
+                            </div>
+                          </div>
+                          <p className="text-xs text-slate-600 line-clamp-2">{store.description}</p>
+                          <div className="flex items-center justify-between text-xs pt-2 border-t border-slate-100">
+                            <span className="font-mono text-slate-600 tabular-nums">
+                              {distanceKm < 900 ? `~${distanceKm} km` : 'Venezuela'}
+                              {' · '}
+                              {isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)
+                                ? 'Con delivery'
+                                : 'Solo ver y calificar'}
+                            </span>
+                            <span className="font-bold text-slate-950">Explorar tienda →</span>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
               </section>
             )}
           </>
+        )}
+
+        {/* ================= FAVORITES TAB ================= */}
+        {tab === 'favorites' && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="font-display text-xl font-extrabold text-slate-950 flex items-center gap-2">
+                  <Heart className="w-5 h-5 text-rose-600 fill-rose-600" />
+                  Mis tiendas y productos favoritos ({favorites.length})
+                </h1>
+                <p className="text-xs text-slate-600">
+                  Recibirás notificaciones cuando tus tiendas o productos favoritos publiquen ofertas.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('home')}
+                className="px-4 py-2 rounded-xl aev-btn-primary text-xs cursor-pointer"
+              >
+                Seguir explorando
+              </button>
+            </div>
+
+            {favorites.length === 0 ? (
+              <div className="aev-card p-10 text-center space-y-3">
+                <Heart className="w-10 h-10 text-slate-300 mx-auto" />
+                <p className="text-sm font-bold text-slate-800">Aún no tienes favoritos guardados</p>
+                <p className="text-xs text-slate-500">
+                  Toca el corazón en cualquier producto o tienda para tener acceso rápido y alertas de oferta.
+                </p>
+              </div>
+            ) : (
+              <>
+                {favorites.some((f) => f.kind === 'tienda') && (
+                  <section className="space-y-3">
+                    <h2 className="font-display text-base font-extrabold text-slate-950">
+                      Tiendas favoritas
+                    </h2>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                      {favorites
+                        .filter((f) => f.kind === 'tienda')
+                        .map((fav) => {
+                          const store = storeByMerchantMap.get(fav.merchantId);
+                          const openStatus = store ? isStoreOpenNow(store.schedule) : null;
+                          return (
+                            <article key={fav.id} className="aev-card p-4 flex items-center justify-between gap-3">
+                              <div className="flex items-center gap-3 min-w-0">
+                                <img
+                                  src={store?.logoUrl || fav.imageUrl || './assets/aistudio/favicon_36039323.jpeg'}
+                                  alt={fav.targetName}
+                                  className="w-12 h-12 rounded-xl object-cover border border-slate-200 shrink-0"
+                                />
+                                <div className="min-w-0">
+                                  <p className="font-display text-sm font-extrabold text-slate-950 truncate">
+                                    {store?.storeName || fav.targetName}
+                                  </p>
+                                  {openStatus && (
+                                    <span
+                                      className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                        openStatus.isOpen ? 'bg-emerald-50 text-emerald-800' : 'bg-rose-50 text-rose-800'
+                                      }`}
+                                    >
+                                      {openStatus.label}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => void openStoreDetail(store?.slug || fav.targetSlug || '')}
+                                  className="px-3 py-1.5 rounded-xl bg-slate-950 text-amber-300 text-xs font-bold cursor-pointer"
+                                >
+                                  Visitar
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleToggleFavorite({
+                                      kind: 'tienda',
+                                      targetId: fav.targetId,
+                                      merchantId: fav.merchantId,
+                                      targetName: fav.targetName,
+                                    })
+                                  }
+                                  aria-label="Quitar de favoritos"
+                                  className="p-1.5 rounded-lg text-rose-600 hover:bg-rose-50 cursor-pointer"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </div>
+                            </article>
+                          );
+                        })}
+                    </div>
+                  </section>
+                )}
+
+                {favorites.some((f) => f.kind === 'producto') && (
+                  <section className="space-y-3">
+                    <h2 className="font-display text-base font-extrabold text-slate-950">
+                      Productos favoritos
+                    </h2>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                      {favorites
+                        .filter((f) => f.kind === 'producto')
+                        .map((fav) => {
+                          const live = products.find((p) => p.id === fav.targetId);
+                          if (!live) {
+                            return (
+                              <article key={fav.id} className="aev-card p-4 flex flex-col justify-between gap-2 text-xs">
+                                <p className="font-bold text-slate-800">{fav.targetName}</p>
+                                <p className="text-slate-500">No disponible actualmente.</p>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleToggleFavorite({
+                                      kind: 'producto',
+                                      targetId: fav.targetId,
+                                      merchantId: fav.merchantId,
+                                      targetName: fav.targetName,
+                                    })
+                                  }
+                                  className="text-rose-700 font-bold hover:underline text-left cursor-pointer"
+                                >
+                                  Quitar de favoritos
+                                </button>
+                              </article>
+                            );
+                          }
+                          return (
+                            <ProductCard
+                              key={fav.id}
+                              product={live}
+                              rateNum={rateNum}
+                              storeDeliveryEnabled={isMerchantDeliveryEnabled(live.merchantId)}
+                              storeOpen={getMerchantOpenStatus(live.merchantId).isOpen}
+                              isFavorited
+                              onToggleFavorite={() =>
+                                void handleToggleFavorite({
+                                  kind: 'producto',
+                                  targetId: live.id,
+                                  merchantId: live.merchantId,
+                                  targetName: live.name,
+                                  targetSlug: live.storeSlug,
+                                  imageUrl: live.imageUrl,
+                                })
+                              }
+                              onAdd={() => addToCart(live)}
+                              onOpenStore={() =>
+                                void openStoreDetail(
+                                  live.storeSlug || storeByMerchantMap.get(live.merchantId)?.slug || ''
+                                )
+                              }
+                            />
+                          );
+                        })}
+                    </div>
+                  </section>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* ================= RAFFLES TAB ================= */}
+        {tab === 'raffles' && (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="font-display text-xl font-extrabold text-slate-950 flex items-center gap-2">
+                  <Ticket className="w-5 h-5 text-amber-600" />
+                  Rifas de tiendas AlExpressVE ({raffles.filter((r) => r.status !== 'cancelada').length})
+                </h1>
+                <p className="text-xs text-slate-600">
+                  Participa eligiendo tus números disponibles. Recibirás una notificación automática cuando la tienda anuncie al ganador.
+                </p>
+              </div>
+            </div>
+
+            {raffles.filter((r) => r.status !== 'cancelada').length === 0 ? (
+              <div className="aev-card p-10 text-center space-y-2">
+                <Ticket className="w-10 h-10 text-slate-300 mx-auto" />
+                <p className="text-sm font-bold text-slate-800">No hay rifas publicadas en este momento</p>
+                <p className="text-xs text-slate-500">
+                  Cuando cualquier tienda (verificada o no verificada) cree una rifa, aparecerá aquí al instante.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {raffles
+                  .filter((r) => r.status !== 'cancelada')
+                  .map((rf) => {
+                    const pct = Math.min(100, Math.round((rf.soldCount / Math.max(1, rf.totalNumbers)) * 100));
+                    return (
+                      <article key={rf.id} className="aev-card overflow-hidden flex flex-col justify-between">
+                        <div>
+                          <div className="aspect-[16/10] bg-slate-100 relative overflow-hidden">
+                            <img
+                              src={resolveProductImageSrc(rf.imageUrl)}
+                              alt={rf.title}
+                              onError={(e) => {
+                                e.currentTarget.onerror = null;
+                                e.currentTarget.src = './assets/aistudio/favicon_36039323.jpeg';
+                              }}
+                              className="w-full h-full object-cover"
+                            />
+                            <span
+                              className={`absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase ${
+                                rf.status === 'finalizada'
+                                  ? 'bg-slate-950 text-amber-300'
+                                  : 'bg-emerald-600 text-white'
+                              }`}
+                            >
+                              {rf.status === 'finalizada' ? `Finalizada · Ganador #${rf.winnerNumber}` : 'Rifa activa'}
+                            </span>
+                            <span className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg bg-white/95 text-slate-950 text-xs font-mono font-extrabold shadow-xs">
+                              {rf.ticketPriceUsd > 0 ? `$${rf.ticketPriceUsd.toFixed(2)} / número` : 'Cortesía / Gratis'}
+                            </span>
+                          </div>
+                          <div className="p-4 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => void openStoreDetail(rf.storeSlug)}
+                                className="text-xs font-bold text-amber-700 hover:underline truncate cursor-pointer"
+                              >
+                                {rf.storeName}
+                              </button>
+                              <VerificationBadge verified={rf.storeVerified} size="sm" />
+                            </div>
+                            <h2 className="font-display text-base font-extrabold text-slate-950">{rf.title}</h2>
+                            <p className="text-xs font-semibold text-slate-800 bg-amber-50 border border-amber-200 px-2.5 py-1.5 rounded-xl">
+                              Premio: {rf.productsText}
+                            </p>
+                            {rf.description && <p className="text-xs text-slate-600 line-clamp-2">{rf.description}</p>}
+                            <div className="space-y-1 pt-1">
+                              <div className="flex justify-between text-[11px] font-mono text-slate-600">
+                                <span>Números tomados</span>
+                                <span className="font-bold text-slate-950 tabular-nums">
+                                  {rf.soldCount} / {rf.totalNumbers}
+                                </span>
+                              </div>
+                              <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                                <div className="h-full bg-amber-400" style={{ width: `${pct}%` }} />
+                              </div>
+                            </div>
+                            {rf.status === 'finalizada' && rf.winnerNumber && (
+                              <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-900">
+                                🏆 Ganador elegido: Número #{rf.winnerNumber} ({rf.winnerBuyerName || 'Confirmado'})
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="p-4 pt-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedRaffle(rf);
+                              setSelectedRaffleNumber(null);
+                              setRafflePayRef('');
+                            }}
+                            className="w-full py-2.5 rounded-xl aev-btn-dark text-xs font-extrabold cursor-pointer"
+                          >
+                            {rf.status === 'activa' ? 'Ver números y participar' : 'Ver tablero de resultados'}
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+              </div>
+            )}
+          </div>
         )}
 
         {/* ================= UNIFIED MULTI-STORE CART & SINGLE CHECKOUT ================= */}
@@ -2225,58 +3312,76 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                       </span>
                     </div>
                     <div className="divide-y divide-slate-100">
-                      {group.items.map((it) => (
-                        <div key={it.productId} className="p-4 flex items-center gap-3">
-                          <img
-                            src={resolveProductImageSrc(it.imageUrl)}
-                            alt={it.productName}
-                            referrerPolicy="no-referrer"
-                            onError={(e) => {
-                              e.currentTarget.onerror = null;
-                              e.currentTarget.src = './assets/aistudio/favicon_36039323.jpeg';
-                            }}
-                            className="w-14 h-14 rounded-xl object-cover border border-slate-200 bg-white shrink-0"
-                          />
-                          <div className="flex-1 min-w-0">
-                            <p className="text-xs font-bold text-slate-950 truncate">{it.productName}</p>
-                            <p className="text-[11px] font-mono text-slate-600 tabular-nums">
-                              ${it.unitPriceUsd.toFixed(2)} c/u
-                            </p>
+                      {group.items.map((it) => {
+                        const pricing = calculateCartItemEffectivePricing({
+                          unitPriceUsd: it.unitPriceUsd,
+                          quantity: it.quantity,
+                          bulkDiscountMinQty: it.bulkDiscountMinQty,
+                          bulkDiscountPercent: it.bulkDiscountPercent,
+                        });
+                        return (
+                          <div key={it.productId} className="p-4 flex items-center gap-3">
+                            <img
+                              src={resolveProductImageSrc(it.imageUrl)}
+                              alt={it.productName}
+                              referrerPolicy="no-referrer"
+                              onError={(e) => {
+                                e.currentTarget.onerror = null;
+                                e.currentTarget.src = './assets/aistudio/favicon_36039323.jpeg';
+                              }}
+                              className="w-14 h-14 rounded-xl object-cover border border-slate-200 bg-white shrink-0"
+                            />
+                            <div className="flex-1 min-w-0">
+                              <p className="text-xs font-bold text-slate-950 truncate">{it.productName}</p>
+                              <p className="text-[11px] font-mono text-slate-600 tabular-nums">
+                                ${pricing.effectiveUnitPriceUsd.toFixed(2)} c/u
+                                {pricing.discountAppliedPercent > 0 && (
+                                  <span className="ml-1.5 text-emerald-700 font-bold">
+                                    (-{pricing.discountAppliedPercent}% por cantidad · ahorras ${pricing.savedUsd.toFixed(2)})
+                                  </span>
+                                )}
+                              </p>
+                              {it.comboSummary && (
+                                <p className="text-[10px] font-semibold text-amber-800 truncate">
+                                  Combo: {it.comboSummary}
+                                </p>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => updateCartQty(it.productId, -1)}
+                                className="w-7 h-7 rounded-lg border border-slate-300 flex items-center justify-center hover:bg-slate-100 cursor-pointer"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <span className="w-6 text-center text-xs font-mono font-bold tabular-nums">
+                                {it.quantity}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => updateCartQty(it.productId, 1)}
+                                className="w-7 h-7 rounded-lg border border-slate-300 flex items-center justify-center hover:bg-slate-100 cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </div>
+                            <div className="text-right min-w-[70px]">
+                              <p className="text-xs font-mono font-extrabold text-slate-950 tabular-nums">
+                                ${pricing.lineSubtotalUsd.toFixed(2)}
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() => removeFromCart(it.productId)}
+                                className="text-[11px] text-red-600 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                Quitar
+                              </button>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => updateCartQty(it.productId, -1)}
-                              className="w-7 h-7 rounded-lg border border-slate-300 flex items-center justify-center hover:bg-slate-100 cursor-pointer"
-                            >
-                              <Minus className="w-3 h-3" />
-                            </button>
-                            <span className="w-6 text-center text-xs font-mono font-bold tabular-nums">
-                              {it.quantity}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => updateCartQty(it.productId, 1)}
-                              className="w-7 h-7 rounded-lg border border-slate-300 flex items-center justify-center hover:bg-slate-100 cursor-pointer"
-                            >
-                              <Plus className="w-3 h-3" />
-                            </button>
-                          </div>
-                          <div className="text-right min-w-[70px]">
-                            <p className="text-xs font-mono font-extrabold text-slate-950 tabular-nums">
-                              ${(it.unitPriceUsd * it.quantity).toFixed(2)}
-                            </p>
-                            <button
-                              type="button"
-                              onClick={() => removeFromCart(it.productId)}
-                              className="text-[11px] text-red-600 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                              Quitar
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                     <div
                       className={`px-4 py-2.5 border-t flex items-center justify-between gap-2 text-xs ${
@@ -3135,6 +4240,14 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         )}
 
                         <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                          <button
+                            type="button"
+                            onClick={() => handleReorderSubOrder(so)}
+                            className="px-3.5 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5 text-amber-700" />
+                            Volver a pedir
+                          </button>
                           {(so.status === 'Entregado' || so.status === 'Recepción confirmada') && !so.reviewed && (
                             <button
                               type="button"
@@ -3315,11 +4428,12 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       </main>
 
       {/* Mobile Bottom Nav (<= 15% height) */}
-      <nav className="safe-bottom lg:hidden fixed bottom-0 inset-x-0 w-full max-w-full z-30 bg-white border-t border-slate-200 grid grid-cols-4 min-h-16">
+      <nav className="safe-bottom lg:hidden fixed bottom-0 inset-x-0 w-full max-w-full z-30 bg-white border-t border-slate-200 grid grid-cols-5 min-h-16">
         {(
           [
             ['home', 'Inicio', Home],
             ['stores', 'Tiendas', Store],
+            ['raffles', 'Rifas', Ticket],
             ['cart', `Carrito (${totalCartItemsCount})`, ShoppingCart],
             ['orders', 'Pedidos', ShoppingBag],
           ] as const
@@ -3328,7 +4442,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
             key={id}
             type="button"
             onClick={() => setTab(id)}
-            className={`min-w-0 px-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold cursor-pointer ${
+            className={`min-w-0 px-1 flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold cursor-pointer ${
               tab === id ? 'text-slate-950 bg-amber-100/70' : 'text-slate-500'
             }`}
           >
@@ -3648,6 +4762,194 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         onClose={() => setShowBuyerTermsModal(false)}
       />
 
+      {/* Buyer Barcode Scanner Modal */}
+      {barcodeScannerOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md aev-card p-5 space-y-3 bg-white">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-base font-extrabold text-slate-950 flex items-center gap-2">
+                <ScanBarcode className="w-4 h-4 text-amber-600" />
+                Escanear código de barras
+              </h3>
+              <button
+                type="button"
+                onClick={() => void stopBuyerBarcodeScanner()}
+                className="p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer"
+                aria-label="Cerrar escáner"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600">
+              Apunta la cámara al código de barras del producto para buscarlo y comparar precios en Venezuela.
+            </p>
+            {barcodeCameras.length > 1 && (
+              <select
+                value={barcodeCameraId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setBarcodeCameraId(id);
+                  void startBuyerBarcodeScanner(id);
+                }}
+                className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white"
+              >
+                {barcodeCameras.map((c) => (
+                  <option key={c.deviceId} value={c.deviceId}>
+                    {c.label}
+                  </option>
+                ))}
+              </select>
+            )}
+            <div
+              id="lector-codigo-comprador"
+              className="w-full min-h-[220px] rounded-xl overflow-hidden bg-slate-950 border border-slate-800"
+            />
+            {barcodeScannerError && (
+              <p className="text-xs text-red-700 bg-red-50 border border-red-200 p-2.5 rounded-xl">
+                {barcodeScannerError}
+              </p>
+            )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => void stopBuyerBarcodeScanner()}
+                className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-800 cursor-pointer"
+              >
+                Cerrar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Raffle Interactive Grid Modal */}
+      {selectedRaffle && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <form
+            onSubmit={handleParticipateInRaffle}
+            className="w-full max-w-2xl aev-card p-5 sm:p-6 space-y-4 bg-white max-h-[92vh] overflow-y-auto"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-display text-lg font-extrabold text-slate-950">
+                  {selectedRaffle.title}
+                </h3>
+                <p className="text-xs text-slate-600">
+                  {selectedRaffle.storeName} · Premio: {selectedRaffle.productsText}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedRaffle(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer"
+                aria-label="Cerrar rifa"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {selectedRaffle.status === 'finalizada' && selectedRaffle.winnerNumber && (
+              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-950">
+                🏆 Rifa finalizada · Número ganador: #{selectedRaffle.winnerNumber} ({selectedRaffle.winnerBuyerName || 'Confirmado'})
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold text-slate-700">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-3 h-3 rounded bg-slate-100 border border-slate-300 inline-block" /> Libre
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-3 h-3 rounded bg-slate-300 inline-block" /> Ocupado
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-3 h-3 rounded bg-emerald-600 inline-block" /> Tu número
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-3 h-3 rounded bg-amber-400 border border-amber-600 inline-block" /> Seleccionado
+              </span>
+            </div>
+
+            <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5 max-h-72 overflow-y-auto p-1">
+              {Array.from({ length: selectedRaffle.totalNumbers }, (_, idx) => idx + 1).map((num) => {
+                const taken = selectedRaffleEntries.find((e) => e.number === num);
+                const isMine = taken?.buyerUid === buyer.id;
+                const isWinner = selectedRaffle.winnerNumber === num;
+                const isSelected = selectedRaffleNumber === num;
+                return (
+                  <button
+                    key={num}
+                    type="button"
+                    disabled={Boolean(taken) || selectedRaffle.status !== 'activa'}
+                    onClick={() => setSelectedRaffleNumber(num)}
+                    title={taken ? `Tomado por ${taken.buyerAlias}` : `Elegir #${num}`}
+                    className={`py-2 rounded-lg text-xs font-mono font-extrabold border transition-colors ${
+                      isWinner
+                        ? 'bg-amber-400 border-amber-700 text-slate-950 ring-2 ring-emerald-500'
+                        : isMine
+                          ? 'bg-emerald-600 border-emerald-700 text-white cursor-default'
+                          : taken
+                            ? 'bg-slate-200 border-slate-300 text-slate-400 cursor-not-allowed line-through'
+                            : isSelected
+                              ? 'bg-amber-400 border-amber-600 text-slate-950 cursor-pointer'
+                              : 'bg-white border-slate-200 text-slate-800 hover:border-amber-400 cursor-pointer'
+                    }`}
+                  >
+                    {num}
+                  </button>
+                );
+              })}
+            </div>
+
+            {selectedRaffle.status === 'activa' && (
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-3 text-xs">
+                <p className="font-bold text-slate-900">
+                  {selectedRaffleNumber
+                    ? `Has elegido el número #${selectedRaffleNumber} (${
+                        selectedRaffle.ticketPriceUsd > 0
+                          ? `$${selectedRaffle.ticketPriceUsd.toFixed(2)} USD`
+                          : 'Participación gratuita'
+                      })`
+                    : 'Toca cualquier número libre arriba para apartarlo.'}
+                </p>
+                {selectedRaffle.ticketPriceUsd > 0 && (
+                  <input
+                    type="text"
+                    value={rafflePayRef}
+                    onChange={(e) => setRafflePayRef(e.target.value)}
+                    placeholder="Referencia de pago o nota para la tienda (opcional)"
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-slate-300 text-xs font-mono"
+                  />
+                )}
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedRaffle(null)}
+                    className="px-4 py-2 rounded-xl bg-white border border-slate-300 font-bold text-slate-700 cursor-pointer"
+                  >
+                    Cerrar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!selectedRaffleNumber || raffleBusy}
+                    className="px-4 py-2 rounded-xl aev-btn-dark text-xs font-extrabold disabled:opacity-45 cursor-pointer"
+                  >
+                    {raffleBusy ? 'Apartando...' : `Participar con #${selectedRaffleNumber || '?'}`}
+                  </button>
+                </div>
+              </div>
+            )}
+          </form>
+        </div>
+      )}
+
       {chatModalOpen && (
         <StoreChatModal
           buyer={buyer}
@@ -3665,9 +4967,21 @@ const ProductCard: React.FC<{
   product: Product;
   rateNum: number;
   storeDeliveryEnabled?: boolean;
+  storeOpen?: boolean;
+  isFavorited?: boolean;
+  onToggleFavorite?: () => void;
   onAdd: () => void;
   onOpenStore?: () => void;
-}> = ({ product, rateNum, storeDeliveryEnabled = true, onAdd, onOpenStore }) => {
+}> = ({
+  product,
+  rateNum,
+  storeDeliveryEnabled = true,
+  storeOpen = true,
+  isFavorited = false,
+  onToggleFavorite,
+  onAdd,
+  onOpenStore,
+}) => {
   const unitUsd = effectiveUnitPriceUsd(product);
   const regularUsd = product.priceUsd || product.price;
   const unitVes = rateNum > 0 ? round2(unitUsd * rateNum) : product.priceVes || 0;
@@ -3699,9 +5013,24 @@ const ProductCard: React.FC<{
               Oferta
             </span>
           )}
+          {onToggleFavorite && (
+            <button
+              type="button"
+              onClick={onToggleFavorite}
+              aria-label={isFavorited ? 'Quitar producto de favoritos' : 'Guardar producto en favoritos'}
+              className="absolute top-2 right-2 p-1.5 rounded-full bg-white/90 hover:bg-white shadow-xs text-rose-600 cursor-pointer"
+            >
+              <Heart className={`w-4 h-4 ${isFavorited ? 'fill-rose-600' : ''}`} />
+            </button>
+          )}
           {!storeDeliveryEnabled && (
             <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-slate-900/85 text-amber-200 text-[10px] font-bold">
               Sin delivery · Solo ver
+            </span>
+          )}
+          {storeDeliveryEnabled && !storeOpen && (
+            <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-rose-900/90 text-white text-[10px] font-bold">
+              Tienda cerrada ahora
             </span>
           )}
           {product.stock <= 0 && (
@@ -3723,6 +5052,16 @@ const ProductCard: React.FC<{
           <h3 className="text-xs sm:text-sm font-bold text-slate-950 line-clamp-2 leading-snug">
             {product.name}
           </h3>
+          {product.comboSummary && (
+            <p className="text-[10px] font-bold text-amber-900 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded">
+              Combo: {product.comboSummary}
+            </p>
+          )}
+          {product.bulkDiscountMinQty && product.bulkDiscountPercent ? (
+            <p className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded">
+              -{product.bulkDiscountPercent}% desde {product.bulkDiscountMinQty} uds.
+            </p>
+          ) : null}
           <div className="pt-1 flex items-baseline gap-2">
             <span className="font-mono text-sm sm:text-base font-extrabold text-slate-950 tabular-nums">
               ${unitUsd.toFixed(2)}
@@ -3742,7 +5081,23 @@ const ProductCard: React.FC<{
       </div>
 
       <div className="px-3.5 pb-3.5">
-        {storeDeliveryEnabled ? (
+        {!storeDeliveryEnabled ? (
+          <button
+            type="button"
+            disabled
+            className="w-full py-2 rounded-xl bg-slate-100 border border-slate-200 text-slate-500 text-xs font-bold inline-flex items-center justify-center cursor-not-allowed"
+          >
+            Solo ver (sin delivery)
+          </button>
+        ) : !storeOpen ? (
+          <button
+            type="button"
+            disabled
+            className="w-full py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold inline-flex items-center justify-center cursor-not-allowed"
+          >
+            Tienda cerrada ahora
+          </button>
+        ) : (
           <button
             type="button"
             disabled={product.stock <= 0 || !product.available}
@@ -3751,14 +5106,6 @@ const ProductCard: React.FC<{
           >
             <Plus className="w-3.5 h-3.5" />
             Agregar al carrito
-          </button>
-        ) : (
-          <button
-            type="button"
-            disabled
-            className="w-full py-2 rounded-xl bg-slate-100 border border-slate-200 text-slate-500 text-xs font-bold inline-flex items-center justify-center cursor-not-allowed"
-          >
-            Solo ver (sin delivery)
           </button>
         )}
       </div>

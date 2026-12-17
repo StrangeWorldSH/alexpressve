@@ -278,6 +278,10 @@
         "porcentaje_ganancia": { "type": "number" },
         "comision_tienda_pct": { "type": "number" },
         "stock": { "type": "integer" },
+        "alerta_stock_minimo": { "type": "integer" },
+        "combo_resumen": { "type": "string", "maxLength": 200 },
+        "descuento_cantidad_min": { "type": "integer" },
+        "descuento_cantidad_pct": { "type": "number" },
         "estado_aprobacion": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
         "aprobado_admin": { "type": "boolean" },
         "moderado_por_ia": { "type": "string", "enum": ["gemini", "human_admin"] },
@@ -693,12 +697,106 @@
         "texto",
         "created_at"
       ]
+    },
+    "FavoriteItem": {
+      "title": "FavoriteItem",
+      "description": "Saved favorite store or product for a buyer without buyer PII.",
+      "type": "object",
+      "properties": {
+        "comprador_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tipo": { "type": "string", "enum": ["producto", "tienda"] },
+        "target_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "vendedor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "target_nombre": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "target_slug": { "type": "string", "maxLength": 80 },
+        "imagen_url": { "type": "string", "maxLength": 500000 },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["comprador_uid", "tipo", "target_id", "vendedor_uid", "target_nombre", "created_at"]
+    },
+    "Raffle": {
+      "title": "Raffle",
+      "description": "Product raffle created by any merchant (verified or unverified) with at least 50 numbers and custom image.",
+      "type": "object",
+      "properties": {
+        "vendedor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "nombre_tienda": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "slug_tienda": { "type": "string", "maxLength": 80 },
+        "tienda_verificada": { "type": "boolean" },
+        "titulo": { "type": "string", "minLength": 4, "maxLength": 140 },
+        "descripcion": { "type": "string", "maxLength": 500 },
+        "productos_texto": { "type": "string", "minLength": 3, "maxLength": 600 },
+        "productos_ids": { "type": "array" },
+        "imagen_url": { "type": "string", "minLength": 5, "maxLength": 500000 },
+        "total_numeros": { "type": "integer" },
+        "precio_boleto_usd": { "type": "number" },
+        "numeros_vendidos": { "type": "integer" },
+        "estado": { "type": "string", "enum": ["activa", "finalizada", "cancelada"] },
+        "numero_ganador": { "type": "integer" },
+        "ganador_uid": { "type": "string", "maxLength": 128 },
+        "ganador_nombre": { "type": "string", "maxLength": 120 },
+        "sorteo_at": { "type": "string", "maxLength": 60 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["vendedor_uid", "nombre_tienda", "titulo", "productos_texto", "imagen_url", "total_numeros", "estado", "created_at", "updated_at"]
+    },
+    "RaffleEntry": {
+      "title": "RaffleEntry",
+      "description": "Zero-PII buyer number reservation inside a product raffle.",
+      "type": "object",
+      "properties": {
+        "rifa_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "vendedor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "numero": { "type": "integer" },
+        "comprador_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "comprador_alias": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "referencia_pago": { "type": "string", "maxLength": 100 },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["rifa_id", "vendedor_uid", "numero", "comprador_uid", "comprador_alias", "created_at"]
+    },
+    "BlockedIp": {
+      "title": "BlockedIp",
+      "description": "Zero-PII IP block status entry managed by admins and unlocked after support ticket review.",
+      "type": "object",
+      "properties": {
+        "ip_key": { "type": "string", "minLength": 3, "maxLength": 128 },
+        "ip_mask": { "type": "string", "minLength": 3, "maxLength": 80 },
+        "activo": { "type": "boolean" },
+        "motivo": { "type": "string", "minLength": 3, "maxLength": 350 },
+        "bloqueado_por_nombre": { "type": "string", "maxLength": 120 },
+        "desbloqueado_por_nombre": { "type": "string", "maxLength": 120 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ip_key", "ip_mask", "activo", "motivo", "created_at", "updated_at"]
+    },
+    "AntifraudAlert": {
+      "title": "AntifraudAlert",
+      "description": "Admin-only security alert generated on repeated failed PIN attempts or rejected payment proofs.",
+      "type": "object",
+      "properties": {
+        "tipo": { "type": "string", "enum": ["pin_fallido", "comprobante_rechazado", "acceso_sospechoso"] },
+        "usuario_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "usuario_email": { "type": "string", "maxLength": 160 },
+        "usuario_nombre": { "type": "string", "maxLength": 120 },
+        "usuario_rol": { "type": "string", "maxLength": 40 },
+        "ip_key": { "type": "string", "maxLength": 128 },
+        "ip_mask": { "type": "string", "maxLength": 80 },
+        "intentos": { "type": "integer" },
+        "detalles": { "type": "string", "maxLength": 400 },
+        "resuelta": { "type": "boolean" },
+        "resuelta_por_nombre": { "type": "string", "maxLength": 120 },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tipo", "usuario_uid", "ip_key", "intentos", "detalles", "resuelta", "created_at"]
     }
   },
   "firestore": {
     "/admins_alexpress/{uid}": { "schema": { "$ref": "#/entities/AdminUser" }, "description": "Admin and super_admin roles." },
     "/administradores/{docId}": { "schema": { "$ref": "#/entities/AdminAuthorizedDevice" }, "description": "Authorized admin console devices per admin (maximum 3 devices)." },
-    "/configuracion_alexpress/{configId}": { "schema": { "$ref": "#/entities/PlatformConfig" }, "description": "Platform configuration and restricted admin payment vault." },
+    "/configuracion_alexpress/{configId}": { "schema": { "$ref": "#/entities/PlatformConfig" }, "description": "Platform configuration, global banner, and restricted admin payment vault." },
     "/configuracion_alexpress/{configId}/API Keys/{apiKeyId}": { "schema": { "$ref": "#/entities/PlatformApiKeyEntry" }, "description": "Admin-restricted API Keys subcollection storing Database, Google Maps, Groq, Gemini AI, OpenRouter, Mistral, NVIDIA, Cerebras, SambaNova, Cloudflare Workers AI, and Cohere keys." },
     "/compradores_alexpress/{buyerId}": { "schema": { "$ref": "#/entities/Buyer" }, "description": "Private buyer profiles." },
     "/identificadores_compradores/{hashId}": { "schema": { "$ref": "#/entities/BuyerIdentifierIndex" }, "description": "Zero-PII SHA-256 buyer existence lookup." },
@@ -723,6 +821,11 @@
     "/seguridad_pin_recuperacion/{requestId}": { "schema": { "$ref": "#/entities/PinRecoveryRequest" }, "description": "PIN recovery request with live chat and salted PBKDF2 hashes of Admin-entered Numero and Correo 4-digit codes." },
     "/seguridad_pin_recuperacion/{requestId}/mensajes/{msgId}": { "schema": { "$ref": "#/entities/PinRecoveryMessage" }, "description": "Messages in a PIN recovery live admin chat." },
     "/mensajes_tiendas/{chatId}": { "schema": { "$ref": "#/entities/StoreChat" }, "description": "Direct buyer-to-store conversation threads." },
-    "/mensajes_tiendas/{chatId}/mensajes/{msgId}": { "schema": { "$ref": "#/entities/StoreChatMessage" }, "description": "Messages inside a buyer-to-store conversation thread." }
+    "/mensajes_tiendas/{chatId}/mensajes/{msgId}": { "schema": { "$ref": "#/entities/StoreChatMessage" }, "description": "Messages inside a buyer-to-store conversation thread." },
+    "/favoritos_compradores/{favId}": { "schema": { "$ref": "#/entities/FavoriteItem" }, "description": "Saved favorite stores and products per buyer." },
+    "/rifas_alexpress/{raffleId}": { "schema": { "$ref": "#/entities/Raffle" }, "description": "Seller product raffles (>= 50 numbers, custom image, open to verified and unverified stores)." },
+    "/rifas_alexpress/{raffleId}/participaciones/{entryId}": { "schema": { "$ref": "#/entities/RaffleEntry" }, "description": "Per-number raffle entries without buyer PII." },
+    "/seguridad_ips_bloqueadas/{ipId}": { "schema": { "$ref": "#/entities/BlockedIp" }, "description": "IP block statuses enforced by Admin with ticket appeal unlock." },
+    "/alertas_antifraude/{alertId}": { "schema": { "$ref": "#/entities/AntifraudAlert" }, "description": "Admin security alerts for failed PIN attempts and repeated rejected payments." }
   }
 }

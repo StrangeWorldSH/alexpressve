@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import {
   AlertCircle,
+  AlertTriangle,
   Camera,
   Check,
   CheckCircle2,
@@ -13,6 +14,7 @@ import {
   ScanBarcode,
   Search,
   ShieldCheck,
+  SlidersHorizontal,
   Tag,
   Trash2,
   X,
@@ -20,6 +22,7 @@ import {
 import {
   DEFAULT_CATEGORIES,
   ProductModerationBlockedError,
+  bulkUpdateMerchantProducts,
   createProduct,
   deleteProduct,
   mapFirebaseError,
@@ -39,6 +42,7 @@ import {
   calculateSuggestedProductPrice,
   isValidProductBarcode,
   normalizeBarcodeValue,
+  round2,
   scoreProductSearchMatch,
 } from '../lib/commission';
 import {
@@ -111,6 +115,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [profitPercent, setProfitPercent] = useState('20');
   const [currency, setCurrency] = useState<'USD' | 'VES'>('USD');
   const [stock, setStock] = useState('');
+  const [minStockAlert, setMinStockAlert] = useState('5');
+  const [comboSummary, setComboSummary] = useState('');
+  const [bulkDiscountMinQty, setBulkDiscountMinQty] = useState('');
+  const [bulkDiscountPercent, setBulkDiscountPercent] = useState('');
   const [isOffer, setIsOffer] = useState(false);
   const [offerPriceUsd, setOfferPriceUsd] = useState('');
   const [available, setAvailable] = useState(true);
@@ -132,6 +140,22 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [catalogSearch, setCatalogSearch] = useState('');
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // Fast bulk stock/price editor
+  const [bulkModalOpen, setBulkModalOpen] = useState(false);
+  const [bulkRows, setBulkRows] = useState<
+    Array<{
+      product: Product;
+      stock: string;
+      minStockAlert: string;
+      profitMarginPercent: string;
+      priceUsd: string;
+      available: boolean;
+      dirty: boolean;
+    }>
+  >([]);
+  const [bulkSaving, setBulkSaving] = useState(false);
+  const [bulkError, setBulkError] = useState<string | null>(null);
+
   // Edit product modal
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [editName, setEditName] = useState('');
@@ -147,6 +171,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
   const [editPrice, setEditPrice] = useState('');
   const [editCurrency, setEditCurrency] = useState<'USD' | 'VES'>('USD');
   const [editStock, setEditStock] = useState('');
+  const [editMinStockAlert, setEditMinStockAlert] = useState('5');
+  const [editComboSummary, setEditComboSummary] = useState('');
+  const [editBulkDiscountMinQty, setEditBulkDiscountMinQty] = useState('');
+  const [editBulkDiscountPercent, setEditBulkDiscountPercent] = useState('');
   const [editIsOffer, setEditIsOffer] = useState(false);
   const [editOfferPriceUsd, setEditOfferPriceUsd] = useState('');
   const [editAvailable, setEditAvailable] = useState(true);
@@ -445,6 +473,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         ? selectedGoogleOption!.originalImageUrl || selectedGoogleOption!.imageUrl
         : uploadedDataUrl;
 
+      const parsedMinAlert = Math.max(0, Math.floor(Number(minStockAlert || 5)));
+      const parsedBulkMin = bulkDiscountMinQty ? Math.floor(Number(bulkDiscountMinQty)) : null;
+      const parsedBulkPct = bulkDiscountPercent ? Number(bulkDiscountPercent) : null;
+
       const createdRes = await createProduct({
         merchant,
         exchangeRate: exchangeRate?.rate ?? null,
@@ -456,6 +488,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         price: Number(price),
         currency,
         stock: parsedStock,
+        minStockAlert: parsedMinAlert,
+        comboSummary: comboSummary.trim(),
+        bulkDiscountMinQty: parsedBulkMin && parsedBulkMin >= 2 ? parsedBulkMin : null,
+        bulkDiscountPercent: parsedBulkPct && parsedBulkPct > 0 ? parsedBulkPct : null,
         packageCostUsd: packageCost ? Number(packageCost) : null,
         packageUnits: packageUnits ? Math.max(1, Math.floor(Number(packageUnits) || 1)) : 1,
         unitCostUsd: createPricingSummary ? createPricingSummary.unitCost : null,
@@ -480,6 +516,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       setProfitPercent('20');
       setPrice('');
       setStock('');
+      setMinStockAlert('5');
+      setComboSummary('');
+      setBulkDiscountMinQty('');
+      setBulkDiscountPercent('');
       setIsOffer(false);
       setOfferPriceUsd('');
       setAvailable(true);
@@ -526,6 +566,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
     setEditPrice(String(p.price));
     setEditCurrency(p.currency);
     setEditStock(String(p.stock));
+    setEditMinStockAlert(String(p.minStockAlert ?? 5));
+    setEditComboSummary(p.comboSummary || '');
+    setEditBulkDiscountMinQty(p.bulkDiscountMinQty ? String(p.bulkDiscountMinQty) : '');
+    setEditBulkDiscountPercent(p.bulkDiscountPercent ? String(p.bulkDiscountPercent) : '');
     setEditIsOffer(Boolean(p.isOffer));
     setEditOfferPriceUsd(p.offerPriceUsd ? String(p.offerPriceUsd) : '');
     setEditAvailable(p.available !== false);
@@ -561,6 +605,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
     setEditSaving(true);
     try {
       await stopBarcodeScanner('edit');
+      const parsedEditMinAlert = Math.max(0, Math.floor(Number(editMinStockAlert || 5)));
+      const parsedEditBulkMin = editBulkDiscountMinQty ? Math.floor(Number(editBulkDiscountMinQty)) : null;
+      const parsedEditBulkPct = editBulkDiscountPercent ? Number(editBulkDiscountPercent) : null;
+
       const updatedRes = await updateProduct({
         product: editingProduct,
         name: editName.trim(),
@@ -571,6 +619,10 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         price: Number(editPrice),
         currency: editCurrency,
         stock: parsedStock,
+        minStockAlert: parsedEditMinAlert,
+        comboSummary: editComboSummary.trim(),
+        bulkDiscountMinQty: parsedEditBulkMin && parsedEditBulkMin >= 2 ? parsedEditBulkMin : null,
+        bulkDiscountPercent: parsedEditBulkPct && parsedEditBulkPct > 0 ? parsedEditBulkPct : null,
         packageCostUsd: editPackageCost ? Number(editPackageCost) : null,
         packageUnits: editPackageUnits ? Math.max(1, Math.floor(Number(editPackageUnits) || 1)) : 1,
         unitCostUsd: editPricingSummary ? editPricingSummary.unitCost : null,
@@ -1070,6 +1122,74 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
             </div>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 p-4 rounded-xl bg-amber-50/50 border border-amber-200">
+            <div>
+              <label htmlFor="prod-min-alert" className="block text-xs font-bold text-slate-800">
+                Alerta stock mínimo
+              </label>
+              <input
+                id="prod-min-alert"
+                type="number"
+                min="0"
+                max="10000"
+                step="1"
+                value={minStockAlert}
+                onChange={(e) => setMinStockAlert(e.target.value)}
+                placeholder="5"
+                className="mt-1 w-full px-3 py-2 text-xs tabular-nums bg-white border border-slate-300 rounded-xl"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="prod-combo" className="block text-xs font-bold text-slate-800">
+                Combo / Paquete (opcional)
+              </label>
+              <input
+                id="prod-combo"
+                type="text"
+                maxLength={140}
+                value={comboSummary}
+                onChange={(e) => setComboSummary(e.target.value)}
+                placeholder="Ej. Combo 2 harinas + 1 aceite"
+                className="mt-1 w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="prod-bulk-min" className="block text-xs font-bold text-slate-800">
+                Descuento desde (uds.)
+              </label>
+              <input
+                id="prod-bulk-min"
+                type="number"
+                min="2"
+                max="1000"
+                step="1"
+                value={bulkDiscountMinQty}
+                onChange={(e) => setBulkDiscountMinQty(e.target.value)}
+                placeholder="Ej. 3"
+                className="mt-1 w-full px-3 py-2 text-xs tabular-nums bg-white border border-slate-300 rounded-xl"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="prod-bulk-pct" className="block text-xs font-bold text-slate-800">
+                % desc. por cantidad
+              </label>
+              <input
+                id="prod-bulk-pct"
+                type="number"
+                min="1"
+                max="80"
+                step="0.5"
+                value={bulkDiscountPercent}
+                onChange={(e) => setBulkDiscountPercent(e.target.value)}
+                placeholder="Ej. 10"
+                className="mt-1 w-full px-3 py-2 text-xs tabular-nums bg-white border border-slate-300 rounded-xl"
+              />
+            </div>
+          </div>
+
           {isRif && (
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
               <div className="flex items-center justify-between gap-4">
@@ -1303,17 +1423,55 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
             <h2 className="font-display text-xl font-extrabold text-slate-950">Tus productos</h2>
             <p className="text-sm text-slate-600 mt-0.5 tabular-nums">
               {products.length} {products.length === 1 ? 'producto publicado' : 'productos publicados'}
+              {products.some((p) => p.stock <= (p.minStockAlert ?? 5))
+                ? ` · ${products.filter((p) => p.stock <= (p.minStockAlert ?? 5)).length} con alerta de stock`
+                : ''}
             </p>
           </div>
-          <div className="relative w-full sm:w-72">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="search"
-              value={catalogSearch}
-              onChange={(e) => setCatalogSearch(e.target.value)}
-              placeholder="Filtrar catálogo..."
-              className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-xl"
-            />
+          <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+            {products.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setBulkError(null);
+                  setBulkRows(
+                    products.map((p) => ({
+                      product: p,
+                      stock: String(p.stock),
+                      minStockAlert: String(p.minStockAlert ?? 5),
+                      profitMarginPercent:
+                        p.profitMarginPercent != null ? String(p.profitMarginPercent) : '20',
+                      priceUsd: String(
+                        p.priceUsd && p.priceUsd > 0
+                          ? round2(p.priceUsd)
+                          : p.currency === 'USD'
+                            ? round2(p.price)
+                            : exchangeRate?.rate
+                              ? round2(p.price / exchangeRate.rate)
+                              : round2(p.price)
+                      ),
+                      available: p.available !== false,
+                      dirty: false,
+                    }))
+                  );
+                  setBulkModalOpen(true);
+                }}
+                className="px-3.5 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                Edición rápida (stock y precios)
+              </button>
+            )}
+            <div className="relative flex-1 sm:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={catalogSearch}
+                onChange={(e) => setCatalogSearch(e.target.value)}
+                placeholder="Filtrar catálogo..."
+                className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-xl"
+              />
+            </div>
           </div>
         </div>
 
@@ -1398,19 +1556,40 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                         Motivo rechazo: {p.rejectionReason}
                       </p>
                     )}
-                    <div className="mt-2 flex items-center justify-between text-xs">
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 text-xs">
                       <span
-                        className={`font-semibold tabular-nums ${
+                        className={`font-semibold tabular-nums inline-flex items-center gap-1 ${
                           p.stock === 0
                             ? 'text-red-700'
-                            : p.stock <= 5
+                            : p.stock <= (p.minStockAlert ?? 5)
                               ? 'text-amber-700'
                               : 'text-slate-700'
                         }`}
                       >
-                        {p.stock === 0 ? 'Agotado (0 uds.)' : `Disponible: ${p.stock} uds.`}
+                        {p.stock <= (p.minStockAlert ?? 5) && (
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        {p.stock === 0
+                          ? 'Agotado (0 uds.)'
+                          : p.stock <= (p.minStockAlert ?? 5)
+                            ? `Stock bajo: ${p.stock} uds. (mín. ${p.minStockAlert ?? 5})`
+                            : `Disponible: ${p.stock} uds.`}
                       </span>
                     </div>
+                    {(p.comboSummary || (p.bulkDiscountMinQty && p.bulkDiscountPercent)) && (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {p.comboSummary && (
+                          <span className="px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-bold">
+                            Combo: {p.comboSummary}
+                          </span>
+                        )}
+                        {p.bulkDiscountMinQty && p.bulkDiscountPercent ? (
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-900 text-[10px] font-bold">
+                            -{p.bulkDiscountPercent}% desde {p.bulkDiscountMinQty} uds.
+                          </span>
+                        ) : null}
+                      </div>
+                    )}
                     <div className="mt-2.5 flex items-baseline justify-between gap-2">
                       <span className="text-lg font-extrabold text-emerald-700 tabular-nums">
                         {p.price.toLocaleString('es-VE', {
@@ -1770,6 +1949,68 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 </label>
               </div>
 
+              <div className="p-3 rounded-xl bg-amber-50/50 border border-amber-200 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label htmlFor="edit-min-alert" className="block text-[11px] font-bold text-slate-800">
+                    Alerta stock mínimo
+                  </label>
+                  <input
+                    id="edit-min-alert"
+                    type="number"
+                    min="0"
+                    max="10000"
+                    step="1"
+                    value={editMinStockAlert}
+                    onChange={(e) => setEditMinStockAlert(e.target.value)}
+                    className="mt-1 w-full px-2.5 py-1.5 text-xs tabular-nums bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-combo" className="block text-[11px] font-bold text-slate-800">
+                    Combo / Paquete
+                  </label>
+                  <input
+                    id="edit-combo"
+                    type="text"
+                    maxLength={140}
+                    value={editComboSummary}
+                    onChange={(e) => setEditComboSummary(e.target.value)}
+                    placeholder="Ej. Combo 2x1 o pack"
+                    className="mt-1 w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-bulk-min" className="block text-[11px] font-bold text-slate-800">
+                    Descuento desde (uds.)
+                  </label>
+                  <input
+                    id="edit-bulk-min"
+                    type="number"
+                    min="2"
+                    max="1000"
+                    step="1"
+                    value={editBulkDiscountMinQty}
+                    onChange={(e) => setEditBulkDiscountMinQty(e.target.value)}
+                    className="mt-1 w-full px-2.5 py-1.5 text-xs tabular-nums bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-bulk-pct" className="block text-[11px] font-bold text-slate-800">
+                    % descuento volumen
+                  </label>
+                  <input
+                    id="edit-bulk-pct"
+                    type="number"
+                    min="1"
+                    max="80"
+                    step="0.5"
+                    value={editBulkDiscountPercent}
+                    onChange={(e) => setEditBulkDiscountPercent(e.target.value)}
+                    className="mt-1 w-full px-2.5 py-1.5 text-xs tabular-nums bg-white border border-slate-300 rounded-lg"
+                  />
+                </div>
+              </div>
+
               <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-100">
                 <button
                   type="button"
@@ -1791,6 +2032,211 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Fast bulk stock & price editor modal */}
+      {bulkModalOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Edición rápida de inventario y precios"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/65 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-5xl bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <header className="px-5 py-4 border-b border-slate-200 bg-slate-950 text-white flex items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-base font-extrabold flex items-center gap-2">
+                  <SlidersHorizontal className="w-4 h-4 text-amber-400" />
+                  Edición rápida de stock, alerta mínima y precios (USD)
+                </h3>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  Modifica existencias y precios al instante. Si el producto tiene costo unitario registrado, ajustar la ganancia recalcula el precio (+20% tienda).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBulkModalOpen(false)}
+                aria-label="Cerrar edición rápida"
+                className="p-1.5 rounded-lg hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </header>
+
+            <div className="p-4 overflow-auto flex-1">
+              {bulkError && (
+                <div className="mb-3 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900">
+                  {bulkError}
+                </div>
+              )}
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 uppercase text-[10px]">
+                      <th className="py-2 pr-3">Producto</th>
+                      <th className="py-2 px-2">Stock</th>
+                      <th className="py-2 px-2">Alerta mín.</th>
+                      <th className="py-2 px-2">Ganancia %</th>
+                      <th className="py-2 px-2">Precio USD</th>
+                      <th className="py-2 px-2">Disponible</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {bulkRows.map((row, idx) => (
+                      <tr key={row.product.id} className={row.dirty ? 'bg-amber-50/40' : ''}>
+                        <td className="py-2.5 pr-3 max-w-[220px]">
+                          <p className="font-bold text-slate-900 truncate">{row.product.name}</p>
+                          <p className="text-[10px] text-slate-500 font-mono">
+                            {row.product.unitCostUsd ? `Costo unit: $${row.product.unitCostUsd.toFixed(2)}` : row.product.category}
+                          </p>
+                        </td>
+                        <td className="py-2 px-2 w-24">
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={row.stock}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setBulkRows((prev) =>
+                                prev.map((r, i) => (i === idx ? { ...r, stock: v, dirty: true } : r))
+                              );
+                            }}
+                            className="w-20 px-2 py-1.5 border border-slate-300 rounded-lg tabular-nums"
+                          />
+                        </td>
+                        <td className="py-2 px-2 w-24">
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            value={row.minStockAlert}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setBulkRows((prev) =>
+                                prev.map((r, i) => (i === idx ? { ...r, minStockAlert: v, dirty: true } : r))
+                              );
+                            }}
+                            className="w-20 px-2 py-1.5 border border-slate-300 rounded-lg tabular-nums"
+                          />
+                        </td>
+                        <td className="py-2 px-2 w-28">
+                          <input
+                            type="number"
+                            min="0"
+                            max="500"
+                            step="0.5"
+                            value={row.profitMarginPercent}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setBulkRows((prev) =>
+                                prev.map((r, i) => {
+                                  if (i !== idx) return r;
+                                  let nextPrice = r.priceUsd;
+                                  if (r.product.unitCostUsd && r.product.unitCostUsd > 0) {
+                                    const calc = calculateSuggestedProductPrice({
+                                      packageCost: r.product.unitCostUsd,
+                                      packageUnits: 1,
+                                      profitPercent: Number(v) || 0,
+                                    });
+                                    if (calc.suggestedPrice > 0) nextPrice = calc.suggestedPrice.toFixed(2);
+                                  }
+                                  return { ...r, profitMarginPercent: v, priceUsd: nextPrice, dirty: true };
+                                })
+                              );
+                            }}
+                            className="w-20 px-2 py-1.5 border border-slate-300 rounded-lg tabular-nums"
+                          />
+                        </td>
+                        <td className="py-2 px-2 w-28">
+                          <input
+                            type="number"
+                            min="0.01"
+                            step="0.01"
+                            value={row.priceUsd}
+                            onChange={(e) => {
+                              const v = e.target.value;
+                              setBulkRows((prev) =>
+                                prev.map((r, i) => (i === idx ? { ...r, priceUsd: v, dirty: true } : r))
+                              );
+                            }}
+                            className="w-24 px-2 py-1.5 border border-slate-300 rounded-lg tabular-nums font-bold"
+                          />
+                        </td>
+                        <td className="py-2 px-2">
+                          <input
+                            type="checkbox"
+                            checked={row.available}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setBulkRows((prev) =>
+                                prev.map((r, i) => (i === idx ? { ...r, available: checked, dirty: true } : r))
+                              );
+                            }}
+                            className="h-4 w-4 rounded border-slate-300 text-emerald-600"
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <footer className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-slate-600">
+                {bulkRows.filter((r) => r.dirty).length} producto(s) modificado(s)
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setBulkModalOpen(false)}
+                  className="px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-800 text-xs font-bold cursor-pointer"
+                >
+                  Cerrar
+                </button>
+                <button
+                  type="button"
+                  disabled={bulkSaving || bulkRows.filter((r) => r.dirty).length === 0}
+                  onClick={async () => {
+                    const changed = bulkRows.filter((r) => r.dirty);
+                    if (changed.length === 0) return;
+                    setBulkSaving(true);
+                    setBulkError(null);
+                    try {
+                      const updatedCount = await bulkUpdateMerchantProducts(
+                        changed.map((r) => ({
+                          product: r.product,
+                          stock: Math.max(0, Math.floor(Number(r.stock || 0))),
+                          minStockAlert: Math.max(0, Math.floor(Number(r.minStockAlert || 5))),
+                          priceUsd: Math.max(0.01, Number(r.priceUsd || 1)),
+                          profitMarginPercent: Number(r.profitMarginPercent || 0),
+                          available: r.available,
+                        })),
+                        merchant,
+                        exchangeRate?.rate ?? null
+                      );
+                      setBulkModalOpen(false);
+                      setFormFeedback({
+                        type: 'success',
+                        text: `Edición rápida guardada: ${updatedCount} producto(s) actualizado(s) en tiempo real.`,
+                      });
+                      await onProductsChanged();
+                    } catch (err) {
+                      setBulkError(mapFirebaseError(err));
+                    } finally {
+                      setBulkSaving(false);
+                    }
+                  }}
+                  className="px-4 py-2 aev-btn-primary text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  {bulkSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {bulkSaving ? 'Guardando cambios...' : 'Guardar cambios masivos'}
+                </button>
+              </div>
+            </footer>
           </div>
         </div>
       )}
