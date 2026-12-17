@@ -117,6 +117,7 @@ import type {
   SubOrderStatus,
   VerifiedReview,
 } from '../types';
+import { AccountSecurityPanel } from './AccountSecurityPanel';
 import { loadPublicPaymentMethods, type PaymentMethodsConfig } from './PaymentSettingsPanel';
 import { StoreChatModal, type StoreChatTarget } from './StoreChatModal';
 import { TermsModal } from './TermsModal';
@@ -4401,6 +4402,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 {savingProfile ? 'Guardando...' : 'Guardar cambios'}
               </button>
             </form>
+
+            <AccountSecurityPanel roleLabel="comprador" />
 
             <div className="aev-card p-6 flex flex-wrap items-center justify-between gap-4">
               <div>

@@ -3636,18 +3636,31 @@ export async function changePassword(payload: {
 }): Promise<void> {
   const user = auth.currentUser;
   if (!user || !user.email) throw new Error('Sesión no activa.');
-  if (payload.newPassword.length < 8) throw new Error('La nueva contraseña debe tener al menos 8 caracteres.');
-  await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, payload.currentPassword));
-  await updatePassword(user, payload.newPassword);
-  const secretBundle = await createEncryptedSecretKey(payload.newPassword);
-  await updateDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
-    ...secretBundle.publicFields,
-    updated_at: serverTimestamp(),
-  });
-  await setDoc(
-    doc(db, COLLECTIONS.MERCHANTS, user.uid, COLLECTIONS.SECURITY, 'secretKey'),
-    secretBundle.privateFields
-  );
+  if (payload.newPassword.length < 8) {
+    throw new Error('La nueva contraseña debe tener al menos 8 caracteres.');
+  }
+  if (payload.currentPassword === payload.newPassword) {
+    throw new Error('La nueva contraseña debe ser diferente a la contraseña actual.');
+  }
+  try {
+    await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, payload.currentPassword));
+    await updatePassword(user, payload.newPassword);
+    const merchantRef = doc(db, COLLECTIONS.MERCHANTS, user.uid);
+    const merchantSnap = await getDoc(merchantRef).catch(() => null);
+    if (merchantSnap?.exists()) {
+      const secretBundle = await createEncryptedSecretKey(payload.newPassword);
+      await updateDoc(merchantRef, {
+        ...secretBundle.publicFields,
+        updated_at: serverTimestamp(),
+      });
+      await setDoc(
+        doc(db, COLLECTIONS.MERCHANTS, user.uid, COLLECTIONS.SECURITY, 'secretKey'),
+        secretBundle.privateFields
+      );
+    }
+  } catch (err) {
+    throw new Error(mapFirebaseError(err));
+  }
 }
 
 export async function revealSecretKey(currentPassword: string): Promise<{ secretKey: string }> {
@@ -10716,6 +10729,26 @@ export async function verifyUserPin(pin: string): Promise<boolean> {
     }
     throw new Error(mapFirebaseError(err));
   }
+}
+
+export async function changeUserSecurityPin(payload: {
+  currentPin: string;
+  newPin: string;
+}): Promise<void> {
+  if (!isValidSixDigitPin(payload.currentPin)) {
+    throw new Error('Ingresa tu PIN actual de 6 dígitos numéricos.');
+  }
+  if (!isValidSixDigitPin(payload.newPin)) {
+    throw new Error('El nuevo PIN debe contener exactamente 6 dígitos numéricos.');
+  }
+  if (payload.currentPin === payload.newPin) {
+    throw new Error('El nuevo PIN debe ser diferente al PIN actual.');
+  }
+  const ok = await verifyUserPin(payload.currentPin);
+  if (!ok) {
+    throw new Error('El PIN actual es incorrecto.');
+  }
+  await createOrUpdateUserPin(payload.newPin);
 }
 
 export async function verifyTurnstileCaptcha(token: string, action: string): Promise<void> {

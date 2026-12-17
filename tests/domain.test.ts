@@ -1877,3 +1877,25 @@ test('Store fuzzy search, Venezuela open/closed schedule, bulk discount pricing,
   assert.equal(appCode.includes('subscribeGlobalBanner'), true);
   assert.equal(appCode.includes('Acceso restringido · IP bloqueada'), true);
 });
+
+test('Signed-in buyers and sellers can change both password and 6-digit security PIN cleanly', () => {
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(apiCode.includes('export async function changePassword'), true);
+  assert.equal(apiCode.includes('if (merchantSnap?.exists())'), true);
+  assert.equal(apiCode.includes('export async function changeUserSecurityPin'), true);
+  assert.equal(apiCode.includes('const ok = await verifyUserPin(payload.currentPin);'), true);
+  assert.equal(apiCode.includes('await createOrUpdateUserPin(payload.newPin);'), true);
+
+  const secPanel = fs.readFileSync('src/components/AccountSecurityPanel.tsx', 'utf8');
+  assert.equal(secPanel.includes('Cambiar contraseña'), true);
+  assert.equal(secPanel.includes('Cambiar PIN de seguridad (6 dígitos)'), true);
+  assert.equal(secPanel.includes('changePassword'), true);
+  assert.equal(secPanel.includes('changeUserSecurityPin'), true);
+
+  const buyerCode = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  assert.equal(buyerCode.includes('<AccountSecurityPanel roleLabel="comprador"'), true);
+
+  const settingsCode = fs.readFileSync('src/components/SettingsView.tsx', 'utf8');
+  assert.equal(settingsCode.includes('<AccountSecurityPanel roleLabel="comercio"'), true);
+});
+

@@ -20,7 +20,6 @@ import {
   DEFAULT_DELIVERY_CONFIG,
   DEFAULT_STORE_SCHEDULE,
   changeEmail,
-  changePassword,
   mapFirebaseError,
   normalizeImageFileToDataUrl,
   requestAccountDeletion,
@@ -36,6 +35,7 @@ import type {
   MerchantAccount,
   StoreScheduleDay,
 } from '../types';
+import { AccountSecurityPanel } from './AccountSecurityPanel';
 import { PasswordInput } from './PasswordInput';
 
 export type SettingsTab = 'general' | 'delivery_horarios' | 'liquidacion' | 'compartir' | 'cuenta';
@@ -124,12 +124,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, initialTab
   const [emailPassword, setEmailPassword] = useState('');
   const [savingEmail, setSavingEmail] = useState(false);
   const [emailMsg, setEmailMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-
-  const [curPass, setCurPass] = useState('');
-  const [newPass, setNewPass] = useState('');
-  const [confirmPass, setConfirmPass] = useState('');
-  const [savingPass, setSavingPass] = useState(false);
-  const [passMsg, setPassMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const [secretPassword, setSecretPassword] = useState('');
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
@@ -312,31 +306,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, initialTab
     }
   };
 
-  const handlePassChange = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPassMsg(null);
-    if (newPass !== confirmPass) {
-      setPassMsg({ type: 'error', text: 'Las contraseñas nuevas no coinciden.' });
-      return;
-    }
-    setSavingPass(true);
-    try {
-      await changePassword({ currentPassword: curPass, newPassword: newPass });
-      setCurPass('');
-      setNewPass('');
-      setConfirmPass('');
-      setRevealedSecret(null);
-      setPassMsg({
-        type: 'success',
-        text: 'Contraseña actualizada y Secret Key renovada automáticamente.',
-      });
-    } catch (err) {
-      setPassMsg({ type: 'error', text: mapFirebaseError(err) });
-    } finally {
-      setSavingPass(false);
-    }
-  };
-
   const handleRevealSecret = async (e: React.FormEvent) => {
     e.preventDefault();
     setRevealingSecret(true);
@@ -450,7 +419,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, initialTab
   };
 
   const navButtons: { id: typeof tab; label: string; icon: React.ReactNode }[] = [
-    { id: 'general', label: 'Perfil general', icon: <User className="w-4 h-4 shrink-0" /> },
+    { id: 'general', label: 'Perfil y seguridad', icon: <User className="w-4 h-4 shrink-0" /> },
     { id: 'delivery_horarios', label: 'Delivery y horarios', icon: <Truck className="w-4 h-4 shrink-0" /> },
     { id: 'liquidacion', label: 'Cuenta bancaria (80%)', icon: <Landmark className="w-4 h-4 shrink-0" /> },
     { id: 'compartir', label: 'Secret Key / QR', icon: <KeyRound className="w-4 h-4 shrink-0" /> },
@@ -634,65 +603,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, initialTab
                 </form>
               </div>
 
-              <div className="aev-card p-6">
-                <h3 className="font-display text-lg font-extrabold text-slate-950">Cambiar contraseña</h3>
-                <form onSubmit={handlePassChange} className="mt-4 space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                    <div>
-                      <label htmlFor="set-cur-pass" className="block text-sm font-semibold text-slate-800">
-                        Contraseña actual
-                      </label>
-                      <PasswordInput
-                        id="set-cur-pass"
-                        required
-                        autoComplete="current-password"
-                        value={curPass}
-                        onChange={(e) => setCurPass(e.target.value)}
-                        wrapperClassName="relative mt-1.5"
-                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor="set-new-pass" className="block text-sm font-semibold text-slate-800">
-                        Nueva contraseña
-                      </label>
-                      <PasswordInput
-                        id="set-new-pass"
-                        minLength={8}
-                        required
-                        autoComplete="new-password"
-                        value={newPass}
-                        onChange={(e) => setNewPass(e.target.value)}
-                        wrapperClassName="relative mt-1.5"
-                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor="set-conf-pass" className="block text-sm font-semibold text-slate-800">
-                        Confirmar nueva
-                      </label>
-                      <PasswordInput
-                        id="set-conf-pass"
-                        minLength={8}
-                        required
-                        autoComplete="new-password"
-                        value={confirmPass}
-                        onChange={(e) => setConfirmPass(e.target.value)}
-                        wrapperClassName="relative mt-1.5"
-                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
-                      />
-                    </div>
-                  </div>
-                  {passMsg && (
-                    <p className={`text-sm font-medium ${passMsg.type === 'success' ? 'text-emerald-700' : 'text-red-600'}`}>
-                      {passMsg.text}
-                    </p>
-                  )}
-                  <button type="submit" disabled={savingPass} className="px-4 py-2 aev-btn-dark text-sm">
-                    {savingPass ? 'Actualizando...' : 'Cambiar contraseña'}
-                  </button>
-                </form>
-              </div>
+              <AccountSecurityPanel roleLabel="comercio" onPasswordChanged={() => setRevealedSecret(null)} />
 
               {merchant.docType === 'CEDULA' && (
                 <div className="aev-card p-6 border-amber-300 space-y-4">
