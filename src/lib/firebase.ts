@@ -51,6 +51,7 @@ export const COLLECTIONS = {
   PIN_RECOVERY_MESSAGES: 'mensajes',
   RAFFLES: 'rifas_alexpress',
   RAFFLE_ENTRIES: 'participaciones',
+  RAFFLE_PRIVATE_PAYMENTS: 'pagos_privados',
   FAVORITES: 'favoritos_compradores',
   BLOCKED_IPS: 'seguridad_ips_bloqueadas',
   ANTIFRAUD_ALERTS: 'alertas_antifraude',
@@ -168,28 +169,20 @@ export function buildFirestoreError(
   operationType: OperationType,
   path: string | null
 ): Error {
-  const errInfo: FirestoreErrorInfo = {
+  const errInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
       userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
       emailVerified: auth.currentUser?.emailVerified,
       isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData.map((provider) => ({
-          providerId: provider.providerId,
-          displayName: provider.displayName,
-          email: provider.email,
-          photoUrl: provider.photoURL,
-        })) || [],
+      providerIds: auth.currentUser?.providerData.map((p) => p.providerId) || [],
     },
     operationType,
     path,
   };
   const json = JSON.stringify(errInfo);
-  console.error('Firestore Error: ', json);
-  return new Error(json);
+  console.error('Firestore Error:', json);
+  return new Error(error instanceof Error ? error.message : 'Error de permisos en la base de datos.');
 }
 
 export function handleFirestoreError(

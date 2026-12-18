@@ -1573,22 +1573,8 @@ async function verifyMerchantIsAdminFromToken(idToken: string, uid: string): Pro
       }
     }
 
-    const url = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/comercios_alexpress/${encodeURIComponent(
-      uid
-    )}`;
-    const resp = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-      },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (!resp.ok) return false;
-    const data = (await resp.json()) as {
-      fields?: {
-        es_administrador?: { booleanValue?: boolean };
-      };
-    };
-    return data.fields?.es_administrador?.booleanValue === true;
+    // Strict RBAC: never trust mutable comercios_alexpress.es_administrador flag for admin elevation.
+    return false;
   } catch {
     return false;
   }
@@ -1796,11 +1782,17 @@ async function verifyDocumentWithSeniat(
 function isPrivateIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
     const parts = ip.split('.').map(Number);
-    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+    if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    if (parts[0] === 0 || parts[0] === 10 || parts[0] === 127) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
     if (parts[0] === 169 && parts[1] === 254) return true;
     if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 0 && (parts[2] === 0 || parts[2] === 2)) return true;
     if (parts[0] === 192 && parts[1] === 168) return true;
-    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+    if (parts[0] === 198 && (parts[1] === 18 || parts[1] === 19)) return true;
+    if (parts[0] === 198 && parts[1] === 51 && parts[2] === 100) return true;
+    if (parts[0] === 203 && parts[1] === 0 && parts[2] === 113) return true;
+    if (parts[0] >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
     return false;
   }
   if (net.isIPv6(ip)) {
@@ -1810,7 +1802,13 @@ function isPrivateIp(ip: string): boolean {
       lower === '::' ||
       lower.startsWith('fc') ||
       lower.startsWith('fd') ||
-      lower.startsWith('fe80')
+      lower.startsWith('fe8') ||
+      lower.startsWith('fe9') ||
+      lower.startsWith('fea') ||
+      lower.startsWith('feb') ||
+      lower.startsWith('ff') ||
+      lower.startsWith('2001:db8:') ||
+      lower.startsWith('64:ff9b:')
     ) {
       return true;
     }
@@ -1827,6 +1825,9 @@ async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Protocolo no permitido');
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('Credenciales en URL no permitidas');
+  }
   const host = parsed.hostname.toLowerCase();
   if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
     throw new Error('Host no permitido');
@@ -1842,6 +1843,32 @@ async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
   return parsed;
 }
 
+async function safeFetchExternal(
+  rawUrl: string,
+  init: RequestInit,
+  maxRedirects = 4
+): Promise<{ resp: globalThis.Response; finalUrl: string }> {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const safeTarget = await assertSafeExternalUrl(currentUrl);
+    const resp = await fetch(safeTarget.toString(), {
+      ...init,
+      redirect: 'manual',
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get('location');
+      await resp.body?.cancel().catch(() => undefined);
+      if (!location || hop === maxRedirects) {
+        throw new Error('Demasiadas redirecciones o destino inválido');
+      }
+      currentUrl = new URL(location, safeTarget.toString()).toString();
+      continue;
+    }
+    return { resp, finalUrl: safeTarget.toString() };
+  }
+  throw new Error('Redirección no permitida');
+}
+
 function buildFallbackProductSvgUrl(title: string, subtitle: string, index: number): string {
   return `/api/product-card-svg?title=${encodeURIComponent(title.slice(0, 48))}&sub=${encodeURIComponent(
     subtitle.slice(0, 32)
@@ -1850,9 +1877,7 @@ function buildFallbackProductSvgUrl(title: string, subtitle: string, index: numb
 
 async function extractOgImageFromPage(pageUrl: string): Promise<{ imageUrl: string; finalUrl: string } | null> {
   try {
-    await assertSafeExternalUrl(pageUrl);
-    const resp = await fetch(pageUrl, {
-      redirect: 'follow',
+    const { resp, finalUrl } = await safeFetchExternal(pageUrl, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -1860,10 +1885,8 @@ async function extractOgImageFromPage(pageUrl: string): Promise<{ imageUrl: stri
       },
       signal: AbortSignal.timeout(3500),
     });
-    const finalUrl = resp.url || pageUrl;
-    await assertSafeExternalUrl(finalUrl);
-    const contentType = resp.headers.get('content-type') || '';
-    if (contentType.startsWith('image/')) {
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+    if (contentType.startsWith('image/') && !contentType.includes('svg')) {
       return { imageUrl: finalUrl, finalUrl };
     }
     if (!contentType.includes('text/html') && !contentType.includes('xhtml')) {
@@ -1894,16 +1917,14 @@ async function extractOgImageFromPage(pageUrl: string): Promise<{ imageUrl: stri
 
 async function verifyImageReachable(imageUrl: string): Promise<boolean> {
   try {
-    await assertSafeExternalUrl(imageUrl);
     const headers = {
       'User-Agent':
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
       Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
     };
     try {
-      const headResp = await fetch(imageUrl, {
+      const { resp: headResp } = await safeFetchExternal(imageUrl, {
         method: 'HEAD',
-        redirect: 'follow',
         headers,
         signal: AbortSignal.timeout(2200),
       });
@@ -1914,9 +1935,8 @@ async function verifyImageReachable(imageUrl: string): Promise<boolean> {
     } catch {
       // Fall back to lightweight ranged GET below
     }
-    const resp = await fetch(imageUrl, {
+    const { resp } = await safeFetchExternal(imageUrl, {
       method: 'GET',
-      redirect: 'follow',
       headers: {
         ...headers,
         Range: 'bytes=0-2048',
@@ -2174,21 +2194,13 @@ function normalizeIpAddress(rawIp: string): string {
 }
 
 function getClientIp(req: Request): string {
-  const cfIp = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'] : '';
-  if (cfIp.trim()) return normalizeIpAddress(cfIp);
+  // Rely on Express `req.ip` (governed by `trust proxy = 1`) instead of blindly trusting
+  // spoofable client-supplied forwarding headers such as raw `cf-connecting-ip` or first XFF hop.
+  const expressIp = typeof req.ip === 'string' ? req.ip.trim() : '';
+  if (expressIp) return normalizeIpAddress(expressIp);
 
-  const xff = req.headers['x-forwarded-for'];
-  const xffFirst = Array.isArray(xff)
-    ? xff[0]
-    : typeof xff === 'string'
-      ? xff.split(',')[0]
-      : '';
-  if (xffFirst && xffFirst.trim()) return normalizeIpAddress(xffFirst);
-
-  const xRealIp = typeof req.headers['x-real-ip'] === 'string' ? req.headers['x-real-ip'] : '';
-  if (xRealIp.trim()) return normalizeIpAddress(xRealIp);
-
-  return normalizeIpAddress(req.ip || req.socket.remoteAddress || 'unknown');
+  const remote = req.socket?.remoteAddress || '';
+  return normalizeIpAddress(remote || 'unknown');
 }
 
 interface AdminDeviceEntryServer {
@@ -2818,16 +2830,21 @@ async function verifyAdminDeviceAccess(params: {
 
 async function createApp() {
   const app = express();
-  app.set('trust proxy', true);
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   app.use((req, res, next) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(self), camera=(self), microphone=(self), payment=()');
+    if (process.env.NODE_ENV === 'production') {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
     if (req.path.startsWith('/api/')) {
       const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-      const allowed = origin ? isAllowedCorsOrigin(origin) : false;
+      const allowed = origin && origin !== 'null' ? isAllowedCorsOrigin(origin) : false;
       if (allowed) {
-        const allowStarOrigin =
-          origin === 'null' || origin.startsWith('file://') || origin.startsWith('content://');
-        res.setHeader('Access-Control-Allow-Origin', allowStarOrigin ? '*' : origin);
+        res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
         res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Admin-Device-Id');
@@ -2843,7 +2860,28 @@ async function createApp() {
     }
     next();
   });
-  app.use(express.json({ limit: '24mb' }));
+  app.use(
+    express.json({
+      limit: '24mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
+
+  const genericRateLimits = new Map<string, { count: number; resetAt: number }>();
+  const checkSimpleRateLimit = (scope: string, req: Request, maxRequests: number, windowMs: number): boolean => {
+    const key = `${scope}:${getClientIp(req)}`;
+    const now = Date.now();
+    const bucket = genericRateLimits.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      genericRateLimits.set(key, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    if (bucket.count >= maxRequests) return false;
+    bucket.count += 1;
+    return true;
+  };
 
   interface FirebaseAuthRequest extends Request {
     uid?: string;
@@ -2900,6 +2938,10 @@ async function createApp() {
   });
 
   app.post('/api/security/verify-turnstile', async (req, res) => {
+    if (!checkSimpleRateLimit('turnstile', req, 20, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Demasiados intentos CAPTCHA. Espera un minuto.' });
+      return;
+    }
     const rawToken =
       typeof req.body?.['cf-turnstile-response'] === 'string'
         ? req.body['cf-turnstile-response']
@@ -2919,6 +2961,13 @@ async function createApp() {
 
     const secret = (process.env.TURNSTILE_SECRET || '').trim();
     if (!secret) {
+      if (process.env.NODE_ENV === 'production') {
+        res.status(503).json({
+          ok: false,
+          error: 'Verificación CAPTCHA no configurada en el servidor.',
+        });
+        return;
+      }
       if (token.length < 20) {
         res.status(400).json({
           ok: false,
@@ -2930,7 +2979,7 @@ async function createApp() {
         ok: true,
         verified: true,
         action: expectedAction || undefined,
-        mode: 'client_challenge_pending_secret',
+        mode: 'dev_challenge_without_secret',
       });
       return;
     }
@@ -2940,10 +2989,8 @@ async function createApp() {
         secret,
         response: token,
       });
-      const remoteIp =
-        (typeof req.headers['cf-connecting-ip'] === 'string' && req.headers['cf-connecting-ip'].trim()) ||
-        (typeof req.ip === 'string' ? req.ip.trim() : '');
-      if (remoteIp) {
+      const remoteIp = getClientIp(req);
+      if (remoteIp && remoteIp !== 'unknown') {
         formBody.set('remoteip', remoteIp);
       }
 
@@ -3306,6 +3353,10 @@ async function createApp() {
   });
 
   app.get('/api/exchange-rate', async (req, res) => {
+    if (!checkSimpleRateLimit('exchange-rate', req, 60, 60_000)) {
+      res.status(429).json({ error: 'Demasiadas consultas de tasa. Espera un minuto.' });
+      return;
+    }
     const forceFresh = req.query.fresh === '1';
     const info = await fetchExchangeRate(forceFresh);
     res.setHeader('Cache-Control', 'no-store');
@@ -4704,6 +4755,10 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
   });
 
   app.post('/api/seniat/verify', async (req, res) => {
+    if (!checkSimpleRateLimit('seniat', req, 15, 60_000)) {
+      res.status(429).json({ error: 'Demasiadas consultas fiscales seguidas. Espera un minuto.' });
+      return;
+    }
     const { docType, docNumber } = req.body as { docType?: DocType; docNumber?: string };
     if ((docType !== 'RIF' && docType !== 'CEDULA') || !docNumber || typeof docNumber !== 'string') {
       res.status(400).json({ error: 'Selecciona RIF o Cédula e introduce el número de documento.' });
@@ -6345,8 +6400,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     }
 
     try {
-      const safeTarget = await assertSafeExternalUrl(externalUrl);
-      const upstream = await fetch(safeTarget.toString(), {
+      const { resp: upstream } = await safeFetchExternal(externalUrl, {
         headers: {
           'User-Agent': 'AlExpressVE-Moderation/1.0',
           Accept: 'image/jpeg,image/png,image/webp,image/gif,image/avif,*/*;q=0.8',
@@ -6808,10 +6862,9 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       res.status(503).json({ error: 'KYC_WEBHOOK_SECRET no configurado.' });
       return;
     }
-    const computed = crypto
-      .createHmac('sha256', secret)
-      .update(JSON.stringify(req.body || {}))
-      .digest('hex');
+    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+    const payload = rawBody && rawBody.length > 0 ? rawBody : Buffer.from(JSON.stringify(req.body || {}), 'utf8');
+    const computed = crypto.createHmac('sha256', secret).update(payload).digest('hex');
     if (sig.length !== computed.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(computed))) {
       res.status(401).json({ error: 'Firma webhook KYC inválida.' });
       return;
@@ -6915,6 +6968,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         storeSlug?: string;
         productsSubtotalUsd?: number;
         deliveryCostUsd?: number;
+        items?: Array<{ productId?: string; quantity?: number }>;
       }>;
     };
     if (!Array.isArray(body.groups) || body.groups.length === 0 || body.groups.length > 25) {
@@ -6938,12 +6992,32 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         res.status(400).json({ error: 'Montos o identificadores de tienda inválidos en el checkout.' });
         return;
       }
+      if (g.items !== undefined) {
+        if (!Array.isArray(g.items) || g.items.length === 0 || g.items.length > 100) {
+          res.status(400).json({ error: 'Lista de productos inválida en el checkout.' });
+          return;
+        }
+        for (const it of g.items) {
+          const qty = Number(it?.quantity);
+          if (
+            typeof it?.productId !== 'string' ||
+            !/^[a-zA-Z0-9_-]{4,128}$/.test(it.productId.trim()) ||
+            !Number.isInteger(qty) ||
+            qty < 1 ||
+            qty > 9999
+          ) {
+            res.status(400).json({ error: 'Producto o cantidad inválida en el checkout.' });
+            return;
+          }
+        }
+      }
     }
 
     const baseUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents`;
     const authHeader = req.headers.authorization || '';
     const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const fsHeaders: Record<string, string> = bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {};
+    const authoritativeSubtotals = new Map<string, number>();
 
     try {
       for (const g of body.groups) {
@@ -6986,10 +7060,14 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
             }),
             signal: AbortSignal.timeout(3500),
           });
-          if (queryResp.ok) {
-            const rows = (await queryResp.json()) as Array<{ document?: { fields?: Record<string, any> } }>;
-            storeFields = rows.find((r) => r.document?.fields)?.document?.fields || null;
+          if (!queryResp.ok) {
+            res.status(503).json({
+              error: 'No se pudo verificar el estado de la tienda en este momento. Intenta de nuevo.',
+            });
+            return;
           }
+          const rows = (await queryResp.json()) as Array<{ document?: { fields?: Record<string, any> } }>;
+          storeFields = rows.find((r) => r.document?.fields)?.document?.fields || null;
         }
 
         if (!storeFields) {
@@ -7015,20 +7093,75 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           });
           return;
         }
+
+        if (Array.isArray(g.items) && g.items.length > 0) {
+          let recalculatedSubtotal = 0;
+          for (const it of g.items) {
+            const productId = String(it.productId || '').trim();
+            const qty = Math.floor(Number(it.quantity));
+            const prodResp = await fetch(`${baseUrl}/productos_alexpress/${encodeURIComponent(productId)}`, {
+              headers: fsHeaders,
+              signal: AbortSignal.timeout(3500),
+            });
+            if (!prodResp.ok) {
+              res.status(400).json({ error: 'Uno de los productos del carrito ya no está disponible.' });
+              return;
+            }
+            const prodDoc = (await prodResp.json()) as { fields?: Record<string, any> };
+            const pf = prodDoc.fields;
+            if (!pf || pf.vendedor_uid?.stringValue !== merchantId) {
+              res.status(400).json({ error: 'Uno de los productos no pertenece a la tienda indicada.' });
+              return;
+            }
+            const approval = pf.estado_aprobacion?.stringValue || 'approved';
+            if (pf.bloqueado_admin?.booleanValue === true || approval !== 'approved') {
+              const pname = pf.nombre?.stringValue || 'Producto';
+              res.status(400).json({ error: `"${pname}" no está aprobado para la venta en este momento.` });
+              return;
+            }
+            const availStock = Number(pf.stock?.integerValue ?? pf.stock?.doubleValue ?? 0);
+            if (!Number.isFinite(availStock) || availStock < qty) {
+              const pname = pf.nombre?.stringValue || 'Producto';
+              res.status(400).json({ error: `Stock insuficiente para "${pname}". Disponible: ${availStock}.` });
+              return;
+            }
+            const rawPrice = Number(pf.precio_usd?.doubleValue ?? pf.precio_usd?.integerValue ?? 0);
+            if (!Number.isFinite(rawPrice) || rawPrice <= 0) {
+              res.status(400).json({ error: 'Precio inválido detectado en el catálogo.' });
+              return;
+            }
+            const bulkMin = Number(pf.descuento_cantidad_min?.integerValue ?? pf.descuento_cantidad_min?.doubleValue ?? 0);
+            const bulkPct = Number(pf.descuento_cantidad_pct?.doubleValue ?? pf.descuento_cantidad_pct?.integerValue ?? 0);
+            const effectiveUnitPrice =
+              bulkMin >= 2 && qty >= Math.floor(bulkMin) && bulkPct > 0 && bulkPct < 100
+                ? Math.max(0.01, round2(rawPrice * (1 - bulkPct / 100)))
+                : round2(rawPrice);
+            recalculatedSubtotal = round2(recalculatedSubtotal + effectiveUnitPrice * qty);
+          }
+          authoritativeSubtotals.set(merchantId, recalculatedSubtotal);
+        }
       }
     } catch (err) {
-      console.warn('Error validando delivery en tiendas_publicas:', err);
+      console.warn('Error validando checkout en Firestore (fail-closed):', err);
+      res.status(503).json({
+        error: 'No se pudo validar tu carrito en el servidor en este momento. Intenta nuevamente.',
+      });
+      return;
     }
 
     const rateInfo = await fetchExchangeRate(false);
     const computed = body.groups.map((g) => {
+      const mid = String(g.merchantId || '').trim();
+      const verifiedSubtotal = authoritativeSubtotals.has(mid)
+        ? authoritativeSubtotals.get(mid)!
+        : Number(g.productsSubtotalUsd);
       const split = calculateSubOrderFinancials(
-        Number(g.productsSubtotalUsd),
+        verifiedSubtotal,
         Number(g.deliveryCostUsd || 0),
         rateInfo.rate
       );
       return {
-        merchantId: String(g.merchantId || '').trim(),
+        merchantId: mid,
         ...split,
       };
     });
@@ -7473,20 +7606,23 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
   });
 
   app.get('/api/image-proxy', async (req, res) => {
+    if (!checkSimpleRateLimit('image-proxy', req, 45, 60_000)) {
+      res.status(429).send('Demasiadas solicitudes de imagen');
+      return;
+    }
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
-    if (!rawUrl) {
+    if (!rawUrl || rawUrl.length > 2048) {
       res.status(400).send('URL requerida');
       return;
     }
     try {
-      const target = await assertSafeExternalUrl(rawUrl);
-      const upstream = await fetch(target.toString(), {
-        redirect: 'follow',
+      const initialTarget = await assertSafeExternalUrl(rawUrl);
+      const { resp: upstream } = await safeFetchExternal(initialTarget.toString(), {
         headers: {
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
           Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
-          Referer: `${target.origin}/`,
+          Referer: `${initialTarget.origin}/`,
         },
         signal: AbortSignal.timeout(5500),
       });
@@ -7494,9 +7630,17 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         res.status(404).send('Imagen no disponible');
         return;
       }
-      const ct = upstream.headers.get('content-type') || 'image/jpeg';
-      if (!ct.toLowerCase().startsWith('image/')) {
-        res.status(415).send('Contenido no es imagen');
+      const ct = (upstream.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+      const allowedImageTypes = new Set([
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'image/gif',
+        'image/avif',
+      ]);
+      if (!allowedImageTypes.has(ct)) {
+        res.status(415).send('Formato de imagen no permitido');
         return;
       }
       const buf = Buffer.from(await upstream.arrayBuffer());
@@ -7505,6 +7649,8 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         return;
       }
       res.setHeader('Content-Type', ct);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', 'sandbox');
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.send(buf);
     } catch {
@@ -7517,7 +7663,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       s.replace(/[<>&'"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', "'": '&apos;', '"': '&quot;' }[c] || c));
     const title = escapeXml(String(req.query.title || 'Producto').slice(0, 38));
     const sub = escapeXml(String(req.query.sub || 'AlExpressVE').slice(0, 32));
-    const idx = Number(req.query.idx || 1);
+    const idx = Math.max(1, Math.min(4, Math.floor(Number(req.query.idx || 1)) || 1));
     const palettes = [
       ['#FFF1F2', '#BE123C'],
       ['#ECFDF5', '#065F46'],
@@ -7535,6 +7681,8 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       <text x="200" y="246" text-anchor="middle" font-family="monospace" font-size="11" fill="${fg}">Imagen estándar #${idx}</text>
     </svg>`;
     res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', 'sandbox');
     res.send(svg);
   });
 

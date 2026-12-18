@@ -1224,24 +1224,30 @@ test('Fiado checkout rules, stock-only updates, and direct delivery completion w
     true
   );
   assert.equal(
-    rules.includes('incoming().stock <= existing().stock'),
+    rules.includes('incoming().stock < existing().stock'),
     true
   );
 
-  // Buyer delivery receipt confirmation is removed; seller Entregado goes straight to Disponible para transferencia
+  // Buyer delivery receipt confirmation is removed; seller Entregado attaches mandatory proof
+  // and keeps payout locked until Administración reviews and approves the evidence.
   assert.equal(apiCode.includes('export async function confirmBuyerDelivery'), false);
   assert.equal(buyerCode.includes('Confirmar recepción del pedido'), false);
   assert.equal(storefrontCode.includes('confirman la recepción'), false);
   assert.equal(
-    apiCode.includes("updates.estado_liquidacion = 'Disponible para transferencia'") &&
-      apiCode.includes('updates.archivado = true') &&
-      apiCode.includes('COLLECTIONS.ACCOUNTING_RECORDS'),
+    apiCode.includes("updates.estado_liquidacion = 'Disponible para transferencia'"),
+    false,
+    'Seller fulfillment must not self-release payout status'
+  );
+  assert.equal(
+    apiCode.includes('COLLECTIONS.ACCOUNTING_RECORDS') &&
+      apiCode.includes("estado_liquidacion: 'Disponible para transferencia'") &&
+      apiCode.includes('export async function adminMarkDeliveryProofReviewed'),
     true
   );
   assert.equal(
     rules.includes("incoming().estado == 'Entregado'") &&
-      rules.includes("incoming().estado_liquidacion == 'Disponible para transferencia'") &&
-      rules.includes('incoming().archivado == true'),
+      rules.includes("incoming().estado_liquidacion != 'Disponible para transferencia'") &&
+      rules.includes('incoming().archivado == false'),
     true
   );
 
@@ -2004,4 +2010,94 @@ test('Local AI flags unmatched queries for cloud LLM escalation and covers core 
   assert.equal(serverCode.includes('localUnmatchedFallbackReply'), true);
   assert.equal(serverCode.includes("op: 'EQUAL'"), true);
 });
+
+test('RedTeam security hardening invariants across Firestore rules, Storage rules, backend API, client, and Electron', () => {
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const consoleTxt = fs.readFileSync('console.txt', 'utf8');
+  const storageRules = fs.readFileSync('storage.rules', 'utf8');
+  const firebaseJson = fs.readFileSync('firebase.json', 'utf8');
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  const firebaseTs = fs.readFileSync('src/lib/firebase.ts', 'utf8');
+  const electronMain = fs.readFileSync('electron/main.cjs', 'utf8');
+  const termsCode = fs.readFileSync('src/components/TermsModal.tsx', 'utf8');
+  const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
+
+  // 1) console.txt byte-for-byte sync & firebase.json storage rules registration
+  assert.equal(consoleTxt, rules);
+  assert.equal(firebaseJson.includes('"storage"'), true);
+  assert.equal(firebaseJson.includes('"rules": "storage.rules"'), true);
+
+  // 2) Storage rules block SVG XSS and enforce valid filenames & immutability
+  assert.equal(storageRules.includes('isValidFileName'), true);
+  assert.equal(storageRules.includes('image/svg+xml'), false);
+  assert.equal(storageRules.includes('allow update, delete: if false;'), true);
+
+  // 3) No es_administrador legacy admin elevation anywhere in rules or server
+  const isAdminBlock = rules.match(/function isAdmin\(\)[\s\S]*?\}/)?.[0] || '';
+  assert.ok(isAdminBlock.length > 0);
+  assert.equal(isAdminBlock.includes('comercios_alexpress'), false);
+  assert.equal(isAdminBlock.includes('es_administrador'), false);
+  assert.equal(
+    rules.includes("(!('es_administrador' in data) || data.es_administrador == false)"),
+    true
+  );
+  const serverAdminFn = serverCode.match(/async function verifyMerchantIsAdminFromToken[\s\S]*?function computeSeniatCheckDigit/)?.[0] || '';
+  assert.ok(serverAdminFn.length > 0);
+  assert.equal(serverAdminFn.includes('es_administrador?.booleanValue === true'), false);
+
+  // 4) Strict seller payout lock & Admin-gated release across rules, api, and copy
+  assert.equal(rules.includes("incoming().estado_liquidacion != 'Disponible para transferencia'"), true);
+  assert.equal(rules.includes("existing().estado == 'En camino'"), true);
+  assert.equal(rules.includes("existing().estado in ['Pago aprobado', 'Pedido recibido por la tienda']"), true);
+  assert.equal(apiCode.includes("updates.estado_liquidacion = 'Disponible para transferencia'"), false);
+  assert.equal(termsCode.includes('Administración</strong> revisa y aprueba la evidencia'), true);
+  assert.equal(helpCode.includes('Administración revisa y aprueba la evidencia'), true);
+
+  // 5) Privacy isolation: raffle pagos_privados, Zero-PII IP blocklist, redacted error logs
+  assert.equal(rules.includes('match /pagos_privados/{entryId}'), true);
+  const participacionesBlock = rules.match(/match \/participaciones\/\{entryId\}[\s\S]*?match \/pagos_privados/)?.[0] || '';
+  assert.equal(participacionesBlock.includes('referencia_pago'), false);
+  assert.equal(participacionesBlock.includes('allow get: if isSignedIn()'), true);
+  assert.equal(apiCode.includes('COLLECTIONS.RAFFLE_PRIVATE_PAYMENTS'), true);
+  const ipBlockSection = rules.match(/match \/seguridad_ips_bloqueadas\/\{ipId\}[\s\S]*?match \/alertas_antifraude/)?.[0] || '';
+  assert.equal(ipBlockSection.includes('target_uid'), false);
+  assert.equal(ipBlockSection.includes('target_email'), false);
+  assert.equal(ipBlockSection.includes('target_nombre'), false);
+  assert.equal(firebaseTs.includes('photoUrl: provider.photoURL'), false);
+  assert.equal(firebaseTs.includes('email: auth.currentUser?.email'), false);
+
+  // 6) Server hardening: headers, trust proxy, CORS, Turnstile fail-closed, SSRF, rawBody HMAC, rate limits
+  assert.equal(serverCode.includes("app.disable('x-powered-by')"), true);
+  assert.equal(serverCode.includes("app.set('trust proxy', 1)"), true);
+  assert.equal(serverCode.includes("res.setHeader('X-Content-Type-Options', 'nosniff')"), true);
+  assert.equal(serverCode.includes("res.setHeader('Content-Security-Policy', 'sandbox')"), true);
+  assert.equal(serverCode.includes("origin && origin !== 'null'"), true);
+  assert.equal(serverCode.includes("mode: 'dev_challenge_without_secret'"), true);
+  assert.equal(serverCode.includes("process.env.NODE_ENV === 'production'"), true);
+  assert.equal(serverCode.includes('async function safeFetchExternal('), true);
+  assert.equal(serverCode.includes("redirect: 'manual'"), true);
+  assert.equal(serverCode.includes('rawBody'), true);
+  assert.equal(serverCode.includes('Math.max(1, Math.min(4,'), true);
+  assert.equal(serverCode.includes("checkSimpleRateLimit('turnstile'"), true);
+  assert.equal(serverCode.includes("checkSimpleRateLimit('seniat'"), true);
+  assert.equal(serverCode.includes("checkSimpleRateLimit('image-proxy'"), true);
+  assert.equal(serverCode.includes("checkSimpleRateLimit('exchange-rate'"), true);
+  assert.equal(serverCode.includes('authoritativeSubtotals'), true);
+  assert.equal(apiCode.includes('isStaticNoBackendHost() && e?.isBackendOffline'), true);
+
+  // 7) Electron origin & navigation locking
+  assert.equal(electronMain.includes('function isAllowedRemoteUrl('), true);
+  assert.equal(electronMain.includes('function isTrustedSenderUrl('), true);
+  assert.equal(electronMain.includes("win.webContents.on('will-navigate'"), true);
+  assert.equal(electronMain.includes('if (!isTrustedSenderUrl(senderUrl))'), true);
+
+  // 8) Second-pass audit checks: no redirect SSRF in moderation fetch & no client es_administrador elevation
+  assert.equal(serverCode.includes('const { resp: upstream } = await safeFetchExternal(externalUrl'), true);
+  assert.equal(apiCode.includes('isAdmin: Boolean(data.es_administrador)'), false);
+  assert.equal(apiCode.includes('let isAdmin = isBootstrap || Boolean(merchant?.isAdmin)'), false);
+  const appCode = fs.readFileSync('src/App.tsx', 'utf8');
+  assert.equal(appCode.includes('authenticatedMerchant.isAdmin'), false);
+});
+
 

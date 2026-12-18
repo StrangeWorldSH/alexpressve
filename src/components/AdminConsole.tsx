@@ -2558,7 +2558,12 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                                 setBusyId(proof.id);
                                 try {
                                   await adminMarkDeliveryProofReviewed(proof, adminActor);
-                                  showToast('success', `Evidencia #${proof.referenceId.slice(0, 6)} marcada como revisada.`);
+                                  showToast(
+                                    'success',
+                                    proof.sourceType === 'subpedido'
+                                      ? `Evidencia #${proof.referenceId.slice(0, 6)} aprobada. Saldo liberado como Disponible para transferencia.`
+                                      : `Evidencia #${proof.referenceId.slice(0, 6)} marcada como revisada.`
+                                  );
                                 } catch (err) {
                                   showToast('error', err instanceof Error ? err.message : 'Error marcando evidencia.');
                                 } finally {

@@ -1704,7 +1704,7 @@ function mapFirestoreMerchant(
       typeof data.aprobacion_motivo === 'string' && data.aprobacion_motivo
         ? data.aprobacion_motivo
         : undefined,
-    isAdmin: Boolean(data.es_administrador),
+    isAdmin: false,
     deletionRequested: Boolean(data.solicitud_eliminacion),
     storeUrl:
       typeof data.url_tienda === 'string' && data.url_tienda
@@ -2039,12 +2039,8 @@ export async function detectUserContext(user: User): Promise<DetectedUserContext
       )
     : null;
 
-  let isAdmin = isBootstrap || Boolean(merchant?.isAdmin);
-  let adminRole: 'admin' | 'super_admin' | null = isBootstrap
-    ? 'super_admin'
-    : merchant?.isAdmin
-      ? 'admin'
-      : null;
+  let isAdmin = isBootstrap;
+  let adminRole: 'admin' | 'super_admin' | null = isBootstrap ? 'super_admin' : null;
   let adminName = user.displayName || merchant?.sellerName || buyer?.fullName || email;
 
   if (adminSnap?.exists()) {
@@ -5174,6 +5170,10 @@ export async function submitMultiStoreCheckout(payload: {
             }, 0)
           ),
           deliveryCostUsd: g.deliveryCostUsd,
+          items: g.items.map((item) => ({
+            productId: item.productId,
+            quantity: item.quantity,
+          })),
         })),
       }),
     });
@@ -5688,8 +5688,8 @@ export async function updateSubOrderFulfillment(
     if (cleanProofUrl.length < 5) {
       throw new Error('Debes capturar una foto o adjuntar una imagen/video obligatorio para confirmar la entrega.');
     }
-    updates.estado_liquidacion = 'Disponible para transferencia';
-    updates.archivado = true;
+    // Security rule: sellers CANNOT self-release payout status.
+    // Funds remain locked until Administración validates the mandatory delivery evidence.
     updates.evidencia_entrega_url = cleanProofUrl;
     updates.evidencia_entrega_tipo = proofType;
     updates.evidencia_entrega_at = deliveredAt;
@@ -9804,13 +9804,22 @@ export async function adminMarkDeliveryProofReviewed(
 ): Promise<void> {
   const nowIso = new Date().toISOString();
   try {
-    await updateDoc(doc(db, COLLECTIONS.DELIVERY_PROOFS, proof.id), {
+    const batch = writeBatch(db);
+    batch.update(doc(db, COLLECTIONS.DELIVERY_PROOFS, proof.id), {
       revisada_admin: true,
       revisada_por_uid: admin.uid,
       revisada_por_nombre: admin.name.trim().slice(0, 120) || 'Admin',
       revisada_at: nowIso,
       updated_at: serverTimestamp(),
     });
+    if (proof.sourceType === 'subpedido' && proof.referenceId) {
+      batch.update(doc(db, COLLECTIONS.SUBORDERS, proof.referenceId), {
+        estado_liquidacion: 'Disponible para transferencia',
+        archivado: true,
+        updated_at: serverTimestamp(),
+      });
+    }
+    await batch.commit();
   } catch (err) {
     if (isPermissionDenied(err)) {
       handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DELIVERY_PROOFS}/${proof.id}`);
@@ -9818,13 +9827,28 @@ export async function adminMarkDeliveryProofReviewed(
     throw err;
   }
 
+  if (proof.sourceType === 'subpedido' && proof.merchantId) {
+    void sendNotification({
+      targetUid: proof.merchantId,
+      targetRole: 'vendedor',
+      eventKey: 'pedido_entregado',
+      title: 'Evidencia aprobada · Saldo disponible',
+      body: `Administración aprobó la evidencia del pedido #${proof.referenceId.slice(0, 8)}. El saldo pasó a "Disponible para transferencia".`,
+      linkModule: 'comercios',
+      referenceId: proof.referenceId,
+    });
+  }
+
   await writeAuditLog({
     actorName: admin.name,
     actorRole: 'admin',
-    action: 'EVIDENCIA_ENTREGA_REVISADA',
+    action: proof.sourceType === 'subpedido' ? 'EVIDENCIA_ENTREGA_APROBADA_Y_SALDO_LIBERADO' : 'EVIDENCIA_ENTREGA_REVISADA',
     targetType: proof.sourceType,
     targetId: proof.referenceId,
-    details: `Evidencia de ${proof.storeName} revisada por Administración`,
+    details:
+      proof.sourceType === 'subpedido'
+        ? `Evidencia de ${proof.storeName} aprobada por Administración; liquidación habilitada como Disponible para transferencia`
+        : `Evidencia de ${proof.storeName} revisada por Administración`,
   });
 }
 
@@ -10775,7 +10799,7 @@ export async function verifyTurnstileCaptcha(token: string, action: string): Pro
     }
   } catch (err) {
     const e = err as Error & { status?: number; isBackendOffline?: boolean };
-    if (e?.isBackendOffline && cleanToken.length >= 20) {
+    if (isStaticNoBackendHost() && e?.isBackendOffline && cleanToken.length >= 20) {
       return;
     }
     throw new Error(
@@ -11461,14 +11485,12 @@ export async function adminBlockIp(params: {
   }
   const ref = doc(db, COLLECTIONS.BLOCKED_IPS, ipKey);
   const existingSnap = await getDoc(ref).catch(() => null);
+  // Zero-PII policy: seguridad_ips_bloqueadas never stores target email, UID, or name.
   const payload = {
     ip_key: ipKey,
     ip_mask: ipMask.slice(0, 80),
     activo: true,
     motivo: cleanReason,
-    ...(params.targetUid ? { target_uid: params.targetUid.slice(0, 128) } : {}),
-    ...(params.targetEmail ? { target_email: params.targetEmail.slice(0, 150) } : {}),
-    ...(params.targetName ? { target_nombre: params.targetName.slice(0, 120) } : {}),
     bloqueado_por_uid: params.admin.uid,
     bloqueado_por_nombre: params.admin.name.slice(0, 100),
     desbloqueado_por_nombre: '',
@@ -11479,6 +11501,13 @@ export async function adminBlockIp(params: {
     updated_at: serverTimestamp(),
   };
 
+  const targetSummary = [
+    params.targetName ? params.targetName.slice(0, 80) : '',
+    params.targetUid ? `uid:${params.targetUid.slice(0, 24)}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
   await setDoc(ref, payload);
   await writeAuditLog({
     actorName: params.admin.name,
@@ -11486,7 +11515,9 @@ export async function adminBlockIp(params: {
     action: 'IP_BLOCKED',
     targetType: 'ip_seguridad',
     targetId: ipKey,
-    details: `IP bloqueada (${ipMask}): ${cleanReason}`,
+    details: targetSummary
+      ? `IP bloqueada (${ipMask}) [${targetSummary}]: ${cleanReason}`
+      : `IP bloqueada (${ipMask}): ${cleanReason}`,
   });
   return mapIpBlockDoc(ipKey, { ...payload, created_at: new Date(), updated_at: new Date() });
 }
@@ -11904,7 +11935,6 @@ export function subscribeRaffleEntries(
             number: Math.max(1, Math.floor(Number(x.numero || 1))),
             buyerUid: String(x.comprador_uid || ''),
             buyerAlias: String(x.comprador_alias || 'Participante'),
-            paymentReference: typeof x.referencia_pago === 'string' && x.referencia_pago ? x.referencia_pago : undefined,
             createdAt: toIsoDate(x.created_at),
           };
         })
@@ -11930,8 +11960,15 @@ export async function participateInRaffle(payload: {
   const entryId = `num_${num}`;
   const raffleRef = doc(db, COLLECTIONS.RAFFLES, payload.raffle.id);
   const entryRef = doc(db, COLLECTIONS.RAFFLES, payload.raffle.id, COLLECTIONS.RAFFLE_ENTRIES, entryId);
+  const privatePayRef = doc(
+    db,
+    COLLECTIONS.RAFFLES,
+    payload.raffle.id,
+    COLLECTIONS.RAFFLE_PRIVATE_PAYMENTS,
+    entryId
+  );
   const cleanAlias = payload.buyerAlias.trim().slice(0, 80) || 'Comprador AlExpressVE';
-  const cleanRef = (payload.paymentReference || '').trim().slice(0, 60);
+  const cleanRef = (payload.paymentReference || '').trim().slice(0, 80);
 
   await runTransaction(db, async (tx) => {
     const rSnap = await tx.get(raffleRef);
@@ -11950,9 +11987,18 @@ export async function participateInRaffle(payload: {
       numero: num,
       comprador_uid: user.uid,
       comprador_alias: cleanAlias,
-      ...(cleanRef ? { referencia_pago: cleanRef } : {}),
       created_at: serverTimestamp(),
     });
+    if (cleanRef) {
+      tx.set(privatePayRef, {
+        rifa_id: payload.raffle.id,
+        vendedor_uid: payload.raffle.merchantId,
+        comprador_uid: user.uid,
+        numero: num,
+        referencia_pago: cleanRef,
+        created_at: serverTimestamp(),
+      });
+    }
     tx.update(raffleRef, {
       numeros_vendidos: Math.min(total, sold + 1),
       updated_at: serverTimestamp(),

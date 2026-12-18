@@ -30,11 +30,6 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/admins_alexpress/$(request.auth.uid))
           && get(/databases/$(database)/documents/admins_alexpress/$(request.auth.uid)).data.get('activo', false) == true
           && get(/databases/$(database)/documents/admins_alexpress/$(request.auth.uid)).data.get('rol', '') in ['admin', 'super_admin']
-        )
-        || (
-          isSignedIn()
-          && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
-          && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('es_administrador', false) == true
         );
     }
 
@@ -285,7 +280,7 @@ service cloud.firestore {
         && data.url_tienda is string && data.url_tienda.size() <= 300
         && data.tipo_comercio in ['SUPERMERCADO_GRANDE', 'PEQUENO_NEGOCIO']
         && data.rol == 'vendedor'
-        && (!('es_administrador' in data) || data.es_administrador is bool)
+        && (!('es_administrador' in data) || data.es_administrador == false)
         && data.pais == 'VE'
         && isInVenezuela(data.ubicacion_lat, data.ubicacion_lng)
         && data.ubicacion_fuente in ['gps', 'map_click']
@@ -934,7 +929,6 @@ service cloud.firestore {
       allow create: if (
           isSuperAdmin()
           || (isOwner(uid) && isBootstrapSuperAdmin())
-          || (isOwner(uid) && isAdmin() && incoming().rol == 'admin' && incoming().activo == true)
         )
         && isValidId(uid)
         && isValidAdminDoc(incoming(), uid)
@@ -1228,7 +1222,7 @@ service cloud.firestore {
               'ultimo_ip', 'updated_at'
             ])
             && (
-              existing().get('suspension_motivo', '') == ''
+              existing().get('cuenta_suspendida', false) == false
               || (incoming().cuenta_suspendida == existing().cuenta_suspendida && incoming().estado_cuenta == existing().estado_cuenta)
             )
           ) || (
@@ -1312,6 +1306,10 @@ service cloud.firestore {
             && isValidPublicStoreOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
             && incoming().get('verificado', false) == existing().get('verificado', false)
             && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
+            && (
+              existing().get('cuenta_suspendida', false) == false
+              || incoming().cuenta_suspendida == existing().cuenta_suspendida
+            )
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'whatsapp_publico', 'descripcion', 'pagina_web', 'direccion',
               'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
@@ -1332,7 +1330,7 @@ service cloud.firestore {
             && incoming().calificacion_promedio >= 0
             && incoming().calificacion_promedio <= 5
             && incoming().calificacion_total is int
-            && incoming().calificacion_total >= 0
+            && incoming().calificacion_total == existing().get('calificacion_total', 0) + 1
             && incoming().diff(existing()).affectedKeys().hasOnly(['calificacion_promedio', 'calificacion_total', 'updated_at'])
           )
         );
@@ -1456,14 +1454,22 @@ service cloud.firestore {
             )
           ) || (
             isNotSuspendedBuyer(request.auth.uid)
+            && existing().get('bloqueado_admin', false) != true
+            && existing().get('estado_aprobacion', 'approved') == 'approved'
             && (
               (
                 incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'ventas_totales', 'disponible', 'updated_at'])
                 && incoming().stock is int
                 && incoming().stock >= 0
                 && (existing().stock is int || existing().stock is float)
-                && incoming().stock <= existing().stock
-                && (!('ventas_totales' in incoming().diff(existing()).affectedKeys()) || (incoming().ventas_totales is int && (!('ventas_totales' in existing()) || !(existing().ventas_totales is int) || incoming().ventas_totales >= existing().ventas_totales)))
+                && incoming().stock < existing().stock
+                && (
+                  !('ventas_totales' in incoming().diff(existing()).affectedKeys())
+                  || (
+                    incoming().ventas_totales is int
+                    && (incoming().ventas_totales - existing().get('ventas_totales', 0)) == (existing().stock - incoming().stock)
+                  )
+                )
                 && (!('disponible' in incoming().diff(existing()).affectedKeys()) || incoming().disponible is bool)
                 && (incoming().stock > 0 || incoming().get('disponible', false) == false)
               ) || (
@@ -1472,7 +1478,7 @@ service cloud.firestore {
                 && incoming().calificacion_promedio >= 0
                 && incoming().calificacion_promedio <= 5
                 && incoming().calificacion_total is int
-                && incoming().calificacion_total >= 0
+                && incoming().calificacion_total == existing().get('calificacion_total', 0) + 1
               )
             )
           ) || (
@@ -1558,7 +1564,8 @@ service cloud.firestore {
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && (
-          // Seller progresses fulfillment; marking Entregado immediately unlocks payout & review without buyer confirmation
+          // Seller progresses fulfillment; marking Entregado requires mandatory photo/video evidence
+          // Payout status CANNOT be self-released by the seller: it remains locked until Admin validates evidence.
           (
             existing().vendedor_uid == request.auth.uid
             && existing().estado_pago == 'approved'
@@ -1571,11 +1578,14 @@ service cloud.firestore {
             && (
               (
                 incoming().estado == 'Entregado'
-                && incoming().estado_liquidacion == 'Disponible para transferencia'
-                && incoming().archivado == true
+                && existing().estado == 'En camino'
+                && incoming().estado_liquidacion == existing().estado_liquidacion
+                && incoming().estado_liquidacion != 'Disponible para transferencia'
+                && incoming().archivado == false
                 && hasValidEmbeddedDeliveryProof(incoming())
               ) || (
                 incoming().estado == 'Rechazado por tienda'
+                && existing().estado in ['Pago aprobado', 'Pedido recibido por la tienda']
                 && incoming().estado_liquidacion == 'Cancelado'
               ) || (
                 !(incoming().estado in ['Entregado', 'Rechazado por tienda'])
@@ -1753,14 +1763,19 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(notifId) && (existing().target_uid == request.auth.uid || isAdmin());
     }
 
-    // 12. Immutable Audit Logs
+    // 12. Immutable Audit Logs (non-admins cannot spoof admin/super_admin actor_rol)
     match /audit_logs/{logId} {
       allow get, list: if isAdmin();
       allow create: if isSignedIn()
         && isValidId(logId)
         && incoming().keys().hasAll(['actor_uid', 'actor_nombre', 'actor_rol', 'accion', 'detalles', 'created_at'])
         && incoming().actor_uid == request.auth.uid
+        && (
+          isAdmin()
+          || !(incoming().actor_rol in ['admin', 'super_admin', 'sistema_admin'])
+        )
         && incoming().accion is string && incoming().accion.size() >= 2 && incoming().accion.size() <= 120
+        && incoming().detalles is string && incoming().detalles.size() <= 1000
         && incoming().created_at == request.time;
       allow update, delete: if false;
     }
@@ -1788,12 +1803,23 @@ service cloud.firestore {
         && incoming().updated_at == request.time;
       allow update: if isSignedIn()
         && isValidId(chatId)
+        && incoming().updated_at == request.time
         && (
-          existing().get('user_uid', '') == request.auth.uid
-          || existing().get('vendedor_uid', '') == request.auth.uid
-          || isAdmin()
-        )
-        && incoming().updated_at == request.time;
+          isAdmin()
+          || (
+            (
+              existing().get('user_uid', '') == request.auth.uid
+              || existing().get('vendedor_uid', '') == request.auth.uid
+            )
+            && incoming().get('user_uid', '') == existing().get('user_uid', '')
+            && incoming().get('vendedor_uid', '') == existing().get('vendedor_uid', '')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ultimo_mensaje', 'ultimo_remitente_rol', 'no_leidos_admin', 'no_leidos_usuario',
+              'estado', 'cerrado_por', 'cerrado_at', 'updated_at'
+            ])
+            && (incoming().estado == existing().estado || incoming().estado == 'closed')
+          )
+        );
       allow delete: if false;
 
       match /mensajes/{msgId} {
@@ -1843,10 +1869,19 @@ service cloud.firestore {
         && incoming().updated_at == request.time;
       allow update: if isSignedIn()
         && isValidId(ticketId)
-        && (existing().owner_uid == request.auth.uid || isAdmin())
         && incoming().owner_uid == existing().owner_uid
         && incoming().created_at == existing().created_at
-        && incoming().updated_at == request.time;
+        && incoming().updated_at == request.time
+        && (
+          isAdmin()
+          || (
+            existing().owner_uid == request.auth.uid
+            && incoming().estado == existing().estado
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ultimo_mensaje', 'no_leidos_admin', 'no_leidos_usuario', 'updated_at'
+            ])
+          )
+        );
       allow delete: if false;
 
       match /respuestas/{replyId} {
@@ -2360,16 +2395,17 @@ service cloud.firestore {
             && existing().estado == 'activa'
             && incoming().estado == 'activa'
             && incoming().numeros_vendidos is int
-            && incoming().numeros_vendidos >= existing().numeros_vendidos
+            && incoming().numeros_vendidos == existing().numeros_vendidos + 1
             && incoming().numeros_vendidos <= existing().total_numeros
             && incoming().diff(existing()).affectedKeys().hasOnly(['numeros_vendidos', 'updated_at'])
           ) || isAdmin()
         );
       allow delete: if isAdmin() && isValidId(raffleId);
 
+      // Public participation slots (signed-in only, NO payment references or personal data)
       match /participaciones/{entryId} {
-        allow get: if isValidId(raffleId) && isValidId(entryId);
-        allow list: if isValidId(raffleId);
+        allow get: if isSignedIn() && isValidId(raffleId) && isValidId(entryId);
+        allow list: if isSignedIn() && isValidId(raffleId);
         allow create: if isSignedIn()
           && isValidId(raffleId)
           && isValidId(entryId)
@@ -2378,7 +2414,7 @@ service cloud.firestore {
             'rifa_id', 'vendedor_uid', 'numero', 'comprador_uid', 'comprador_alias', 'created_at'
           ])
           && incoming().keys().hasOnly([
-            'rifa_id', 'vendedor_uid', 'numero', 'comprador_uid', 'comprador_alias', 'referencia_pago', 'created_at'
+            'rifa_id', 'vendedor_uid', 'numero', 'comprador_uid', 'comprador_alias', 'created_at'
           ])
           && incoming().rifa_id == raffleId
           && incoming().comprador_uid == request.auth.uid
@@ -2392,15 +2428,52 @@ service cloud.firestore {
           && isNotSuspendedBuyer(request.auth.uid);
         allow update, delete: if isAdmin() && isValidId(raffleId) && isValidId(entryId);
       }
+
+      // Private raffle payment references (strictly buyer, store owner, or admin only)
+      match /pagos_privados/{entryId} {
+        allow get: if isSignedIn() && isValidId(raffleId) && isValidId(entryId) && (
+          existing().comprador_uid == request.auth.uid
+          || existing().vendedor_uid == request.auth.uid
+          || isAdmin()
+        );
+        allow list: if isSignedIn() && isValidId(raffleId) && (
+          existing().comprador_uid == request.auth.uid
+          || existing().vendedor_uid == request.auth.uid
+          || isAdmin()
+        );
+        allow create: if isSignedIn()
+          && isValidId(raffleId)
+          && isValidId(entryId)
+          && entryId.matches('^num_[0-9]{1,4}$')
+          && incoming().keys().hasAll([
+            'rifa_id', 'vendedor_uid', 'comprador_uid', 'numero', 'referencia_pago', 'created_at'
+          ])
+          && incoming().keys().hasOnly([
+            'rifa_id', 'vendedor_uid', 'comprador_uid', 'numero', 'referencia_pago', 'created_at'
+          ])
+          && incoming().rifa_id == raffleId
+          && incoming().comprador_uid == request.auth.uid
+          && incoming().referencia_pago is string && incoming().referencia_pago.size() >= 1 && incoming().referencia_pago.size() <= 80
+          && incoming().numero is int && incoming().numero >= 1 && incoming().numero <= 1000
+          && incoming().created_at == request.time
+          && isNotSuspendedBuyer(request.auth.uid);
+        allow update, delete: if isAdmin() && isValidId(raffleId) && isValidId(entryId);
+      }
     }
 
-    // 20. Blocked IPs (Zero PII, point get allowed so client checks block state immediately)
+    // 20. Blocked IPs (Strictly Zero PII — point get allowed so client checks block state immediately)
     match /seguridad_ips_bloqueadas/{ipId} {
       allow get: if isValidId(ipId);
       allow list: if isAdmin();
       allow create, update: if isAdmin()
         && isValidId(ipId)
         && incoming().keys().hasAll(['ip_key', 'ip_mask', 'activo', 'motivo', 'created_at', 'updated_at'])
+        && incoming().keys().hasOnly([
+          'ip_key', 'ip_mask', 'activo', 'motivo',
+          'bloqueado_por_uid', 'bloqueado_por_nombre',
+          'desbloqueado_por_nombre', 'desbloqueado_at',
+          'created_at', 'updated_at'
+        ])
         && incoming().ip_key == ipId
         && incoming().ip_mask is string && incoming().ip_mask.size() >= 3 && incoming().ip_mask.size() <= 80
         && incoming().activo is bool
@@ -2409,7 +2482,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(ipId);
     }
 
-    // 21. Antifraud Security Alerts (Admin read/update, signed-in failed PIN / rejected payment reporting)
+    // 21. Antifraud Security Alerts (Admin read/update, signed-in self-attributed reporting only)
     match /alertas_antifraude/{alertId} {
       allow get, list: if isAdmin();
       allow create: if isSignedIn()
@@ -2418,7 +2491,7 @@ service cloud.firestore {
           'tipo', 'usuario_uid', 'ip_key', 'intentos', 'detalles', 'resuelta', 'created_at'
         ])
         && incoming().tipo in ['pin_fallido', 'comprobante_rechazado', 'acceso_sospechoso']
-        && isValidId(incoming().usuario_uid)
+        && incoming().usuario_uid == request.auth.uid
         && incoming().intentos is int && incoming().intentos >= 1 && incoming().intentos <= 100
         && incoming().detalles is string && incoming().detalles.size() >= 3 && incoming().detalles.size() <= 400
         && incoming().resuelta == false

@@ -47,6 +47,36 @@ function getSystemPrivacyUri(permission) {
   return '';
 }
 
+function isAllowedRemoteUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:') return true;
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+const VALIDATED_REMOTE_URL = REMOTE_URL && isAllowedRemoteUrl(REMOTE_URL) ? REMOTE_URL : '';
+const TRUSTED_REMOTE_ORIGIN = VALIDATED_REMOTE_URL ? new URL(VALIDATED_REMOTE_URL).origin : '';
+
+function isTrustedSenderUrl(rawUrl) {
+  if (!rawUrl) return false;
+  if (rawUrl.startsWith('file://')) return true;
+  if (!TRUSTED_REMOTE_ORIGIN) return false;
+  try {
+    return new URL(rawUrl).origin === TRUSTED_REMOTE_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
 function createMainWindow() {
   const win = new BrowserWindow({
     width: 1280,
@@ -72,10 +102,19 @@ function createMainWindow() {
     return { action: 'deny' };
   });
 
-  if (REMOTE_URL) {
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isTrustedSenderUrl(targetUrl)) {
+      event.preventDefault();
+      if (targetUrl.startsWith('https://') || targetUrl.startsWith('http://')) {
+        void shell.openExternal(targetUrl);
+      }
+    }
+  });
+
+  if (VALIDATED_REMOTE_URL) {
     const modQuery = TARGET_MODULE ? `modulo=${encodeURIComponent(TARGET_MODULE)}` : '';
-    const separator = REMOTE_URL.includes('?') ? '&' : '?';
-    void win.loadURL(modQuery ? `${REMOTE_URL}${separator}${modQuery}` : REMOTE_URL);
+    const separator = VALIDATED_REMOTE_URL.includes('?') ? '&' : '?';
+    void win.loadURL(modQuery ? `${VALIDATED_REMOTE_URL}${separator}${modQuery}` : VALIDATED_REMOTE_URL);
   } else {
     const indexPath = path.join(__dirname, '..', 'dist', 'index.html');
     if (TARGET_MODULE) {
@@ -95,15 +134,22 @@ app.whenReady().then(() => {
     'clipboard-sanitized-write',
   ]);
 
-  session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-    return allowedPermissions.has(permission);
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    if (!allowedPermissions.has(permission)) return false;
+    const senderUrl = requestingOrigin || webContents?.getURL() || '';
+    return isTrustedSenderUrl(senderUrl);
   });
 
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-    callback(allowedPermissions.has(permission));
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const senderUrl = details?.requestingUrl || webContents?.getURL() || '';
+    callback(allowedPermissions.has(permission) && isTrustedSenderUrl(senderUrl));
   });
 
-  ipcMain.handle('alexpress:request-desktop-permission', async (_event, permission) => {
+  ipcMain.handle('alexpress:request-desktop-permission', async (event, permission) => {
+    const senderUrl = event.senderFrame?.url || event.sender?.getURL() || '';
+    if (!isTrustedSenderUrl(senderUrl)) {
+      return { granted: false, platform: process.platform };
+    }
     if (process.platform === 'darwin' && (permission === 'camera' || permission === 'microphone')) {
       try {
         const ok = await systemPreferences.askForMediaAccess(permission);
@@ -115,7 +161,11 @@ app.whenReady().then(() => {
     return { granted: true, platform: process.platform };
   });
 
-  ipcMain.handle('alexpress:open-system-privacy', async (_event, permission) => {
+  ipcMain.handle('alexpress:open-system-privacy', async (event, permission) => {
+    const senderUrl = event.senderFrame?.url || event.sender?.getURL() || '';
+    if (!isTrustedSenderUrl(senderUrl)) {
+      return { opened: false, uri: '' };
+    }
     const uri = getSystemPrivacyUri(String(permission || ''));
     if (!uri) {
       return { opened: false, uri: '' };

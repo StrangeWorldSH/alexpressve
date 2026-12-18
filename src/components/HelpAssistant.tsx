@@ -79,7 +79,7 @@ function getStaticOfficialGuideNote(question: string): string | null {
     return 'Comisión oficial: AlExpressVE retiene 20% sobre productos y la tienda recibe el 80% neto (ej. $6.00 -> $4.80 para la tienda). El delivery tiene 0% de comisión.';
   }
   if (/disponible|transferencia|liquidaci[oó]n|pagado/.test(q)) {
-    return 'Los fondos pasan a "Disponible para transferencia" cuando la tienda marca el pedido como Entregado; luego Administración procesa la transferencia y marca el estado como Pagado.';
+    return 'Los fondos pasan a "Disponible para transferencia" cuando Administración revisa y aprueba la evidencia obligatoria de entrega; luego procesa la transferencia y marca el estado como Pagado.';
   }
   if (/delivery|env[ií]o|zona|tarifa/.test(q)) {
     return 'Puedes configurar delivery gratis, tarifa fija o zonas en tu panel de tienda. Las tiendas sin delivery activo solo permiten observar y calificar productos.';

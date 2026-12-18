@@ -1460,17 +1460,15 @@ export default function App() {
                     ? {
                         ...prev,
                         merchant: authenticatedMerchant,
-                        isAdmin: prev.isAdmin || authenticatedMerchant.isAdmin,
-                        adminRole:
-                          prev.adminRole || authenticatedMerchant.adminRole || null,
+                        adminRole: prev.adminRole || null,
                       }
                     : {
                         uid: authenticatedMerchant.id,
                         email: authenticatedMerchant.email,
                         buyer: null,
                         merchant: authenticatedMerchant,
-                        isAdmin: authenticatedMerchant.isAdmin,
-                        adminRole: authenticatedMerchant.adminRole || null,
+                        isAdmin: false,
+                        adminRole: null,
                         adminName: authenticatedMerchant.sellerName,
                       }
                 );

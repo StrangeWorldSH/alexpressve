@@ -1,6 +1,7 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
+    // Global default deny
     match /{allPaths=**} {
       allow read, write: if false;
     }
@@ -13,57 +14,109 @@ service firebase.storage {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    function isAdminEmail() {
-      return isSignedIn() && request.auth.token.email == 'carlosescalonash@gmail.com' && request.auth.token.email_verified == true;
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.get('admin', false) == true
+        || (
+          request.auth.token.email == 'carlosescalonash@gmail.com'
+          && request.auth.token.email_verified == true
+        )
+      );
     }
 
-    // KYC biometric captures (strictly private to owner and admin)
+    function isValidFileName(fileName) {
+      return fileName.size() >= 1
+        && fileName.size() <= 160
+        && fileName.matches('^[a-zA-Z0-9._-]+$');
+    }
+
+    function isSafeRasterImage() {
+      return request.resource.contentType != null
+        && request.resource.contentType.matches('^image/(jpeg|jpg|png|webp|gif|avif)$');
+    }
+
+    function isSafeDocumentOrImage() {
+      return isSafeRasterImage()
+        || (
+          request.resource.contentType != null
+          && request.resource.contentType == 'application/pdf'
+        );
+    }
+
+    function isSafeVideo() {
+      return request.resource.contentType != null
+        && request.resource.contentType.matches('^video/(mp4|webm|quicktime)$');
+    }
+
+    // KYC biometric captures (strictly private to owner and admin; immutable after upload, deletable for privacy retention)
     match /compradores_kyc/{uid}/{fileName} {
-      allow read: if isOwner(uid) || isAdminEmail();
-      allow write: if isOwner(uid)
+      allow read: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
+      allow create: if isValidFileName(fileName)
+        && isOwner(uid)
+        && request.resource.size > 0
         && request.resource.size < 5 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*');
-      allow delete: if isOwner(uid) || isAdminEmail();
+        && isSafeRasterImage();
+      allow update: if false;
+      allow delete: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
     }
 
-    // Payment proofs & admin transfer/refund receipts
+    // Payment proofs & admin transfer/refund receipts (immutable evidence; owner + admin only)
     match /comprobantes/{uid}/{fileName} {
-      allow read: if isOwner(uid) || isAdminEmail();
-      allow write: if (isOwner(uid) || isAdminEmail())
+      allow read: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
+      allow create: if isValidFileName(fileName)
+        && (isOwner(uid) || isAdmin())
+        && request.resource.size > 0
         && request.resource.size < 6 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*|application/pdf');
+        && isSafeDocumentOrImage();
+      allow update, delete: if false;
     }
 
-    // Public store logos & product images
+    // Public store logos & product images (raster only — SVG blocked to prevent stored XSS)
     match /productos/{uid}/{fileName} {
-      allow read: if true;
-      allow write: if isOwner(uid)
+      allow read: if isValidFileName(fileName);
+      allow create, update: if isValidFileName(fileName)
+        && isOwner(uid)
+        && request.resource.size > 0
         && request.resource.size < 5 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*');
+        && isSafeRasterImage();
+      allow delete: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
     }
 
-    // Verified buyer review photos
+    // Verified buyer review photos (immutable after upload; raster only)
     match /resenas/{uid}/{fileName} {
-      allow read: if true;
-      allow write: if isOwner(uid)
+      allow read: if isValidFileName(fileName);
+      allow create: if isValidFileName(fileName)
+        && isOwner(uid)
+        && request.resource.size > 0
         && request.resource.size < 5 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*');
+        && isSafeRasterImage();
+      allow update: if false;
+      allow delete: if isValidFileName(fileName) && isAdmin();
     }
 
-    // Support chat & ticket attachments
+    // Support chat & ticket attachments (private to owner and admin; safe MIME types only)
     match /soporte/{uid}/{fileName} {
-      allow read: if isOwner(uid) || isAdminEmail();
-      allow write: if (isOwner(uid) || isAdminEmail())
+      allow read: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
+      allow create: if isValidFileName(fileName)
+        && (isOwner(uid) || isAdmin())
+        && request.resource.size > 0
         && request.resource.size < 6 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*|application/pdf|text/plain');
+        && (
+          isSafeDocumentOrImage()
+          || (request.resource.contentType != null && request.resource.contentType == 'text/plain')
+        );
+      allow update, delete: if false;
     }
 
-    // Mandatory seller delivery proof photos & videos sent to Admin
+    // Mandatory seller delivery proof photos & videos sent to Admin (immutable evidence)
     match /entregas/{uid}/{fileName} {
-      allow read: if isOwner(uid) || isAdminEmail();
-      allow write: if isOwner(uid)
+      allow read: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
+      allow create: if isValidFileName(fileName)
+        && isOwner(uid)
+        && request.resource.size > 0
         && request.resource.size < 20 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*|video/.*');
+        && (isSafeRasterImage() || isSafeVideo());
+      allow update, delete: if false;
     }
   }
 }
