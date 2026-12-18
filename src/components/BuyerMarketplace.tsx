@@ -1252,6 +1252,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         number: selectedRaffleNumber,
         buyerUid: buyer.id,
         buyerAlias: 'Invitado (Simulación)',
+        status: 'pendiente_verificacion',
+        adminVerified: false,
         paymentReference: rafflePayRef.trim() || 'SIM-INVITADO',
         createdAt: new Date().toISOString(),
       };
@@ -1265,6 +1267,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setRafflePayRef('');
       return;
     }
+    if (rafflePayRef.trim().length < 4) {
+      showToast('Ingresa una referencia de pago válida (mínimo 4 caracteres) para reservar el boleto.');
+      return;
+    }
     setRaffleBusy(true);
     try {
       await participateInRaffle({
@@ -1273,7 +1279,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         buyerAlias: buyer.fullName,
         paymentReference: rafflePayRef,
       });
-      showToast(`¡Listo! Tomaste el número #${selectedRaffleNumber} en "${selectedRaffle.title}".`);
+      showToast(
+        `Boleto #${selectedRaffleNumber} reservado como "Pendiente de verificación". Administración confirmará el pago antes del sorteo.`
+      );
       setSelectedRaffleNumber(null);
       setRafflePayRef('');
     } catch (err) {
@@ -5585,19 +5593,28 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     ? `Has elegido el número #${selectedRaffleNumber} (${
                         selectedRaffle.ticketPriceUsd > 0
                           ? `$${selectedRaffle.ticketPriceUsd.toFixed(2)} USD`
-                          : 'Participación gratuita'
-                      })${isGuest ? ' · Simulación' : ''}`
+                          : 'Participación con referencia verificable'
+                      })${isGuest ? ' · Simulación' : ' · Queda pendiente de verificación'}`
                     : 'Toca cualquier número libre arriba para apartarlo.'}
                 </p>
-                {selectedRaffle.ticketPriceUsd > 0 && (
-                  <input
-                    type="text"
-                    value={rafflePayRef}
-                    onChange={(e) => setRafflePayRef(e.target.value)}
-                    placeholder="Referencia de pago o nota para la tienda (opcional)"
-                    className="w-full px-3 py-2 rounded-xl bg-white border border-slate-300 text-xs font-mono"
-                  />
+                {!isGuest && (
+                  <p className="text-[11px] text-amber-900">
+                    Por seguridad, ningún boleto entra al sorteo hasta que Administración valide su pago en privado.
+                  </p>
                 )}
+                <input
+                  type="text"
+                  required={!isGuest}
+                  minLength={isGuest ? 0 : 4}
+                  value={rafflePayRef}
+                  onChange={(e) => setRafflePayRef(e.target.value)}
+                  placeholder={
+                    isGuest
+                      ? 'Referencia de pago simulada (opcional)'
+                      : 'Referencia de pago obligatoria (mín. 4 caracteres)'
+                  }
+                  className="w-full px-3 py-2 rounded-xl bg-white border border-slate-300 text-xs font-mono"
+                />
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"
@@ -5608,14 +5625,14 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   </button>
                   <button
                     type="submit"
-                    disabled={!selectedRaffleNumber || raffleBusy}
+                    disabled={!selectedRaffleNumber || raffleBusy || (!isGuest && rafflePayRef.trim().length < 4)}
                     className="px-4 py-2 rounded-xl aev-btn-dark text-xs font-extrabold disabled:opacity-45 cursor-pointer"
                   >
                     {raffleBusy
-                      ? 'Apartando...'
+                      ? 'Enviando...'
                       : isGuest
                         ? `Simular participación #${selectedRaffleNumber || '?'}`
-                        : `Participar con #${selectedRaffleNumber || '?'}`}
+                        : `Reservar #${selectedRaffleNumber || '?'} (por verificar)`}
                   </button>
                 </div>
               </div>

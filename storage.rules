@@ -30,22 +30,37 @@ service firebase.storage {
         && fileName.matches('^[a-zA-Z0-9._-]+$');
     }
 
-    function isSafeRasterImage() {
-      return request.resource.contentType != null
-        && request.resource.contentType.matches('^image/(jpeg|jpg|png|webp|gif|avif)$');
+    function isSafeRasterImage(fileName) {
+      return request.resource.contentType != null && (
+        (request.resource.contentType in ['image/jpeg', 'image/jpg'] && fileName.matches('.*\\.(jpe?g|JPE?G)$'))
+        || (request.resource.contentType == 'image/png' && fileName.matches('.*\\.(png|PNG)$'))
+        || (request.resource.contentType == 'image/webp' && fileName.matches('.*\\.(webp|WEBP)$'))
+        || (request.resource.contentType == 'image/gif' && fileName.matches('.*\\.(gif|GIF)$'))
+        || (request.resource.contentType == 'image/avif' && fileName.matches('.*\\.(avif|AVIF)$'))
+      );
     }
 
-    function isSafeDocumentOrImage() {
-      return isSafeRasterImage()
+    function isSafeDocumentOrImage(fileName) {
+      return isSafeRasterImage(fileName)
         || (
           request.resource.contentType != null
           && request.resource.contentType == 'application/pdf'
+          && fileName.matches('.*\\.(pdf|PDF)$')
         );
     }
 
-    function isSafeVideo() {
+    function isSafeVideo(fileName) {
+      return request.resource.contentType != null && (
+        (request.resource.contentType == 'video/mp4' && fileName.matches('.*\\.(mp4|MP4)$'))
+        || (request.resource.contentType == 'video/webm' && fileName.matches('.*\\.(webm|WEBM)$'))
+        || (request.resource.contentType == 'video/quicktime' && fileName.matches('.*\\.(mov|MOV)$'))
+      );
+    }
+
+    function isSafePlainText(fileName) {
       return request.resource.contentType != null
-        && request.resource.contentType.matches('^video/(mp4|webm|quicktime)$');
+        && request.resource.contentType == 'text/plain'
+        && fileName.matches('.*\\.(txt|TXT)$');
     }
 
     // KYC biometric captures (strictly private to owner and admin; immutable after upload, deletable for privacy retention)
@@ -55,7 +70,7 @@ service firebase.storage {
         && isOwner(uid)
         && request.resource.size > 0
         && request.resource.size < 5 * 1024 * 1024
-        && isSafeRasterImage();
+        && isSafeRasterImage(fileName);
       allow update: if false;
       allow delete: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
     }
@@ -67,7 +82,7 @@ service firebase.storage {
         && (isOwner(uid) || isAdmin())
         && request.resource.size > 0
         && request.resource.size < 6 * 1024 * 1024
-        && isSafeDocumentOrImage();
+        && isSafeDocumentOrImage(fileName);
       allow update, delete: if false;
     }
 
@@ -78,7 +93,7 @@ service firebase.storage {
         && isOwner(uid)
         && request.resource.size > 0
         && request.resource.size < 5 * 1024 * 1024
-        && isSafeRasterImage();
+        && isSafeRasterImage(fileName);
       allow delete: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
     }
 
@@ -89,22 +104,19 @@ service firebase.storage {
         && isOwner(uid)
         && request.resource.size > 0
         && request.resource.size < 5 * 1024 * 1024
-        && isSafeRasterImage();
+        && isSafeRasterImage(fileName);
       allow update: if false;
       allow delete: if isValidFileName(fileName) && isAdmin();
     }
 
-    // Support chat & ticket attachments (private to owner and admin; safe MIME types only)
+    // Support chat & ticket attachments (private to owner and admin; safe MIME+extension coherence)
     match /soporte/{uid}/{fileName} {
       allow read: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
       allow create: if isValidFileName(fileName)
         && (isOwner(uid) || isAdmin())
         && request.resource.size > 0
         && request.resource.size < 6 * 1024 * 1024
-        && (
-          isSafeDocumentOrImage()
-          || (request.resource.contentType != null && request.resource.contentType == 'text/plain')
-        );
+        && (isSafeDocumentOrImage(fileName) || isSafePlainText(fileName));
       allow update, delete: if false;
     }
 
@@ -115,7 +127,7 @@ service firebase.storage {
         && isOwner(uid)
         && request.resource.size > 0
         && request.resource.size < 20 * 1024 * 1024
-        && (isSafeRasterImage() || isSafeVideo());
+        && (isSafeRasterImage(fileName) || isSafeVideo(fileName));
       allow update, delete: if false;
     }
   }

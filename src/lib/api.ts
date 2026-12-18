@@ -5050,6 +5050,14 @@ function mapSubOrder(id: string, d: Record<string, unknown>): SubOrder {
   };
 }
 
+function makeClientIdempotencyKey(prefix: string): string {
+  const rand =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '')
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+  return `${prefix}_${rand}`.slice(0, 96);
+}
+
 export async function submitMultiStoreCheckout(payload: {
   buyer: BuyerAccount;
   deliveryAddress: string;
@@ -5060,6 +5068,7 @@ export async function submitMultiStoreCheckout(payload: {
   paymentDateTime: string;
   proofFile: File;
   exchangeRate: ExchangeRateInfo;
+  idempotencyKey?: string;
   storeGroups: Array<{
     merchantId: string;
     storeSlug: string;
@@ -5078,317 +5087,102 @@ export async function submitMultiStoreCheckout(payload: {
   if (payload.buyer.kycStatus !== 'approved') {
     throw new Error('Tu identidad debe estar verificada y aprobada antes de comprar.');
   }
-  const freshBuyerSnap = await getDoc(doc(db, COLLECTIONS.BUYERS, user.uid));
-  if (!freshBuyerSnap.exists()) {
-    throw new Error('No se encontró tu perfil de comprador en la base de datos.');
-  }
-  const freshBuyerData = freshBuyerSnap.data() as Record<string, unknown>;
-  if (Boolean(freshBuyerData.cuenta_suspendida)) {
-    throw new Error('Tu cuenta de comprador está suspendida temporalmente y no puede realizar compras.');
-  }
-  if (freshBuyerData.kyc_estado !== 'approved') {
-    throw new Error('Tu verificación KYC debe estar aprobada en la base de datos antes de comprar.');
-  }
   if (payload.storeGroups.length === 0) throw new Error('El carrito está vacío.');
-  const blockedGroup = payload.storeGroups.find((g) => g.deliveryAvailable === false);
-  if (blockedGroup) {
-    throw new Error(
-      `"${blockedGroup.storeName}" no tiene delivery disponible para tu pedido. Solo permite observar su catálogo y calificar.`
-    );
-  }
   if (!payload.paymentBankOrigin.trim() || payload.paymentReference.trim().length < 4) {
     throw new Error('Ingresa el banco emisor y el número de referencia del pago.');
+  }
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad (Fase 2), las compras reales se procesan exclusivamente a través del backend seguro con Firebase Admin SDK.'
+    );
   }
 
   for (const g of payload.storeGroups) {
     const cleanSlug = (g.storeSlug || '').trim().toLowerCase();
-    if (!cleanSlug) {
-      throw new Error(`No se pudo verificar el delivery de "${g.storeName}".`);
-    }
-    const storeSnap = await getDoc(doc(db, COLLECTIONS.PUBLIC_STORES, cleanSlug));
-    if (!storeSnap.exists()) {
-      throw new Error(`La tienda "${g.storeName}" ya no se encuentra publicada.`);
-    }
-    const sData = storeSnap.data() as Record<string, unknown>;
-    if (Boolean(sData.cuenta_suspendida)) {
-      throw new Error(`La tienda "${g.storeName}" está suspendida temporalmente.`);
-    }
-    if (!isStoreDeliveryAvailable(Boolean(sData.delivery_habilitado), parseDeliveryConfig(sData))) {
-      throw new Error(
-        `La tienda "${g.storeName}" no tiene delivery activo. No se pueden procesar compras; solo observar y calificar.`
-      );
-    }
-    const openStatus = isStoreOpenNow(parseStoreSchedule(sData));
-    if (!openStatus.isOpen) {
-      throw new Error(
-        `La tienda "${g.storeName}" se encuentra ${openStatus.label.toLowerCase()}. Vuelve cuando esté abierta para hacer tu pedido.`
-      );
+    if (cleanSlug) {
+      const storeSnap = await getDoc(doc(db, COLLECTIONS.PUBLIC_STORES, cleanSlug));
+      if (storeSnap.exists()) {
+        const sData = storeSnap.data() as Record<string, unknown>;
+        const openStatus = isStoreOpenNow(parseStoreSchedule(sData));
+        if (!openStatus.isOpen) {
+          throw new Error(
+            `La tienda "${g.storeName}" se encuentra ${openStatus.label.toLowerCase()}. Vuelve cuando esté abierta para hacer tu pedido.`
+          );
+        }
+      }
     }
   }
 
   const proofUrl = await uploadAsset(payload.proofFile, user.uid, 'comprobante');
-  let rate = payload.exchangeRate.rate;
-  let rateSource = payload.exchangeRate.source;
-  let serverValidatedMap: Map<
-    string,
-    {
-      productsSubtotalUsd: number;
-      deliveryCostUsd: number;
-      alExpressCommissionUsd: number;
-      storeNetProductsUsd: number;
-      totalChargeUsd: number;
-    }
-  > | null = null;
+  const idemKey =
+    payload.idempotencyKey && /^[a-zA-Z0-9_-]{8,128}$/.test(payload.idempotencyKey)
+      ? payload.idempotencyKey
+      : makeClientIdempotencyKey('ord');
 
-  if (!isStaticNoBackendHost()) {
-    const serverValidation = await apiFetch<{
-      exchangeRate: number;
-      rateSource: string;
-      groups: Array<{
-        merchantId: string;
-        productsSubtotalUsd: number;
-        deliveryCostUsd: number;
-        alExpressCommissionUsd: number;
-        storeNetProductsUsd: number;
-        totalChargeUsd: number;
-      }>;
-    }>('/api/orders/validate-checkout', {
-      method: 'POST',
-      body: JSON.stringify({
-        groups: payload.storeGroups.map((g) => ({
-          merchantId: g.merchantId,
-          storeSlug: g.storeSlug,
-          productsSubtotalUsd: round2(
-            g.items.reduce((acc, item) => {
-              const p = calculateCartItemEffectivePricing({
-                unitPriceUsd: item.unitPriceUsd,
-                quantity: item.quantity,
-                bulkDiscountMinQty: item.bulkDiscountMinQty,
-                bulkDiscountPercent: item.bulkDiscountPercent,
-              });
-              return acc + p.lineSubtotalUsd;
-            }, 0)
-          ),
-          deliveryCostUsd: g.deliveryCostUsd,
-          items: g.items.map((item) => ({
-            productId: item.productId,
-            quantity: item.quantity,
-          })),
-        })),
-      }),
-    });
-    if (serverValidation.exchangeRate > 0) {
-      rate = serverValidation.exchangeRate;
-      rateSource = serverValidation.rateSource || rateSource;
-    }
-    serverValidatedMap = new Map(serverValidation.groups.map((g) => [g.merchantId, g]));
-  }
-
-  const masterRef = doc(collection(db, COLLECTIONS.MASTER_PURCHASES));
-  const subOrderRefs = payload.storeGroups.map(() => doc(collection(db, COLLECTIONS.SUBORDERS)));
-
-  let productsSubtotalSum = 0;
-  let deliveryTotalSum = 0;
-  const createdSubOrders: SubOrder[] = [];
-
-  const allCheckoutItems = payload.storeGroups.flatMap((g) => g.items);
-  const preparedSubOrders: Array<{
-    subRef: ReturnType<typeof doc>;
-    subDoc: Record<string, unknown>;
-    items: CartItem[];
-  }> = [];
-
-  for (let i = 0; i < payload.storeGroups.length; i++) {
-    const group = payload.storeGroups[i];
-    const subRef = subOrderRefs[i];
-    const productsUsd = round2(
-      group.items.reduce((acc, item) => {
-        const p = calculateCartItemEffectivePricing({
-          unitPriceUsd: Number.isFinite(Number(item.unitPriceUsd)) ? Math.max(0, Number(item.unitPriceUsd)) : 0,
+  const serverResult = await apiFetch<{
+    masterPurchaseId: string;
+    subOrderIds: string[];
+    grandTotalUsd: number;
+    grandTotalVes: number;
+    exchangeRate?: number;
+    rateSource?: string;
+  }>('/api/orders/create', {
+    method: 'POST',
+    body: JSON.stringify({
+      idempotencyKey: idemKey,
+      deliveryAddress: payload.deliveryAddress.trim().slice(0, 300),
+      deliveryLocation: payload.deliveryLocation,
+      paymentMethod: payload.paymentMethod,
+      paymentBankOrigin: payload.paymentBankOrigin.trim().slice(0, 80),
+      paymentReference: payload.paymentReference.trim().slice(0, 60),
+      paymentDateTime: payload.paymentDateTime.trim().slice(0, 60),
+      proofUrl,
+      groups: payload.storeGroups.map((g) => ({
+        merchantId: g.merchantId,
+        storeSlug: g.storeSlug,
+        items: g.items.map((item) => ({
+          productId: item.productId,
           quantity: Math.max(1, Math.floor(Number(item.quantity) || 1)),
-          bulkDiscountMinQty: item.bulkDiscountMinQty,
-          bulkDiscountPercent: item.bulkDiscountPercent,
-        });
-        return acc + p.lineSubtotalUsd;
-      }, 0)
-    );
-    const rawFin =
-      serverValidatedMap?.get(group.merchantId) ||
-      calculateSubOrderFinancials(productsUsd, Number.isFinite(Number(group.deliveryCostUsd)) ? group.deliveryCostUsd : 0, rate);
-    const fin = {
-      productsSubtotalUsd: Number.isFinite(rawFin.productsSubtotalUsd) ? rawFin.productsSubtotalUsd : productsUsd,
-      deliveryCostUsd: Number.isFinite(rawFin.deliveryCostUsd) ? Math.max(0, rawFin.deliveryCostUsd) : 0,
-      alExpressCommissionUsd: Number.isFinite(rawFin.alExpressCommissionUsd) ? Math.max(0, rawFin.alExpressCommissionUsd) : 0,
-      storeNetProductsUsd: Number.isFinite(rawFin.storeNetProductsUsd) ? Math.max(0, rawFin.storeNetProductsUsd) : 0,
-      totalChargeUsd: Number.isFinite(rawFin.totalChargeUsd) ? Math.max(0, rawFin.totalChargeUsd) : productsUsd,
-    };
-    productsSubtotalSum = round2(productsSubtotalSum + fin.productsSubtotalUsd);
-    deliveryTotalSum = round2(deliveryTotalSum + fin.deliveryCostUsd);
+        })),
+      })),
+    }),
+  });
 
-    const subDoc = {
-      compra_general_id: masterRef.id,
-      comprador_uid: user.uid,
-      nombre_comprador: payload.buyer.fullName,
-      telefono_comprador: payload.buyer.phone,
-      vendedor_uid: group.merchantId,
-      slug_tienda: group.storeSlug,
-      nombre_tienda: group.storeName,
-      direccion_entrega: payload.deliveryAddress.trim().slice(0, 300),
-      ubicacion_lat: payload.deliveryLocation.lat,
-      ubicacion_lng: payload.deliveryLocation.lng,
-      zona_delivery: group.deliveryZoneLabel,
-      productos: group.items.map((it) => {
-        const qty = Math.max(1, Math.floor(Number(it.quantity) || 1));
-        const p = calculateCartItemEffectivePricing({
-          unitPriceUsd: Number.isFinite(Number(it.unitPriceUsd)) ? Math.max(0, Number(it.unitPriceUsd)) : 0,
-          quantity: qty,
-          bulkDiscountMinQty: it.bulkDiscountMinQty,
-          bulkDiscountPercent: it.bulkDiscountPercent,
-        });
-        return {
-          producto_id: it.productId,
-          nombre: (it.productName || 'Producto').trim().slice(0, 140) || 'Producto',
-          cantidad: qty,
-          precio_usd: p.effectiveUnitPriceUsd,
-          subtotal_usd: p.lineSubtotalUsd,
-          imagen_url: it.imageUrl || '',
-        };
-      }),
-      subtotal_productos_usd: fin.productsSubtotalUsd,
-      costo_delivery_usd: fin.deliveryCostUsd,
-      comision_alexpress_usd: fin.alExpressCommissionUsd, // 20% SOLO productos
-      ganancia_tienda_usd: fin.storeNetProductsUsd, // 80% SOLO productos
-      total_cobro_usd: fin.totalChargeUsd,
-      tasa_bcv: Number.isFinite(rate) && rate > 0 ? rate : 1,
-      fuente_tasa: rateSource,
-      estado_pago: 'submitted',
-      estado: 'Comprobante enviado',
-      estado_liquidacion: 'Pendiente de entrega',
-      solicitud_cancelacion: false,
-      estado_cancelacion: 'none',
-      archivado: false,
-      resenado: false,
-      created_at: serverTimestamp(),
-      updated_at: serverTimestamp(),
-    };
-    preparedSubOrders.push({ subRef, subDoc, items: group.items });
-    createdSubOrders.push(mapSubOrder(subRef.id, { ...subDoc, created_at: new Date(), updated_at: new Date() }));
-  }
+  const masterSnap = await getDoc(doc(db, COLLECTIONS.MASTER_PURCHASES, serverResult.masterPurchaseId));
+  const subSnaps = await Promise.all(
+    serverResult.subOrderIds.map((id) => getDoc(doc(db, COLLECTIONS.SUBORDERS, id)))
+  );
 
-  const grandTotalUsd = round2(productsSubtotalSum + deliveryTotalSum);
-  const grandTotalVes = rate > 0 ? round2(grandTotalUsd * rate) : 0;
+  const nowDate = new Date();
+  const purchase = masterSnap.exists()
+    ? mapMasterPurchase(masterSnap.id, masterSnap.data() as Record<string, unknown>)
+    : mapMasterPurchase(serverResult.masterPurchaseId, {
+        comprador_uid: user.uid,
+        nombre_comprador: payload.buyer.fullName,
+        telefono_comprador: payload.buyer.phone,
+        direccion_entrega: payload.deliveryAddress.trim().slice(0, 300),
+        ubicacion_lat: payload.deliveryLocation.lat,
+        ubicacion_lng: payload.deliveryLocation.lng,
+        metodo_pago: payload.paymentMethod,
+        banco_origen: payload.paymentBankOrigin.trim().slice(0, 80),
+        referencia_pago: payload.paymentReference.trim().slice(0, 60),
+        fecha_hora_pago: payload.paymentDateTime.trim().slice(0, 60),
+        comprobante_url: proofUrl,
+        estado_pago: 'submitted',
+        subtotal_productos_usd: serverResult.grandTotalUsd,
+        total_delivery_usd: 0,
+        total_general_usd: serverResult.grandTotalUsd,
+        total_general_ves: serverResult.grandTotalVes,
+        tasa_bcv: serverResult.exchangeRate || payload.exchangeRate.rate,
+        fuente_tasa: serverResult.rateSource || payload.exchangeRate.source,
+        subpedidos_ids: serverResult.subOrderIds,
+        created_at: nowDate,
+        updated_at: nowDate,
+      });
 
-  const masterDoc = {
-    comprador_uid: user.uid,
-    nombre_comprador: payload.buyer.fullName,
-    telefono_comprador: payload.buyer.phone,
-    direccion_entrega: payload.deliveryAddress.trim().slice(0, 300),
-    ubicacion_lat: payload.deliveryLocation.lat,
-    ubicacion_lng: payload.deliveryLocation.lng,
-    metodo_pago: payload.paymentMethod,
-    banco_origen: payload.paymentBankOrigin.trim().slice(0, 80),
-    referencia_pago: payload.paymentReference.trim().slice(0, 60),
-    fecha_hora_pago: payload.paymentDateTime.trim().slice(0, 60),
-    comprobante_url: proofUrl,
-    estado_pago: 'submitted',
-    subtotal_productos_usd: productsSubtotalSum,
-    total_delivery_usd: deliveryTotalSum,
-    total_general_usd: grandTotalUsd,
-    total_general_ves: grandTotalVes,
-    tasa_bcv: rate,
-    fuente_tasa: rateSource,
-    subpedidos_ids: subOrderRefs.map((r) => r.id),
-    created_at: serverTimestamp(),
-    updated_at: serverTimestamp(),
-  };
-
-  const uniqueProductIds = Array.from(new Set(allCheckoutItems.map((it) => it.productId)));
-  const qtyByProductId = new Map<string, number>();
-  for (const it of allCheckoutItems) {
-    qtyByProductId.set(it.productId, (qtyByProductId.get(it.productId) || 0) + Math.max(1, Math.floor(it.quantity)));
-  }
-
-  const lowStockWarnings: Array<{
-    merchantId: string;
-    productId: string;
-    productName: string;
-    nextStock: number;
-    minStock: number;
-  }> = [];
-
-  try {
-    await withTimeout(
-      runTransaction(db, async (tx) => {
-        const prodSnaps = await Promise.all(
-          uniqueProductIds.map((pid) => tx.get(doc(db, COLLECTIONS.PRODUCTS, pid)))
-        );
-
-        const updates: Array<{
-          ref: ReturnType<typeof doc>;
-          nextStock: number;
-          nextSales: number;
-          nextAvailable: boolean;
-        }> = [];
-
-        for (let i = 0; i < uniqueProductIds.length; i++) {
-          const pid = uniqueProductIds[i];
-          const snap = prodSnaps[i];
-          const qtyNeeded = qtyByProductId.get(pid) || 0;
-          if (!snap.exists()) {
-            throw new Error('Uno de los productos de tu carrito ya no existe.');
-          }
-          const pData = snap.data() as Record<string, unknown>;
-          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-          if (currentStock < qtyNeeded) {
-            throw new Error(
-              `Stock insuficiente para "${String(pData.nombre || 'producto')}". Disponible: ${currentStock}, solicitado: ${qtyNeeded}.`
-            );
-          }
-          const nextStock = currentStock - qtyNeeded;
-          const minStock =
-            typeof pData.alerta_stock_minimo === 'number' && Number.isFinite(pData.alerta_stock_minimo)
-              ? Math.max(0, Math.floor(pData.alerta_stock_minimo))
-              : 5;
-          if (nextStock <= minStock) {
-            lowStockWarnings.push({
-              merchantId: String(pData.vendedor_uid || ''),
-              productId: pid,
-              productName: String(pData.nombre || 'Producto'),
-              nextStock,
-              minStock,
-            });
-          }
-          const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
-          updates.push({
-            ref: doc(db, COLLECTIONS.PRODUCTS, pid),
-            nextStock,
-            nextSales: currentSales + qtyNeeded,
-            nextAvailable: nextStock > 0 ? pData.disponible !== false : false,
-          });
-        }
-
-        for (const entry of preparedSubOrders) {
-          tx.set(entry.subRef, entry.subDoc);
-        }
-        tx.set(masterRef, masterDoc);
-        for (const u of updates) {
-          tx.update(u.ref, {
-            stock: u.nextStock,
-            ventas_totales: u.nextSales,
-            disponible: u.nextAvailable,
-            updated_at: serverTimestamp(),
-          });
-        }
-      }),
-      'registrar compra multitienda en Firestore',
-      25000
-    );
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.MASTER_PURCHASES);
-    }
-    throw err;
-  }
+  const subOrders = subSnaps
+    .filter((s) => s.exists())
+    .map((s) => mapSubOrder(s.id, s.data() as Record<string, unknown>));
 
   await Promise.allSettled([
     sendNotification({
@@ -5396,43 +5190,19 @@ export async function submitMultiStoreCheckout(payload: {
       targetRole: 'comprador',
       eventKey: 'pago_recibido',
       title: 'Comprobante enviado a AlExpressVE',
-      body: `Recibimos tu comprobante Ref. ${payload.paymentReference} por $${grandTotalUsd.toFixed(2)}. Administración verificará el pago.`,
+      body: `Recibimos tu comprobante Ref. ${payload.paymentReference} por $${serverResult.grandTotalUsd.toFixed(2)}. Administración verificará el pago.`,
       linkModule: 'compradores',
-      referenceId: masterRef.id,
+      referenceId: serverResult.masterPurchaseId,
     }),
     notifyAdminsBroadcast({
       eventKey: 'pago_recibido',
       title: `Nuevo comprobante de pago (${payload.buyer.fullName})`,
-      body: `Ref. ${payload.paymentReference} por $${grandTotalUsd.toFixed(2)} (${payload.storeGroups.length} tienda${payload.storeGroups.length === 1 ? '' : 's'}) listo para verificar.`,
-      referenceId: masterRef.id,
-    }),
-    ...lowStockWarnings
-      .filter((w) => w.merchantId)
-      .map((w) =>
-        sendNotification({
-          targetUid: w.merchantId,
-          targetRole: 'vendedor',
-          eventKey: 'alerta_stock',
-          title: `Stock bajo: ${w.productName}`,
-          body: `Quedan ${w.nextStock} unidad(es) de "${w.productName}" (alerta configurada en ${w.minStock}).`,
-          linkModule: 'comercios',
-          referenceId: w.productId,
-        })
-      ),
-    writeAuditLog({
-      actorName: payload.buyer.fullName,
-      actorRole: 'comprador',
-      action: 'COMPRA_COMPROBANTE_ENVIADO',
-      targetType: 'compra_general',
-      targetId: masterRef.id,
-      details: `${payload.storeGroups.length} tiendas · Total $${grandTotalUsd.toFixed(2)} · Ref ${payload.paymentReference}`,
+      body: `Ref. ${payload.paymentReference} por $${serverResult.grandTotalUsd.toFixed(2)} (${payload.storeGroups.length} tienda${payload.storeGroups.length === 1 ? '' : 's'}) listo para verificar.`,
+      referenceId: serverResult.masterPurchaseId,
     }),
   ]);
 
-  return {
-    purchase: mapMasterPurchase(masterRef.id, { ...masterDoc, created_at: new Date(), updated_at: new Date() }),
-    subOrders: createdSubOrders,
-  };
+  return { purchase, subOrders };
 }
 
 export async function resubmitRejectedMasterPayment(payload: {
@@ -5846,60 +5616,17 @@ export async function cancelSubOrderDirectly(
     throw new Error('Este pedido ya está en preparación. Debes enviar una solicitud de cancelación.');
   }
   const cleanReason = reason.trim().slice(0, 300) || 'Cancelado por el comprador antes de preparación.';
-  try {
-    await updateDoc(doc(db, COLLECTIONS.SUBORDERS, subOrder.id), {
-      estado: 'Cancelado',
-      estado_liquidacion: 'Cancelado',
-      motivo_cancelacion: cleanReason,
-      estado_cancelacion: 'approved',
-      archivado: true,
-      updated_at: serverTimestamp(),
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.SUBORDERS}/${subOrder.id}`);
-    }
-    throw err;
-  }
-
-  if (subOrder.paymentStatus === 'approved' || subOrder.paymentStatus === 'submitted') {
-    try {
-      await addDoc(collection(db, COLLECTIONS.REFUNDS), {
-        compra_general_id: subOrder.masterPurchaseId,
-        subpedido_id: subOrder.id,
-        comprador_uid: buyer.id,
-        nombre_comprador: buyer.fullName,
-        vendedor_uid: subOrder.merchantId,
-        nombre_tienda: subOrder.storeName,
-        monto_usd: subOrder.totalChargeUsd,
-        moneda: 'VES',
-        monto_pagado: round2(subOrder.totalChargeUsd * (subOrder.exchangeRate || 1)),
-        tasa_bcv: subOrder.exchangeRate,
-        motivo: `Cancelación directa del comprador: ${cleanReason}`,
-        pago_movil_comprador: {
-          banco: buyer.refundPagoMovil.bankName,
-          telefono: buyer.refundPagoMovil.phone,
-          cedula: buyer.refundPagoMovil.documentId,
-          titular: buyer.refundPagoMovil.holderName,
-        },
-        estado: 'Pendiente',
-        created_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-      });
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.REFUNDS);
-      }
-      throw err;
-    }
-  }
+  await apiFetch<{ ok: boolean }>(`/api/orders/${encodeURIComponent(subOrder.id)}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({ reason: cleanReason }),
+  });
 
   await sendNotification({
     targetUid: subOrder.merchantId,
     targetRole: 'vendedor',
     eventKey: 'pedido_cancelado',
     title: 'Subpedido cancelado por comprador',
-    body: `${buyer.fullName} canceló el pedido #${subOrder.id.slice(0, 8)} antes de iniciar preparación.`,
+    body: `${buyer.fullName} canceló el pedido #${subOrder.id.slice(0, 8)} antes de iniciar preparación. El stock fue restaurado en servidor.`,
     linkModule: 'comercios',
     referenceId: subOrder.id,
   });
@@ -6398,34 +6125,16 @@ export async function adminVerifyMasterPayment(
   linkedSubOrders: SubOrder[],
   approve: boolean,
   reason: string,
-  admin: { uid: string; name: string }
+  _admin: { uid: string; name: string }
 ): Promise<void> {
-  const nowIso = new Date().toISOString();
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.MASTER_PURCHASES, purchase.id), {
-    estado_pago: approve ? 'approved' : 'rejected',
-    motivo_rechazo_pago: approve ? '' : reason.trim().slice(0, 300),
-    admin_uid: admin.uid,
-    admin_nombre: admin.name,
-    verificado_at: nowIso,
-    updated_at: serverTimestamp(),
+  await apiFetch<{ ok: boolean }>('/api/admin/orders/review-payment', {
+    method: 'POST',
+    body: JSON.stringify({
+      masterPurchaseId: purchase.id,
+      decision: approve ? 'approve' : 'reject',
+      reason: reason.trim().slice(0, 300),
+    }),
   });
-
-  for (const so of linkedSubOrders) {
-    batch.update(doc(db, COLLECTIONS.SUBORDERS, so.id), {
-      estado_pago: approve ? 'approved' : 'rejected',
-      estado: approve ? 'Pago aprobado' : 'Pago pendiente',
-      updated_at: serverTimestamp(),
-    });
-  }
-  try {
-    await batch.commit();
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MASTER_PURCHASES}/${purchase.id}`);
-    }
-    throw err;
-  }
 
   await sendNotification({
     targetUid: purchase.buyerUid,
@@ -6474,15 +6183,6 @@ export async function adminVerifyMasterPayment(
       // ignore antifraud aggregation errors
     }
   }
-
-  await writeAuditLog({
-    actorName: admin.name,
-    actorRole: 'admin',
-    action: approve ? 'PAYMENT_APPROVED' : 'PAYMENT_REJECTED',
-    targetType: 'compra_general',
-    targetId: purchase.id,
-    details: `${approve ? 'Aprobado' : 'Rechazado'} Ref ${purchase.paymentReference} · ${reason}`,
-  });
 }
 
 export async function adminStartStorePayout(
@@ -9151,6 +8851,7 @@ export async function submitBuyerFiadoCheckout(payload: {
   deliveryLocation: StoreLocation;
   notes?: string;
   exchangeRate: ExchangeRateInfo | null;
+  idempotencyKey?: string;
   storeGroups: Array<{
     merchantId: string;
     storeSlug: string;
@@ -9173,17 +8874,6 @@ export async function submitBuyerFiadoCheckout(payload: {
   if (payload.buyer.kycStatus !== 'approved') {
     throw new Error('Tu identidad debe estar verificada y aprobada antes de pedir fiado.');
   }
-  const freshBuyerSnap = await getDoc(doc(db, COLLECTIONS.BUYERS, user.uid));
-  if (!freshBuyerSnap.exists()) {
-    throw new Error('No se encontró tu perfil de comprador en la base de datos.');
-  }
-  const freshBuyerData = freshBuyerSnap.data() as Record<string, unknown>;
-  if (Boolean(freshBuyerData.cuenta_suspendida)) {
-    throw new Error('Tu cuenta de comprador está suspendida temporalmente y no puede solicitar Fiado.');
-  }
-  if (freshBuyerData.kyc_estado !== 'approved') {
-    throw new Error('Tu verificación KYC debe estar aprobada en la base de datos antes de pedir Fiado.');
-  }
   if (payload.storeGroups.length === 0) {
     throw new Error('Tu carrito está vacío.');
   }
@@ -9194,262 +8884,55 @@ export async function submitBuyerFiadoCheckout(payload: {
   if (!isInsideVenezuela(payload.deliveryLocation.lat, payload.deliveryLocation.lng)) {
     throw new Error('La ubicación de entrega en el mapa debe estar dentro de Venezuela.');
   }
-  const blockedGroup = payload.storeGroups.find((g) => g.deliveryAvailable === false);
-  if (blockedGroup) {
+  if (isStaticNoBackendHost()) {
     throw new Error(
-      `La opción Fiado no está disponible porque "${blockedGroup.storeName}" no tiene entrega a domicilio activa para tu dirección.`
+      'Por seguridad (Fase 2), los pedidos Fiado se procesan exclusivamente a través del backend seguro con Firebase Admin SDK.'
     );
   }
 
-  for (const g of payload.storeGroups) {
-    const cleanSlug = (g.storeSlug || '').trim().toLowerCase();
-    if (!cleanSlug) {
-      throw new Error(`No se pudo verificar la entrega de "${g.storeName}".`);
-    }
-    const storeSnap = await getDoc(doc(db, COLLECTIONS.PUBLIC_STORES, cleanSlug));
-    if (!storeSnap.exists()) {
-      throw new Error(`La tienda "${g.storeName}" ya no se encuentra publicada.`);
-    }
-    const sData = storeSnap.data() as Record<string, unknown>;
-    if (String(sData.vendedor_uid || '') !== g.merchantId) {
-      throw new Error(`El identificador de "${g.storeName}" no coincide con su ficha pública.`);
-    }
-    if (Boolean(sData.cuenta_suspendida)) {
-      throw new Error(`La tienda "${g.storeName}" está suspendida temporalmente.`);
-    }
-    if (!isStoreDeliveryAvailable(Boolean(sData.delivery_habilitado), parseDeliveryConfig(sData))) {
-      throw new Error(
-        `El botón Fiado no está disponible porque "${g.storeName}" no tiene entrega a domicilio habilitada.`
-      );
-    }
-  }
+  const idemKey =
+    payload.idempotencyKey && /^[a-zA-Z0-9_-]{8,128}$/.test(payload.idempotencyKey)
+      ? payload.idempotencyKey
+      : makeClientIdempotencyKey('fiado');
 
-  const safeNonNeg = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
-  const rate =
-    payload.exchangeRate?.rate && Number.isFinite(payload.exchangeRate.rate) && payload.exchangeRate.rate > 0
-      ? payload.exchangeRate.rate
-      : 0;
-  const cleanCustomerName = (payload.buyer.fullName || 'Cliente AlExpressVE').trim().slice(0, 120);
-  const cleanCustomerPhone = (payload.buyer.phone || '').trim().slice(0, 30);
-  const cleanCustomerCedula = (payload.buyer.cedula || '').trim().slice(0, 30);
-  const cleanCustomerEmail = (payload.buyer.email || '').trim().slice(0, 150);
-  const cleanNotes = (payload.notes || '').trim().slice(0, 400);
+  const serverRes = await apiFetch<{ saleIds: string[] }>('/api/orders/fiado/create', {
+    method: 'POST',
+    body: JSON.stringify({
+      idempotencyKey: idemKey,
+      deliveryAddress: cleanAddress,
+      deliveryLocation: payload.deliveryLocation,
+      notes: (payload.notes || '').trim().slice(0, 400),
+      groups: payload.storeGroups.map((g) => ({
+        merchantId: g.merchantId,
+        storeSlug: g.storeSlug,
+        items: g.items.map((it) => ({
+          productId: it.productId,
+          quantity: Math.max(1, Math.floor(Number(it.quantity) || 1)),
+        })),
+      })),
+    }),
+  });
 
-  if (cleanCustomerName.length < 2 || cleanCustomerPhone.length < 7) {
-    throw new Error('Completa tu nombre y teléfono en tu perfil para solicitar fiado.');
-  }
+  const snaps = await Promise.all(
+    serverRes.saleIds.map((id) => getDoc(doc(db, COLLECTIONS.DESPENSA_SALES, id)))
+  );
+  const createdRecords = snaps
+    .filter((s) => s.exists())
+    .map((s) => mapDespensaSaleDoc(s.id, s.data() as Record<string, unknown>));
 
-  const nowIso = new Date().toISOString();
-  const preparedSales: Array<{
-    ref: ReturnType<typeof doc>;
-    docPayload: Record<string, unknown>;
-    record: DespensaSaleRecord;
-  }> = [];
-
-  for (const group of payload.storeGroups) {
-    if (group.items.length === 0 || group.items.length > 40) {
-      throw new Error(`Cantidad de productos inválida para "${group.storeName}".`);
-    }
-
-    const cleanGroupSlug = (group.storeSlug || '').trim().toLowerCase();
-    const normalizedItems: DespensaSaleItem[] = group.items.map((it) => {
-      const qty = Math.max(1, Math.floor(safeNonNeg(it.quantity) || 1));
-      const unitUsd = round2(safeNonNeg(it.unitPriceUsd));
-      const unitVes = rate > 0 ? round2(unitUsd * rate) : 0;
-      const subtotalUsd = round2(unitUsd * qty);
-      const subtotalVes = rate > 0 ? round2(unitVes * qty) : 0;
-      return {
-        productId: it.productId,
-        name: (it.productName || 'Producto').trim().slice(0, 140) || 'Producto',
-        category: 'Catálogo',
-        quantity: qty,
-        unitPriceUsd: unitUsd,
-        unitPriceVes: unitVes,
-        subtotalUsd,
-        subtotalVes,
-        ...(it.imageUrl && it.imageUrl.length <= 400000 ? { imageUrl: it.imageUrl.slice(0, 400000) } : {}),
-      };
-    });
-
-    const totalItemsCount = normalizedItems.reduce((acc, it) => acc + it.quantity, 0);
-    const productsSubtotalUsd = round2(normalizedItems.reduce((acc, it) => acc + it.subtotalUsd, 0));
-    const deliveryCostUsd = round2(safeNonNeg(group.deliveryCostUsd));
-    const totalUsd = round2(productsSubtotalUsd + deliveryCostUsd);
-    const totalVes = rate > 0 ? round2(totalUsd * rate) : 0;
-    const zoneLabel = (group.deliveryZoneLabel || 'Entrega a domicilio').trim().slice(0, 120);
-
-    const saleRef = doc(collection(db, COLLECTIONS.DESPENSA_SALES));
-    const docPayload: Record<string, unknown> = {
-      vendedor_uid: group.merchantId,
-      ...(cleanGroupSlug && /^[a-z0-9-]{3,80}$/.test(cleanGroupSlug) ? { slug_tienda: cleanGroupSlug } : {}),
-      nombre_tienda: group.storeName.trim().slice(0, 120) || 'Tienda',
-      origen: 'comprador_online',
-      comprador_uid: user.uid,
-      cliente_nombre: cleanCustomerName,
-      cliente_telefono: cleanCustomerPhone,
-      ...(cleanCustomerCedula ? { cliente_cedula: cleanCustomerCedula } : {}),
-      ...(cleanCustomerEmail ? { cliente_email: cleanCustomerEmail } : {}),
-      requiere_entrega: true,
-      direccion_entrega: cleanAddress,
-      ubicacion_lat: payload.deliveryLocation.lat,
-      ubicacion_lng: payload.deliveryLocation.lng,
-      zona_delivery: zoneLabel,
-      entrega_estado: 'pendiente_despacho',
-      subtotal_productos_usd: productsSubtotalUsd,
-      costo_delivery_usd: deliveryCostUsd,
-      tipo_pago: 'fiado',
-      metodo_pago_detalle: 'Fiado a domicilio (AlExpressVE)',
-      pago_verificado: false,
-      stock_descontado: true,
-      comprador_confirmado: true,
-      comprador_confirmado_at: serverTimestamp(),
-      estado: 'fiado_pendiente',
-      items: normalizedItems,
-      total_unidades: totalItemsCount,
-      total_usd: totalUsd,
-      total_ves: totalVes,
-      tasa_bcv: rate,
-      ...(cleanNotes ? { notas: cleanNotes } : {}),
-      created_at: serverTimestamp(),
-      updated_at: serverTimestamp(),
-    };
-
-    preparedSales.push({
-      ref: saleRef,
-      docPayload,
-      record: {
-        id: saleRef.id,
-        merchantId: group.merchantId,
-        storeName: group.storeName,
-        origin: 'comprador_online',
-        buyerUid: user.uid,
-        customerName: cleanCustomerName,
-        customerPhone: cleanCustomerPhone,
-        ...(cleanCustomerCedula ? { customerCedula: cleanCustomerCedula } : {}),
-        ...(cleanCustomerEmail ? { customerEmail: cleanCustomerEmail } : {}),
-        requiresDelivery: true,
-        deliveryAddress: cleanAddress,
-        deliveryLocation: payload.deliveryLocation,
-        deliveryZoneLabel: zoneLabel,
-        deliveryStatus: 'pendiente_despacho',
-        productsSubtotalUsd,
-        deliveryCostUsd,
-        paymentType: 'fiado',
-        paymentMethodNote: 'Fiado a domicilio (AlExpressVE)',
-        paymentVerified: false,
-        stockDeducted: true,
-        buyerConfirmed: true,
-        buyerConfirmedAt: nowIso,
-        status: 'fiado_pendiente',
-        items: normalizedItems,
-        totalItemsCount,
-        totalUsd,
-        totalVes,
-        exchangeRate: rate,
-        ...(cleanNotes ? { notes: cleanNotes } : {}),
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      },
-    });
-  }
-
-  const allItems = preparedSales.flatMap((s) => s.record.items);
-  const uniqueProductIds = Array.from(new Set(allItems.map((it) => it.productId)));
-  const qtyByProductId = new Map<string, number>();
-  for (const it of allItems) {
-    qtyByProductId.set(it.productId, (qtyByProductId.get(it.productId) || 0) + it.quantity);
-  }
-
-  try {
-    await withTimeout(
-      runTransaction(db, async (tx) => {
-        const prodSnaps = await Promise.all(
-          uniqueProductIds.map((pid) => tx.get(doc(db, COLLECTIONS.PRODUCTS, pid)))
-        );
-
-        const stockUpdates: Array<{
-          ref: ReturnType<typeof doc>;
-          nextStock: number;
-          nextSales: number;
-          currentAvailable: boolean;
-          nextAvailable: boolean;
-        }> = [];
-
-        for (let i = 0; i < uniqueProductIds.length; i++) {
-          const pid = uniqueProductIds[i];
-          const snap = prodSnaps[i];
-          const qtyNeeded = qtyByProductId.get(pid) || 0;
-          if (!snap.exists()) {
-            throw new Error('Uno de los productos ya no existe en el catálogo.');
-          }
-          const pData = snap.data() as Record<string, unknown>;
-          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-          if (currentStock < qtyNeeded) {
-            throw new Error(
-              `Stock insuficiente para "${String(pData.nombre || 'producto')}". Disponible: ${currentStock}, solicitado: ${qtyNeeded}.`
-            );
-          }
-          const nextStock = currentStock - qtyNeeded;
-          const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
-          const currentAvailable = pData.disponible !== false;
-          stockUpdates.push({
-            ref: doc(db, COLLECTIONS.PRODUCTS, pid),
-            nextStock,
-            nextSales: currentSales + qtyNeeded,
-            currentAvailable,
-            nextAvailable: nextStock > 0 ? currentAvailable : false,
-          });
-        }
-
-        for (const s of preparedSales) {
-          tx.set(s.ref, s.docPayload);
-        }
-        for (const u of stockUpdates) {
-          tx.update(u.ref, {
-            stock: u.nextStock,
-            ventas_totales: u.nextSales,
-            ...(u.nextAvailable !== u.currentAvailable ? { disponible: u.nextAvailable } : {}),
-            updated_at: serverTimestamp(),
-          });
-        }
-      }),
-      'registrar pedido fiado confirmado y descontar inventario',
-      25000
-    );
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(
-        err,
-        OperationType.CREATE,
-        `${COLLECTIONS.DESPENSA_SALES}+${COLLECTIONS.PRODUCTS}`
-      );
-    }
-    throw err;
-  }
-
-  const createdRecords = preparedSales.map((s) => s.record);
-
-  await Promise.allSettled([
-    ...createdRecords.map((rec) =>
+  await Promise.allSettled(
+    createdRecords.map((rec) =>
       sendNotification({
         targetUid: rec.merchantId,
         targetRole: 'vendedor',
         eventKey: 'pedido_confirmado',
         title: `Nuevo pedido Fiado confirmado — ${rec.customerName}`,
-        body: `Total $${rec.totalUsd.toFixed(2)} (${rec.totalItemsCount} uds, stock descontado). Revisa Almacén / Despensa → Fiados para llevarlo a ${rec.deliveryAddress || 'su domicilio'}.`,
+        body: `Total $${rec.totalUsd.toFixed(2)} (${rec.totalItemsCount} uds, stock descontado). Revisa Almacén / Despensa → Fiados.`,
         linkModule: 'comercios',
         referenceId: rec.id,
       })
-    ),
-    writeAuditLog({
-      actorName: cleanCustomerName,
-      actorRole: 'comprador',
-      action: 'COMPRA_FIADO_CONFIRMADA_STOCK_DESCONTADO',
-      targetType: 'ventas_despensa',
-      targetId: createdRecords.map((r) => r.id).join(','),
-      details: `${createdRecords.length} tienda(s) · Entrega en ${cleanAddress} · Stock descontado inmediatamente`,
-    }),
-  ]);
+    )
+  );
 
   return { records: createdRecords };
 }
@@ -9800,32 +9283,11 @@ export function subscribeDeliveryProofsForAdmin(
 
 export async function adminMarkDeliveryProofReviewed(
   proof: DeliveryProofRecord,
-  admin: { uid: string; name: string }
+  _admin: { uid: string; name: string }
 ): Promise<void> {
-  const nowIso = new Date().toISOString();
-  try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, COLLECTIONS.DELIVERY_PROOFS, proof.id), {
-      revisada_admin: true,
-      revisada_por_uid: admin.uid,
-      revisada_por_nombre: admin.name.trim().slice(0, 120) || 'Admin',
-      revisada_at: nowIso,
-      updated_at: serverTimestamp(),
-    });
-    if (proof.sourceType === 'subpedido' && proof.referenceId) {
-      batch.update(doc(db, COLLECTIONS.SUBORDERS, proof.referenceId), {
-        estado_liquidacion: 'Disponible para transferencia',
-        archivado: true,
-        updated_at: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DELIVERY_PROOFS}/${proof.id}`);
-    }
-    throw err;
-  }
+  await apiFetch<{ ok: boolean }>(`/api/admin/delivery-proofs/${encodeURIComponent(proof.id)}/approve`, {
+    method: 'POST',
+  });
 
   if (proof.sourceType === 'subpedido' && proof.merchantId) {
     void sendNotification({
@@ -9838,18 +9300,6 @@ export async function adminMarkDeliveryProofReviewed(
       referenceId: proof.referenceId,
     });
   }
-
-  await writeAuditLog({
-    actorName: admin.name,
-    actorRole: 'admin',
-    action: proof.sourceType === 'subpedido' ? 'EVIDENCIA_ENTREGA_APROBADA_Y_SALDO_LIBERADO' : 'EVIDENCIA_ENTREGA_REVISADA',
-    targetType: proof.sourceType,
-    targetId: proof.referenceId,
-    details:
-      proof.sourceType === 'subpedido'
-        ? `Evidencia de ${proof.storeName} aprobada por Administración; liquidación habilitada como Disponible para transferencia`
-        : `Evidencia de ${proof.storeName} revisada por Administración`,
-  });
 }
 
 export async function verifyDespensaSalePayment(
@@ -11914,6 +11364,21 @@ export function subscribeMerchantRaffles(
   );
 }
 
+export function mapRaffleEntryStatus(
+  rawStatus: unknown
+): 'pendiente_conciliacion' | 'pendiente_verificacion' | 'confirmado' | 'rechazado' {
+  if (
+    rawStatus === 'confirmado' ||
+    rawStatus === 'rechazado' ||
+    rawStatus === 'pendiente_verificacion' ||
+    rawStatus === 'pendiente_conciliacion'
+  ) {
+    return rawStatus;
+  }
+  // Phase 2 Rev. 2: Legacy tickets WITHOUT explicit status are NEVER auto-confirmed.
+  return 'pendiente_conciliacion';
+}
+
 export function subscribeRaffleEntries(
   raffleId: string,
   onUpdate: (entries: RaffleEntryRecord[]) => void
@@ -11928,6 +11393,7 @@ export function subscribeRaffleEntries(
       const list: RaffleEntryRecord[] = snap.docs
         .map((d) => {
           const x = d.data() as Record<string, unknown>;
+          const status = mapRaffleEntryStatus(x.estado);
           return {
             id: d.id,
             raffleId: String(x.rifa_id || raffleId),
@@ -11935,6 +11401,11 @@ export function subscribeRaffleEntries(
             number: Math.max(1, Math.floor(Number(x.numero || 1))),
             buyerUid: String(x.comprador_uid || ''),
             buyerAlias: String(x.comprador_alias || 'Participante'),
+            status,
+            adminVerified: x.pago_verificado_admin === true && status === 'confirmado',
+            ...(typeof x.motivo_rechazo === 'string' && x.motivo_rechazo
+              ? { rejectionReason: x.motivo_rechazo }
+              : {}),
             createdAt: toIsoDate(x.created_at),
           };
         })
@@ -11942,6 +11413,31 @@ export function subscribeRaffleEntries(
       onUpdate(list);
     },
     () => onUpdate([])
+  );
+}
+
+export function subscribeRafflePrivatePayments(
+  raffleId: string,
+  onUpdate: (refsByEntryId: Record<string, { reference: string; adminVerified: boolean }>) => void
+): () => void {
+  if (!raffleId) {
+    onUpdate({});
+    return () => {};
+  }
+  return onSnapshot(
+    collection(db, COLLECTIONS.RAFFLES, raffleId, COLLECTIONS.RAFFLE_PRIVATE_PAYMENTS),
+    (snap) => {
+      const map: Record<string, { reference: string; adminVerified: boolean }> = {};
+      for (const d of snap.docs) {
+        const x = d.data() as Record<string, unknown>;
+        map[d.id] = {
+          reference: String(x.referencia_pago || ''),
+          adminVerified: x.verificado_admin === true,
+        };
+      }
+      onUpdate(map);
+    },
+    () => onUpdate({})
   );
 }
 
@@ -11957,63 +11453,51 @@ export async function participateInRaffle(payload: {
   if (!Number.isFinite(num) || num < 1 || num > payload.raffle.totalNumbers) {
     throw new Error(`Elige un número válido entre 1 y ${payload.raffle.totalNumbers}.`);
   }
-  const entryId = `num_${num}`;
-  const raffleRef = doc(db, COLLECTIONS.RAFFLES, payload.raffle.id);
-  const entryRef = doc(db, COLLECTIONS.RAFFLES, payload.raffle.id, COLLECTIONS.RAFFLE_ENTRIES, entryId);
-  const privatePayRef = doc(
-    db,
-    COLLECTIONS.RAFFLES,
-    payload.raffle.id,
-    COLLECTIONS.RAFFLE_PRIVATE_PAYMENTS,
-    entryId
-  );
-  const cleanAlias = payload.buyerAlias.trim().slice(0, 80) || 'Comprador AlExpressVE';
   const cleanRef = (payload.paymentReference || '').trim().slice(0, 80);
+  if (cleanRef.length < 4) {
+    throw new Error('Debes ingresar una referencia de pago válida (mínimo 4 caracteres) para reservar el boleto.');
+  }
+  const cleanAlias = payload.buyerAlias.trim().slice(0, 80) || 'Comprador AlExpressVE';
 
-  await runTransaction(db, async (tx) => {
-    const rSnap = await tx.get(raffleRef);
-    if (!rSnap.exists()) throw new Error('Esta rifa ya no existe.');
-    const rData = rSnap.data() as Record<string, unknown>;
-    if (rData.estado !== 'activa') throw new Error('Esta rifa ya fue finalizada o cancelada.');
-    const eSnap = await tx.get(entryRef);
-    if (eSnap.exists()) {
-      throw new Error(`El número #${num} ya fue tomado. Elige otro disponible.`);
+  await apiFetch<{ ok: boolean; status: string }>(
+    `/api/raffles/${encodeURIComponent(payload.raffle.id)}/participate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        number: num,
+        buyerAlias: cleanAlias,
+        paymentReference: cleanRef,
+      }),
     }
-    const sold = Math.max(0, Math.floor(Number(rData.numeros_vendidos || 0)));
-    const total = Math.max(50, Math.floor(Number(rData.total_numeros || 50)));
-    tx.set(entryRef, {
-      rifa_id: payload.raffle.id,
-      vendedor_uid: payload.raffle.merchantId,
-      numero: num,
-      comprador_uid: user.uid,
-      comprador_alias: cleanAlias,
-      created_at: serverTimestamp(),
-    });
-    if (cleanRef) {
-      tx.set(privatePayRef, {
-        rifa_id: payload.raffle.id,
-        vendedor_uid: payload.raffle.merchantId,
-        comprador_uid: user.uid,
-        numero: num,
-        referencia_pago: cleanRef,
-        created_at: serverTimestamp(),
-      });
-    }
-    tx.update(raffleRef, {
-      numeros_vendidos: Math.min(total, sold + 1),
-      updated_at: serverTimestamp(),
-    });
-  });
+  );
 
   void sendNotification({
     targetUid: payload.raffle.merchantId,
     targetRole: 'vendedor',
     eventKey: 'rifa_resultado',
-    title: `Nuevo número reservado (#${num}) en rifa`,
-    body: `${cleanAlias} tomó el número #${num} en "${payload.raffle.title}".`,
+    title: `Boleto #${num} pendiente de verificación`,
+    body: `${cleanAlias} envió referencia para el boleto #${num} en "${payload.raffle.title}". Queda pendiente de validación administrativa de pago.`,
     linkModule: 'comercios',
     referenceId: payload.raffle.id,
   });
+}
+
+export async function reviewRaffleEntry(payload: {
+  raffleId: string;
+  entryId: string;
+  decision: 'approve' | 'reject';
+  reason?: string;
+}): Promise<void> {
+  await apiFetch<{ ok: boolean }>(
+    `/api/raffles/${encodeURIComponent(payload.raffleId)}/entries/${encodeURIComponent(payload.entryId)}/review`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        decision: payload.decision,
+        reason: (payload.reason || '').trim().slice(0, 300),
+      }),
+    }
+  );
 }
 
 export async function drawMerchantRaffleWinner(payload: {
@@ -12021,87 +11505,27 @@ export async function drawMerchantRaffleWinner(payload: {
   winnerNumber: number;
 }): Promise<{ winnerBuyerUid: string | null; winnerBuyerName: string; notifiedCount: number }> {
   const user = auth.currentUser;
-  if (!user || user.uid !== payload.raffle.merchantId) {
-    throw new Error('Solo el comercio creador puede elegir el número ganador.');
+  if (!user) {
+    throw new Error('Inicia sesión para realizar el sorteo.');
   }
   const winNum = Math.floor(Number(payload.winnerNumber));
   if (!Number.isFinite(winNum) || winNum < 1 || winNum > payload.raffle.totalNumbers) {
     throw new Error(`Número ganador inválido (debe estar entre 1 y ${payload.raffle.totalNumbers}).`);
   }
 
-  const entriesSnap = await getDocs(
-    collection(db, COLLECTIONS.RAFFLES, payload.raffle.id, COLLECTIONS.RAFFLE_ENTRIES)
-  );
-  const entries = entriesSnap.docs.map((d) => {
-    const x = d.data() as Record<string, unknown>;
-    return {
-      number: Math.max(1, Math.floor(Number(x.numero || 0))),
-      buyerUid: String(x.comprador_uid || ''),
-      buyerAlias: String(x.comprador_alias || 'Participante'),
-    };
-  });
-
-  const winnerEntry = entries.find((e) => e.number === winNum) || null;
-  const nowIso = new Date().toISOString();
-  await updateDoc(doc(db, COLLECTIONS.RAFFLES, payload.raffle.id), {
-    estado: 'finalizada',
-    numero_ganador: winNum,
-    ganador_uid: winnerEntry?.buyerUid || '',
-    ganador_nombre: winnerEntry?.buyerAlias || `Número #${winNum} (sin comprador asignado)`,
-    sorteo_at: nowIso,
-    updated_at: serverTimestamp(),
-  });
-
-  const winnerUid = winnerEntry?.buyerUid || null;
-  const loserUids = new Set<string>();
-  for (const e of entries) {
-    if (e.buyerUid && e.buyerUid !== winnerUid) {
-      loserUids.add(e.buyerUid);
-    }
-  }
-
-  const notifications: Promise<void>[] = [];
-  if (winnerUid) {
-    notifications.push(
-      sendNotification({
-        targetUid: winnerUid,
-        targetRole: 'comprador',
-        eventKey: 'rifa_resultado',
-        title: `🎉 ¡Ganaste la rifa "${payload.raffle.title}"!`,
-        body: `¡Felicidades ${winnerEntry?.buyerAlias}! Tu número #${winNum} fue elegido ganador en ${payload.raffle.storeName}. Premio: ${payload.raffle.productsText}.`,
-        linkModule: 'compradores',
-        referenceId: payload.raffle.id,
-      })
-    );
-  }
-  for (const uid of loserUids) {
-    notifications.push(
-      sendNotification({
-        targetUid: uid,
-        targetRole: 'comprador',
-        eventKey: 'rifa_resultado',
-        title: `Resultado rifa: ${payload.raffle.title}`,
-        body: `El número ganador fue el #${winNum}. Esta vez no ganaste, pero no te desanimes, ¡tendrás más suerte para la próxima!`,
-        linkModule: 'compradores',
-        referenceId: payload.raffle.id,
-      })
-    );
-  }
-  await Promise.allSettled(notifications);
-
-  await writeAuditLog({
-    actorName: payload.raffle.storeName,
-    actorRole: 'vendedor',
-    action: 'RAFFLE_DRAWN',
-    targetType: 'rifa',
-    targetId: payload.raffle.id,
-    details: `Ganador #${winNum} (${winnerEntry?.buyerAlias || 'vacante'}) · ${notifications.length} notificaciones enviadas`,
+  const res = await apiFetch<{
+    ok: boolean;
+    winnerNumber: number;
+    winnerBuyerName: string;
+  }>(`/api/raffles/${encodeURIComponent(payload.raffle.id)}/draw`, {
+    method: 'POST',
+    body: JSON.stringify({ winnerNumber: winNum }),
   });
 
   return {
-    winnerBuyerUid: winnerUid,
-    winnerBuyerName: winnerEntry?.buyerAlias || 'Sin asignar',
-    notifiedCount: notifications.length,
+    winnerBuyerUid: null,
+    winnerBuyerName: res.winnerBuyerName || `Número #${winNum}`,
+    notifiedCount: 0,
   };
 }
 

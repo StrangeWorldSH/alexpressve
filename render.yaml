@@ -35,5 +35,11 @@ services:
         sync: false
       - key: VITE_GOOGLE_MAPS_API_KEY
         sync: false
+      - key: GOOGLE_APPLICATION_CREDENTIALS
+        sync: false
+      - key: TURNSTILE_SECRET
+        sync: false
+      - key: KYC_WEBHOOK_SECRET
+        sync: false
       - key: ALLOWED_ORIGINS
         sync: false

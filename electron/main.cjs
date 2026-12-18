@@ -1,6 +1,7 @@
 const { app, BrowserWindow, ipcMain, session, shell, systemPreferences } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const { fileURLToPath } = require('url');
 
 function readPackagedAppConfig() {
   try {
@@ -66,9 +67,27 @@ function isAllowedRemoteUrl(rawUrl) {
 const VALIDATED_REMOTE_URL = REMOTE_URL && isAllowedRemoteUrl(REMOTE_URL) ? REMOTE_URL : '';
 const TRUSTED_REMOTE_ORIGIN = VALIDATED_REMOTE_URL ? new URL(VALIDATED_REMOTE_URL).origin : '';
 
+const PACKAGED_INDEX_PATH = path.resolve(__dirname, '..', 'dist', 'index.html');
+
+function isTrustedFileUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'file:' || parsed.hostname) return false;
+    // Strip query/hash so packaged ?modulo=... loads remain trusted while blocking traversal.
+    const cleanFileUrl = `file://${parsed.pathname}`;
+    const candidatePath = path.resolve(fileURLToPath(cleanFileUrl));
+    if (process.platform === 'win32') {
+      return candidatePath.toLowerCase() === PACKAGED_INDEX_PATH.toLowerCase();
+    }
+    return candidatePath === PACKAGED_INDEX_PATH;
+  } catch {
+    return false;
+  }
+}
+
 function isTrustedSenderUrl(rawUrl) {
-  if (!rawUrl) return false;
-  if (rawUrl.startsWith('file://')) return true;
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  if (rawUrl.startsWith('file://')) return isTrustedFileUrl(rawUrl);
   if (!TRUSTED_REMOTE_ORIGIN) return false;
   try {
     return new URL(rawUrl).origin === TRUSTED_REMOTE_ORIGIN;

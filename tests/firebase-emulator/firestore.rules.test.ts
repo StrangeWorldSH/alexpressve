@@ -1,0 +1,463 @@
+/**
+ * Pruebas dinámicas de Firestore Rules para Firebase Emulator Suite.
+ *
+ * NOTA: Este entorno de construcción NO dispone de Java (java: not found), por lo que
+ * estas pruebas NO se ejecutaron dinámicamente aquí. Ejecútalas localmente con Java 17+:
+ *
+ *   npx firebase emulators:exec --only firestore "npm run test:emulator"
+ *
+ * o iniciando el emulador de Firestore y ejecutando:
+ *
+ *   FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 tsx --test tests/firebase-emulator/firestore.rules.test.ts
+ */
+import test, { before, after, beforeEach } from 'node:test';
+import fs from 'node:fs';
+import {
+  initializeTestEnvironment,
+  assertFails,
+  assertSucceeds,
+  type RulesTestEnvironment,
+} from '@firebase/rules-unit-testing';
+import {
+  doc,
+  getDoc,
+  setDoc,
+  updateDoc,
+  deleteDoc,
+  serverTimestamp,
+  Timestamp,
+} from 'firebase/firestore';
+
+const PROJECT_ID = 'marketplaceomnicanal-rules-test';
+const EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || '';
+const HAS_EMULATOR = Boolean(EMULATOR_HOST);
+
+let testEnv: RulesTestEnvironment;
+
+function parseHostPort(raw: string): { host: string; port: number } {
+  const [host, portStr] = raw.split(':');
+  return { host: host || '127.0.0.1', port: Number(portStr || 8080) };
+}
+
+before(async () => {
+  if (!HAS_EMULATOR) return;
+  const { host, port } = parseHostPort(EMULATOR_HOST);
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    firestore: {
+      host,
+      port,
+      rules: fs.readFileSync('firestore.rules', 'utf8'),
+    },
+  });
+});
+
+after(async () => {
+  if (HAS_EMULATOR && testEnv) {
+    await testEnv.cleanup();
+  }
+});
+
+beforeEach(async () => {
+  if (!HAS_EMULATOR || !testEnv) return;
+  await testEnv.clearFirestore();
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = Timestamp.now();
+
+    await setDoc(doc(db, 'compradores_alexpress', 'buyer_a'), {
+      uid: 'buyer_a',
+      rol: 'comprador',
+      cedula: 'V-12345678',
+      nombre_completo: 'Comprador A',
+      fecha_nacimiento: '1995-01-01',
+      telefono: '04121234567',
+      direccion: 'Av. Principal Caracas',
+      ubicacion_lat: 10.4806,
+      ubicacion_lng: -66.9036,
+      ubicacion_fuente: 'map_click',
+      pago_movil_reembolso: { banco: 'BDV', telefono: '04121234567', cedula: 'V-12345678' },
+      email: 'buyera@example.com',
+      kyc_estado: 'approved',
+      kyc_intentos: 1,
+      consentimiento_biometrico: true,
+      cuenta_suspendida: false,
+      pais: 'VE',
+      created_at: now,
+      updated_at: now,
+    });
+
+    await setDoc(doc(db, 'compradores_alexpress', 'buyer_b'), {
+      uid: 'buyer_b',
+      rol: 'comprador',
+      cedula: 'V-87654321',
+      nombre_completo: 'Comprador B',
+      fecha_nacimiento: '1992-05-10',
+      telefono: '04147654321',
+      direccion: 'Valencia Centro',
+      ubicacion_lat: 10.162,
+      ubicacion_lng: -68.007,
+      ubicacion_fuente: 'map_click',
+      pago_movil_reembolso: { banco: 'Mercantil', telefono: '04147654321', cedula: 'V-87654321' },
+      email: 'buyerb@example.com',
+      kyc_estado: 'approved',
+      kyc_intentos: 1,
+      consentimiento_biometrico: true,
+      cuenta_suspendida: false,
+      pais: 'VE',
+      created_at: now,
+      updated_at: now,
+    });
+
+    await setDoc(doc(db, 'comercios_alexpress', 'merchant_a'), {
+      uid: 'merchant_a',
+      nombre_vendedor: 'Vendedor A',
+      nombre_tienda: 'Tienda A',
+      tipo_documento: 'RIF',
+      rif_cedula: 'J-12345678-9',
+      seniat_status: 'valido',
+      seniat_razon_social: 'Tienda A CA',
+      telefono: '04121112233',
+      email: 'merchanta@example.com',
+      descripcion: 'Abarrotes',
+      slug: 'tienda-a',
+      url_tienda: 'https://alexpressve.example/tienda-a',
+      tipo_comercio: 'PEQUENO_NEGOCIO',
+      rol: 'vendedor',
+      pais: 'VE',
+      ubicacion_lat: 10.4806,
+      ubicacion_lng: -66.9036,
+      ubicacion_fuente: 'map_click',
+      verificado: true,
+      cuenta_suspendida: false,
+      solicitud_eliminacion: false,
+      estado_cuenta: 'activa',
+      delivery_habilitado: true,
+      delivery_modo: 'flat',
+      delivery_tarifa_fija_usd: 2,
+      direccion: 'Caracas',
+      foto_perfil: '',
+      pagina_web: '',
+      banco_receptor: 'BDV',
+      telefono_pago: '04121112233',
+      cedula_titular_pago: 'V-12345678',
+      secret_key_hash: '0123456789abcdef0123456789abcdef',
+      secret_key_version: 2,
+      created_at: now,
+      updated_at: now,
+    });
+
+    await setDoc(doc(db, 'productos_alexpress', 'prod_a'), {
+      vendedor_uid: 'merchant_a',
+      nombre_tienda: 'Tienda A',
+      slug_tienda: 'tienda-a',
+      nombre: 'Harina P.A.N. 1kg',
+      categoria: 'Alimentos',
+      subcategoria: 'Harinas',
+      codigo_barras: '7591001001234',
+      precio: 2,
+      moneda: 'USD',
+      precio_usd: 2,
+      precio_ves: 100,
+      tasa_usd_ves: 50,
+      stock: 10,
+      ventas_totales: 0,
+      disponible: true,
+      estado_aprobacion: 'approved',
+      aprobado_admin: true,
+      bloqueado_admin: false,
+      foto_url: '',
+      image_source: 'google_preset',
+      google_source_url: '',
+      created_at: now,
+      updated_at: now,
+    });
+
+    await setDoc(doc(db, 'subpedidos_alexpress', 'sub_a'), {
+      compra_general_id: 'compra_a',
+      comprador_uid: 'buyer_a',
+      vendedor_uid: 'merchant_a',
+      subtotal_productos_usd: 10,
+      costo_delivery_usd: 2,
+      comision_alexpress_usd: 2,
+      ganancia_tienda_usd: 8,
+      estado_pago: 'approved',
+      estado: 'En camino',
+      estado_liquidacion: 'En custodia',
+      archivado: false,
+      created_at: now,
+      updated_at: now,
+    });
+
+    await setDoc(doc(db, 'rifas_alexpress', 'raffle_a'), {
+      vendedor_uid: 'merchant_a',
+      nombre_tienda: 'Tienda A',
+      slug_tienda: 'tienda-a',
+      tienda_verificada: true,
+      titulo: 'Rifa Mercado Completo',
+      descripcion: 'Rifa solidaria',
+      productos_texto: 'Harina, Arroz y Aceite',
+      productos_ids: ['prod_a'],
+      imagen_url: 'https://example.com/rifa.jpg',
+      total_numeros: 50,
+      precio_boleto_usd: 1,
+      numeros_vendidos: 0,
+      estado: 'activa',
+      created_at: now,
+      updated_at: now,
+    });
+
+    await setDoc(doc(db, 'rifas_alexpress', 'raffle_a', 'participaciones', 'num_1'), {
+      numero: 1,
+      comprador_uid: 'buyer_a',
+      comprador_nombre: 'Comprador A',
+      estado: 'pendiente_verificacion',
+      pago_verificado_admin: false,
+      created_at: now,
+    });
+
+    await setDoc(doc(db, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1'), {
+      numero: 1,
+      comprador_uid: 'buyer_a',
+      vendedor_uid: 'merchant_a',
+      referencia_pago: 'REF-PRIVADA-9988',
+      created_at: now,
+    });
+  });
+});
+
+function skipIfNoEmulator(t: { skip: (reason: string) => void }): boolean {
+  if (!HAS_EMULATOR) {
+    t.skip('FIRESTORE_EMULATOR_HOST no está definido (Java/Emulator no disponible en este contenedor).');
+    return true;
+  }
+  return false;
+}
+
+test('buyer cannot modify product stock or ventas_totales directly', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const db = testEnv.authenticatedContext('buyer_a').firestore();
+  await assertFails(
+    updateDoc(doc(db, 'productos_alexpress', 'prod_a'), {
+      stock: 0,
+      ventas_totales: 10,
+      updated_at: serverTimestamp(),
+    })
+  );
+});
+
+test('buyer can only submit valid rating update on approved product', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const db = testEnv.authenticatedContext('buyer_a').firestore();
+  await assertSucceeds(
+    updateDoc(doc(db, 'productos_alexpress', 'prod_a'), {
+      calificacion_promedio: 5,
+      calificacion_total: 1,
+      updated_at: serverTimestamp(),
+    })
+  );
+});
+
+test('merchant_b cannot modify merchant_a product; merchant_a cannot manipulate ventas_totales', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const dbB = testEnv.authenticatedContext('merchant_b').firestore();
+  await assertFails(
+    updateDoc(doc(dbB, 'productos_alexpress', 'prod_a'), {
+      stock: 99,
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  const dbA = testEnv.authenticatedContext('merchant_a').firestore();
+  await assertFails(
+    updateDoc(doc(dbA, 'productos_alexpress', 'prod_a'), {
+      ventas_totales: 500,
+      updated_at: serverTimestamp(),
+    })
+  );
+});
+
+test('direct client creates on compras_generales, subpedidos_alexpress, and idempotencias_checkout are blocked', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const db = testEnv.authenticatedContext('buyer_a').firestore();
+  await assertFails(
+    setDoc(doc(db, 'compras_generales', 'fake_compra'), {
+      comprador_uid: 'buyer_a',
+      total_cobro_usd: 0.01,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(db, 'subpedidos_alexpress', 'fake_sub'), {
+      comprador_uid: 'buyer_a',
+      vendedor_uid: 'merchant_a',
+      subtotal_productos_usd: 0.01,
+      costo_delivery_usd: 0,
+      comision_alexpress_usd: 0,
+      ganancia_tienda_usd: 0.01,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(db, 'idempotencias_checkout', 'idem_1'), { owner: 'buyer_a' })
+  );
+});
+
+test('buyer cannot create online Fiado directly in ventas_despensa (must use backend)', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const db = testEnv.authenticatedContext('buyer_a').firestore();
+  await assertFails(
+    setDoc(doc(db, 'ventas_despensa', 'fiado_fake'), {
+      vendedor_uid: 'merchant_a',
+      comprador_uid: 'buyer_a',
+      origen: 'comprador_online',
+      tipo_pago: 'fiado',
+      pago_verificado: false,
+      stock_descontado: false,
+      estado: 'pendiente_confirmacion_comprador',
+      nombre_tienda: 'Tienda A',
+      cliente_nombre: 'Comprador A',
+      cliente_telefono: '04121234567',
+      items: [],
+      total_unidades: 1,
+      total_usd: 1,
+      total_ves: 50,
+      tasa_bcv: 50,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+});
+
+test('merchant cannot self-release payout status or archive subpedido; non-admin cannot create refunds', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const dbM = testEnv.authenticatedContext('merchant_a').firestore();
+  await assertFails(
+    updateDoc(doc(dbM, 'subpedidos_alexpress', 'sub_a'), {
+      estado_liquidacion: 'Disponible para transferencia',
+      archivado: true,
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(dbM, 'subpedidos_alexpress', 'sub_a'), {
+      subtotal_productos_usd: 999,
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(dbM, 'reembolsos_alexpress', 'ref_fake'), {
+      compra_general_id: 'compra_a',
+      subpedido_id: 'sub_a',
+      comprador_uid: 'buyer_a',
+      vendedor_uid: 'merchant_a',
+      monto_usd: 12,
+      estado: 'Pendiente',
+      motivo: 'Fake',
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+});
+
+test('raffle participaciones and pagos_privados block all client writes; private refs isolated to buyer/owner/admin', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
+  const buyerB = testEnv.authenticatedContext('buyer_b').firestore();
+  const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
+  const adminClaim = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+
+  // No direct writes or self-confirmation
+  await assertFails(
+    setDoc(doc(buyerA, 'rifas_alexpress', 'raffle_a', 'participaciones', 'num_2'), {
+      numero: 2,
+      comprador_uid: 'buyer_a',
+      estado: 'confirmado',
+      pago_verificado_admin: true,
+    })
+  );
+  await assertFails(
+    updateDoc(doc(merchantA, 'rifas_alexpress', 'raffle_a', 'participaciones', 'num_1'), {
+      estado: 'confirmado',
+      pago_verificado_admin: true,
+    })
+  );
+  // Merchant cannot directly draw winner on raffle doc
+  await assertFails(
+    updateDoc(doc(merchantA, 'rifas_alexpress', 'raffle_a'), {
+      estado: 'sorteada',
+      ganador_numero: 1,
+      updated_at: serverTimestamp(),
+    })
+  );
+  // Merchant CAN cancel their own active raffle
+  await assertSucceeds(
+    updateDoc(doc(merchantA, 'rifas_alexpress', 'raffle_a'), {
+      estado: 'cancelada',
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // Private payment reference readable by buyer_a, merchant_a, and admin claim, DENIED to buyer_b
+  await assertSucceeds(getDoc(doc(buyerA, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1')));
+  await assertSucceeds(getDoc(doc(merchantA, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1')));
+  await assertSucceeds(getDoc(doc(adminClaim, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1')));
+  await assertFails(getDoc(doc(buyerB, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1')));
+});
+
+test('buyer private KYC/banking doc is isolated from other buyers and unauthenticated users', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const unauth = testEnv.unauthenticatedContext().firestore();
+  const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
+  const buyerB = testEnv.authenticatedContext('buyer_b').firestore();
+  const adminClaim = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+
+  await assertFails(getDoc(doc(unauth, 'compradores_alexpress', 'buyer_a')));
+  await assertFails(getDoc(doc(buyerB, 'compradores_alexpress', 'buyer_a')));
+  await assertSucceeds(getDoc(doc(buyerA, 'compradores_alexpress', 'buyer_a')));
+  await assertSucceeds(getDoc(doc(adminClaim, 'compradores_alexpress', 'buyer_a')));
+});
+
+test('admin role spoofing via admins_alexpress doc or es_administrador flag fails; Custom Claim and verified bootstrap succeed', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  // Seed a spoofed admins_alexpress doc without custom claim
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), 'admins_alexpress', 'spoof_uid'), {
+      uid: 'spoof_uid',
+      email: 'spoof@example.com',
+      nombre: 'Spoof',
+      rol: 'super_admin',
+      activo: true,
+      created_at: Timestamp.now(),
+      updated_at: Timestamp.now(),
+    });
+  });
+
+  const spoofDb = testEnv.authenticatedContext('spoof_uid').firestore();
+  await assertFails(getDoc(doc(spoofDb, 'compradores_alexpress', 'buyer_a')));
+  await assertFails(deleteDoc(doc(spoofDb, 'rifas_alexpress', 'raffle_a')));
+
+  // Unverified bootstrap email must FAIL
+  const unverifiedBootstrap = testEnv
+    .authenticatedContext('boot_1', {
+      email: 'carlosescalonash@gmail.com',
+      email_verified: false,
+    })
+    .firestore();
+  await assertFails(getDoc(doc(unverifiedBootstrap, 'compradores_alexpress', 'buyer_a')));
+
+  // Verified bootstrap email MUST SUCCEED
+  const verifiedBootstrap = testEnv
+    .authenticatedContext('boot_1', {
+      email: 'carlosescalonash@gmail.com',
+      email_verified: true,
+    })
+    .firestore();
+  await assertSucceeds(getDoc(doc(verifiedBootstrap, 'compradores_alexpress', 'buyer_a')));
+
+  // Admin Custom Claim MUST SUCCEED
+  const claimAdmin = testEnv.authenticatedContext('admin_2', { admin: true }).firestore();
+  await assertSucceeds(getDoc(doc(claimAdmin, 'compradores_alexpress', 'buyer_a')));
+});

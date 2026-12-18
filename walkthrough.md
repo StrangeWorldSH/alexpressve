@@ -1,55 +1,26 @@
-# AlExpressVE — Walkthrough de Seguridad (Auditoría REDTEAM Integral)
+# AlExpressVE — Walkthrough de Seguridad (Fase 2 Hardening)
 
-# Security Summary
+Este documento resume las protecciones aplicadas en la rama `security/phase-2-hardening` sobre el commit base `e18811e` sin desplegar cambios a producción.
 
-1. **Control de Acceso y Prevención de Escalada de Privilegios (`firestore.rules`, `server.ts`)**:
-   - Se eliminó definitivamente el respaldo heredado `comercios_alexpress.es_administrador == true` tanto de `isAdmin()` en `firestore.rules` como de `verifyMerchantIsAdminFromToken()` en `server.ts`, exigiendo ahora verificación estricta contra `/admins_alexpress/{uid}` o el correo bootstrap verificado / custom claim `admin`.
-   - `isValidMerchant` obliga a que `es_administrador` esté ausente o sea `false`; se eliminó la rama de autocreación `isOwner(uid) && isAdmin()` en `/admins_alexpress/{uid}`.
-   - Se cerró el bypass de auto-reactivación en `comercios_alexpress` y `tiendas_publicas` (verificación explícita de `cuenta_suspendida == false`).
-   - `audit_logs` impide que usuarios no administradores falsifiquen `actor_rol` (`admin`, `super_admin`, `sistema_admin`) y `alertas_antifraude` exige `usuario_uid == request.auth.uid`.
-2. **Integridad Comercial, Stock y Liberación de Fondos Validada por Admin (`firestore.rules`, `src/lib/api.ts`, `server.ts`, `AdminConsole.tsx`, `TermsModal.tsx`, `HelpAssistant.tsx`)**:
-   - **Fin de la autoliberación por parte del vendedor**: cuando un comercio marca un pedido como `Entregado` (solo permitido desde `En camino` con evidencia fotográfica o de video obligatoria), `estado_liquidacion` y `archivado` permanecen bloqueados. Únicamente **Administración**, al aprobar la evidencia mediante `adminMarkDeliveryProofReviewed()`, ejecuta un lote atómico que marca la evidencia como revisada y libera el subpedido a **`Disponible para transferencia`**.
-   - **Checkout recalculado en servidor (fail-closed)**: `src/lib/api.ts` envía `items: [{ productId, quantity }]` a `POST /api/orders/validate-checkout`; `server.ts` consulta `productos_alexpress` en Firestore, valida pertenencia, aprobación, ausencia de bloqueo y stock suficiente, recalcula precios unitarios y descuentos por volumen del lado del servidor y devuelve HTTP `503` si la validación en Firestore falla.
-   - **Conservación de stock/ventas y calificaciones**: `productos_alexpress` exige producto aprobado y no bloqueado, `stock < existing().stock` y `(Δventas_totales == -Δstock)`. Las calificaciones de tiendas y productos, así como `numeros_vendidos` en rifas, exigen incremento estricto `+1`.
-   - Rechazos por tienda (`Rechazado por tienda`) restringidos a `['Pago aprobado', 'Pedido recibido por la tienda']`.
-3. **Privacidad y Aislamiento de PII (`firestore.rules`, `src/lib/api.ts`, `src/lib/firebase.ts`)**:
-   - **`pagos_privados` en rifas**: se retiró `referencia_pago` de la subcolección `/participaciones` (que ahora además exige sesión iniciada) y se aisló en `/rifas_alexpress/{raffleId}/pagos_privados/{entryId}` legible únicamente por comprador, comercio creador o administrador.
-   - **Zero-PII en lista de IPs bloqueadas**: `seguridad_ips_bloqueadas` prohíbe `target_uid`, `target_email` y `target_nombre` (el resumen administrativo solo se registra en `audit_logs`).
-   - **Redacción de errores en cliente**: `buildFirestoreError` en `src/lib/firebase.ts` deja de volcar `email`, `displayName` y `photoUrl` en la consola del navegador.
-   - Actualizaciones de propietario en `soporte_chats` y `tickets_soporte` acotadas con `affectedKeys().hasOnly(...)`.
-4. **Endurecimiento de Backend, SSRF, XSS, CAPTCHA y Webhooks (`server.ts`, `src/lib/api.ts`)**:
-   - `app.disable('x-powered-by')`, `app.set('trust proxy', 1)`, cabeceras `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy` y `Strict-Transport-Security` en producción; CORS rechaza `Origin: null` y deja de emitir `*`.
-   - `getClientIp()` confía en `req.ip` (regido por `trust proxy = 1`) en lugar de cabeceras falsificables del cliente (`cf-connecting-ip` / primer salto de `x-forwarded-for`).
-   - **Turnstile fail-closed**: en `NODE_ENV === 'production'`, `POST /api/security/verify-turnstile` responde HTTP `503` si falta `TURNSTILE_SECRET`; en cliente, `verifyTurnstileCaptcha` solo permite respaldo offline cuando `isStaticNoBackendHost()` es verdadero.
-   - **SSRF con validación por salto**: se añadió `safeFetchExternal()` con `redirect: 'manual'` validando cada `Location` mediante `assertSafeExternalUrl()` y se amplió `isPrivateIp()` (rangos TEST-NET, `198.18.0.0/15`, multicast/reservados IPv4 `>=224`, IPv6 `fe80–febf`, `ff*`, `2001:db8:*`, `64:ff9b:*`).
-   - **XSS en imágenes/SVG**: `/api/image-proxy` rechaza `image/svg+xml`, valida lista blanca de tipos de imagen y añade `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox`; `/api/product-card-svg` acota `idx` entre `1` y `4` y añade las mismas cabeceras.
-   - **Webhook KYC con cuerpo crudo**: `express.json({ verify })` preserva `rawBody` para verificación HMAC exacta en `/api/kyc/webhook`.
-   - Límites de tasa por IP en `/api/security/verify-turnstile`, `/api/exchange-rate`, `/api/seniat/verify` y `/api/image-proxy`.
-5. **Firebase Storage y Electron (`firebase.json`, `storage.rules`, `electron/main.cjs`)**:
-   - `firebase.json` ahora registra `"storage": { "rules": "storage.rules" }`.
-   - `storage.rules` reescrito con denegación global por defecto, validación de nombre de archivo, bloqueo de `image/svg+xml`, lista blanca de videos (`mp4|webm|quicktime`) e inmutabilidad de comprobantes, evidencias de entrega, reseñas y adjuntos de soporte.
-   - `electron/main.cjs` valida el esquema de `REMOTE_URL` (`https:` o `localhost`), bloquea navegación fuera del origen confiable (`will-navigate`) y verifica el origen del emisor en permisos e IPC handlers.
-6. **Sincronización y Consistencia**:
-   - `console.txt` sincronizado byte por byte con `firestore.rules`.
-   - `security_spec.md` actualizado con los nuevos invariantes y pruebas adversariales.
+## Cambios implementados en Fase 2
+1. **Checkout, pedidos, Fiado, stock y operaciones financieras en backend (`server/firebaseAdmin.ts`, `server/securityRoutes.ts`, `server.ts`, `firestore.rules`)**:
+   - Se incorporó Firebase Admin SDK (singleton lazy fail-closed HTTP `503` si faltan credenciales IAM).
+   - Se crearon rutas transaccionales: `POST /api/orders/create`, `POST /api/orders/fiado/create`, `POST /api/admin/orders/review-payment`, `POST /api/admin/delivery-proofs/:proofId/approve`, `POST /api/orders/:subOrderId/cancel`, `POST /api/merchant/products/:productId/stock` y `GET /api/security/admin-sdk-status`.
+   - `POST /api/orders/validate-checkout` recalcula tarifas de envío desde `tiendas_publicas` (conservando comisión del 20% sobre productos, 80% neto tienda y 0% delivery).
+   - `firestore.rules` bloquea `create` directo en `compras_generales` y `subpedidos_alexpress`, bloquea `idempotencias_checkout`, retira la rama de comprador sobre `stock`/`ventas_totales`, impide que vendedores alteren `ventas_totales` o liberen liquidaciones, y limita `ventas_despensa` cliente a `tienda_pos`.
+2. **Rifas de dos pasos y conciliación histórica (`server/securityRoutes.ts`, `firestore.rules`, `src/lib/api.ts`, `BuyerMarketplace.tsx`, `MerchantDashboard.tsx`, `AdminConsole.tsx`)**:
+   - `participaciones` y `pagos_privados` bloquean escrituras directas desde cliente (`allow create, update, delete: if false;`).
+   - Los boletos antiguos sin campo `estado` se mapean a **`pendiente_conciliacion`** (nunca auto-confirmados).
+   - La aprobación de pagos es **exclusiva de Admin** en backend con `audit_logs`. El comercio solo puede ver referencias privadas de su propia rifa y rechazar participaciones inválidas.
+   - El sorteo exige `estado === 'confirmado'`, `pago_verificado_admin === true` y documento válido en `pagos_privados`.
+3. **Roles administrativos unificados (`firestore.rules`, `storage.rules`, `server.ts`, `scripts/sync-admin-claims.mjs`)**:
+   - Firestore, Storage y Express exigen exclusivamente **Custom Claim `admin == true`** (+ `role == 'super_admin'`) o correo bootstrap verificado (`carlosescalonash@gmail.com`).
+   - Se añadió `scripts/sync-admin-claims.mjs` (`--dry-run` por defecto, `--apply` explícito).
+4. **DNS rebinding/SSRF, Storage MIME↔extensión y Electron `file://` (`server.ts`, `storage.rules`, `electron/main.cjs`)**:
+   - `safeFetchExternal()` resuelve DNS una sola vez (`dns.lookup`), valida IPs públicas y fija el socket mediante `http/https.request` con `Host` y TLS SNI, redirecciones manuales y tope de 5 MB.
+   - `storage.rules` valida coherencia extensión↔MIME (SVG bloqueado, límites de tamaño, inmutabilidad). **Nota honesta:** Storage Rules no inspecciona magic bytes binarios.
+   - `electron/main.cjs` valida `file://` de forma canónica contra `dist/index.html` y rechaza hostnames remotos.
 
----
-
-## PoC Verification
-
-1. **Verificación de reglas y sincronización**:
-   - `sha256sum firestore.rules console.txt` → hashes idénticos (`console.txt` sincronizado byte a byte).
-   - Validación automatizada en `tests/domain.test.ts` (pruebas #37 y #52): cero operadores ternarios en `firestore.rules`, todas las funciones auxiliares declaradas antes de `match /admins_alexpress/`, cero llamadas a funciones no definidas, y verificación de invariantes en `firestore.rules`, `storage.rules`, `firebase.json`, `server.ts`, `src/lib/api.ts`, `src/lib/firebase.ts` y `electron/main.cjs`.
-2. **Limitaciones declaradas honestamente**:
-   - `npx eslint firestore.rules storage.rules` no está disponible en el entorno local (`eslint: not found`).
-   - Firebase Emulator Suite no está instalado en este contenedor, por lo que no se ejecutaron pruebas dinámicas contra el emulador.
-   - Las reglas **NO fueron desplegadas a producción** por instrucción expresa del usuario.
-   - `bun audit` reportó 6 vulnerabilidades en dependencias transitivas (`@grpc/grpc-js@1.9.16`, `websocket-driver@0.8.1`, `minimatch@11.0.9`).
-3. **Segunda auditoría REDTEAM independiente (hallazgos adicionales cerrados)**:
-   - Se reemplazó el `fetch` directo en la moderación de imágenes con IA (`server.ts`, línea 6403) por `safeFetchExternal()` para impedir bypass SSRF por redirecciones HTTP.
-   - Se eliminó la elevación residual `es_administrador` en el cliente (`src/lib/api.ts`: `mapFirestoreMerchant` y resolución de contexto; `src/App.tsx`: login de comercio) para evitar bypass de UI administrativa o exención indebida de bloqueo IP.
-4. **Compilación, tipado y pruebas automatizadas (verificados)**:
-   - `compile_applet` (`vite build`) → exitoso (`Build succeeded - the applet is compiled`).
-   - `lint_applet` (`tsc --noEmit`) → exitoso sin errores.
-   - `npm test` → **52 / 52 pruebas aprobadas** (0 fallidas, incluida la nueva suite #52 de invariantes de seguridad).
-   - `sha256sum firestore.rules console.txt` → `96aaff7d7f1bcb85f6a5dd60c42b0fa9d3bd7b9c9d22fcca6c7dbd30cfb77ff0` en ambos archivos.
+## Pruebas preparadas y limitaciones honestas
+- Suites preparadas para Firebase Emulator Suite (`tests/firebase-emulator/firestore.rules.test.ts` y `tests/firebase-emulator/storage.rules.test.ts`): **NO EJECUTADAS** en este contenedor porque **`java` no está instalado**.
+- Despliegue a producción: **NO ejecutado** (pendiente de autorización explícita del usuario y configuración de Secret File en Render).

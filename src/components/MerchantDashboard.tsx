@@ -45,12 +45,14 @@ import {
   mapFirebaseError,
   normalizeImageFileToDataUrl,
   resolveProductImageSrc,
+  reviewRaffleEntry,
   subscribeMerchantDespensaSales,
   subscribeMerchantPayouts,
   subscribeMerchantRaffles,
   subscribeMerchantStoreChats,
   subscribeMerchantSubOrders,
   subscribeRaffleEntries,
+  subscribeRafflePrivatePayments,
   subscribeTicketReplies,
   subscribeUserTickets,
   syncCurrentUserIp,
@@ -172,6 +174,9 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [raffleFeedback, setRaffleFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [manageRaffleId, setManageRaffleId] = useState<string>('');
   const [manageRaffleEntries, setManageRaffleEntries] = useState<RaffleEntryRecord[]>([]);
+  const [manageRafflePayRefs, setManageRafflePayRefs] = useState<
+    Record<string, { reference: string; adminVerified: boolean }>
+  >({});
   const [winnerNumberInput, setWinnerNumberInput] = useState('');
   const [drawingWinner, setDrawingWinner] = useState(false);
 
@@ -322,9 +327,15 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   useEffect(() => {
     if (!manageRaffleId) {
       setManageRaffleEntries([]);
+      setManageRafflePayRefs({});
       return;
     }
-    return subscribeRaffleEntries(manageRaffleId, setManageRaffleEntries);
+    const unsubEntries = subscribeRaffleEntries(manageRaffleId, setManageRaffleEntries);
+    const unsubRefs = subscribeRafflePrivatePayments(manageRaffleId, setManageRafflePayRefs);
+    return () => {
+      unsubEntries();
+      unsubRefs();
+    };
   }, [manageRaffleId]);
 
   useEffect(() => {
@@ -1638,19 +1649,19 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                                 placeholder={`Número (1-${manageRaffle.totalNumbers})`}
                                 className="w-40 px-3 py-2 text-sm tabular-nums bg-white border border-slate-300 rounded-xl font-bold"
                               />
-                              {manageRaffleEntries.length > 0 && (
+                              {manageRaffleEntries.filter((e) => e.status === 'confirmado' && e.adminVerified).length > 0 && (
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const pick =
-                                      manageRaffleEntries[
-                                        Math.floor(Math.random() * manageRaffleEntries.length)
-                                      ];
+                                    const eligible = manageRaffleEntries.filter(
+                                      (e) => e.status === 'confirmado' && e.adminVerified
+                                    );
+                                    const pick = eligible[Math.floor(Math.random() * eligible.length)];
                                     if (pick) setWinnerNumberInput(String(pick.number));
                                   }}
                                   className="px-3 py-2 rounded-xl bg-white border border-amber-300 text-xs font-bold text-slate-900 hover:bg-amber-100 cursor-pointer"
                                 >
-                                  Sugerir al azar (entre vendidos)
+                                  Sugerir al azar (solo verificados)
                                 </button>
                               )}
                               <button
@@ -1667,7 +1678,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                                     });
                                     setRaffleFeedback({
                                       type: 'success',
-                                      text: `¡Ganador #${num} (${res.winnerBuyerName}) confirmado! Se enviaron ${res.notifiedCount} notificaciones.`,
+                                      text: `¡Ganador #${num} (${res.winnerBuyerName}) confirmado en servidor!`,
                                     });
                                   } catch (err) {
                                     setRaffleFeedback({
@@ -1689,29 +1700,39 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
                         <div>
                           <p className="text-xs font-bold text-slate-700 mb-2">
-                            Tablero de números (haz clic en un número ocupado para seleccionarlo)
+                            Tablero de números (solo boletos confirmados por Administración pueden ganar)
                           </p>
                           <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
                             {Array.from({ length: manageRaffle.totalNumbers }, (_, idx) => {
                               const num = idx + 1;
                               const entry = manageRaffleEntries.find((e) => e.number === num);
                               const isWinner = manageRaffle.winnerNumber === num;
+                              const isConfirmed = entry?.status === 'confirmado' && entry.adminVerified;
+                              const isPending =
+                                entry?.status === 'pendiente_verificacion' ||
+                                entry?.status === 'pendiente_conciliacion';
                               return (
                                 <button
                                   key={num}
                                   type="button"
                                   onClick={() => {
-                                    if (manageRaffle.status === 'activa') {
+                                    if (manageRaffle.status === 'activa' && isConfirmed) {
                                       setWinnerNumberInput(String(num));
                                     }
                                   }}
-                                  title={entry ? `#${num} · ${entry.buyerAlias}` : `#${num} libre`}
+                                  title={
+                                    entry
+                                      ? `#${num} · ${entry.buyerAlias} (${entry.status})`
+                                      : `#${num} libre`
+                                  }
                                   className={`py-2 px-1 rounded-lg text-[11px] font-extrabold tabular-nums border cursor-pointer ${
                                     isWinner
                                       ? 'bg-amber-400 text-slate-950 border-amber-600 ring-2 ring-amber-400'
-                                      : entry
+                                      : isConfirmed
                                         ? 'bg-emerald-600 text-white border-emerald-700'
-                                        : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'
+                                        : isPending
+                                          ? 'bg-amber-100 text-amber-900 border-amber-400'
+                                          : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'
                                   }`}
                                 >
                                   #{num}
@@ -1724,25 +1745,72 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                         {manageRaffleEntries.length > 0 && (
                           <div className="space-y-1.5">
                             <p className="text-xs font-bold text-slate-800">
-                              Participantes registrados ({manageRaffleEntries.length})
+                              Participantes registrados ({manageRaffleEntries.length}) · Confirmación de pago exclusiva de Administración
                             </p>
-                            <div className="max-h-40 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl">
-                              {manageRaffleEntries.map((en) => (
-                                <div
-                                  key={en.id}
-                                  className="px-3 py-2 flex items-center justify-between text-xs"
-                                >
-                                  <span>
-                                    <strong className="font-mono text-emerald-700">#{en.number}</strong> ·{' '}
-                                    {en.buyerAlias}
-                                  </span>
-                                  {en.paymentReference && (
-                                    <span className="text-[11px] font-mono text-slate-500">
-                                      Ref: {en.paymentReference}
-                                    </span>
-                                  )}
-                                </div>
-                              ))}
+                            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl">
+                              {manageRaffleEntries.map((en) => {
+                                const priv = manageRafflePayRefs[en.id];
+                                const statusLabel =
+                                  en.status === 'confirmado' && en.adminVerified
+                                    ? 'Confirmado (Admin)'
+                                    : en.status === 'pendiente_conciliacion'
+                                      ? 'Pendiente de conciliación'
+                                      : en.status === 'rechazado'
+                                        ? 'Rechazado'
+                                        : 'Pendiente de verificación';
+                                const statusCls =
+                                  en.status === 'confirmado' && en.adminVerified
+                                    ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                                    : en.status === 'rechazado'
+                                      ? 'text-red-700 bg-red-50 border-red-200'
+                                      : 'text-amber-800 bg-amber-50 border-amber-200';
+                                return (
+                                  <div
+                                    key={en.id}
+                                    className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                                  >
+                                    <div className="min-w-0">
+                                      <strong className="font-mono text-emerald-700">#{en.number}</strong> ·{' '}
+                                      {en.buyerAlias}{' '}
+                                      <span className={`ml-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${statusCls}`}>
+                                        {statusLabel}
+                                      </span>
+                                      {priv?.reference && (
+                                        <span className="ml-2 text-[11px] font-mono text-slate-600">
+                                          Ref: {priv.reference}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {(en.status === 'pendiente_verificacion' || en.status === 'pendiente_conciliacion') && (
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          try {
+                                            await reviewRaffleEntry({
+                                              raffleId: manageRaffle.id,
+                                              entryId: en.id,
+                                              decision: 'reject',
+                                              reason: 'Rechazado por comercio tras revisión de referencia',
+                                            });
+                                            setRaffleFeedback({
+                                              type: 'success',
+                                              text: `Boleto #${en.number} rechazado y liberado.`,
+                                            });
+                                          } catch (err) {
+                                            setRaffleFeedback({
+                                              type: 'error',
+                                              text: mapFirebaseError(err),
+                                            });
+                                          }
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-red-50 border border-red-200 text-red-700 font-bold text-[11px] hover:bg-red-100 cursor-pointer"
+                                      >
+                                        Rechazar inválido
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
                           </div>
                         )}

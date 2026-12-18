@@ -1240,6 +1240,12 @@ export interface RaffleRecord {
   updatedAt: string;
 }
 
+export type RaffleEntryStatus =
+  | 'pendiente_conciliacion'
+  | 'pendiente_verificacion'
+  | 'confirmado'
+  | 'rechazado';
+
 export interface RaffleEntryRecord {
   id: string;
   raffleId: string;
@@ -1247,6 +1253,9 @@ export interface RaffleEntryRecord {
   number: number;
   buyerUid: string;
   buyerAlias: string;
+  status: RaffleEntryStatus;
+  adminVerified: boolean;
+  rejectionReason?: string;
   paymentReference?: string;
   createdAt: string;
 }

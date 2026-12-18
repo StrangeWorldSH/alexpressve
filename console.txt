@@ -27,9 +27,7 @@ service cloud.firestore {
       return isBootstrapSuperAdmin()
         || (
           isSignedIn()
-          && exists(/databases/$(database)/documents/admins_alexpress/$(request.auth.uid))
-          && get(/databases/$(database)/documents/admins_alexpress/$(request.auth.uid)).data.get('activo', false) == true
-          && get(/databases/$(database)/documents/admins_alexpress/$(request.auth.uid)).data.get('rol', '') in ['admin', 'super_admin']
+          && request.auth.token.get('admin', false) == true
         );
     }
 
@@ -37,9 +35,8 @@ service cloud.firestore {
       return isBootstrapSuperAdmin()
         || (
           isSignedIn()
-          && exists(/databases/$(database)/documents/admins_alexpress/$(request.auth.uid))
-          && get(/databases/$(database)/documents/admins_alexpress/$(request.auth.uid)).data.get('activo', false) == true
-          && get(/databases/$(database)/documents/admins_alexpress/$(request.auth.uid)).data.get('rol', '') == 'super_admin'
+          && request.auth.token.get('admin', false) == true
+          && request.auth.token.get('role', '') == 'super_admin'
         );
     }
 
@@ -1429,15 +1426,15 @@ service cloud.firestore {
             existing().vendedor_uid == request.auth.uid
             && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
             && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
-            && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'ventas_totales', 'disponible', 'updated_at'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'disponible', 'updated_at'])
             && incoming().stock is int && incoming().stock >= 0 && incoming().stock <= 1000000
-            && (!('ventas_totales' in incoming().diff(existing()).affectedKeys()) || (incoming().ventas_totales is int && incoming().ventas_totales >= 0))
             && (!('disponible' in incoming().diff(existing()).affectedKeys()) || incoming().disponible is bool)
           ) || (
             existing().vendedor_uid == request.auth.uid
             && isValidProduct(incoming())
             && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
             && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
+            && incoming().get('ventas_totales', 0) == existing().get('ventas_totales', 0)
             && incoming().get('bloqueado_admin', false) == existing().get('bloqueado_admin', false)
             && incoming().get('revisado_por_uid', '') == existing().get('revisado_por_uid', '')
             && (
@@ -1453,34 +1450,16 @@ service cloud.firestore {
               )
             )
           ) || (
+            // Phase 2: Buyers can ONLY submit rating updates. Stock & ventas_totales are backend Admin SDK exclusive.
             isNotSuspendedBuyer(request.auth.uid)
             && existing().get('bloqueado_admin', false) != true
             && existing().get('estado_aprobacion', 'approved') == 'approved'
-            && (
-              (
-                incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'ventas_totales', 'disponible', 'updated_at'])
-                && incoming().stock is int
-                && incoming().stock >= 0
-                && (existing().stock is int || existing().stock is float)
-                && incoming().stock < existing().stock
-                && (
-                  !('ventas_totales' in incoming().diff(existing()).affectedKeys())
-                  || (
-                    incoming().ventas_totales is int
-                    && (incoming().ventas_totales - existing().get('ventas_totales', 0)) == (existing().stock - incoming().stock)
-                  )
-                )
-                && (!('disponible' in incoming().diff(existing()).affectedKeys()) || incoming().disponible is bool)
-                && (incoming().stock > 0 || incoming().get('disponible', false) == false)
-              ) || (
-                incoming().diff(existing()).affectedKeys().hasOnly(['calificacion_promedio', 'calificacion_total', 'updated_at'])
-                && (incoming().calificacion_promedio is int || incoming().calificacion_promedio is float)
-                && incoming().calificacion_promedio >= 0
-                && incoming().calificacion_promedio <= 5
-                && incoming().calificacion_total is int
-                && incoming().calificacion_total == existing().get('calificacion_total', 0) + 1
-              )
-            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['calificacion_promedio', 'calificacion_total', 'updated_at'])
+            && (incoming().calificacion_promedio is int || incoming().calificacion_promedio is float)
+            && incoming().calificacion_promedio >= 0
+            && incoming().calificacion_promedio <= 5
+            && incoming().calificacion_total is int
+            && incoming().calificacion_total == existing().get('calificacion_total', 0) + 1
           ) || (
             isAdmin()
             && incoming().stock is int && incoming().stock >= 0 && incoming().stock <= 1000000
@@ -1491,21 +1470,11 @@ service cloud.firestore {
         && (existing().vendedor_uid == request.auth.uid || isAdmin());
     }
 
-    // 5. Master Purchases (compras_generales)
+    // 5. Master Purchases (compras_generales) — Phase 2: created exclusively by backend Admin SDK
     match /compras_generales/{purchaseId} {
       allow get: if isSignedIn() && isValidId(purchaseId) && (existing().comprador_uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || isAdmin());
-      allow create: if isSignedIn()
-        && isValidId(purchaseId)
-        && incoming().comprador_uid == request.auth.uid
-        && incoming().estado_pago in ['pending_proof', 'submitted']
-        && (incoming().total_general_usd is int || incoming().total_general_usd is float)
-        && incoming().total_general_usd >= 0
-        && (incoming().tasa_bcv is int || incoming().tasa_bcv is float)
-        && incoming().tasa_bcv > 0
-        && incoming().created_at == request.time
-        && incoming().updated_at == request.time
-        && isActiveApprovedBuyer(request.auth.uid);
+      allow create: if false;
       allow update: if isSignedIn()
         && isValidId(purchaseId)
         && incoming().comprador_uid == existing().comprador_uid
@@ -1526,7 +1495,12 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 6. Per-Store Sub-Orders (subpedidos_alexpress)
+    // 5b. Server-side checkout idempotency keys (Admin SDK exclusive)
+    match /idempotencias_checkout/{idemId} {
+      allow read, write: if false;
+    }
+
+    // 6. Per-Store Sub-Orders (subpedidos_alexpress) — Phase 2: created exclusively by backend Admin SDK
     match /subpedidos_alexpress/{subOrderId} {
       allow get: if isSignedIn() && isValidId(subOrderId) && (
         existing().comprador_uid == request.auth.uid
@@ -1538,20 +1512,7 @@ service cloud.firestore {
         || existing().vendedor_uid == request.auth.uid
         || isAdmin()
       );
-      allow create: if isSignedIn()
-        && isValidId(subOrderId)
-        && incoming().comprador_uid == request.auth.uid
-        && incoming().estado in ['Pago pendiente', 'Comprobante enviado', 'Pago en verificación']
-        && incoming().estado_liquidacion in ['Pendiente de entrega', 'Pendiente de confirmación del comprador']
-        && incoming().subtotal_productos_usd > 0
-        && incoming().costo_delivery_usd >= 0
-        && incoming().comision_alexpress_usd >= 0
-        && incoming().ganancia_tienda_usd >= 0
-        && incoming().archivado == false
-        && incoming().created_at == request.time
-        && incoming().updated_at == request.time
-        && isActiveApprovedBuyer(request.auth.uid)
-        && exists(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid));
+      allow create: if false;
       allow update: if isSignedIn()
         && isValidId(subOrderId)
         && incoming().comprador_uid == existing().comprador_uid
@@ -1569,32 +1530,23 @@ service cloud.firestore {
           (
             existing().vendedor_uid == request.auth.uid
             && existing().estado_pago == 'approved'
-            && incoming().estado in ['Pedido recibido por la tienda', 'Preparando pedido', 'En camino', 'Entregado', 'Rechazado por tienda']
+            && incoming().estado in ['Pedido recibido por la tienda', 'Preparando pedido', 'En camino', 'Entregado']
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'estado', 'motivo_rechazo', 'estado_liquidacion', 'archivado',
-              'evidencia_entrega_url', 'evidencia_entrega_tipo', 'evidencia_entrega_at', 'evidencia_entrega_notas',
-              'updated_at'
+              'estado', 'evidencia_entrega_url', 'evidencia_entrega_tipo',
+              'evidencia_entrega_at', 'evidencia_entrega_notas', 'updated_at'
             ])
             && (
               (
                 incoming().estado == 'Entregado'
                 && existing().estado == 'En camino'
-                && incoming().estado_liquidacion == existing().estado_liquidacion
-                && incoming().estado_liquidacion != 'Disponible para transferencia'
-                && incoming().archivado == false
                 && hasValidEmbeddedDeliveryProof(incoming())
               ) || (
-                incoming().estado == 'Rechazado por tienda'
-                && existing().estado in ['Pago aprobado', 'Pedido recibido por la tienda']
-                && incoming().estado_liquidacion == 'Cancelado'
-              ) || (
-                !(incoming().estado in ['Entregado', 'Rechazado por tienda'])
-                && incoming().estado_liquidacion == existing().estado_liquidacion
-                && incoming().get('archivado', false) == existing().get('archivado', false)
+                incoming().estado != 'Entregado'
               )
             )
           ) ||
-          // Buyer can submit proof update, cancel directly before prep, request cancellation after prep, or mark reviewed once Entregado
+          // Buyer can submit proof update, request cancellation after prep, or mark reviewed once Entregado.
+          // Direct cancellations/rejections with stock restoration run exclusively via backend Admin SDK.
           (
             existing().comprador_uid == request.auth.uid
             && (
@@ -1603,12 +1555,6 @@ service cloud.firestore {
                 && incoming().estado == 'Comprobante enviado'
                 && incoming().estado_pago == 'submitted'
                 && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'estado_pago', 'updated_at'])
-              ) ||
-              (
-                existing().estado in ['Pago pendiente', 'Comprobante enviado', 'Pago en verificación', 'Pago aprobado', 'Pedido recibido por la tienda']
-                && incoming().estado == 'Cancelado'
-                && incoming().estado_liquidacion == 'Cancelado'
-                && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'estado_liquidacion', 'motivo_cancelacion', 'estado_cancelacion', 'archivado', 'updated_at'])
               ) ||
               (
                 existing().estado in ['Preparando pedido', 'En camino']
@@ -1646,23 +1592,16 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 8. Refunds (reembolsos_alexpress)
+    // 8. Refunds (reembolsos_alexpress) — Admin write ONLY
     match /reembolsos_alexpress/{refundId} {
       allow get: if isSignedIn() && isValidId(refundId) && (existing().comprador_uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || isAdmin());
-      allow create: if isSignedIn()
+      allow create: if isAdmin()
         && isValidId(refundId)
         && isValidRefund(incoming())
         && incoming().estado == 'Pendiente'
         && incoming().created_at == request.time
-        && incoming().updated_at == request.time
-        && (
-          (
-            exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id))
-            && isRefundEligibleSubOrderData(get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data, incoming(), request.auth.uid)
-          )
-          || isAdmin()
-        );
+        && incoming().updated_at == request.time;
       allow update: if isAdmin()
         && isValidId(refundId)
         && isValidRefund(incoming())
@@ -1955,33 +1894,17 @@ service cloud.firestore {
         || existing().comprador_uid == request.auth.uid
         || isAdmin()
       );
+      // Phase 2: Buyer online Fiado checkouts run exclusively via backend Admin SDK (/api/orders/fiado/create).
+      // Merchant POS in-store sales remain allowed for verified non-suspended store owners.
       allow create: if isSignedIn()
         && isValidId(saleId)
         && isValidDespensaSale(incoming())
         && incoming().created_at == request.time
         && incoming().updated_at == request.time
-        && (
-          (
-            incoming().vendedor_uid == request.auth.uid
-            && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
-            && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
-          ) || (
-            incoming().get('origen', '') == 'comprador_online'
-            && incoming().get('comprador_uid', '') == request.auth.uid
-            && incoming().tipo_pago == 'fiado'
-            && incoming().estado == 'fiado_pendiente'
-            && incoming().pago_verificado == false
-            && incoming().stock_descontado == true
-            && incoming().get('comprador_confirmado', false) == true
-            && incoming().get('requiere_entrega', false) == true
-            && incoming().get('entrega_estado', '') == 'pendiente_despacho'
-            && ('ubicacion_lat' in incoming())
-            && ('ubicacion_lng' in incoming())
-            && isInVenezuela(incoming().ubicacion_lat, incoming().ubicacion_lng)
-            && isActiveApprovedBuyer(request.auth.uid)
-            && isVendorEligibleForFiado(incoming().vendedor_uid, incoming())
-          )
-        );
+        && incoming().vendedor_uid == request.auth.uid
+        && incoming().get('origen', 'tienda_pos') == 'tienda_pos'
+        && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+        && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true;
       allow update: if isSignedIn()
         && isValidId(saleId)
         && isValidDespensaSale(incoming())
@@ -2384,52 +2307,25 @@ service cloud.firestore {
         && incoming().updated_at == request.time
         && (
           (
+            // Phase 2: Merchant may only cancel an active raffle directly.
+            // Draws and numeros_vendidos increments run exclusively via backend Admin SDK
+            // after verifying estado == 'confirmado', pago_verificado_admin == true, and pagos_privados evidence.
             existing().vendedor_uid == request.auth.uid
-            && incoming().estado in ['activa', 'finalizada', 'cancelada']
-            && (!('numero_ganador' in incoming()) || incoming().numero_ganador == null || (incoming().numero_ganador is int && incoming().numero_ganador >= 1 && incoming().numero_ganador <= existing().total_numeros))
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'estado', 'numero_ganador', 'ganador_uid', 'ganador_nombre', 'sorteo_at', 'updated_at'
-            ])
-          ) || (
-            isNotSuspendedBuyer(request.auth.uid)
             && existing().estado == 'activa'
-            && incoming().estado == 'activa'
-            && incoming().numeros_vendidos is int
-            && incoming().numeros_vendidos == existing().numeros_vendidos + 1
-            && incoming().numeros_vendidos <= existing().total_numeros
-            && incoming().diff(existing()).affectedKeys().hasOnly(['numeros_vendidos', 'updated_at'])
+            && incoming().estado == 'cancelada'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'updated_at'])
           ) || isAdmin()
         );
       allow delete: if isAdmin() && isValidId(raffleId);
 
-      // Public participation slots (signed-in only, NO payment references or personal data)
+      // Public participation slots — Phase 2: written exclusively by backend Admin SDK (no client writes)
       match /participaciones/{entryId} {
         allow get: if isSignedIn() && isValidId(raffleId) && isValidId(entryId);
         allow list: if isSignedIn() && isValidId(raffleId);
-        allow create: if isSignedIn()
-          && isValidId(raffleId)
-          && isValidId(entryId)
-          && entryId.matches('^num_[0-9]{1,4}$')
-          && incoming().keys().hasAll([
-            'rifa_id', 'vendedor_uid', 'numero', 'comprador_uid', 'comprador_alias', 'created_at'
-          ])
-          && incoming().keys().hasOnly([
-            'rifa_id', 'vendedor_uid', 'numero', 'comprador_uid', 'comprador_alias', 'created_at'
-          ])
-          && incoming().rifa_id == raffleId
-          && incoming().comprador_uid == request.auth.uid
-          && incoming().comprador_alias is string && incoming().comprador_alias.size() >= 1 && incoming().comprador_alias.size() <= 80
-          && exists(/databases/$(database)/documents/rifas_alexpress/$(raffleId))
-          && get(/databases/$(database)/documents/rifas_alexpress/$(raffleId)).data.estado == 'activa'
-          && incoming().numero is int
-          && incoming().numero >= 1
-          && incoming().numero <= get(/databases/$(database)/documents/rifas_alexpress/$(raffleId)).data.total_numeros
-          && incoming().created_at == request.time
-          && isNotSuspendedBuyer(request.auth.uid);
-        allow update, delete: if isAdmin() && isValidId(raffleId) && isValidId(entryId);
+        allow create, update, delete: if false;
       }
 
-      // Private raffle payment references (strictly buyer, store owner, or admin only)
+      // Private raffle payment references — written exclusively by backend Admin SDK; read strictly buyer/owner/admin
       match /pagos_privados/{entryId} {
         allow get: if isSignedIn() && isValidId(raffleId) && isValidId(entryId) && (
           existing().comprador_uid == request.auth.uid
@@ -2441,23 +2337,7 @@ service cloud.firestore {
           || existing().vendedor_uid == request.auth.uid
           || isAdmin()
         );
-        allow create: if isSignedIn()
-          && isValidId(raffleId)
-          && isValidId(entryId)
-          && entryId.matches('^num_[0-9]{1,4}$')
-          && incoming().keys().hasAll([
-            'rifa_id', 'vendedor_uid', 'comprador_uid', 'numero', 'referencia_pago', 'created_at'
-          ])
-          && incoming().keys().hasOnly([
-            'rifa_id', 'vendedor_uid', 'comprador_uid', 'numero', 'referencia_pago', 'created_at'
-          ])
-          && incoming().rifa_id == raffleId
-          && incoming().comprador_uid == request.auth.uid
-          && incoming().referencia_pago is string && incoming().referencia_pago.size() >= 1 && incoming().referencia_pago.size() <= 80
-          && incoming().numero is int && incoming().numero >= 1 && incoming().numero <= 1000
-          && incoming().created_at == request.time
-          && isNotSuspendedBuyer(request.auth.uid);
-        allow update, delete: if isAdmin() && isValidId(raffleId) && isValidId(entryId);
+        allow create, update, delete: if false;
       }
     }
 

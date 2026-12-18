@@ -2,13 +2,23 @@ import { GoogleGenAI } from '@google/genai';
 import crypto from 'crypto';
 import dns from 'dns/promises';
 import dotenv from 'dotenv';
-import express, { NextFunction, Request, Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
+import http from 'http';
+import https from 'https';
 import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
+import { isAdminClaimOrBootstrap } from './server/firebaseAdmin.ts';
 import {
+  parseStoreDeliveryConfigFromRaw,
+  registerPhase2SecurityRoutes,
+  type AuthedRequest,
+  type VerifiedTokenClaims,
+} from './server/securityRoutes.ts';
+import {
+  calculateStoreDeliveryFee,
   calculateSubOrderFinancials,
   isAdult18Plus,
   normalizeBuyerIdentifier,
@@ -1522,7 +1532,7 @@ async function verifyFirebaseIdToken(idToken: string): Promise<string | null> {
   }
 }
 
-async function getFirebaseTokenClaims(idToken: string): Promise<{ uid: string; email?: string; emailVerified?: boolean } | null> {
+async function getFirebaseTokenClaims(idToken: string): Promise<VerifiedTokenClaims | null> {
   const parts = idToken.split('.');
   if (parts.length !== 3) return null;
   const uid = await verifyFirebaseIdToken(idToken);
@@ -1531,11 +1541,15 @@ async function getFirebaseTokenClaims(idToken: string): Promise<{ uid: string; e
     const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
       email?: string;
       email_verified?: boolean;
+      admin?: boolean;
+      role?: string;
     };
     return {
       uid,
       email: typeof payload.email === 'string' ? payload.email.toLowerCase() : undefined,
       emailVerified: Boolean(payload.email_verified),
+      admin: payload.admin === true,
+      role: typeof payload.role === 'string' ? payload.role : undefined,
     };
   } catch {
     return { uid };
@@ -1546,35 +1560,10 @@ async function verifyMerchantIsAdminFromToken(idToken: string, uid: string): Pro
   if (!idToken || !uid) return false;
   try {
     const claims = await getFirebaseTokenClaims(idToken);
-    if (claims?.email === 'carlosescalonash@gmail.com' && claims.emailVerified) {
-      return true;
-    }
-
-    const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(
-      uid
-    )}`;
-    const adminResp = await fetch(adminDocUrl, {
-      headers: { Authorization: `Bearer ${idToken}` },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (adminResp.ok) {
-      const adminData = (await adminResp.json()) as {
-        fields?: {
-          activo?: { booleanValue?: boolean };
-          rol?: { stringValue?: string };
-        };
-      };
-      if (
-        adminData.fields?.activo?.booleanValue === true &&
-        (adminData.fields?.rol?.stringValue === 'admin' ||
-          adminData.fields?.rol?.stringValue === 'super_admin')
-      ) {
-        return true;
-      }
-    }
-
-    // Strict RBAC: never trust mutable comercios_alexpress.es_administrador flag for admin elevation.
-    return false;
+    if (!claims || claims.uid !== uid) return false;
+    // Unified Phase 2 RBAC: Custom Claim admin == true OR verified bootstrap email only.
+    // Never falls back to mutable Firestore fields or comercios_alexpress.es_administrador.
+    return isAdminClaimOrBootstrap(claims);
   } catch {
     return false;
   }
@@ -1820,7 +1809,15 @@ function isPrivateIp(ip: string): boolean {
   return true;
 }
 
-async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
+const SAFE_FETCH_MAX_BYTES = 5 * 1024 * 1024;
+
+interface ValidatedExternalTarget {
+  url: URL;
+  pinnedIp: string;
+  ipFamily: 4 | 6;
+}
+
+async function resolveAndPinExternalUrl(rawUrl: string): Promise<ValidatedExternalTarget> {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('Protocolo no permitido');
@@ -1832,15 +1829,136 @@ async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
   if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
     throw new Error('Host no permitido');
   }
-  if (net.isIP(host)) {
-    if (isPrivateIp(host)) throw new Error('IP privada bloqueada');
-    return parsed;
+  const rawHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  const ipKind = net.isIP(rawHost);
+  if (ipKind) {
+    if (isPrivateIp(rawHost)) throw new Error('IP privada bloqueada');
+    return { url: parsed, pinnedIp: rawHost, ipFamily: ipKind === 6 ? 6 : 4 };
   }
-  const resolved = await dns.lookup(host, { all: true });
+  // Single DNS resolution: validate ALL returned records and pin socket to the first validated IP.
+  const resolved = await dns.lookup(rawHost, { all: true, verbatim: true });
   if (!resolved.length || resolved.some((r) => isPrivateIp(r.address))) {
     throw new Error('Destino privado bloqueado');
   }
-  return parsed;
+  const chosen = resolved[0];
+  return {
+    url: parsed,
+    pinnedIp: chosen.address,
+    ipFamily: chosen.family === 6 ? 6 : 4,
+  };
+}
+
+async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
+  const target = await resolveAndPinExternalUrl(rawUrl);
+  return target.url;
+}
+
+function pinnedHttpRequest(
+  target: ValidatedExternalTarget,
+  init: RequestInit,
+  maxBytes = SAFE_FETCH_MAX_BYTES
+): Promise<globalThis.Response> {
+  return new Promise((resolve, reject) => {
+    const isHttps = target.url.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const rawHost = target.url.hostname.startsWith('[') && target.url.hostname.endsWith(']')
+      ? target.url.hostname.slice(1, -1)
+      : target.url.hostname;
+
+    const reqHeaders: Record<string, string> = {};
+    if (init.headers) {
+      const h = new Headers(init.headers);
+      h.forEach((value, key) => {
+        reqHeaders[key] = value;
+      });
+    }
+    if (!reqHeaders.host && !reqHeaders.Host) {
+      reqHeaders.Host = target.url.host;
+    }
+
+    let settled = false;
+    const doneResolve = (r: globalThis.Response) => {
+      if (settled) return;
+      settled = true;
+      resolve(r);
+    };
+    const doneReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const req = mod.request(
+      {
+        protocol: target.url.protocol,
+        hostname: rawHost,
+        port: target.url.port ? Number(target.url.port) : isHttps ? 443 : 80,
+        path: `${target.url.pathname}${target.url.search}`,
+        method: (init.method || 'GET').toUpperCase(),
+        headers: reqHeaders,
+        timeout: 4500,
+        // Pin DNS resolution to the pre-validated public IP (mitigates DNS rebinding / TOCTOU).
+        lookup: (_hostname, _opts, cb) => {
+          cb(null, target.pinnedIp, target.ipFamily);
+        },
+        ...(isHttps && !net.isIP(rawHost) ? { servername: rawHost } : {}),
+      },
+      (res) => {
+        const responseHeaders = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (typeof v === 'string') responseHeaders.set(k, v);
+          else if (Array.isArray(v)) responseHeaders.set(k, v.join(', '));
+        }
+        const status = res.statusCode || 502;
+        if (status === 204 || status === 304 || (init.method || 'GET').toUpperCase() === 'HEAD') {
+          res.resume();
+          doneResolve(new Response(null, { status, headers: responseHeaders }));
+          return;
+        }
+        if (status >= 300 && status < 400) {
+          res.resume();
+          doneResolve(new Response(null, { status, headers: responseHeaders }));
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total > maxBytes) {
+            res.destroy();
+            req.destroy();
+            doneReject(new Error('Respuesta externa excede el límite de tamaño permitido.'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          const body = Buffer.concat(chunks);
+          doneResolve(new Response(body, { status, headers: responseHeaders }));
+        });
+        res.on('error', (err) => doneReject(err));
+      }
+    );
+
+    const onAbort = () => {
+      req.destroy(new Error('Tiempo de espera agotado o petición cancelada.'));
+    };
+    if (init.signal) {
+      if (init.signal.aborted) {
+        onAbort();
+        return;
+      }
+      init.signal.addEventListener('abort', onAbort, { once: true });
+      req.on('close', () => init.signal?.removeEventListener('abort', onAbort));
+    }
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Tiempo de espera agotado conectando al destino externo.'));
+    });
+    req.on('error', (err) => doneReject(err));
+    req.end();
+  });
 }
 
 async function safeFetchExternal(
@@ -1850,21 +1968,17 @@ async function safeFetchExternal(
 ): Promise<{ resp: globalThis.Response; finalUrl: string }> {
   let currentUrl = rawUrl;
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const safeTarget = await assertSafeExternalUrl(currentUrl);
-    const resp = await fetch(safeTarget.toString(), {
-      ...init,
-      redirect: 'manual',
-    });
+    const target = await resolveAndPinExternalUrl(currentUrl);
+    const resp = await pinnedHttpRequest(target, init);
     if (resp.status >= 300 && resp.status < 400) {
       const location = resp.headers.get('location');
-      await resp.body?.cancel().catch(() => undefined);
       if (!location || hop === maxRedirects) {
         throw new Error('Demasiadas redirecciones o destino inválido');
       }
-      currentUrl = new URL(location, safeTarget.toString()).toString();
+      currentUrl = new URL(location, target.url.toString()).toString();
       continue;
     }
-    return { resp, finalUrl: safeTarget.toString() };
+    return { resp, finalUrl: target.url.toString() };
   }
   throw new Error('Redirección no permitida');
 }
@@ -2883,8 +2997,9 @@ async function createApp() {
     return true;
   };
 
-  interface FirebaseAuthRequest extends Request {
+  interface FirebaseAuthRequest extends AuthedRequest {
     uid?: string;
+    claims?: VerifiedTokenClaims;
   }
 
   const requireFirebaseAuth = async (req: FirebaseAuthRequest, res: Response, next: NextFunction) => {
@@ -2894,12 +3009,13 @@ async function createApp() {
       res.status(401).json({ error: 'Sesión de Firebase no proporcionada.' });
       return;
     }
-    const uid = await verifyFirebaseIdToken(token);
-    if (!uid) {
+    const claims = await getFirebaseTokenClaims(token);
+    if (!claims) {
       res.status(401).json({ error: 'Token de Firebase inválido o expirado. Inicia sesión nuevamente.' });
       return;
     }
-    req.uid = uid;
+    req.uid = claims.uid;
+    req.claims = claims;
     next();
   };
 
@@ -6960,9 +7076,11 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
   });
 
   // Server-side financial checkout calculator (20% products only, 80% store, 0% delivery commission)
-  // Also verifies each store in Firestore has delivery active (cannot buy from no-delivery stores)
+  // Recalculates product prices, bulk discounts, AND delivery fees from Firestore (never trusts client amounts).
   app.post('/api/orders/validate-checkout', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
     const body = req.body as {
+      deliveryAddress?: string;
+      deliveryLocation?: { lat?: number; lng?: number };
       groups?: Array<{
         merchantId?: string;
         storeSlug?: string;
@@ -7013,11 +7131,42 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       }
     }
 
+    const fromFsValue = (v: any): unknown => {
+      if (!v || typeof v !== 'object') return undefined;
+      if ('stringValue' in v) return v.stringValue;
+      if ('booleanValue' in v) return v.booleanValue;
+      if ('integerValue' in v) return Number(v.integerValue);
+      if ('doubleValue' in v) return Number(v.doubleValue);
+      if ('arrayValue' in v) return Array.isArray(v.arrayValue?.values) ? v.arrayValue.values.map(fromFsValue) : [];
+      if ('mapValue' in v) {
+        const out: Record<string, unknown> = {};
+        const mf = v.mapValue?.fields || {};
+        for (const k of Object.keys(mf)) out[k] = fromFsValue(mf[k]);
+        return out;
+      }
+      return undefined;
+    };
+    const fsFieldsToPlain = (fields: Record<string, any>): Record<string, unknown> => {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(fields)) out[k] = fromFsValue(fields[k]);
+      return out;
+    };
+
+    const buyerAddress = typeof body.deliveryAddress === 'string' ? body.deliveryAddress.trim().slice(0, 300) : '';
+    const buyerLoc =
+      body.deliveryLocation &&
+      typeof body.deliveryLocation.lat === 'number' &&
+      typeof body.deliveryLocation.lng === 'number' &&
+      isInsideVenezuela(body.deliveryLocation.lat, body.deliveryLocation.lng)
+        ? { lat: body.deliveryLocation.lat, lng: body.deliveryLocation.lng, country: 'VE' as const, source: 'map_click' as const }
+        : null;
+
     const baseUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents`;
     const authHeader = req.headers.authorization || '';
     const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
     const fsHeaders: Record<string, string> = bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {};
     const authoritativeSubtotals = new Map<string, number>();
+    const authoritativeDeliveryFees = new Map<string, number>();
 
     try {
       for (const g of body.groups) {
@@ -7079,21 +7228,8 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           res.status(400).json({ error: `"${name}" se encuentra suspendida temporalmente.` });
           return;
         }
-        const deliveryEnabled = storeFields.delivery_habilitado?.booleanValue === true;
-        const deliveryMode = storeFields.delivery_modo?.stringValue || (deliveryEnabled ? 'flat' : 'disabled');
-        const deliveryActive =
-          deliveryMode === 'free' ||
-          deliveryMode === 'flat' ||
-          deliveryMode === 'zones' ||
-          (deliveryEnabled && deliveryMode !== 'disabled');
-        if (!deliveryActive) {
-          const name = storeFields.nombre_tienda?.stringValue || 'Una tienda';
-          res.status(400).json({
-            error: `"${name}" no tiene delivery activo. Solo se permite observar su catálogo y calificar.`,
-          });
-          return;
-        }
 
+        let storeSubtotal = Number(g.productsSubtotalUsd);
         if (Array.isArray(g.items) && g.items.length > 0) {
           let recalculatedSubtotal = 0;
           for (const it of g.items) {
@@ -7138,8 +7274,31 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
                 : round2(rawPrice);
             recalculatedSubtotal = round2(recalculatedSubtotal + effectiveUnitPrice * qty);
           }
+          storeSubtotal = recalculatedSubtotal;
           authoritativeSubtotals.set(merchantId, recalculatedSubtotal);
         }
+
+        const plainStore = fsFieldsToPlain(storeFields);
+        const storeLoc =
+          typeof plainStore.ubicacion_lat === 'number' && typeof plainStore.ubicacion_lng === 'number'
+            ? { lat: plainStore.ubicacion_lat, lng: plainStore.ubicacion_lng, country: 'VE' as const, source: 'map_click' as const }
+            : null;
+        const deliveryCalc = calculateStoreDeliveryFee({
+          deliveryEnabled: Boolean(plainStore.delivery_habilitado),
+          deliveryConfig: parseStoreDeliveryConfigFromRaw(plainStore),
+          storeLocation: storeLoc,
+          buyerLocation: buyerLoc,
+          buyerAddressText: buyerAddress,
+          productsSubtotalUsd: storeSubtotal,
+        });
+        if (!deliveryCalc.available) {
+          const name = String(plainStore.nombre_tienda || 'Una tienda');
+          res.status(400).json({
+            error: deliveryCalc.reason || `"${name}" no tiene delivery activo para tu ubicación.`,
+          });
+          return;
+        }
+        authoritativeDeliveryFees.set(merchantId, deliveryCalc.feeUsd);
       }
     } catch (err) {
       console.warn('Error validando checkout en Firestore (fail-closed):', err);
@@ -7155,9 +7314,12 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       const verifiedSubtotal = authoritativeSubtotals.has(mid)
         ? authoritativeSubtotals.get(mid)!
         : Number(g.productsSubtotalUsd);
+      const verifiedDelivery = authoritativeDeliveryFees.has(mid)
+        ? authoritativeDeliveryFees.get(mid)!
+        : 0;
       const split = calculateSubOrderFinancials(
         verifiedSubtotal,
-        Number(g.deliveryCostUsd || 0),
+        verifiedDelivery,
         rateInfo.rate
       );
       return {
@@ -7174,6 +7336,13 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       grandTotalUsd,
       grandTotalVes,
     });
+  });
+
+  // Phase 2 Admin SDK authoritative transactional routes (orders, Fiado, inventory, raffles, admin review)
+  registerPhase2SecurityRoutes({
+    app,
+    requireFirebaseAuth,
+    fetchExchangeRate,
   });
 
   // Realistic human-support wait-time estimate based on active admin count & queue
