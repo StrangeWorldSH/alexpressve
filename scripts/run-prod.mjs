@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 
 const isWin = process.platform === 'win32';
@@ -7,15 +8,33 @@ const tsxBin = path.resolve(
   '.bin',
   isWin ? 'tsx.cmd' : 'tsx'
 );
+const tsxCli = path.resolve('node_modules', 'tsx', 'dist', 'cli.mjs');
 
-const child = spawn(tsxBin, ['server.ts'], {
-  stdio: 'inherit',
-  shell: isWin,
-  env: {
-    ...process.env,
-    NODE_ENV: process.env.NODE_ENV || 'production',
-  },
-});
+const env = {
+  ...process.env,
+  NODE_ENV: process.env.NODE_ENV || 'production',
+};
+
+let child;
+if (fs.existsSync(tsxCli)) {
+  child = spawn(process.execPath, [tsxCli, 'server.ts'], {
+    stdio: 'inherit',
+    env,
+  });
+} else if (fs.existsSync(tsxBin)) {
+  child = spawn(tsxBin, ['server.ts'], {
+    stdio: 'inherit',
+    shell: isWin,
+    env,
+  });
+} else {
+  const npxBin = isWin ? 'npx.cmd' : 'npx';
+  child = spawn(npxBin, ['--yes', 'tsx', 'server.ts'], {
+    stdio: 'inherit',
+    shell: isWin,
+    env,
+  });
+}
 
 child.on('exit', (code) => {
   process.exit(code ?? 0);
