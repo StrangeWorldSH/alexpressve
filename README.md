@@ -100,7 +100,7 @@ O de forma manual paso a paso:
 ```powershell
 npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/geolocation @capacitor/camera
 $env:VITE_DEFAULT_MODULE="compradores"
-$env:VITE_API_BASE_URL="https://ais-pre-hfgyojyha3khfc4u3iakik-122377302501.us-east1.run.app"
+$env:VITE_API_BASE_URL="https://alexpressve-backend.onrender.com"
 npm run build
 npx cap add android
 npx cap sync android
@@ -128,7 +128,7 @@ npm install -D electron electron-builder
 
 # 2. Compilar aplicación web conectada al backend
 $env:VITE_DEFAULT_MODULE="compradores"
-$env:VITE_API_BASE_URL="https://ais-pre-hfgyojyha3khfc4u3iakik-122377302501.us-east1.run.app"
+$env:VITE_API_BASE_URL="https://alexpressve-backend.onrender.com"
 npm run build
 
 # 3. Probar ventana de escritorio localmente

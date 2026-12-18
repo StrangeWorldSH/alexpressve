@@ -405,9 +405,9 @@ function toIsoDate(val: unknown): string {
   return new Date().toISOString();
 }
 
-const RAILWAY_BACKEND_URL = 'https://alexpressve-backend-production.up.railway.app';
-const DEFAULT_PACKAGED_BACKEND_URL = RAILWAY_BACKEND_URL;
-const FALLBACK_BACKEND_CANDIDATES = [RAILWAY_BACKEND_URL];
+const RENDER_BACKEND_URL = 'https://alexpressve-backend.onrender.com';
+const DEFAULT_PACKAGED_BACKEND_URL = RENDER_BACKEND_URL;
+const FALLBACK_BACKEND_CANDIDATES = [RENDER_BACKEND_URL];
 
 function buildTimeoutSignal(existingSignal: AbortSignal | null | undefined, timeoutMs: number): {
   signal: AbortSignal;

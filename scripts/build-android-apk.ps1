@@ -10,7 +10,7 @@ param(
   [ValidateSet('compradores', 'comercios', 'admin')]
   [string]$Modulo = 'compradores',
 
-  [string]$ApiBaseUrl = 'https://alexpressve-backend-production.up.railway.app',
+  [string]$ApiBaseUrl = 'https://alexpressve-backend.onrender.com',
 
   [ValidateSet('debug', 'release')]
   [string]$BuildType = 'debug'
