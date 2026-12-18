@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw, ShieldCheck } from 'lucide-react';
 
-export const TURNSTILE_SITE_KEY = '0x4AAAAAAGzNtLVDW4HazBgQ';
+export const TURNSTILE_SITE_KEY = '0x4AAAAAAG2hfbtemeJPaqYl';
 
 interface TurnstileApi {
   render: (

@@ -1483,7 +1483,7 @@ test('Mandatory 6-digit user security PIN: PBKDF2 hash/verify, owner-only Firest
   assert.equal(appCode.includes('sessionStorage.setItem(\'pinUnlocked'), false);
 });
 
-test('Cloudflare Turnstile CAPTCHA (0x4AAAAAAGzNtLVDW4HazBgQ) is mandatory on all login and registration forms and omitted on PIN gate', () => {
+test('Cloudflare Turnstile CAPTCHA (0x4AAAAAAG2hfbtemeJPaqYl) is mandatory on all login and registration forms and omitted on PIN gate', () => {
   const indexHtml = fs.readFileSync('index.html', 'utf8');
   assert.equal(
     indexHtml.includes('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'),
@@ -1494,7 +1494,7 @@ test('Cloudflare Turnstile CAPTCHA (0x4AAAAAAGzNtLVDW4HazBgQ) is mandatory on al
   assert.equal(envExample.includes('TURNSTILE_SECRET='), true);
 
   const turnstileComp = fs.readFileSync('src/components/TurnstileCaptcha.tsx', 'utf8');
-  assert.equal(turnstileComp.includes("export const TURNSTILE_SITE_KEY = '0x4AAAAAAGzNtLVDW4HazBgQ';"), true);
+  assert.equal(turnstileComp.includes("export const TURNSTILE_SITE_KEY = '0x4AAAAAAG2hfbtemeJPaqYl';"), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes("app.post('/api/security/verify-turnstile'"), true);
