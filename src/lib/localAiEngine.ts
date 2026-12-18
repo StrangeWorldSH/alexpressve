@@ -159,7 +159,16 @@ function hasWordMatch(normText: string, pattern: string): boolean {
   return new RegExp(`(?:^|\\s)(?:${pattern})(?=\\s|$)`).test(normText);
 }
 
+export interface LocalAiEngineResult {
+  reply: string;
+  matchedIntent: boolean;
+}
+
 export function generateLocalAiReply(params: LocalAiEngineInput): string {
+  return generateLocalAiResult(params).reply;
+}
+
+export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngineResult {
   const {
     message,
     history = [],
@@ -309,7 +318,7 @@ export function generateLocalAiReply(params: LocalAiEngineInput): string {
       `Sí, operando con normalidad sobre tu base de datos en tiempo real (${structured.stores.length} tienda(s), ${structured.products.length} producto(s)${rateNote}). Dime qué dato o cálculo quieres revisar.`,
       `Totalmente operativo en modo local y leyendo Firestore al instante.${adminExtra} Puedes preguntarme sobre tiendas, precios en Bs., pagos, Fiado o el estado de la plataforma.`,
     ];
-    return variants[turnVariant];
+    return { reply: variants[turnVariant], matchedIntent: true };
   }
 
   // 2. Saludo simple
@@ -330,9 +339,12 @@ export function generateLocalAiReply(params: LocalAiEngineInput): string {
         `¡Buenas! Todo listo en Consola Admin sobre Firestore en vivo (${structured.stores.length} tienda(s)${rateTxt}). Pídeme un reporte, cálculo en Bs., detalle de colas o cualquier duda.`,
         `¡Hola! IA Local activa sin APIs externas (${structured.stores.length} tienda(s), ${structured.products.length} producto(s)${rateTxt}). Dime en qué te ayudo.`,
       ];
-      return greetings[turnVariant];
+      return { reply: greetings[turnVariant], matchedIntent: true };
     }
-    return `¡Hola! Estoy conectado en vivo a AlExpressVE (${structured.stores.length} tienda(s) activa(s), ${structured.products.length} producto(s) con stock${rateTxt}). ¿Qué producto, tienda o duda quieres consultar?`;
+    return {
+      reply: `¡Hola! Estoy conectado en vivo a AlExpressVE (${structured.stores.length} tienda(s) activa(s), ${structured.products.length} producto(s) con stock${rateTxt}). ¿Qué producto, tienda o duda quieres consultar?`,
+      matchedIntent: true,
+    };
   }
 
   // 3. Crítica o reporte de bugs ("tiene muchos bugs", "son respuestas ya en el codigo", "repites")
@@ -343,11 +355,11 @@ export function generateLocalAiReply(params: LocalAiEngineInput): string {
 
   if (isCritiqueFeedback && responses.length === 0) {
     const variants = [
-      `Tienes razón en señalarlo: "funcionas" había activado por error el resumen de habilidades y el motor anterior usaba bloques rígidos. Ya ajusté las coincidencias exactas para responder directo según lo que escribas y cruzar tus preguntas en tiempo real contra Firestore (${structured.stores.length} tienda(s), ${structured.products.length} producto(s)${rate > 0 ? `, BCV Bs. ${rate.toFixed(2)}/USD` : ''}) sin depender de APIs pagas.`,
-      `Entendido. Para funcionar gratis y rápido sin APIs externas ni modelos pesados en la nube, combino análisis directo de tu intención con lectura real de Firestore (${databaseId}). Si además quieres generación abierta fuera del catálogo y reglas de AlExpressVE, al configurar una clave en API Keys entran como respaldo Groq, Gemini, OpenRouter, Mistral o Cerebras.`,
-      `Recibido, gracias por probarlo directo. Acabo de afinar la detección para no disparar textos largos cuando preguntas algo puntual; pruébame con una duda concreta (una tienda, un monto en $, colas pendientes o privacidad) y verifica la respuesta.`,
+      `Tienes razón en señalarlo: ahora respondo directo según lo que escribas y cruzo tus consultas en tiempo real contra Firestore (${structured.stores.length} tienda(s), ${structured.products.length} producto(s)${rate > 0 ? `, BCV Bs. ${rate.toFixed(2)}/USD` : ''}). Cuando hay claves activas de Groq, Gemini, OpenRouter, Mistral o Cerebras en el servidor, las consultas abiertas pasan automáticamente a esas IAs.`,
+      `Entendido. Para funcionar gratis sin APIs externas, primero intento resolver tu duda directamente con los datos reales de Firestore (${databaseId}). Si hay API keys configuradas (Groq, Gemini, OpenRouter, Mistral o Cerebras), tus preguntas abiertas se escalan automáticamente a ellas.`,
+      `Recibido, gracias por probarlo directo. Si necesitas respuestas generativas libres más allá de los datos de AlExpressVE, asegúrate de tener una clave activa (Groq o Gemini) en Consola Admin → API Keys o en las variables de entorno del servidor.`,
     ];
-    return variants[turnVariant];
+    return { reply: variants[turnVariant], matchedIntent: true };
   }
 
   // 4. Respuestas directas Sí/No a preguntas concretas del usuario
@@ -359,29 +371,53 @@ export function generateLocalAiReply(params: LocalAiEngineInput): string {
 
   if (isQuestionForm && responses.length === 0) {
     if (/(ver\s+(mi\s+)?pantalla|observ(as|ar)\s+(mi\s+)?pantalla|captur(as|ar)\s+pantalla|ves\s+por\s+la\s+camara|espi(as|ar))/.test(norm)) {
-      return 'No. Ni yo ni la aplicación capturamos, grabamos ni observamos tu pantalla, cámara ni entorno en ningún momento.';
+      return {
+        reply: 'No. Ni yo ni la aplicación capturamos, grabamos ni observamos tu pantalla, cámara ni entorno en ningún momento.',
+        matchedIntent: true,
+      };
     }
     if (/\b(cashea|stripe|paypal|zelle|binance|cripto|contra\s+entrega|efectivo)\b/.test(norm) && !/(donde\s+pago|metodos?\s+de\s+pago)/.test(norm)) {
       const mentioned = norm.match(/\b(cashea|stripe|paypal|zelle|binance|cripto|contra\s+entrega|efectivo)\b/)?.[1] || 'ese método';
-      return `No, AlExpressVE no opera con ${mentioned}. Los pagos oficiales son Pago Móvil, Transferencia bancaria a tasa BCV (con verificación administrativa) y la opción de Fiado en tiendas con delivery habilitado.`;
+      return {
+        reply: `No, AlExpressVE no opera con ${mentioned}. Los pagos oficiales son Pago Móvil, Transferencia bancaria a tasa BCV (con verificación administrativa) y la opción de Fiado en tiendas con delivery habilitado.`,
+        matchedIntent: true,
+      };
     }
     if (/(iniciar\s+sesion\s+con\s+google|entrar\s+con\s+google|login\s+con\s+google|reservar|apartar\s+productos)/.test(norm)) {
-      return 'No. En AlExpressVE no existe acceso con Google ni apartados/reservas de productos; el ingreso es por correo/teléfono y contraseña (con verificación OTP) y los pedidos se concretan por compra directa o Fiado con delivery.';
+      return {
+        reply: 'No. En AlExpressVE no existe acceso con Google ni apartados/reservas de productos; el ingreso es por correo/teléfono y contraseña (con verificación OTP) y los pedidos se concretan por compra directa o Fiado con delivery.',
+        matchedIntent: true,
+      };
     }
     if (/(puedes\s+(aprobar|rechazar|verificar|validar)|verificas\s+(cedula|rif|kyc|identidad|pagos|productos)|apruebas\s+productos)/.test(norm)) {
-      return 'No. La verificación de identidad (+18), biometría KYC, RIF SENIAT, aprobación de productos y validación de pagos la realizan exclusivamente administradores humanos desde la Consola Admin.';
+      return {
+        reply: 'No. La verificación de identidad (+18), biometría KYC, RIF SENIAT, aprobación de productos y validación de pagos la realizan exclusivamente administradores humanos desde la Consola Admin.',
+        matchedIntent: true,
+      };
     }
     if (/(puedes\s+(borrar|eliminar|modificar|editar|cambiar|escribir)|modificas\s+(datos|la\s+base))/.test(norm)) {
-      return 'No. Como asistente opero únicamente en modo lectura sobre Firestore: puedo consultar datos en vivo, pero nunca creo, modifico ni elimino registros por mi cuenta.';
+      return {
+        reply: 'No. Como asistente opero únicamente en modo lectura sobre Firestore: puedo consultar datos en vivo, pero nunca creo, modifico ni elimino registros por mi cuenta.',
+        matchedIntent: true,
+      };
     }
     if (/(cobras|cuesta\s+dinero|tengo\s+que\s+pagar|gasta(s)?\s+(saldo|tokens|dinero)|usa(s)?\s+api(\s+paga)?|necesita(s)?\s+api)/.test(norm) && !/api\s*key/.test(norm)) {
-      return 'No. Como IA Local corro directamente en el servidor de tu aplicación consultando Firestore sin usar claves pagas ni consumir créditos de APIs externas.';
+      return {
+        reply: 'No. Como IA Local corro directamente en el servidor de tu aplicación consultando Firestore sin usar claves pagas ni consumir créditos de APIs externas.',
+        matchedIntent: true,
+      };
     }
     if (/(tienes\s+acceso\s+a\s+(la\s+)?base|ves\s+(la\s+)?base\s+de\s+datos|lees\s+firestore|conectad[oa]\s+a\s+(la\s+)?base)/.test(norm)) {
-      return `Sí, leo en tiempo real tus colecciones autorizadas de Firestore (${structured.stores.length} tienda(s) activa(s), ${structured.products.length} producto(s) aprobados${rate > 0 ? `, tasa BCV Bs. ${rate.toFixed(2)}/USD` : ''}). En sesiones públicas jamás cargo métricas privadas de administración.`;
+      return {
+        reply: `Sí, leo en tiempo real tus colecciones autorizadas de Firestore (${structured.stores.length} tienda(s) activa(s), ${structured.products.length} producto(s) aprobados${rate > 0 ? `, tasa BCV Bs. ${rate.toFixed(2)}/USD` : ''}). En sesiones públicas jamás cargo métricas privadas de administración.`,
+        matchedIntent: true,
+      };
     }
     if (/(tienes\s+memoria|recuerdas\s+(lo\s+que\s+dije|la\s+conversacion)|guardas\s+(el\s+)?historial)/.test(norm)) {
-      return `Sí, tomo en cuenta los últimos mensajes de esta conversación abierta (${safeHistory.length} turno(s) hasta ahora) para entender seguimientos como "dime más" o "en bolívares", sin enviar tus chats a servidores de terceros.`;
+      return {
+        reply: `Sí, tomo en cuenta los últimos mensajes de esta conversación abierta (${safeHistory.length} turno(s) hasta ahora) para entender seguimientos como "dime más" o "en bolívares", sin enviar tus chats a servidores de terceros.`,
+        matchedIntent: true,
+      };
     }
   }
 
@@ -455,7 +491,7 @@ export function generateLocalAiReply(params: LocalAiEngineInput): string {
           '¡Perfecto! Aquí estoy para ayudarte con compras, pagos, Fiado o delivery.',
           '¡Genial! Escríbeme cuando necesites revisar algo más.',
         ];
-    return praiseReplies[turnVariant];
+    return { reply: praiseReplies[turnVariant], matchedIntent: true };
   }
 
   if (isUserIdentityIntent) {
@@ -736,6 +772,65 @@ export function generateLocalAiReply(params: LocalAiEngineInput): string {
     );
   }
 
+  // Cómo comprar paso a paso
+  if (/(como\s+compr|como\s+hago\s+un\s+pedido|pasos?\s+para\s+compr|quiero\s+compr|como\s+funciona\s+(el\s+carrito|la\s+compra|alexpressve)|usar\s+la\s+app)/.test(norm)) {
+    responses.push(
+      `Cómo comprar en AlExpressVE:\n` +
+        `1. Busca un producto (por texto, categoría o escáner de código de barras) o elige una tienda.\n` +
+        `2. Agrégalo al carrito (puedes combinar varias tiendas si tienen delivery activo).\n` +
+        `3. Elige Pago Móvil, Transferencia bancaria (tasa BCV) o Fiado (si el comercio tiene delivery) y confirma tu pedido.`
+    );
+  }
+
+  // Registro, inicio de sesión, recuperación, cambio de contraseña o PIN
+  if (/(registr|crear\s+cuenta|iniciar\s+sesion|entrar|login|contrasena|password|clave\s+de\s+acceso|\bpin\b|olvide|recuperar|otp|turnstile|captcha)/.test(norm) && !/api\s*key/.test(norm)) {
+    responses.push(
+      `Cuenta y seguridad: el registro es con correo/teléfono, contraseña (+18 en compradores) y verificación por código de 4 dígitos más captcha de seguridad. Una vez iniciada la sesión puedes cambiar tanto tu contraseña como tu PIN de 6 dígitos desde tu Perfil (comprador) o Configuración (comercio). Si olvidaste el PIN, usa la recuperación dual por correo/número.`
+    );
+  }
+
+  // Modo invitado
+  if (/\b(invitado|invitada|sin\s+cuenta|sin\s+registr|modo\s+demo|prueba|probar\s+sin)\b/.test(norm)) {
+    responses.push(
+      `Modo invitado: pulsa "Iniciar sesión como invitado" en la pantalla de entrada para explorar todas las tiendas reales, buscar productos, usar el escáner, mapas y filtros. En este modo las compras (Pago Móvil, Transferencia, Fiado y entrega), las reseñas, los favoritos, las rifas y el chat con tiendas se simulan localmente en tu dispositivo sin tocar la base de datos.`
+    );
+  }
+
+  // Rifas de productos
+  if (/\b(rifa|rifas|sorteo|sorteos|boleto|boletos|ganador)\b/.test(norm)) {
+    responses.push(
+      `Rifas en AlExpressVE: los comercios pueden crear rifas de productos con mínimo 50 números e imagen personalizada (incluso si aún no están verificados). Al cerrar, el vendedor elige el número ganador y la app envía notificación automática tanto a quien ganó como al resto de participantes.`
+    );
+  }
+
+  // Strikes y suspensión de vendedores
+  if (/\b(strike|strikes|sancion|suspendid[oa]|suspension|bloquear\s+ip|ip\s+bloqueada)\b/.test(norm)) {
+    responses.push(
+      `Strikes y seguridad: las cuentas de vendedor acumulan strikes visibles para los compradores. Al llegar a 3 strikes, la cuenta se suspende automáticamente y el comercio debe abrir un ticket con soporte humano. Si una IP fue bloqueada por administración, también puede solicitar revisión mediante ticket de asistencia.`
+    );
+  }
+
+  // Precio del vendedor (costo paquete + ganancia + 20% comisión)
+  if (/(precio\s+del\s+paquete|costo\s+del\s+paquete|margen\s+de\s+ganancia|porcentaje\s+de\s+ganancia|como\s+poner\s+precio|calcular\s+precio)/.test(norm)) {
+    responses.push(
+      `Cálculo de precio al publicar: primero ingresas el costo total del paquete del producto y el porcentaje de ganancia que deseas (por ejemplo 20%); la plataforma suma automáticamente ese margen más el 20% fijo de comisión de AlExpressVE para calcular el precio final.`
+    );
+  }
+
+  // Ubicación, mapas, horarios y buscador difuso de tiendas
+  if (/(ubicacion|mapa|google\s+maps|horario|horarios|abierto|cerrado|donde\s+queda|direccion)/.test(norm)) {
+    responses.push(
+      `Ubicación y horarios: cada tienda muestra un botón "Ver ubicación de la tienda" en Google Maps sin importar si tiene delivery o no, además de su estado Abierto/Cerrado según hora de Venezuela. En el apartado Tiendas hay un buscador que también sugiere nombres parecidos si te equivocas al escribir.`
+    );
+  }
+
+  // Soporte humano / ayuda / contacto / reclamo
+  if (/(soporte\s+humano|hablar\s+con\s+(un\s+)?(humano|admin|asesor|alguien)|necesito\s+ayuda|ayuda\s+urgente|contacto|contactar|reclamo|problema\s+con\s+mi|no\s+me\s+llego|estafa|denuncia)/.test(norm)) {
+    responses.push(
+      `Soporte humano: si necesitas atención directa de un administrador (por ejemplo reclamos, cuentas suspendidas, bloqueos de IP o pagos demorados), usa el botón "Hablar con soporte humano" o abre un ticket en este mismo Centro de Ayuda para que el equipo te responda.`
+    );
+  }
+
   // Búsqueda en catálogo / listado de tiendas / categorías (solo cuando el usuario busca o pregunta por catálogo)
   const stopWords = new Set([
     'que', 'cual', 'cuales', 'como', 'donde', 'cuando', 'cuanto', 'cuantos', 'cuantas', 'cuesta', 'vale', 'hay',
@@ -893,20 +988,26 @@ export function generateLocalAiReply(params: LocalAiEngineInput): string {
   }
 
   // Fallback conversacional natural para mensajes abiertos fuera de reglas específicas
+  let matchedIntent = true;
   if (responses.length === 0) {
+    matchedIntent = false;
     skipAntiRepetitionSuffix = true;
     const pCounts = structured.productStatusCounts;
-    const liveQuick = `${stats.storesCount} tienda(s), ${stats.productsCount} producto(s) aprobados${pCounts.pendingApproval > 0 ? ` (${pCounts.pendingApproval} por aprobar)` : ''}${rate > 0 ? `, BCV Bs. ${rate.toFixed(2)}/USD` : ''}`;
+    const extraCounts = [
+      pCounts.pendingApproval > 0 ? `${pCounts.pendingApproval} por aprobar` : '',
+      pCounts.outOfStock > 0 ? `${pCounts.outOfStock} sin stock` : '',
+    ].filter(Boolean);
+    const liveQuick = `${stats.storesCount} tienda(s), ${stats.productsCount} producto(s) aprobados${extraCounts.length ? ` (${extraCounts.join(', ')})` : ''}${rate > 0 ? `, BCV Bs. ${rate.toFixed(2)}/USD` : ''}`;
     const openReplies = isAdminUser
       ? [
-          `No tengo un dato específico en Firestore para responder exactamente a "${rawClean.slice(0, 60)}" porque trabajo solo con la base de datos y las reglas de AlExpressVE (${liveQuick}). Si buscas algún dato concreto —como tiendas, colas, pagos o cálculos en Bs.— dímelo directo.`,
-          `Como IA Local respondo únicamente sobre información real de Firestore y operativa de AlExpressVE (${liveQuick}). Pregúntame algo específico de la tienda, colas administrativas, tasas o flujos y te lo respondo al instante.`,
-          `Esa consulta abierta queda fuera de los registros de Firestore (${liveQuick}). Para respuestas generativas libres hacen falta las APIs de respaldo con clave activa; en local puedo darte cualquier métrica, conversión o regla exacta de la app.`,
+          `No encontré una coincidencia exacta en Firestore para "${rawClean.slice(0, 60)}" (${liveQuick}). Puedes preguntarme por colas pendientes, métricas de ventas, tiendas, conversiones en Bs. o reglas de la app. Para conversación libre sin límite, activa una clave de respaldo (Groq o Gemini) en API Keys.`,
+          `Ahora mismo no hay una IA generativa externa activa para responder de forma abierta a "${rawClean.slice(0, 60)}", así que consulto solo Firestore (${liveQuick}). Prueba preguntarme por un reporte, una tienda, un monto en dólares/bolívares o pendientes por aprobar.`,
+          `Esa consulta queda fuera de las reglas locales (${liveQuick}). Si deseas respuestas conversacionales amplias, configura Groq o Gemini en Consola Admin → API Keys o en las variables del servidor.`,
         ]
       : [
-          `Como asistente conectado solo a Firestore (${liveQuick}), puedo ayudarte con precios en dólares o bolívares, tiendas con delivery, cuentas de Pago Móvil, Fiado o estado de tus pedidos.`,
-          `No encontré una consulta concreta de tienda o pedido en "${rawClean.slice(0, 60)}". Pregúntame por algún producto, tienda activa, tasa BCV o método de pago y te doy el dato exacto.`,
-          `Estoy enfocado en los datos en vivo de AlExpressVE (${liveQuick}). Dime qué producto, tienda o duda sobre tus compras quieres revisar.`,
+          `No encontré una consulta directa en "${rawClean.slice(0, 60)}" (${liveQuick}). Puedo responderte ahora mismo sobre: tiendas activas, precios y conversión a tasa BCV, Pago Móvil/Transferencia, Fiado, cómo comprar, modo invitado, rifas, cambiar contraseña/PIN o estado de tus pedidos.`,
+          `Ahora estoy usando el motor local conectado a Firestore (${liveQuick}), por eso no pude interpretar "${rawClean.slice(0, 60)}". Pregúntame algo puntual —por ejemplo "¿qué tiendas tienen delivery?", "¿cuánto es $10 en bolívares?" o "¿cómo compro?"— y te respondo al instante.`,
+          `Dime qué necesitas revisar en AlExpressVE (${liveQuick}): buscar un producto, ver tiendas con delivery, calcular un monto a tasa BCV, dudas sobre Pago Móvil, Fiado, rifas o hablar con soporte humano.`,
         ];
     responses.push(openReplies[turnVariant]);
   }
@@ -925,7 +1026,10 @@ export function generateLocalAiReply(params: LocalAiEngineInput): string {
         ...q.details.tickets.map((x) => `Ticket: ${x}`),
       ];
       if (pendingItems.length > 0) {
-        return `${finalReply}\n\nPendientes concretos:\n• ${pendingItems.slice(0, 8).join('\n• ')}`;
+        return {
+          reply: `${finalReply}\n\nPendientes concretos:\n• ${pendingItems.slice(0, 8).join('\n• ')}`,
+          matchedIntent,
+        };
       }
     }
     const hints = [
@@ -936,5 +1040,5 @@ export function generateLocalAiReply(params: LocalAiEngineInput): string {
     finalReply = `${finalReply}\n\n${hints[turnVariant]}`;
   }
 
-  return finalReply;
+  return { reply: finalReply, matchedIntent };
 }

@@ -17,6 +17,7 @@ import {
 import {
   computeLocalAiOverlap,
   generateLocalAiReply,
+  generateLocalAiResult,
   normalizeLocalAiText,
   stemSpanishWord,
   type GroundedStructuredCatalog,
@@ -5014,8 +5015,31 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
             },
             headers
           );
-          if (qRes.ok) stats.connected = true;
-          productChunks.push(qRes.rows);
+          if (qRes.ok) {
+            stats.connected = true;
+            productChunks.push(qRes.rows);
+          } else {
+            const perStoreRows = await Promise.all(
+              chunk.map((uidItem) =>
+                runFirestoreQuery(
+                  {
+                    from: [{ collectionId: 'productos_alexpress' }],
+                    where: {
+                      fieldFilter: {
+                        field: { fieldPath: 'vendedor_uid' },
+                        op: 'EQUAL',
+                        value: { stringValue: uidItem },
+                      },
+                    },
+                    limit: 40,
+                  },
+                  headers
+                )
+              )
+            );
+            if (perStoreRows.some((r) => r.ok)) stats.connected = true;
+            productChunks.push(perStoreRows.flatMap((r) => r.rows));
+          }
         }
 
         const liveRate = rateInfo && rateInfo.rate > 0 ? rateInfo.rate : 0;
@@ -5586,6 +5610,40 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     return variants;
   }
 
+  function runLocalAiHelpQueryResult(params: {
+    message: string;
+    history?: Array<{ role?: string; text?: string }>;
+    grounded: Awaited<ReturnType<typeof buildGroundedCatalogContext>>;
+    isAdminUser: boolean;
+    context?: {
+      screen?: string;
+      userRole?: 'comprador' | 'vendedor' | 'admin';
+      docType?: string;
+      isAndroid?: boolean;
+      adminPanel?: boolean;
+    };
+    parsedMediaItems: Array<{
+      kind: 'image' | 'video' | 'audio' | 'document';
+      name: string;
+      mimeType: string;
+      data?: string;
+      textContent?: string;
+    }>;
+    textDocsNotes: string;
+  }): { reply: string; matchedIntent: boolean } {
+    void stemSpanishWord;
+    void computeLocalAiOverlap;
+    return generateLocalAiResult({
+      message: params.message,
+      history: params.history,
+      grounded: params.grounded,
+      isAdminUser: params.isAdminUser,
+      databaseId: FIRESTORE_DATABASE_ID,
+      parsedMediaItems: params.parsedMediaItems,
+      textDocsNotes: params.textDocsNotes,
+    });
+  }
+
   function runLocalAiHelpQuery(params: {
     message: string;
     history?: Array<{ role?: string; text?: string }>;
@@ -5607,17 +5665,8 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     }>;
     textDocsNotes: string;
   }): string {
-    void stemSpanishWord;
-    void computeLocalAiOverlap;
-    return generateLocalAiReply({
-      message: params.message,
-      history: params.history,
-      grounded: params.grounded,
-      isAdminUser: params.isAdminUser,
-      databaseId: FIRESTORE_DATABASE_ID,
-      parsedMediaItems: params.parsedMediaItems,
-      textDocsNotes: params.textDocsNotes,
-    });
+    void generateLocalAiReply;
+    return runLocalAiHelpQueryResult(params).reply;
   }
 
   app.post('/api/help-ai', async (req, res) => {
@@ -5794,19 +5843,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
     const orderedProviders = hasUserMedia
       ? getVisionProviderOrder(localAiState.activePrimary)
       : getProviderOrder(localAiState.activePrimary);
-    if (orderedProviders.length === 0) {
-      const totalConfiguredAll =
-        getConfiguredGroqKeys().length +
-        getConfiguredGeminiKeys().length +
-        EXTRA_PROVIDER_IDS.reduce((acc, id) => acc + getConfiguredExtraProviderKeys(id).length, 0);
-      res.status(503).json({
-        error:
-          totalConfiguredAll > 0
-            ? 'Las claves de IA configuradas fueron rechazadas o están suspendidas temporalmente. Prueba y establece la IA Local gratuita o verifica tus claves (Groq, Gemini, OpenRouter, Mistral, Cerebras) en Consola Admin → API Keys.'
-            : 'La IA de ayuda requiere activar la IA Local gratuita (Consola Admin → Probar IA Local → Establecer cambios) o configurar al menos un proveedor (Groq, Gemini, OpenRouter, Mistral o Cerebras).',
-      });
-      return;
-    }
+    const hasExternalProviders = orderedProviders.some((p) => p !== 'ia_local');
 
     const safeHistory = Array.isArray(history)
       ? history
@@ -5869,11 +5906,14 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
 4. En AlExpressVE existen pagos por adelantado (Pago Móvil y Transferencia a cuentas de AlExpressVE a tasa BCV) y la opción de Fiado en tiendas con delivery habilitado (que llega a Despensa → Fiados del comercio). NO existen apartados/reservas de productos, NO existe Stripe ni Cashea, ni acceso con Google. Todo comprador es 18+ y verificado por Administración.
 5. Si el usuario necesita atención de un administrador humano, puede usar "Hablar con soporte humano" o abrir un ticket desde el Centro de Ayuda.`;
 
+    const effectiveProviders: AiProviderId[] =
+      orderedProviders.length > 0 ? orderedProviders : hasUserMedia ? [] : ['ia_local'];
+    let localUnmatchedFallbackReply = '';
     const providerErrors: string[] = [];
-    for (const provider of orderedProviders) {
+    for (const provider of effectiveProviders) {
       try {
         if (provider === 'ia_local') {
-          const localReply = runLocalAiHelpQuery({
+          const localRes = runLocalAiHelpQueryResult({
             message: effectiveMessage,
             history,
             grounded,
@@ -5882,15 +5922,20 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
             parsedMediaItems,
             textDocsNotes,
           });
-          if (localReply) {
+          if (localRes.reply && (localRes.matchedIntent || !hasExternalProviders)) {
             res.json({
-              reply: localReply,
+              reply: localRes.reply,
               mode: isAdminUser ? 'admin' : 'text',
               isAdminMode: isAdminUser,
               provider: 'ia_local',
               dbGrounded: grounded.stats,
             });
             return;
+          }
+          if (localRes.reply && !localRes.matchedIntent && hasExternalProviders) {
+            // Keep unmatched local response only as a last resort if every cloud LLM fails
+            localUnmatchedFallbackReply = localRes.reply;
+            continue;
           }
           providerErrors.push('ia_local: EMPTY_RESPONSE');
         } else if (provider === 'groq') {
@@ -6176,6 +6221,31 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     }
 
     const combinedErr = providerErrors.join(' | ');
+    if (localUnmatchedFallbackReply) {
+      res.json({
+        reply: localUnmatchedFallbackReply,
+        mode: isAdminUser ? 'admin' : 'text',
+        isAdminMode: isAdminUser,
+        provider: 'ia_local',
+        dbGrounded: grounded.stats,
+      });
+      return;
+    }
+    if (orderedProviders.length === 0) {
+      const totalConfiguredAll =
+        getConfiguredGroqKeys().length +
+        getConfiguredGeminiKeys().length +
+        EXTRA_PROVIDER_IDS.reduce((acc, id) => acc + getConfiguredExtraProviderKeys(id).length, 0);
+      res.status(503).json({
+        error:
+          totalConfiguredAll > 0
+            ? 'Las claves de IA configuradas fueron rechazadas o están suspendidas temporalmente. Prueba y establece la IA Local gratuita o verifica tus claves (Groq, Gemini, OpenRouter, Mistral, Cerebras) en Consola Admin → API Keys.'
+            : 'La IA de ayuda requiere activar la IA Local gratuita (Consola Admin → Probar IA Local → Establecer cambios) o configurar al menos un proveedor (Groq, Gemini, OpenRouter, Mistral o Cerebras).',
+        detail: sanitizeAiErrorMessage(combinedErr),
+        dbGrounded: grounded.stats,
+      });
+      return;
+    }
     console.error('Error en /api/help-ai (multi-proveedor):', combinedErr);
     const isRateLimited = /429|RESOURCE_EXHAUSTED|quota|rate/i.test(combinedErr);
     const isAuthProblem =

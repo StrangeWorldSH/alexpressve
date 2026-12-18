@@ -1931,3 +1931,77 @@ test('Guest session ("Iniciar sesión como invitado") enables full marketplace s
   assert.equal(marketCode.includes('Simular Transferencia y compra'), true);
   assert.equal(marketCode.includes('Simular Fiado (Modo invitado)'), true);
 });
+
+test('Local AI flags unmatched queries for cloud LLM escalation and covers core marketplace questions locally', async () => {
+  const { generateLocalAiResult } = await import('../src/lib/localAiEngine.ts');
+  const grounded = {
+    summaryText: '',
+    stats: {
+      connected: true,
+      databaseId: 'ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702',
+      storesCount: 2,
+      productsCount: 0,
+      categoriesCount: 1,
+      exchangeRateUsd: 940.77,
+      userOrdersCount: 0,
+      despensaCount: 0,
+      ticketsCount: 0,
+      adminQueueCount: 0,
+    },
+    structured: {
+      exchangeRate: { rate: 940.77, source: 'BCV' },
+      payment: {
+        pagoMovilBank: 'Banco de Venezuela',
+        pagoMovilPhone: '0412-0000000',
+        pagoMovilDoc: 'J-12345678-9',
+        transferenciaBank: '',
+        transferenciaAccount: '',
+        transferenciaHolder: '',
+      },
+      categories: ['Alimentos'],
+      stores: [
+        { name: 'Bodega Central', verified: true, deliveryEnabled: true, deliveryMode: 'flat', rating: 4.5, reviewsCount: 3, address: 'Centro' },
+        { name: 'Mini Sol', verified: false, deliveryEnabled: false, deliveryMode: 'disabled', rating: 0, reviewsCount: 0, address: '' },
+      ],
+      products: [],
+      productStatusCounts: { approvedInStock: 0, pendingApproval: 0, outOfStock: 0, totalRaw: 0 },
+      buyerProfile: null,
+      merchantProfile: null,
+      userOrders: [],
+      despensaSales: [],
+      tickets: [],
+      refunds: [],
+      unreadNotifications: 0,
+      adminQueues: null,
+      adminMetrics: null,
+    },
+  };
+
+  const ask = (message: string) =>
+    generateLocalAiResult({
+      message,
+      history: [],
+      grounded,
+      isAdminUser: false,
+      databaseId: grounded.stats.databaseId,
+    });
+
+  // Core feature intents should match locally
+  assert.equal(ask('como compro en la app?').matchedIntent, true);
+  assert.equal(ask('que hace el modo invitado?').matchedIntent, true);
+  assert.equal(ask('como funcionan las rifas?').matchedIntent, true);
+  assert.equal(ask('cuantos strikes suspenden al vendedor?').matchedIntent, true);
+  assert.equal(ask('como cambio mi contraseña y PIN?').matchedIntent, true);
+  assert.equal(ask('necesito soporte humano').matchedIntent, true);
+
+  // Unmatched open-ended query should flag matchedIntent: false for server LLM escalation
+  const openRes = ask('cuentame un chiste sobre arepas');
+  assert.equal(openRes.matchedIntent, false);
+  assert.equal(openRes.reply.includes('Como asistente conectado solo a Firestore'), false);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('runLocalAiHelpQueryResult'), true);
+  assert.equal(serverCode.includes('localUnmatchedFallbackReply'), true);
+  assert.equal(serverCode.includes("op: 'EQUAL'"), true);
+});
+
