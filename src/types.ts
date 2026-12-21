@@ -151,8 +151,21 @@ export interface MerchantAccount {
     | 'verified_web_records'
     | 'valid_format_seniat_unreachable'
     | 'invalid_format'
-    | 'invalid_digit';
+    | 'invalid_digit'
+    | 'pending'
+    | 'verified'
+    | 'rejected'
+    | 'manual_review'
+    | 'unavailable';
   seniatTaxpayerName?: string | null;
+  fiscalStatus?: 'pending' | 'verified' | 'rejected' | 'manual_review' | 'unavailable';
+  fiscalTaxpayerType?: 'ordinario' | 'especial' | 'formal' | 'persona_natural' | 'sin_definir';
+  fiscalTradeName?: string | null;
+  fiscalAddress?: string | null;
+  fiscalEmail?: string | null;
+  fiscalSource?: string | null;
+  fiscalReference?: string | null;
+  fiscalCheckedAt?: string | null;
   phone: string;
   payoutBank: string;
   payoutPhone: string;
@@ -695,7 +708,16 @@ export interface SeniatVerificationResult {
     | 'verified_web_records'
     | 'valid_format_seniat_unreachable'
     | 'invalid_format'
-    | 'invalid_digit';
+    | 'invalid_digit'
+    | 'pending'
+    | 'verified'
+    | 'rejected'
+    | 'manual_review'
+    | 'unavailable';
+  fiscalStatus?: 'pending' | 'verified' | 'rejected' | 'manual_review' | 'unavailable';
+  officialVerificationAvailable?: boolean;
+  checkedAt?: string;
+  portalUrl?: string;
   taxpayerName: string | null;
   ivaAgent: string | null;
   ivaContributor: string | null;

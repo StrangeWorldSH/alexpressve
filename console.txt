@@ -269,6 +269,8 @@ service cloud.firestore {
         && data.tipo_documento in ['RIF', 'CEDULA']
         && data.rif_cedula is string && data.rif_cedula.size() >= 4 && data.rif_cedula.size() <= 30
         && data.seniat_status is string && data.seniat_status.size() >= 4 && data.seniat_status.size() <= 50
+        && !(data.seniat_status in ['verified', 'verified_seniat', 'verified_web_records'])
+        && data.get('fiscal_estado', 'pending') in ['pending', 'manual_review', 'unavailable', 'rejected']
         && data.seniat_razon_social is string && data.seniat_razon_social.size() <= 200
         && data.telefono is string && data.telefono.size() >= 7 && data.telefono.size() <= 25
         && data.email is string && data.email.size() >= 5 && data.email.size() <= 150
@@ -342,8 +344,12 @@ service cloud.firestore {
         && (!('verificacion_motivo_rechazo' in changed) || (data.verificacion_motivo_rechazo is string && data.verificacion_motivo_rechazo.size() <= 350))
         && (!('tipo_documento' in changed) || data.tipo_documento in ['RIF', 'CEDULA'])
         && (!('rif_cedula' in changed) || (data.rif_cedula is string && data.rif_cedula.size() >= 4 && data.rif_cedula.size() <= 30))
-        && (!('seniat_status' in changed) || (data.seniat_status is string && data.seniat_status.size() >= 4 && data.seniat_status.size() <= 50))
+        && (!('seniat_status' in changed) || (data.seniat_status is string && data.seniat_status.size() >= 4 && data.seniat_status.size() <= 50 && !(data.seniat_status in ['verified', 'verified_seniat', 'verified_web_records'])))
         && (!('seniat_razon_social' in changed) || (data.seniat_razon_social is string && data.seniat_razon_social.size() <= 200))
+        && (!('fiscal_tipo_contribuyente' in changed) || data.fiscal_tipo_contribuyente in ['ordinario', 'especial', 'formal', 'persona_natural', 'sin_definir'])
+        && (!('fiscal_nombre_comercial' in changed) || (data.fiscal_nombre_comercial is string && data.fiscal_nombre_comercial.size() <= 160))
+        && (!('fiscal_domicilio' in changed) || (data.fiscal_domicilio is string && data.fiscal_domicilio.size() <= 350))
+        && (!('fiscal_correo' in changed) || (data.fiscal_correo is string && data.fiscal_correo.size() <= 150))
         && (!('tipo_comercio' in changed) || data.tipo_comercio in ['SUPERMERCADO_GRANDE', 'PEQUENO_NEGOCIO'])
         && (!('ultimo_ip' in changed) || (data.ultimo_ip is string && data.ultimo_ip.size() <= 80));
     }
@@ -460,7 +466,7 @@ service cloud.firestore {
         && (!('foto_perfil' in changed) || (data.foto_perfil is string && data.foto_perfil.size() <= 500000))
         && (!('cuenta_suspendida' in changed) || data.cuenta_suspendida is bool)
         && (!('tipo_documento' in changed) || data.tipo_documento in ['RIF', 'CEDULA'])
-        && (!('seniat_status' in changed) || (data.seniat_status is string && data.seniat_status.size() >= 4 && data.seniat_status.size() <= 50));
+        && (!('seniat_status' in changed) || (data.seniat_status is string && data.seniat_status.size() >= 4 && data.seniat_status.size() <= 50 && !(data.seniat_status in ['verified', 'verified_seniat', 'verified_web_records'])));
     }
 
     function isValidSecurityDoc(data) {
@@ -1216,6 +1222,7 @@ service cloud.firestore {
               'secret_key_hash', 'secret_key_version', 'solicitud_eliminacion',
               'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
               'tipo_documento', 'rif_cedula', 'seniat_status', 'seniat_razon_social', 'tipo_comercio',
+              'fiscal_tipo_contribuyente', 'fiscal_nombre_comercial', 'fiscal_domicilio', 'fiscal_correo',
               'ultimo_ip', 'updated_at'
             ])
             && (
@@ -1228,12 +1235,14 @@ service cloud.firestore {
             && incoming().cuenta_suspendida is bool
             && incoming().estado_cuenta in ['activa', 'suspendida', 'eliminacion_solicitada']
             && incoming().get('estado_aprobacion', 'approved') in ['pending_review', 'approved', 'rejected']
+            && (!('fiscal_estado' in incoming()) || incoming().fiscal_estado in ['pending', 'verified', 'rejected', 'manual_review', 'unavailable'])
             && (!('strikes' in incoming()) || (incoming().strikes is int && incoming().strikes >= 0 && incoming().strikes <= 10))
             && (!('strike_motivo' in incoming()) || (incoming().strike_motivo is string && incoming().strike_motivo.size() <= 400))
             && (!('strike_historial' in incoming()) || (incoming().strike_historial is list && incoming().strike_historial.size() <= 25))
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'verificado', 'fecha_verificacion', 'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
               'estado_aprobacion', 'aprobado_admin', 'aprobacion_motivo',
+              'seniat_status', 'seniat_razon_social', 'fiscal_estado', 'fiscal_fuente', 'fiscal_referencia', 'fiscal_fecha_verificacion', 'fiscal_verificado_por_uid',
               'cuenta_suspendida', 'estado_cuenta', 'suspension_motivo', 'suspension_hasta',
               'strikes', 'strike_motivo', 'strike_historial',
               'updated_at'
@@ -2299,6 +2308,27 @@ service cloud.firestore {
     }
 
     // (Legacy raffle collections removed from rules; default deny protects historical data without deletion.)
+
+    // 19b. Fiscal drafts & documents (written exclusively by backend Admin SDK; immutable once issued)
+    match /documentos_fiscales/{docId} {
+      allow get: if isSignedIn() && isValidId(docId) && (
+        existing().comprador_uid == request.auth.uid
+        || (existing().emisor_tipo == 'comercio' && existing().emisor_uid == request.auth.uid)
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || (existing().emisor_tipo == 'comercio' && existing().emisor_uid == request.auth.uid)
+        || isAdmin()
+      );
+      allow create, update, delete: if false;
+    }
+
+    // 19c. RIF fiscal review audit log (append-only via backend Admin SDK; admin read-only)
+    match /auditoria_fiscal_rif/{auditId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
 
     // 20. Blocked IPs (Strictly Zero PII — point get allowed so client checks block state immediately)
     match /seguridad_ips_bloqueadas/{ipId} {

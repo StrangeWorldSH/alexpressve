@@ -76,6 +76,7 @@ import type {
 import { AlExpressLogoMark } from './AlExpressLogoMark';
 import { DeliveryProofModal } from './DeliveryProofModal';
 import { DespensaPanel } from './DespensaPanel';
+import { MerchantFiscalPanel } from './FiscalPanels';
 import { IdentityVerificationPanel } from './IdentityVerificationPanel';
 import { MerchantMessagingPanel } from './MerchantMessagingPanel';
 import { ProductStudio } from './ProductStudio';
@@ -1660,6 +1661,8 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                     </div>
                   )}
                 </div>
+
+                <MerchantFiscalPanel merchant={merchant} subOrders={subOrders} />
               </div>
             )}
 

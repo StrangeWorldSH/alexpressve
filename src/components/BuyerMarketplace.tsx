@@ -116,6 +116,7 @@ import type {
   VerifiedReview,
 } from '../types';
 import { AccountSecurityPanel } from './AccountSecurityPanel';
+import { BuyerInvoicesPanel } from './FiscalPanels';
 import { loadPublicPaymentMethods, type PaymentMethodsConfig } from './PaymentSettingsPanel';
 import { StoreChatModal, type StoreChatTarget } from './StoreChatModal';
 import { TermsModal } from './TermsModal';
@@ -298,7 +299,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [subOrders, setSubOrders] = useState<SubOrder[]>([]);
   const [fiadoOrders, setFiadoOrders] = useState<DespensaSaleRecord[]>([]);
   const [refunds, setRefunds] = useState<RefundRecord[]>([]);
-  const [ordersSubTab, setOrdersSubTab] = useState<'activos' | 'historial' | 'reembolsos'>('activos');
+  const [ordersSubTab, setOrdersSubTab] = useState<'activos' | 'historial' | 'reembolsos' | 'facturas'>('activos');
   const [guestReviews, setGuestReviews] = useState<VerifiedReview[]>(() =>
     isGuest ? readLocalJson<VerifiedReview[]>(GUEST_REVIEWS_KEY, []) : []
   );
@@ -4278,6 +4279,15 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 >
                   Reembolsos ({refunds.length})
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setOrdersSubTab('facturas')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
+                    ordersSubTab === 'facturas' ? 'bg-amber-400 text-slate-950' : 'text-slate-600'
+                  }`}
+                >
+                  Mis facturas
+                </button>
               </div>
             </div>
 
@@ -4359,7 +4369,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               </section>
             )}
 
-            {ordersSubTab !== 'reembolsos' &&
+            {ordersSubTab !== 'reembolsos' && ordersSubTab !== 'facturas' &&
               (ordersSubTab === 'activos' ? activeFiadoOrders : verifiedFiadoOrders).length > 0 && (
                 <section className="space-y-3">
                   <h2 className="font-display text-sm font-extrabold text-slate-950 flex items-center gap-2">
@@ -4487,7 +4497,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 </section>
               )}
 
-            {ordersSubTab !== 'reembolsos' ? (
+            {ordersSubTab === 'facturas' ? (
+              <BuyerInvoicesPanel subOrders={subOrders} />
+            ) : ordersSubTab !== 'reembolsos' ? (
               <div className="space-y-4">
                 {(ordersSubTab === 'activos' ? activeSubOrders : archivedSubOrders).length === 0 ? (
                   (ordersSubTab === 'activos' ? activeFiadoOrders : verifiedFiadoOrders).length === 0 ? (

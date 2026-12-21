@@ -12,11 +12,23 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { isAdminClaimOrBootstrap } from './server/firebaseAdmin.ts';
 import {
+  buildRifVerificationAuditEntry,
+  SENIAT_REGULATORY_BASELINE,
+  validateSeniatDocumentFormat,
+  type CanonicalFiscalStatus,
+  type RifVerificationAuditEntry,
+} from './server/fiscal.ts';
+import {
   parseStoreDeliveryConfigFromRaw,
   registerPhase2SecurityRoutes,
   type AuthedRequest,
   type VerifiedTokenClaims,
 } from './server/securityRoutes.ts';
+import {
+  InMemoryTurnstileReplayCache,
+  parseAllowedHostnames,
+  verifyTurnstileSiteverifyToken,
+} from './server/turnstile.ts';
 import {
   calculateStoreDeliveryFee,
   calculateSubOrderFinancials,
@@ -1569,203 +1581,14 @@ async function verifyMerchantIsAdminFromToken(idToken: string, uid: string): Pro
   }
 }
 
-// SENIAT Modulo-11 check digit calculation for Venezuelan RIFs
-function computeSeniatCheckDigit(letter: string, eightDigits: string): number {
-  const letterValues: Record<string, number> = {
-    V: 4,
-    E: 8,
-    J: 12,
-    C: 12,
-    P: 16,
-    G: 20,
-  };
-  const weights = [3, 2, 7, 6, 5, 4, 3, 2];
-  const base = letterValues[letter.toUpperCase()];
-  if (!base || !/^\d{8}$/.test(eightDigits)) return -1;
-  let sum = base;
-  for (let i = 0; i < 8; i++) {
-    sum += Number(eightDigits[i]) * weights[i];
-  }
-  const rem = 11 - (sum % 11);
-  return rem >= 10 ? 0 : rem;
-}
-
-function decodeXmlEntities(str: string): string {
-  return str
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .trim();
-}
-
-async function querySeniatPortal(rifNoDashes: string): Promise<{
-  taxpayerName: string | null;
-  ivaAgent: string | null;
-  ivaContributor: string | null;
-} | null> {
-  const urls = [
-    `http://contribuyente.seniat.gob.ve/getContribuyente/getrif?rif=${encodeURIComponent(rifNoDashes)}`,
-    `https://contribuyente.seniat.gob.ve/getContribuyente/getrif?rif=${encodeURIComponent(rifNoDashes)}`,
-  ];
-  try {
-    return await Promise.any(
-      urls.map(async (url) => {
-        const resp = await fetch(url, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (compatible; AlExpressVE/1.0)',
-            Accept: 'application/xml,text/xml,*/*',
-          },
-          signal: AbortSignal.timeout(3500),
-        });
-        if (!resp.ok) throw new Error('SENIAT status');
-        const buf = Buffer.from(await resp.arrayBuffer());
-        let xml = buf.toString('utf8');
-        if (xml.includes('\ufffd')) {
-          xml = buf.toString('latin1');
-        }
-        if (!xml || !/Nombre/i.test(xml)) throw new Error('Sin XML SENIAT');
-        const nameMatch = xml.match(/<(?:rif:)?Nombre[^>]*>([^<]+)<\/(?:rif:)?Nombre>/i);
-        if (!nameMatch?.[1]) throw new Error('Sin Nombre SENIAT');
-        const agentMatch = xml.match(
-          /<(?:rif:)?AgenteRetencionIVA[^>]*>([^<]+)<\/(?:rif:)?AgenteRetencionIVA>/i
-        );
-        const contribMatch = xml.match(
-          /<(?:rif:)?ContribuyenteIVA[^>]*>([^<]+)<\/(?:rif:)?ContribuyenteIVA>/i
-        );
-        return {
-          taxpayerName: decodeXmlEntities(nameMatch[1]),
-          ivaAgent: agentMatch?.[1] ? decodeXmlEntities(agentMatch[1]) : null,
-          ivaContributor: contribMatch?.[1] ? decodeXmlEntities(contribMatch[1]) : null,
-        };
-      })
-    );
-  } catch {
-    return null;
-  }
-}
-
+// SENIAT verification uses honest deterministic Modulo-11 format validation only.
+// Plaintext HTTP and undocumented legacy XML endpoint polling have been removed
+// so the server never overstates format checks as official SENIAT approval.
 async function verifyDocumentWithSeniat(
   docType: DocType,
   rawNumber: string
 ): Promise<SeniatVerificationResult> {
-  const compact = rawNumber.trim().toUpperCase().replace(/[.\s-]/g, '');
-
-  if (docType === 'RIF') {
-    const match = compact.match(/^([JVEGPC])(\d{6,8})(\d)$/);
-    if (!match) {
-      const looksLikeCedula = /^[VE]?\d{6,9}$/.test(compact);
-      return {
-        valid: false,
-        normalized: compact,
-        docType,
-        status: 'invalid_format',
-        taxpayerName: null,
-        ivaAgent: null,
-        ivaContributor: null,
-        source: 'format_check',
-        message: looksLikeCedula
-          ? 'Formato de RIF incompleto (falta la letra J/V/E/G/P o el dígito verificador final). Si es Cédula sin RIF, cambia el selector a "Cédula".'
-          : 'Formato de RIF inválido. Usa el formato J-12345678-9 (o V/E/G/P/C).',
-      };
-    }
-    const [, letter, rawBody, digitChar] = match;
-    const bodyDigits = rawBody.padStart(8, '0');
-    const normalized = `${letter}-${bodyDigits}-${digitChar}`;
-    const expectedDigit = computeSeniatCheckDigit(letter, bodyDigits);
-    if (expectedDigit !== Number(digitChar)) {
-      return {
-        valid: false,
-        normalized,
-        docType,
-        status: 'invalid_digit',
-        taxpayerName: null,
-        ivaAgent: null,
-        ivaContributor: null,
-        source: 'math_check',
-        message: `El dígito verificador del RIF ${normalized} no coincide con el cálculo oficial del SENIAT (debería terminar en -${expectedDigit}).`,
-      };
-    }
-
-    const portalResult = await querySeniatPortal(`${letter}${bodyDigits}${digitChar}`);
-    if (portalResult) {
-      return {
-        valid: true,
-        normalized,
-        docType,
-        status: 'verified_seniat',
-        taxpayerName: portalResult.taxpayerName,
-        ivaAgent: portalResult.ivaAgent,
-        ivaContributor: portalResult.ivaContributor,
-        source: 'seniat_xml',
-        message: `RIF verificado directamente en el portal del SENIAT: ${portalResult.taxpayerName}.`,
-      };
-    }
-
-    return {
-      valid: true,
-      normalized,
-      docType,
-      status: 'valid_format_seniat_unreachable',
-      taxpayerName: null,
-      ivaAgent: null,
-      ivaContributor: null,
-      source: 'math_check',
-      message: `RIF ${normalized} con formato y dígito verificador SENIAT válidos (el servidor público del SENIAT no respondió en línea en este momento).`,
-    };
-  }
-
-  const match = compact.match(/^([VE])?(\d{6,9})$/);
-  if (!match) {
-    return {
-      valid: false,
-      normalized: compact,
-      docType,
-      status: 'invalid_format',
-      taxpayerName: null,
-      ivaAgent: null,
-      ivaContributor: null,
-      source: 'format_check',
-      message: 'Formato de Cédula inválido. Usa V-12345678, E-12345678 o solo los dígitos.',
-    };
-  }
-  const letter = match[1] || 'V';
-  const numStr = match[2];
-  const normalized = `${letter}-${numStr}`;
-  const padded8 = numStr.padStart(8, '0').slice(-8);
-  const checkDigit = computeSeniatCheckDigit(letter, padded8);
-  const derivedRif = `${letter}-${padded8}-${checkDigit}`;
-  const derivedCompact = `${letter}${padded8}${checkDigit}`;
-
-  const portalResult = await querySeniatPortal(derivedCompact);
-  if (portalResult) {
-    return {
-      valid: true,
-      normalized,
-      derivedRif,
-      docType,
-      status: 'verified_seniat',
-      taxpayerName: portalResult.taxpayerName,
-      ivaAgent: portalResult.ivaAgent,
-      ivaContributor: portalResult.ivaContributor,
-      source: 'seniat_xml',
-      message: `Cédula validada y consultada en SENIAT (${derivedRif}): ${portalResult.taxpayerName}.`,
-    };
-  }
-
-  return {
-    valid: true,
-    normalized,
-    derivedRif,
-    docType,
-    status: 'valid_format_seniat_unreachable',
-    taxpayerName: null,
-    ivaAgent: null,
-    ivaContributor: null,
-    source: 'math_check',
-    message: `Cédula ${normalized} válida (RIF personal SENIAT ${derivedRif}; portal SENIAT no respondió en línea en este momento).`,
-  };
+  return validateSeniatDocumentFormat(docType, rawNumber);
 }
 
 function isPrivateIp(ip: string): boolean {
@@ -3053,6 +2876,8 @@ async function createApp() {
     });
   });
 
+  const turnstileReplayCache = new InMemoryTurnstileReplayCache();
+
   app.post('/api/security/verify-turnstile', async (req, res) => {
     if (!checkSimpleRateLimit('turnstile', req, 20, 60_000)) {
       res.status(429).json({ ok: false, error: 'Demasiados intentos CAPTCHA. Espera un minuto.' });
@@ -3064,96 +2889,20 @@ async function createApp() {
         : typeof req.body?.token === 'string'
           ? req.body.token
           : '';
-    const token = rawToken.trim();
-    const expectedAction = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
-
-    if (!token || token.length < 10 || token.length > 4096) {
-      res.status(400).json({
-        ok: false,
-        error: 'Completa la verificación CAPTCHA de Cloudflare antes de continuar.',
-      });
-      return;
-    }
-
-    const secret = (process.env.TURNSTILE_SECRET || '').trim();
-    if (!secret) {
-      if (process.env.NODE_ENV === 'production') {
-        res.status(503).json({
-          ok: false,
-          error: 'Verificación CAPTCHA no configurada en el servidor.',
-        });
-        return;
+    const outcome = await verifyTurnstileSiteverifyToken(
+      {
+        token: rawToken,
+        expectedAction: req.body?.action,
+        remoteIp: getClientIp(req),
+      },
+      {
+        secret: process.env.TURNSTILE_SECRET || '',
+        allowedHostnames: parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES),
+        isProduction: process.env.NODE_ENV === 'production',
+        replayCache: turnstileReplayCache,
       }
-      if (token.length < 20) {
-        res.status(400).json({
-          ok: false,
-          error: 'Token CAPTCHA inválido. Vuelve a completar la verificación.',
-        });
-        return;
-      }
-      res.json({
-        ok: true,
-        verified: true,
-        action: expectedAction || undefined,
-        mode: 'dev_challenge_without_secret',
-      });
-      return;
-    }
-
-    try {
-      const formBody = new URLSearchParams({
-        secret,
-        response: token,
-      });
-      const remoteIp = getClientIp(req);
-      if (remoteIp && remoteIp !== 'unknown') {
-        formBody.set('remoteip', remoteIp);
-      }
-
-      const verifyResp = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: formBody,
-        signal: AbortSignal.timeout(8000),
-      });
-
-      const outcome = (await verifyResp.json().catch(() => ({}))) as {
-        success?: boolean;
-        action?: string;
-        hostname?: string;
-        'error-codes'?: string[];
-      };
-
-      if (!verifyResp.ok || outcome.success !== true) {
-        res.status(403).json({
-          ok: false,
-          error: 'Verificación CAPTCHA rechazada o expirada. Completa el desafío nuevamente.',
-          codes: outcome['error-codes'] || [],
-        });
-        return;
-      }
-
-      if (expectedAction && outcome.action && outcome.action !== expectedAction) {
-        res.status(403).json({
-          ok: false,
-          error: 'La verificación CAPTCHA no corresponde a esta operación. Recarga el desafío.',
-        });
-        return;
-      }
-
-      res.json({
-        ok: true,
-        verified: true,
-        action: outcome.action || expectedAction || undefined,
-        hostname: outcome.hostname || undefined,
-      });
-    } catch (err) {
-      console.error('Turnstile siteverify error:', err);
-      res.status(502).json({
-        ok: false,
-        error: 'No se pudo validar el CAPTCHA con Cloudflare en este momento. Intenta de nuevo.',
-      });
-    }
+    );
+    res.status(outcome.httpStatus).json(outcome.body);
   });
 
   app.post('/api/admin/device-lock/verify', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
@@ -4870,6 +4619,16 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     res.json(buildOsmFallback());
   });
 
+  app.get('/api/fiscal/status', (_req, res) => {
+    const hasSecret = Boolean((process.env.TURNSTILE_SECRET || '').trim());
+    const configuredHostnames = parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES);
+    res.json({
+      turnstileConfigured: hasSecret,
+      turnstileHostnamesConfigured: configuredHostnames.length > 0,
+      seniat: SENIAT_REGULATORY_BASELINE,
+    });
+  });
+
   app.post('/api/seniat/verify', async (req, res) => {
     if (!checkSimpleRateLimit('seniat', req, 15, 60_000)) {
       res.status(429).json({ error: 'Demasiadas consultas fiscales seguidas. Espera un minuto.' });
@@ -4882,6 +4641,71 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     }
     const result = await verifyDocumentWithSeniat(docType, docNumber);
     res.json(result);
+  });
+
+  app.post('/api/fiscal/admin/review-rif', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({
+        error: 'Solo administradores autorizados pueden registrar la revisión fiscal de un RIF.',
+      });
+      return;
+    }
+    const body = (req.body || {}) as {
+      rifNormalized?: string;
+      docType?: DocType;
+      previousStatus?: CanonicalFiscalStatus;
+      newStatus?: CanonicalFiscalStatus;
+      source?: RifVerificationAuditEntry['source'];
+      reference?: string;
+      notes?: string;
+    };
+    if (body.docType !== 'RIF' && body.docType !== 'CEDULA') {
+      res.status(400).json({ error: 'Tipo de documento inválido.' });
+      return;
+    }
+    const allowedStatuses: CanonicalFiscalStatus[] = [
+      'pending',
+      'verified',
+      'rejected',
+      'manual_review',
+      'unavailable',
+    ];
+    if (!body.newStatus || !allowedStatuses.includes(body.newStatus)) {
+      res.status(400).json({ error: 'Estado fiscal inválido.' });
+      return;
+    }
+    const allowedSources: RifVerificationAuditEntry['source'][] = [
+      'seniat_portal_manual',
+      'admin_manual_review',
+      'authorized_provider',
+    ];
+    const source: RifVerificationAuditEntry['source'] =
+      body.source && allowedSources.includes(body.source) ? body.source : 'seniat_portal_manual';
+    try {
+      const entry = buildRifVerificationAuditEntry({
+        rifNormalized: String(body.rifNormalized || ''),
+        docType: body.docType,
+        previousStatus:
+          body.previousStatus && allowedStatuses.includes(body.previousStatus)
+            ? body.previousStatus
+            : 'pending',
+        newStatus: body.newStatus,
+        source,
+        reference: body.reference,
+        notes: body.notes,
+        actorUid: uid,
+        actorRole: role.isSuperAdmin ? 'super_admin' : 'admin',
+      });
+      res.json({ ok: true, audit: entry });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'No se pudo validar la revisión fiscal.',
+      });
+    }
   });
 
   const helpRateLimit = new Map<string, { count: number; resetAt: number }>();

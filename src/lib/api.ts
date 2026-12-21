@@ -2730,11 +2730,13 @@ export async function verifySeniat(docType: DocType, docNumber: string): Promise
         normalized,
         docType,
         status: 'valid_format_seniat_unreachable',
+        fiscalStatus: 'pending',
+        officialVerificationAvailable: false,
         taxpayerName: null,
         ivaAgent: null,
         ivaContributor: null,
         source: 'math_check',
-        message: `RIF ${normalized} validado según algoritmo oficial SENIAT.`,
+        message: `Formato y dígito verificador de RIF ${normalized} válidos. Estado: pendiente de verificación manual en declaraciones.seniat.gob.ve.`,
       };
     }
 
@@ -2745,6 +2747,8 @@ export async function verifySeniat(docType: DocType, docNumber: string): Promise
         normalized: docNumber.trim().toUpperCase(),
         docType,
         status: 'invalid_format',
+        fiscalStatus: 'rejected',
+        officialVerificationAvailable: false,
         taxpayerName: null,
         ivaAgent: null,
         ivaContributor: null,
@@ -2763,11 +2767,13 @@ export async function verifySeniat(docType: DocType, docNumber: string): Promise
       derivedRif: `${letter}-${body}-${derivedDigit}`,
       docType,
       status: 'valid_format_seniat_unreachable',
+      fiscalStatus: 'pending',
+      officialVerificationAvailable: false,
       taxpayerName: null,
       ivaAgent: null,
       ivaContributor: null,
       source: 'math_check',
-      message: `Cédula ${normalized} validada.`,
+      message: `Formato de Cédula ${normalized} válido (pendiente de verificación manual).`,
     };
   }
 }
@@ -10151,11 +10157,8 @@ export async function verifyTurnstileCaptcha(token: string, action: string): Pro
     }
   } catch (err) {
     const e = err as Error & { status?: number; isBackendOffline?: boolean };
-    if (isStaticNoBackendHost() && e?.isBackendOffline && cleanToken.length >= 20) {
-      return;
-    }
     throw new Error(
-      e?.message || 'No se pudo validar el CAPTCHA de Cloudflare. Intenta nuevamente.'
+      e?.message || 'No se pudo validar el CAPTCHA de Cloudflare con el servidor. Intenta nuevamente.'
     );
   }
 }

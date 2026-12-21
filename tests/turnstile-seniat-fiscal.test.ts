@@ -1,0 +1,518 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { test } from 'node:test';
+import {
+  assertFiscalEmissionAllowed,
+  buildPlatformCommissionReceipt,
+  buildRifVerificationAuditEntry,
+  buildSubOrderFiscalDraft,
+  canModifyFiscalDocument,
+  canUserReadFiscalDocument,
+  computeSeniatCheckDigit,
+  SENIAT_REGULATORY_BASELINE,
+  validateSeniatDocumentFormat,
+} from '../server/fiscal.ts';
+import {
+  InMemoryTurnstileReplayCache,
+  parseAllowedHostnames,
+  TURNSTILE_MAX_TOKEN_LENGTH,
+  TURNSTILE_SITE_KEY,
+  verifyTurnstileSiteverifyToken,
+} from '../server/turnstile.ts';
+
+function makeValidRif(letter: string, eightDigits: string): string {
+  const digit = computeSeniatCheckDigit(letter, eightDigits);
+  assert.ok(digit >= 0 && digit <= 9);
+  return `${letter}-${eightDigits}-${digit}`;
+}
+
+function makeMockFetch(
+  status: number,
+  body: unknown,
+  onCall?: (url: string, init?: RequestInit) => void
+): typeof fetch {
+  return (async (url: string | URL | Request, init?: RequestInit) => {
+    onCall?.(String(url), init);
+    return new Response(typeof body === 'string' ? body : JSON.stringify(body), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+}
+
+// ---------------------------------------------------------------------------
+// 1. CLOUDFLARE TURNSTILE (mocked fetch — NOT production token verification)
+// ---------------------------------------------------------------------------
+
+test('Turnstile: reuses existing site key and normalizes hostnames without wildcards', () => {
+  assert.equal(TURNSTILE_SITE_KEY, '0x4AAAAAAG2iseUbkhi2g8ma');
+  const parsed = parseAllowedHostnames(
+    'https://StrangeWorldSH.github.io/alexpressve, *, *.github.io, alexpressve-backend.onrender.com:443, localhost'
+  );
+  assert.deepEqual(parsed, [
+    'strangeworldsh.github.io',
+    'alexpressve-backend.onrender.com',
+    'localhost',
+  ]);
+});
+
+test('Turnstile: rejects missing, too-short, and >2048-char tokens', async () => {
+  const deps = {
+    secret: 'test-secret-not-real',
+    allowedHostnames: ['strangeworldsh.github.io'],
+    isProduction: true,
+    fetchFn: makeMockFetch(200, { success: true }),
+  };
+
+  for (const bad of ['', null, undefined, 'short', 'x'.repeat(TURNSTILE_MAX_TOKEN_LENGTH + 1)]) {
+    const out = await verifyTurnstileSiteverifyToken(
+      { token: bad, expectedAction: 'buyer_register' },
+      deps
+    );
+    assert.equal(out.httpStatus, 400);
+    assert.equal(out.body.ok, false);
+  }
+});
+
+test('Turnstile: rejects unknown expectedAction', async () => {
+  const out = await verifyTurnstileSiteverifyToken(
+    { token: 'a'.repeat(40), expectedAction: 'evil_action' },
+    {
+      secret: 'test-secret-not-real',
+      allowedHostnames: ['strangeworldsh.github.io'],
+      isProduction: true,
+      fetchFn: makeMockFetch(200, { success: true }),
+    }
+  );
+  assert.equal(out.httpStatus, 400);
+  assert.equal(out.body.ok, false);
+});
+
+test('Turnstile: fails closed when TURNSTILE_SECRET is missing (dev and prod)', async () => {
+  for (const isProduction of [false, true]) {
+    const out = await verifyTurnstileSiteverifyToken(
+      { token: 'valid_len_token_1234567890', expectedAction: 'buyer_register' },
+      {
+        secret: '',
+        allowedHostnames: ['strangeworldsh.github.io'],
+        isProduction,
+      }
+    );
+    assert.equal(out.httpStatus, 503);
+    assert.equal(out.body.ok, false);
+  }
+});
+
+test('Turnstile: fails closed in production when TURNSTILE_HOSTNAMES is empty', async () => {
+  const out = await verifyTurnstileSiteverifyToken(
+    { token: 'valid_len_token_1234567890', expectedAction: 'buyer_register' },
+    {
+      secret: 'test-secret-not-real',
+      allowedHostnames: [],
+      isProduction: true,
+    }
+  );
+  assert.equal(out.httpStatus, 503);
+  assert.equal(out.body.ok, false);
+});
+
+test('Turnstile: accepts valid response, verifies form encoding, and blocks replay', async () => {
+  const cache = new InMemoryTurnstileReplayCache(60_000, 100);
+  let calls = 0;
+  let capturedUrl = '';
+  let capturedContentType = '';
+  const mockFetch = makeMockFetch(
+    200,
+    {
+      success: true,
+      action: 'buyer_register',
+      hostname: 'strangeworldsh.github.io',
+    },
+    (url, init) => {
+      calls += 1;
+      capturedUrl = url;
+      capturedContentType = String((init?.headers as Record<string, string>)?.['Content-Type'] || '');
+    }
+  );
+
+  const deps = {
+    secret: 'super-secret-value-never-returned',
+    allowedHostnames: ['strangeworldsh.github.io'],
+    isProduction: true,
+    fetchFn: mockFetch,
+    replayCache: cache,
+  };
+
+  const first = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_unique_1234567890_abcdef', expectedAction: 'buyer_register', remoteIp: '1.2.3.4' },
+    deps
+  );
+  assert.equal(first.httpStatus, 200);
+  assert.equal(first.body.ok, true);
+  assert.equal(first.body.verified, true);
+  assert.equal(first.body.action, 'buyer_register');
+  assert.equal(first.body.hostname, 'strangeworldsh.github.io');
+  assert.equal(capturedUrl, 'https://challenges.cloudflare.com/turnstile/v0/siteverify');
+  assert.equal(capturedContentType, 'application/x-www-form-urlencoded');
+  assert.ok(!JSON.stringify(first).includes('super-secret-value-never-returned'));
+  assert.ok(!JSON.stringify(first).includes('tok_unique_1234567890_abcdef'));
+
+  // Replay attempt must be blocked locally without calling Cloudflare again.
+  const replay = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_unique_1234567890_abcdef', expectedAction: 'buyer_register' },
+    deps
+  );
+  assert.equal(replay.httpStatus, 403);
+  assert.equal(replay.body.ok, false);
+  assert.deepEqual(replay.body.codes, ['replay-detected']);
+  assert.equal(calls, 1);
+});
+
+test('Turnstile: rejects missing or mismatched action', async () => {
+  for (const returnedAction of [undefined, '', 'buyer_login']) {
+    const out = await verifyTurnstileSiteverifyToken(
+      { token: `tok_action_${Math.random().toString(36).slice(2)}_12345`, expectedAction: 'buyer_register' },
+      {
+        secret: 'test-secret',
+        allowedHostnames: ['strangeworldsh.github.io'],
+        isProduction: true,
+        fetchFn: makeMockFetch(200, {
+          success: true,
+          action: returnedAction,
+          hostname: 'strangeworldsh.github.io',
+        }),
+      }
+    );
+    assert.equal(out.httpStatus, 403);
+    assert.equal(out.body.ok, false);
+  }
+});
+
+test('Turnstile: rejects unauthorized hostname', async () => {
+  const out = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_bad_host_1234567890', expectedAction: 'signup' },
+    {
+      secret: 'test-secret',
+      allowedHostnames: ['strangeworldsh.github.io'],
+      isProduction: true,
+      fetchFn: makeMockFetch(200, {
+        success: true,
+        action: 'signup',
+        hostname: 'attacker.example.com',
+      }),
+    }
+  );
+  assert.equal(out.httpStatus, 403);
+  assert.equal(out.body.ok, false);
+});
+
+test('Turnstile: handles timeout-or-duplicate and secret errors without leaking secret', async () => {
+  const cache = new InMemoryTurnstileReplayCache();
+  const expired = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_expired_1234567890', expectedAction: 'buyer_register' },
+    {
+      secret: 'top-secret-xyz',
+      allowedHostnames: ['strangeworldsh.github.io'],
+      isProduction: true,
+      replayCache: cache,
+      fetchFn: makeMockFetch(200, {
+        success: false,
+        'error-codes': ['timeout-or-duplicate'],
+      }),
+    }
+  );
+  assert.equal(expired.httpStatus, 403);
+  assert.equal(cache.size(), 1);
+
+  const badSecret = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_bad_secret_1234567890', expectedAction: 'buyer_register' },
+    {
+      secret: 'top-secret-xyz',
+      allowedHostnames: ['strangeworldsh.github.io'],
+      isProduction: true,
+      fetchFn: makeMockFetch(200, {
+        success: false,
+        'error-codes': ['invalid-input-secret'],
+      }),
+    }
+  );
+  assert.equal(badSecret.httpStatus, 503);
+  assert.ok(!JSON.stringify(badSecret).includes('top-secret-xyz'));
+});
+
+test('Turnstile: fails closed on Cloudflare HTTP 500, invalid JSON, and network failure', async () => {
+  const deps = {
+    secret: 'test-secret',
+    allowedHostnames: ['strangeworldsh.github.io'],
+    isProduction: true,
+  };
+
+  const http500 = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_500_1234567890', expectedAction: 'signup' },
+    { ...deps, fetchFn: makeMockFetch(500, 'Internal error') }
+  );
+  assert.equal(http500.httpStatus, 502);
+  assert.equal(http500.body.ok, false);
+
+  const badJson = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_json_1234567890', expectedAction: 'signup' },
+    { ...deps, fetchFn: makeMockFetch(200, 'not-json') }
+  );
+  assert.equal(badJson.httpStatus, 502);
+  assert.equal(badJson.body.ok, false);
+
+  const netErr = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_net_1234567890', expectedAction: 'signup' },
+    {
+      ...deps,
+      fetchFn: (async () => {
+        throw new Error('ECONNRESET');
+      }) as typeof fetch,
+    }
+  );
+  assert.equal(netErr.httpStatus, 502);
+  assert.equal(netErr.body.ok, false);
+});
+
+// ---------------------------------------------------------------------------
+// 2. SENIAT RIF VALIDATION & ANTI-SPOOFING
+// ---------------------------------------------------------------------------
+
+test('SENIAT RIF: valid Modulo-11 returns pending, NEVER verified', () => {
+  const rif = makeValidRif('J', '12345678');
+  const res = validateSeniatDocumentFormat('RIF', rif);
+  assert.equal(res.valid, true);
+  assert.equal(res.normalized, rif);
+  assert.equal(res.fiscalStatus, 'pending');
+  assert.equal(res.officialVerificationAvailable, false);
+  assert.equal(res.source, 'math_check');
+  assert.notEqual(res.status, 'verified_seniat');
+  assert.notEqual(res.status, 'verified');
+});
+
+test('SENIAT RIF: rejects invalid format and invalid check digit', () => {
+  const badFmt = validateSeniatDocumentFormat('RIF', '12345');
+  assert.equal(badFmt.valid, false);
+  assert.equal(badFmt.status, 'invalid_format');
+  assert.equal(badFmt.fiscalStatus, 'rejected');
+
+  const expected = computeSeniatCheckDigit('J', '12345678');
+  const wrongDigit = (expected + 1) % 10;
+  const badDigit = validateSeniatDocumentFormat('RIF', `J-12345678-${wrongDigit}`);
+  assert.equal(badDigit.valid, false);
+  assert.equal(badDigit.status, 'invalid_digit');
+  assert.equal(badDigit.fiscalStatus, 'rejected');
+});
+
+test('SENIAT Cédula: derives personal RIF and remains pending manual review', () => {
+  const res = validateSeniatDocumentFormat('CEDULA', 'V-12345678');
+  assert.equal(res.valid, true);
+  assert.equal(res.normalized, 'V-12345678');
+  assert.equal(res.derivedRif, makeValidRif('V', '12345678'));
+  assert.equal(res.fiscalStatus, 'pending');
+  assert.equal(res.officialVerificationAvailable, false);
+});
+
+test('SENIAT RIF review RBAC: blocks merchant/buyer spoofing and weak admin evidence', () => {
+  const rif = makeValidRif('J', '30123456');
+
+  assert.throws(() =>
+    buildRifVerificationAuditEntry({
+      rifNormalized: rif,
+      docType: 'RIF',
+      previousStatus: 'pending',
+      newStatus: 'verified',
+      source: 'seniat_portal_manual',
+      reference: 'REF-12345',
+      actorUid: 'merchant-1',
+      actorRole: 'merchant',
+    })
+  );
+
+  assert.throws(() =>
+    buildRifVerificationAuditEntry({
+      rifNormalized: rif,
+      docType: 'RIF',
+      previousStatus: 'pending',
+      newStatus: 'rejected',
+      source: 'admin_manual_review',
+      actorUid: 'buyer-1',
+      actorRole: 'buyer',
+    })
+  );
+
+  assert.throws(() =>
+    buildRifVerificationAuditEntry({
+      rifNormalized: rif,
+      docType: 'RIF',
+      previousStatus: 'pending',
+      newStatus: 'verified',
+      source: 'math_check',
+      reference: 'REF-12345',
+      actorUid: 'admin-1',
+      actorRole: 'admin',
+    })
+  );
+
+  assert.throws(() =>
+    buildRifVerificationAuditEntry({
+      rifNormalized: rif,
+      docType: 'RIF',
+      previousStatus: 'pending',
+      newStatus: 'verified',
+      source: 'seniat_portal_manual',
+      reference: '',
+      actorUid: 'admin-1',
+      actorRole: 'admin',
+    })
+  );
+
+  const ok = buildRifVerificationAuditEntry({
+    rifNormalized: rif,
+    docType: 'RIF',
+    previousStatus: 'pending',
+    newStatus: 'verified',
+    source: 'seniat_portal_manual',
+    reference: 'SENIAT-CONSULTA-2026-001',
+    notes: 'Validado manualmente en declaraciones.seniat.gob.ve',
+    actorUid: 'admin-1',
+    actorRole: 'admin',
+  });
+  assert.equal(ok.newStatus, 'verified');
+  assert.equal(ok.reference, 'SENIAT-CONSULTA-2026-001');
+  // Manual portal check is recorded honestly as NOT automated authorized API verification
+  assert.equal(ok.officialVerification, false);
+});
+
+// ---------------------------------------------------------------------------
+// 3. FISCAL DRAFTS, MULTI-STORE ISOLATION & REGULATORY BASELINE
+// ---------------------------------------------------------------------------
+
+test('Fiscal emission blocked without imprenta digital and confirmed legal/tax rules', () => {
+  assert.equal(SENIAT_REGULATORY_BASELINE.officialDigitalEmissionEnabled, false);
+  assert.equal(SENIAT_REGULATORY_BASELINE.officialRifRestApiAvailable, false);
+  const regIds = SENIAT_REGULATORY_BASELINE.regulations.map((r) => r.id);
+  assert.ok(regIds.includes('SNAT/2024/000102'));
+  assert.ok(regIds.includes('SNAT/2024/000121'));
+  assert.ok(regIds.includes('SNAT/2026/00093'));
+
+  assert.throws(() =>
+    assertFiscalEmissionAllowed({
+      officialEmissionEnabled: false,
+      imprentaDigitalConfigured: false,
+      taxRulesConfirmed: false,
+    })
+  );
+  assert.throws(() =>
+    assertFiscalEmissionAllowed({
+      officialEmissionEnabled: true,
+      imprentaDigitalConfigured: false,
+      companyRif: makeValidRif('J', '12345678'),
+      taxRulesConfirmed: true,
+    })
+  );
+});
+
+test('Fiscal draft preserves 20/80/0 rule, isolates store issuer, and never fabricates fiscal numbers', () => {
+  const rif = makeValidRif('J', '40112233');
+  const draft = buildSubOrderFiscalDraft({
+    subOrderId: 'sub_12345',
+    purchaseId: 'pur_999',
+    buyerUid: 'buyer_a',
+    merchantId: 'merchant_1',
+    merchantStoreName: 'Bodega Central',
+    merchantRif: rif,
+    productsSubtotalUsd: 100,
+    deliveryFeeUsd: 10,
+    items: [
+      {
+        productId: 'p1',
+        merchantId: 'merchant_1',
+        title: 'Harina PAN',
+        quantity: 10,
+        unitPriceUsd: 10,
+      },
+    ],
+  });
+
+  assert.equal(draft.isLegallyValidFiscalInvoice, false);
+  assert.equal(draft.numeroFacturaFiscal, null);
+  assert.equal(draft.numeroControlFiscal, null);
+  assert.equal(draft.imprentaDigitalAutorizada, null);
+  assert.equal(draft.ivaRate, null);
+  assert.equal(draft.ivaAmountUsd, null);
+  assert.equal(draft.taxBreakdownStatus, 'pendiente_configuracion_fiscal');
+  assert.equal(draft.alexpressCommissionUsd, 20);
+  assert.equal(draft.merchantNetProductsUsd, 80);
+  assert.equal(draft.deliveryFeeUsd, 10);
+  assert.equal(draft.deliveryCommissionRate, 0);
+
+  // Mixing two merchants into one issuer draft MUST throw
+  assert.throws(() =>
+    buildSubOrderFiscalDraft({
+      subOrderId: 'sub_mixed',
+      purchaseId: 'pur_999',
+      buyerUid: 'buyer_a',
+      merchantId: 'merchant_1',
+      merchantStoreName: 'Bodega Central',
+      productsSubtotalUsd: 50,
+      deliveryFeeUsd: 5,
+      items: [
+        { productId: 'p1', merchantId: 'merchant_1', title: 'Item A', quantity: 1, unitPriceUsd: 25 },
+        { productId: 'p2', merchantId: 'merchant_2', title: 'Item B', quantity: 1, unitPriceUsd: 25 },
+      ],
+    })
+  );
+
+  // Separate platform commission receipt strictly covers 20% of products only (0% delivery)
+  const comm = buildPlatformCommissionReceipt({
+    subOrderId: 'sub_12345',
+    purchaseId: 'pur_999',
+    merchantId: 'merchant_1',
+    merchantStoreName: 'Bodega Central',
+    merchantRif: rif,
+    productsSubtotalUsd: 100,
+    deliveryFeeUsd: 10,
+  });
+  assert.equal(comm.isLegallyValidFiscalInvoice, false);
+  assert.equal(comm.commissionUsd, 20);
+  assert.equal(comm.deliveryExcludedUsd, 10);
+});
+
+test('Fiscal RBAC & immutability: buyer/merchant isolation and issued doc lock', () => {
+  const doc = { buyerUid: 'buyer_a', issuerId: 'merchant_1', issuerType: 'comercio' as const };
+  assert.equal(canUserReadFiscalDocument({ uid: 'buyer_a', role: 'buyer' }, doc), true);
+  assert.equal(canUserReadFiscalDocument({ uid: 'buyer_b', role: 'buyer' }, doc), false);
+  assert.equal(canUserReadFiscalDocument({ uid: 'merchant_1', role: 'merchant' }, doc), true);
+  assert.equal(canUserReadFiscalDocument({ uid: 'merchant_2', role: 'merchant' }, doc), false);
+  assert.equal(canUserReadFiscalDocument({ uid: 'admin_1', role: 'admin' }, doc), true);
+
+  assert.equal(
+    canModifyFiscalDocument({ role: 'admin' }, { state: 'emitida', isLegallyValidFiscalInvoice: true }),
+    false
+  );
+  assert.equal(
+    canModifyFiscalDocument({ role: 'super_admin' }, { state: 'anulada', isLegallyValidFiscalInvoice: true }),
+    false
+  );
+  assert.equal(
+    canModifyFiscalDocument({ role: 'merchant' }, { state: 'borrador', isLegallyValidFiscalInvoice: false }),
+    false
+  );
+});
+
+test('Security hygiene: no legacy HTTP SENIAT XML polling, no Turnstile offline bypass, rules synced', () => {
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.ok(!serverSrc.includes('http://contribuyente.seniat.gob.ve'));
+  assert.ok(!serverSrc.includes('getContribuyente/getrif'));
+
+  const apiSrc = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.ok(!apiSrc.includes('isStaticNoBackendHost() && e?.isBackendOffline'));
+
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const consoleRules = fs.readFileSync('console.txt', 'utf8');
+  assert.equal(rules, consoleRules);
+  assert.ok(rules.includes("!(data.seniat_status in ['verified', 'verified_seniat', 'verified_web_records'])"));
+  assert.ok(rules.includes('match /documentos_fiscales/{docId}'));
+  assert.ok(rules.includes('match /auditoria_fiscal_rif/{auditId}'));
+});

@@ -1505,9 +1505,11 @@ test('Cloudflare Turnstile CAPTCHA (0x4AAAAAAG2iseUbkhi2g8ma) is mandatory on al
   assert.equal(turnstileComp.includes("export const TURNSTILE_SITE_KEY = '0x4AAAAAAG2iseUbkhi2g8ma';"), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
+  const turnstileServerCode = fs.readFileSync('server/turnstile.ts', 'utf8');
   assert.equal(serverCode.includes("app.post('/api/security/verify-turnstile'"), true);
   assert.equal(
-    serverCode.includes('https://challenges.cloudflare.com/turnstile/v0/siteverify'),
+    serverCode.includes('verifyTurnstileSiteverifyToken') &&
+      turnstileServerCode.includes('https://challenges.cloudflare.com/turnstile/v0/siteverify'),
     true
   );
 
@@ -2048,7 +2050,7 @@ test('RedTeam security hardening invariants across Firestore rules, Storage rule
     rules.includes("(!('es_administrador' in data) || data.es_administrador == false)"),
     true
   );
-  const serverAdminFn = serverCode.match(/async function verifyMerchantIsAdminFromToken[\s\S]*?function computeSeniatCheckDigit/)?.[0] || '';
+  const serverAdminFn = serverCode.match(/async function verifyMerchantIsAdminFromToken[\s\S]*?async function verifyDocumentWithSeniat/)?.[0] || '';
   assert.ok(serverAdminFn.length > 0);
   assert.equal(serverAdminFn.includes('es_administrador?.booleanValue === true'), false);
 
@@ -2079,7 +2081,8 @@ test('RedTeam security hardening invariants across Firestore rules, Storage rule
   assert.equal(serverCode.includes("res.setHeader('X-Content-Type-Options', 'nosniff')"), true);
   assert.equal(serverCode.includes("res.setHeader('Content-Security-Policy', 'sandbox')"), true);
   assert.equal(serverCode.includes("origin && origin !== 'null'"), true);
-  assert.equal(serverCode.includes("mode: 'dev_challenge_without_secret'"), true);
+  assert.equal(serverCode.includes("mode: 'dev_challenge_without_secret'"), false);
+  assert.equal(serverCode.includes('verifyTurnstileSiteverifyToken'), true);
   assert.equal(serverCode.includes("process.env.NODE_ENV === 'production'"), true);
   assert.equal(serverCode.includes('async function safeFetchExternal('), true);
   assert.equal(serverCode.includes('async function resolveAndPinExternalUrl('), true);
@@ -2092,7 +2095,7 @@ test('RedTeam security hardening invariants across Firestore rules, Storage rule
   assert.equal(serverCode.includes("checkSimpleRateLimit('exchange-rate'"), true);
   assert.equal(serverCode.includes('authoritativeSubtotals'), true);
   assert.equal(serverCode.includes('calculateStoreDeliveryFee'), true);
-  assert.equal(apiCode.includes('isStaticNoBackendHost() && e?.isBackendOffline'), true);
+  assert.equal(apiCode.includes('isStaticNoBackendHost() && e?.isBackendOffline'), false);
 
   // 7) Electron origin, canonical file:// & navigation locking
   assert.equal(electronMain.includes('function isAllowedRemoteUrl('), true);

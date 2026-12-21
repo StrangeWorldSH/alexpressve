@@ -16,6 +16,7 @@ import {
   Eye,
   EyeOff,
   FileArchive,
+  FileText,
   FolderTree,
   Globe,
   Headset,
@@ -166,6 +167,7 @@ import type {
   TicketStatus,
 } from '../types';
 import { ApiKeysSettingsPanel } from './ApiKeysSettingsPanel';
+import { AdminFiscalPanel } from './FiscalPanels';
 import { LocalAiConsolePanel } from './LocalAiConsolePanel';
 import { PaymentSettingsPanel } from './PaymentSettingsPanel';
 import { VerificationBadge } from './VerificationBadge';
@@ -203,6 +205,7 @@ type AdminSection =
   | 'ia_local'
   | 'notificaciones'
   | 'pin'
+  | 'fiscal'
   | 'configuracion';
 
 export const AdminConsole: React.FC<AdminConsoleProps> = ({
@@ -737,6 +740,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'ia_local', label: '14. IA Local', icon: <Cpu className="w-4 h-4 shrink-0" /> },
     { id: 'notificaciones', label: '15. Notificaciones', icon: <Bell className="w-4 h-4 shrink-0" /> },
     { id: 'pin', label: '16. PIN', icon: <KeyRound className="w-4 h-4 shrink-0" />, badge: pendingPinRecoveriesCount },
+    { id: 'fiscal', label: '16b. Gestión fiscal', icon: <FileText className="w-4 h-4 shrink-0" /> },
     { id: 'configuracion', label: '17. Config y Auditoría', icon: <Settings className="w-4 h-4 shrink-0" /> },
   ];
 
@@ -4197,6 +4201,19 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 )}
               </section>
             </div>
+          )}
+
+          {/* 16b. GESTIÓN FISCAL Y SENIAT */}
+          {section === 'fiscal' && (
+            <AdminFiscalPanel
+              merchants={merchants}
+              apiBaseUrl={
+                typeof window !== 'undefined' &&
+                window.location.hostname.endsWith('github.io')
+                  ? 'https://alexpressve-backend.onrender.com'
+                  : ''
+              }
+            />
           )}
 
           {/* 17. CONFIGURACIÓN, TASA BCV, ROLES ADMIN, AUDITORÍA Y ARCHIVO LEGAL */}
