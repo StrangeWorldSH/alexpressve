@@ -4321,7 +4321,7 @@ export async function createProduct(payload: {
   });
   if (!moderation.approved) throw new ProductModerationBlockedError(moderation);
 
-  const approvedByGemini = moderation.decision === 'approved' && moderation.evaluatedWithAi === true;
+  // Phase 2: Client AI moderation is advisory pre-screening only; Admin approves publication.
   const rate = payload.exchangeRate && payload.exchangeRate > 0 ? payload.exchangeRate : null;
   const priceUsd =
     payload.currency === 'USD' ? payload.price : rate ? round2(payload.price / rate) : 0;
@@ -4357,15 +4357,15 @@ export async function createProduct(payload: {
       payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0
         ? round2(payload.offerPriceUsd)
         : 0,
-    disponible: cleanStock > 0 ? payload.available !== false : false,
+    disponible: false,
     bloqueado_admin: false,
-    estado_aprobacion: approvedByGemini ? 'approved' : 'pending_review',
-    aprobado_admin: approvedByGemini,
-    moderado_por_ia: approvedByGemini ? 'gemini' : 'human_admin',
+    estado_aprobacion: 'pending_review',
+    aprobado_admin: false,
+    moderado_por_ia: 'human_admin',
     moderacion_resumen: (moderation.reason || '').slice(0, 260),
     motivo_rechazo_admin: '',
-    revisado_por_uid: approvedByGemini ? 'gemini-ia' : '',
-    revisado_por_nombre: approvedByGemini ? 'IA Gemini AlExpressVE' : '',
+    revisado_por_uid: '',
+    revisado_por_nombre: '',
     tasa_usd_ves: rate ?? 0,
     stock: cleanStock,
     alerta_stock_minimo: cleanMinStock,
@@ -4395,30 +4395,18 @@ export async function createProduct(payload: {
   await writeAuditLog({
     actorName: payload.merchant.storeName,
     actorRole: 'vendedor',
-    action: approvedByGemini ? 'PRODUCT_APPROVED_BY_GEMINI_AI' : 'PRODUCT_SUBMITTED_FOR_ADMIN_REVIEW',
+    action: 'PRODUCT_SUBMITTED_FOR_ADMIN_REVIEW',
     targetType: 'producto',
     targetId: ref.id,
-    details: `${cleanName} · Cód. ${cleanBarcode} · ${approvedByGemini ? 'Aprobado por Gemini IA' : 'Pendiente revisión humana admin'}`,
+    details: `${cleanName} · Cód. ${cleanBarcode} · Pendiente revisión humana admin`,
   });
 
-  if (approvedByGemini) {
-    void sendNotification({
-      targetUid: user.uid,
-      targetRole: 'vendedor',
-      eventKey: 'pedido_confirmado',
-      title: `Producto publicado con Gemini IA: ${cleanName}`,
-      body: `Tu producto "${cleanName}" aprobó el análisis de Gemini y ya está publicado en la tienda.`,
-      linkModule: 'comercios',
-      referenceId: ref.id,
-    });
-  } else {
-    void notifyAdminsBroadcast({
-      eventKey: 'soporte_tickets',
-      title: `Producto para revisión humana: ${cleanName}`,
-      body: `${payload.merchant.storeName} publicó "${cleanName}". Gemini no estuvo disponible; requiere aprobación en Consola Admin.`,
-      referenceId: ref.id,
-    });
-  }
+  void notifyAdminsBroadcast({
+    eventKey: 'soporte_tickets',
+    title: `Producto para revisión humana: ${cleanName}`,
+    body: `${payload.merchant.storeName} publicó "${cleanName}". Requiere aprobación en Consola Admin antes de mostrarse al público.`,
+    referenceId: ref.id,
+  });
 
   return {
     photoWarning,
@@ -4497,7 +4485,6 @@ export async function updateProduct(payload: {
   });
   if (!moderation.approved) throw new ProductModerationBlockedError(moderation);
 
-  const approvedByGemini = moderation.decision === 'approved' && moderation.evaluatedWithAi === true;
   const rate = payload.exchangeRate || payload.product.exchangeRate || 0;
   const priceUsd = payload.currency === 'USD' ? payload.price : rate > 0 ? round2(payload.price / rate) : 0;
   const priceVes = payload.currency === 'VES' ? payload.price : rate > 0 ? round2(payload.price * rate) : 0;
@@ -4509,12 +4496,21 @@ export async function updateProduct(payload: {
     cleanCategory !== payload.product.category ||
     cleanSubcategory !== payload.product.subcategory;
 
-  let nextApprovalStatus: ProductApprovalStatus = payload.product.approvalStatus || 'approved';
-  if (substantiveChange || payload.product.approvalStatus === 'rejected' || payload.product.approvalStatus === 'pending_review') {
-    nextApprovalStatus = approvedByGemini ? 'approved' : 'pending_review';
+  const existingApproval: ProductApprovalStatus = payload.product.approvalStatus || 'approved';
+  const existingAdminApproved =
+    payload.product.adminApproved !== undefined ? payload.product.adminApproved : existingApproval === 'approved';
+  const isBlockedOrRejected = Boolean(payload.product.moderatedBlocked) || existingApproval === 'rejected';
+
+  let nextApprovalStatus: ProductApprovalStatus = existingApproval;
+  let nextAdminApproved = existingAdminApproved;
+  if (substantiveChange || existingApproval === 'rejected' || existingApproval === 'pending_review') {
+    nextApprovalStatus = 'pending_review';
+    nextAdminApproved = false;
   }
-  const nextAdminApproved = nextApprovalStatus === 'approved';
-  const nextAvailable = cleanStock > 0 ? payload.available !== false : false;
+  const nextAvailable =
+    cleanStock > 0 && !isBlockedOrRejected && nextApprovalStatus === 'approved' && nextAdminApproved
+      ? payload.available !== false
+      : false;
   const offerActive = Boolean(payload.isOffer && payload.offerPriceUsd && payload.offerPriceUsd > 0);
 
   const pkgCost = typeof payload.packageCostUsd === 'number' ? round2(Math.max(0, payload.packageCostUsd)) : payload.product.packageCostUsd ?? 0;
@@ -4543,17 +4539,8 @@ export async function updateProduct(payload: {
     disponible: nextAvailable,
     estado_aprobacion: nextApprovalStatus,
     aprobado_admin: nextAdminApproved,
-    moderado_por_ia: approvedByGemini ? 'gemini' : 'human_admin',
+    moderado_por_ia: 'human_admin',
     moderacion_resumen: (moderation.reason || '').slice(0, 260),
-    ...(nextApprovalStatus === 'pending_review' ? { motivo_rechazo_admin: '' } : {}),
-    ...(nextApprovalStatus === 'approved' && approvedByGemini
-      ? {
-          bloqueado_admin: false,
-          motivo_rechazo_admin: '',
-          revisado_por_uid: 'gemini-ia',
-          revisado_por_nombre: 'IA Gemini AlExpressVE',
-        }
-      : {}),
     tasa_usd_ves: rate,
     stock: cleanStock,
     alerta_stock_minimo: cleanMinStock,
@@ -4626,7 +4613,7 @@ export async function updateProduct(payload: {
       available: nextAvailable,
       approvalStatus: nextApprovalStatus,
       adminApproved: nextAdminApproved,
-      moderatedByAi: approvedByGemini ? 'gemini' : 'human_admin',
+      moderatedByAi: 'human_admin',
       moderationSummary: moderation.reason,
       stock: cleanStock,
       minStockAlert: cleanMinStock,

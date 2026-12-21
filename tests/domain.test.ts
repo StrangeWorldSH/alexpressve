@@ -1110,9 +1110,10 @@ test('Merchant delivery & schedule rules, blueprint, atomic profile sync, and UI
   assert.equal(apiCode.includes('batch.update(pubRef, publicUpdates);'), true);
   assert.equal(apiCode.includes('throw new Error(mapFirebaseError(err));'), true);
   assert.equal(
-    apiCode.includes("disponible: cleanStock > 0 ? payload.available !== false : false"),
+    apiCode.includes("estado_aprobacion: 'pending_review'") &&
+      apiCode.includes("cleanStock > 0 && !isBlockedOrRejected && nextApprovalStatus === 'approved' && nextAdminApproved"),
     true,
-    'createProduct/updateProduct should mark zero-stock products unavailable'
+    'createProduct submits pending_review/disponible:false and updateProduct marks zero-stock/blocked/unapproved products unavailable'
   );
   const securityRoutesCode = fs.readFileSync('server/securityRoutes.ts', 'utf8');
   assert.equal(

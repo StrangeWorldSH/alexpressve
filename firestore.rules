@@ -1388,7 +1388,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 4. Catalog Products
+    // 4. Catalog Products (Phase 2 Hardening: no client self-approval or forged AI moderation)
     match /productos_alexpress/{productId} {
       allow get: if isValidId(productId);
       allow list: if existing().vendedor_uid is string && existing().vendedor_uid.size() > 0;
@@ -1399,15 +1399,17 @@ service cloud.firestore {
         && incoming().codigo_barras is string
         && incoming().codigo_barras.size() >= 4
         && incoming().codigo_barras.size() <= 64
-        && (
-          (incoming().get('estado_aprobacion', 'pending_review') == 'pending_review' && incoming().get('aprobado_admin', false) == false)
-          || (
-            incoming().get('estado_aprobacion', 'pending_review') == 'approved'
-            && incoming().get('aprobado_admin', false) == true
-            && incoming().get('moderado_por_ia', '') == 'gemini'
-          )
-        )
+        && incoming().get('estado_aprobacion', 'pending_review') == 'pending_review'
+        && incoming().get('aprobado_admin', false) == false
         && incoming().get('bloqueado_admin', false) == false
+        && incoming().get('disponible', false) == false
+        && (!('moderado_por_ia' in incoming()) || incoming().moderado_por_ia == 'human_admin')
+        && incoming().get('revisado_por_uid', '') == ''
+        && incoming().get('revisado_por_nombre', '') == ''
+        && incoming().get('motivo_rechazo_admin', '') == ''
+        && incoming().get('ventas_totales', 0) == 0
+        && incoming().get('calificacion_promedio', 0) == 0
+        && incoming().get('calificacion_total', 0) == 0
         && incoming().created_at == request.time
         && incoming().updated_at == request.time
         && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
@@ -1423,30 +1425,55 @@ service cloud.firestore {
         && incoming().updated_at == request.time
         && (
           (
+            // Stock-only update by non-suspended owner (never reactivates blocked/rejected/pending or zero-stock items)
             existing().vendedor_uid == request.auth.uid
             && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
             && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
+            && existing().get('bloqueado_admin', false) != true
+            && existing().get('estado_aprobacion', 'approved') != 'rejected'
             && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'disponible', 'updated_at'])
             && incoming().stock is int && incoming().stock >= 0 && incoming().stock <= 1000000
             && (!('disponible' in incoming().diff(existing()).affectedKeys()) || incoming().disponible is bool)
+            && (
+              (existing().get('estado_aprobacion', 'approved') == 'approved' && existing().get('aprobado_admin', true) == true && incoming().stock > 0)
+              || incoming().get('disponible', false) == false
+            )
           ) || (
+            // Full merchant edit: locked admin/sales/rating fields; substantive changes ALWAYS require pending_review
             existing().vendedor_uid == request.auth.uid
+            && existing().get('bloqueado_admin', false) != true
             && isValidProduct(incoming())
             && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
             && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
             && incoming().get('ventas_totales', 0) == existing().get('ventas_totales', 0)
             && incoming().get('bloqueado_admin', false) == existing().get('bloqueado_admin', false)
             && incoming().get('revisado_por_uid', '') == existing().get('revisado_por_uid', '')
+            && incoming().get('revisado_por_nombre', '') == existing().get('revisado_por_nombre', '')
+            && incoming().get('motivo_rechazo_admin', '') == existing().get('motivo_rechazo_admin', '')
+            && incoming().get('calificacion_promedio', 0) == existing().get('calificacion_promedio', 0)
+            && incoming().get('calificacion_total', 0) == existing().get('calificacion_total', 0)
             && (
-              (incoming().get('estado_aprobacion', 'pending_review') == 'pending_review' && incoming().get('aprobado_admin', false) == false)
-              || (
-                incoming().get('estado_aprobacion', 'pending_review') == 'approved'
-                && incoming().get('aprobado_admin', false) == true
-                && incoming().get('moderado_por_ia', '') == 'gemini'
+              !('moderado_por_ia' in incoming())
+              || incoming().moderado_por_ia == 'human_admin'
+              || incoming().moderado_por_ia == existing().get('moderado_por_ia', 'human_admin')
+            )
+            && (
+              (
+                incoming().get('estado_aprobacion', 'pending_review') == 'pending_review'
+                && incoming().get('aprobado_admin', false) == false
+                && incoming().get('disponible', false) == false
               )
               || (
-                incoming().get('estado_aprobacion', 'approved') == existing().get('estado_aprobacion', 'approved')
-                && incoming().get('aprobado_admin', true) == existing().get('aprobado_admin', true)
+                !incoming().diff(existing()).affectedKeys().hasAny([
+                  'nombre', 'descripcion', 'codigo_barras', 'categoria',
+                  'subcategoria', 'foto_url', 'imagen_url'
+                ])
+                && incoming().get('estado_aprobacion', 'approved') == existing().get('estado_aprobacion', 'approved')
+                && incoming().get('aprobado_admin', false) == existing().get('aprobado_admin', false)
+                && (
+                  (existing().get('estado_aprobacion', 'approved') == 'approved' && existing().get('aprobado_admin', true) == true && incoming().stock > 0)
+                  || incoming().get('disponible', false) == false
+                )
               )
             )
           ) || (

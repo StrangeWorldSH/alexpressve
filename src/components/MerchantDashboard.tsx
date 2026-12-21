@@ -1005,27 +1005,15 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                         setDownloadingPoster(true);
                         setPosterFeedback(null);
                         try {
-                          const activeProds = products
-                            .filter((p) => p.available && p.stock > 0 && p.merchantId === merchant.id)
-                            .slice(0, 8)
-                            .map((p) => ({
-                              merchantId: p.merchantId,
-                              name: p.name,
-                              priceUsd: p.priceUsd || p.price,
-                              imageUrl: p.imageUrl,
-                            }));
-                          const showcaseProds =
-                            activeProds.length > 0
-                              ? activeProds
-                              : products
-                                  .filter((p) => p.merchantId === merchant.id)
-                                  .slice(0, 8)
-                                  .map((p) => ({
-                                    merchantId: p.merchantId,
-                                    name: p.name,
-                                    priceUsd: p.priceUsd || p.price,
-                                    imageUrl: p.imageUrl,
-                                  }));
+                          const ownProds = products.filter((p) => p.merchantId === merchant.id);
+                          const activeProds = ownProds.filter((p) => p.available && p.stock > 0);
+                          const otherProds = ownProds.filter((p) => !(p.available && p.stock > 0));
+                          const showcaseProds = [...activeProds, ...otherProds].map((p) => ({
+                            merchantId: p.merchantId,
+                            name: p.name,
+                            priceUsd: p.priceUsd || p.price,
+                            imageUrl: p.imageUrl,
+                          }));
                           const res = await downloadStorePromotionalPoster({
                             storeName: merchant.storeName,
                             slug: merchant.slug,

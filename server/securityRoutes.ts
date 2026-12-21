@@ -1125,6 +1125,83 @@ export async function executeResolveCancellationTransaction(
   });
 }
 
+export async function executeUpdateProductStockTransaction(
+  db: Firestore,
+  params: {
+    productId: string;
+    nextStock: number;
+    requestedAvailable?: boolean;
+    actorUid: string;
+    actorEmail: string;
+    isAdmin: boolean;
+  }
+) {
+  const cleanId = String(params.productId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanId)) {
+    throw httpError('Identificador de producto inválido.', 400);
+  }
+  if (!Number.isInteger(params.nextStock) || params.nextStock < 0 || params.nextStock > 1000000) {
+    throw httpError('Cantidad de stock inválida (entero entre 0 y 1,000,000).', 400);
+  }
+  if (params.requestedAvailable !== undefined && typeof params.requestedAvailable !== 'boolean') {
+    throw httpError('Valor de disponibilidad inválido.', 400);
+  }
+
+  return db.runTransaction(async (tx) => {
+    // --- PHASE 1: ALL READS ---
+    const ref = db.collection('productos_alexpress').doc(cleanId);
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw httpError('Producto no encontrado.', 404);
+    const pd = snap.data() || {};
+
+    if (!params.isAdmin && pd.vendedor_uid !== params.actorUid) {
+      throw httpError('No puedes modificar el inventario de otro comercio.', 403);
+    }
+
+    const isBlocked = pd.bloqueado_admin === true;
+    const approvalStatus = String(pd.estado_aprobacion || 'approved');
+    const isRejected = approvalStatus === 'rejected';
+    const isPending = approvalStatus === 'pending_review' || pd.aprobado_admin === false;
+
+    if (!params.isAdmin && params.requestedAvailable === true) {
+      if (isBlocked || isRejected) {
+        throw httpError('No puedes reactivar un producto bloqueado o rechazado por Administración.', 409);
+      }
+      if (isPending) {
+        throw httpError('No puedes activar un producto pendiente de aprobación administrativa.', 409);
+      }
+      if (params.nextStock === 0) {
+        throw httpError('No puedes marcar disponible un producto con stock igual a 0.', 400);
+      }
+    }
+
+    const canBeAvailable =
+      params.nextStock > 0 &&
+      !isBlocked &&
+      !isRejected &&
+      !isPending;
+    const nextDisponible = canBeAvailable ? params.requestedAvailable !== false : false;
+
+    // --- PHASE 2: ALL WRITES ---
+    tx.update(ref, {
+      stock: params.nextStock,
+      disponible: nextDisponible,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: params.actorEmail || 'Comercio',
+      actorRole: params.isAdmin ? 'admin' : 'vendedor',
+      action: 'STOCK_ACTUALIZADO_SERVIDOR',
+      targetType: 'producto',
+      targetId: cleanId,
+      details: `Stock actualizado de ${Number(pd.stock ?? 0)} a ${params.nextStock} (disponible=${nextDisponible}, estado=${approvalStatus}, bloqueado=${isBlocked})`,
+    });
+
+    return { ok: true, productId: cleanId, stock: params.nextStock, disponible: nextDisponible };
+  });
+}
+
 export function registerPhase2SecurityRoutes(deps: {
   app: Express;
   requireFirebaseAuth: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void>;
@@ -1402,43 +1479,34 @@ export function registerPhase2SecurityRoutes(deps: {
     }
   });
 
-  // 6) Merchant inventory update endpoint (cannot tamper with ventas_totales)
+  // 6) Merchant inventory update endpoint (cannot tamper with ventas_totales or reactivate blocked/rejected items)
   app.post('/api/merchant/products/:productId/stock', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     const productId = String(req.params.productId || '').trim();
-    const nextStock = Number(req.body?.stock);
-    if (!Number.isInteger(nextStock) || nextStock < 0 || nextStock > 1000000) {
+    const rawStock = req.body?.stock;
+    if (typeof rawStock !== 'number' || !Number.isInteger(rawStock) || rawStock < 0 || rawStock > 1000000) {
       res.status(400).json({ error: 'Cantidad de stock inválida (entero entre 0 y 1,000,000).' });
       return;
     }
+    const rawAvail = req.body?.disponible ?? req.body?.available;
+    if (rawAvail !== undefined && typeof rawAvail !== 'boolean') {
+      res.status(400).json({ error: 'Valor de disponibilidad inválido (debe ser booleano).' });
+      return;
+    }
+    const requestedAvailable = rawAvail as boolean | undefined;
     const isAdmin = isAdminClaimOrBootstrap(req.claims || { uid: req.uid! });
 
     try {
-      await db.runTransaction(async (tx) => {
-        const ref = db.collection('productos_alexpress').doc(productId);
-        const snap = await tx.get(ref);
-        if (!snap.exists) throw httpError('Producto no encontrado.', 404);
-        const pd = snap.data() || {};
-        if (!isAdmin && pd.vendedor_uid !== req.uid) {
-          throw httpError('No puedes modificar el inventario de otro comercio.', 403);
-        }
-        tx.update(ref, {
-          stock: nextStock,
-          disponible: nextStock > 0,
-          updated_at: FieldValue.serverTimestamp(),
-        });
-        writeServerAudit(tx, db, {
-          actorUid: req.uid!,
-          actorName: req.claims?.email || 'Comercio',
-          actorRole: isAdmin ? 'admin' : 'vendedor',
-          action: 'STOCK_ACTUALIZADO_SERVIDOR',
-          targetType: 'producto',
-          targetId: productId,
-          details: `Stock actualizado de ${Number(pd.stock ?? 0)} a ${nextStock}`,
-        });
+      const outcome = await executeUpdateProductStockTransaction(db, {
+        productId,
+        nextStock: rawStock,
+        requestedAvailable,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Comercio',
+        isAdmin,
       });
-      res.json({ ok: true, productId, stock: nextStock });
+      res.json(outcome);
     } catch (err) {
       const e = err as HttpStatusError;
       res.status(e.status || 500).json({ error: e.message || 'No se pudo actualizar stock.' });

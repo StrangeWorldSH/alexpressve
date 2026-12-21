@@ -179,7 +179,7 @@ export function selectPosterShowcaseProducts(
   const safeLimit = Math.max(0, Math.min(4, Math.floor(limit)));
   const ownProducts = products.filter((item) => {
     if (!item || typeof item.name !== 'string' || !item.name.trim()) return false;
-    if (cleanMerchantId && item.merchantId && item.merchantId.trim() !== cleanMerchantId) {
+    if (cleanMerchantId && (!item.merchantId || item.merchantId.trim() !== cleanMerchantId)) {
       return false;
     }
     return true;

@@ -369,7 +369,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                         logoUrl: store.logoUrl,
                         products: store.products
                           .filter((p) => !merchantId || p.merchantId === merchantId)
-                          .slice(0, 8)
                           .map((p) => ({
                             merchantId: p.merchantId,
                             name: p.name,

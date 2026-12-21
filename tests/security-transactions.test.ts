@@ -9,6 +9,7 @@ import {
   executeCreateFiadoTransaction,
   executeCreateOrderTransaction,
   executeResolveCancellationTransaction,
+  executeUpdateProductStockTransaction,
 } from '../server/securityRoutes.ts';
 import { validateServiceAccountJson } from '../server/firebaseAdmin.ts';
 import {
@@ -448,12 +449,32 @@ test('Scenario 4: Raffle system is completely removed from backend, frontend, ru
   assert.equal(adminCode.includes('adminRaffles'), false);
 });
 
-test('Scenario 5: Promotional store QR poster strictly isolates single store, prioritizes fotoUrl/imageUrl/imagenUrl, and caps at 4 products', () => {
+test('Scenario 5: Promotional store QR poster strictly isolates single store (rejecting missing merchantId), searches past first 8 items, prioritizes fotoUrl/imageUrl/imagenUrl, and caps at 4', () => {
+  const merchantCode = fs.readFileSync('src/components/MerchantDashboard.tsx', 'utf8');
+  const storefrontCode = fs.readFileSync('src/components/PublicStorefront.tsx', 'utf8');
+  const merchantPosterCall = merchantCode.slice(
+    Math.max(0, merchantCode.indexOf('await downloadStorePromotionalPoster') - 800),
+    merchantCode.indexOf('await downloadStorePromotionalPoster') + 300
+  );
+  const storefrontPosterCall = storefrontCode.slice(
+    Math.max(0, storefrontCode.indexOf('await downloadStorePromotionalPoster') - 100),
+    storefrontCode.indexOf('await downloadStorePromotionalPoster') + 900
+  );
+  assert.equal(merchantPosterCall.includes('.slice(0, 8)'), false, 'MerchantDashboard must not slice(0, 8) before poster photo selection');
+  assert.equal(storefrontPosterCall.includes('.slice(0, 8)'), false, 'PublicStorefront must not slice(0, 8) before poster photo selection');
+
+  const noPhotoPrefix = Array.from({ length: 9 }, (_, i) => ({
+    merchantId: 'sellerA',
+    name: `Sin Foto ${i + 1}`,
+    priceUsd: 2.0,
+  }));
+
   const picked = selectPosterShowcaseProducts(
     [
-      { merchantId: 'sellerA', name: 'Harina PAN', priceUsd: 1.5, fotoUrl: 'https://cdn.example.com/harina.jpg' },
+      ...noPhotoPrefix,
+      { name: 'Sin MerchantId', priceUsd: 1.0, fotoUrl: 'https://cdn.example.com/orphan.jpg' },
       { merchantId: 'sellerB', name: 'Producto Otra Tienda', priceUsd: 9.9, fotoUrl: 'https://cdn.example.com/intruder.jpg' },
-      { merchantId: 'sellerA', name: 'Sin Foto', priceUsd: 2.0 },
+      { merchantId: 'sellerA', name: 'Harina PAN', priceUsd: 1.5, fotoUrl: 'https://cdn.example.com/harina.jpg' },
       { merchantId: 'sellerA', name: 'Arroz Mary', priceUsd: 2.2, imagenUrl: 'https://cdn.example.com/arroz.png' },
       { merchantId: 'sellerA', name: 'Pasta', priceUsd: 1.8, imageUrl: 'https://cdn.example.com/pasta.webp' },
       { merchantId: 'sellerA', name: 'URL Insegura', priceUsd: 3.0, imageUrl: 'javascript:alert(1)' },
@@ -466,8 +487,7 @@ test('Scenario 5: Promotional store QR poster strictly isolates single store, pr
   );
 
   assert.equal(picked.length, 4);
-  assert.equal(picked.some((p) => p.merchantId === 'sellerB'), false);
-  assert.equal(picked.some((p) => p.name === 'Sin Foto'), false);
+  assert.equal(picked.some((p) => !p.merchantId || p.merchantId !== 'sellerA'), false);
   assert.deepEqual(
     picked.map((p) => p.name),
     ['Harina PAN', 'Arroz Mary', 'Pasta', 'Aceite']
@@ -710,4 +730,119 @@ test('Service account validator & store QR URL/slug helpers work safely', () => 
   assert.equal(extractStoreSlugFromQr('alexpressve://tienda/cafe-andes'), 'cafe-andes');
   assert.equal(extractStoreSlugFromQr('7591234567890'), null); // EAN-13 barcode must NOT open a store
   assert.equal(extractStoreSlugFromQr('https://malicious.example/phish'), null);
+});
+
+test('Scenario 11: Hardened stock endpoint prevents blocked/rejected/pending reactivation, validates limits, and keeps stock/disponible coherent', async () => {
+  const mock = new StrictMockFirestore();
+  seedBaseMarketplace(mock);
+  mock.seed('productos_alexpress/prodBlocked', {
+    vendedor_uid: 'sellerA',
+    nombre: 'Bloqueado Admin',
+    stock: 2,
+    disponible: false,
+    bloqueado_admin: true,
+    estado_aprobacion: 'rejected',
+    aprobado_admin: false,
+  });
+  mock.seed('productos_alexpress/prodRejected', {
+    vendedor_uid: 'sellerA',
+    nombre: 'Rechazado Admin',
+    stock: 5,
+    disponible: false,
+    bloqueado_admin: false,
+    estado_aprobacion: 'rejected',
+    aprobado_admin: false,
+  });
+  mock.seed('productos_alexpress/prodPending', {
+    vendedor_uid: 'sellerA',
+    nombre: 'Pendiente Admin',
+    stock: 3,
+    disponible: false,
+    bloqueado_admin: false,
+    estado_aprobacion: 'pending_review',
+    aprobado_admin: false,
+  });
+
+  // Invalid productId & quantities -> 400
+  await assert.rejects(
+    () => executeUpdateProductStockTransaction(mock.asFirestore(), { productId: '../bad', nextStock: 5, actorUid: 'sellerA', actorEmail: 's@a.ve', isAdmin: false }),
+    (e: Error & { status?: number }) => e.status === 400
+  );
+  for (const badQty of [-1, 1.5, 1_000_001]) {
+    await assert.rejects(
+      () => executeUpdateProductStockTransaction(mock.asFirestore(), { productId: 'prodA1', nextStock: badQty, actorUid: 'sellerA', actorEmail: 's@a.ve', isAdmin: false }),
+      (e: Error & { status?: number }) => e.status === 400
+    );
+  }
+
+  // Wrong owner -> 403
+  await assert.rejects(
+    () => executeUpdateProductStockTransaction(mock.asFirestore(), { productId: 'prodA1', nextStock: 10, actorUid: 'sellerB', actorEmail: 's@b.ve', isAdmin: false }),
+    (e: Error & { status?: number }) => e.status === 403
+  );
+
+  // Explicit reactivation of blocked, rejected, and pending items -> 409
+  for (const id of ['prodBlocked', 'prodRejected', 'prodPending']) {
+    await assert.rejects(
+      () => executeUpdateProductStockTransaction(mock.asFirestore(), { productId: id, nextStock: 10, requestedAvailable: true, actorUid: 'sellerA', actorEmail: 's@a.ve', isAdmin: false }),
+      (e: Error & { status?: number }) => e.status === 409
+    );
+    // Even without requestedAvailable, stock updates force disponible: false
+    const updated = await executeUpdateProductStockTransaction(mock.asFirestore(), {
+      productId: id,
+      nextStock: 10,
+      actorUid: 'sellerA',
+      actorEmail: 's@a.ve',
+      isAdmin: false,
+    });
+    assert.equal(updated.disponible, false);
+    assert.equal(mock.getDocData(`productos_alexpress/${id}`)?.disponible, false);
+  }
+
+  // Zero stock forces disponible: false and rejects requestedAvailable: true
+  await assert.rejects(
+    () => executeUpdateProductStockTransaction(mock.asFirestore(), { productId: 'prodA1', nextStock: 0, requestedAvailable: true, actorUid: 'sellerA', actorEmail: 's@a.ve', isAdmin: false }),
+    (e: Error & { status?: number }) => e.status === 400
+  );
+  const zeroRes = await executeUpdateProductStockTransaction(mock.asFirestore(), {
+    productId: 'prodA1',
+    nextStock: 0,
+    actorUid: 'sellerA',
+    actorEmail: 's@a.ve',
+    isAdmin: false,
+  });
+  assert.equal(zeroRes.disponible, false);
+
+  // Approved item with stock > 0 becomes available cleanly and writes audit log
+  const okRes = await executeUpdateProductStockTransaction(mock.asFirestore(), {
+    productId: 'prodA1',
+    nextStock: 12,
+    actorUid: 'sellerA',
+    actorEmail: 's@a.ve',
+    isAdmin: false,
+  });
+  assert.equal(okRes.disponible, true);
+  assert.equal(mock.listCollection('audit_logs').length >= 1, true);
+
+  // Concurrent stock updates serialize cleanly without violating transaction ordering
+  await Promise.all([
+    executeUpdateProductStockTransaction(mock.asFirestore(), { productId: 'prodA2', nextStock: 7, actorUid: 'sellerA', actorEmail: 's@a.ve', isAdmin: false }),
+    executeUpdateProductStockTransaction(mock.asFirestore(), { productId: 'prodA2', nextStock: 9, actorUid: 'sellerA', actorEmail: 's@a.ve', isAdmin: false }),
+  ]);
+  const finalStock = mock.getDocData('productos_alexpress/prodA2')?.stock;
+  assert.ok(finalStock === 7 || finalStock === 9);
+});
+
+test('Scenario 12: Firestore rules & console.txt completely remove client gemini self-approval on products', () => {
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const consoleTxt = fs.readFileSync('console.txt', 'utf8');
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+
+  assert.equal(rules, consoleTxt);
+  assert.equal(rules.includes("incoming().get('moderado_por_ia', '') == 'gemini'"), false);
+  assert.equal(rules.includes("incoming().get('revisado_por_nombre', '') == ''"), true);
+  assert.equal(rules.includes("incoming().get('disponible', false) == false"), true);
+  assert.equal(rules.includes("existing().get('estado_aprobacion', 'approved') != 'rejected'"), true);
+  assert.equal(apiCode.includes("revisado_por_uid: 'gemini-ia'"), false);
+  assert.equal(apiCode.includes('PRODUCT_APPROVED_BY_GEMINI_AI'), false);
 });

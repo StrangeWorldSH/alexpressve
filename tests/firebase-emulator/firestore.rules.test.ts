@@ -450,3 +450,70 @@ test('admin role spoofing via admins_alexpress doc or es_administrador flag fail
   const claimAdmin = testEnv.authenticatedContext('admin_2', { admin: true }).firestore();
   await assertSucceeds(getDoc(doc(claimAdmin, 'compradores_alexpress', 'buyer_a')));
 });
+
+test('merchant cannot self-approve products via moderado_por_ia gemini or reactivate blocked products', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'productos_alexpress', 'prod_blocked'), {
+      vendedor_uid: 'merchant_a',
+      nombre_tienda: 'Tienda A',
+      slug_tienda: 'tienda-a',
+      nombre: 'Bloqueado',
+      categoria: 'Alimentos',
+      subcategoria: 'Otros',
+      precio: 5,
+      moneda: 'USD',
+      precio_usd: 5,
+      precio_ves: 200,
+      tasa_usd_ves: 40,
+      stock: 5,
+      disponible: false,
+      bloqueado_admin: true,
+      estado_aprobacion: 'rejected',
+      aprobado_admin: false,
+      foto_url: 'https://example.com/a.jpg',
+      image_source: 'upload',
+      google_source_url: '',
+      created_at: Timestamp.now(),
+      updated_at: Timestamp.now(),
+    });
+  });
+
+  const dbA = testEnv.authenticatedContext('merchant_a').firestore();
+  await assertFails(
+    setDoc(doc(dbA, 'productos_alexpress', 'prod_forged'), {
+      vendedor_uid: 'merchant_a',
+      nombre_tienda: 'Tienda A',
+      slug_tienda: 'tienda-a',
+      nombre: 'Forjado IA',
+      codigo_barras: '7590000111222',
+      categoria: 'Alimentos',
+      subcategoria: 'Otros',
+      precio: 10,
+      moneda: 'USD',
+      precio_usd: 10,
+      precio_ves: 400,
+      tasa_usd_ves: 40,
+      stock: 10,
+      disponible: true,
+      bloqueado_admin: false,
+      estado_aprobacion: 'approved',
+      aprobado_admin: true,
+      moderado_por_ia: 'gemini',
+      foto_url: 'https://example.com/a.jpg',
+      image_source: 'upload',
+      google_source_url: '',
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  await assertFails(
+    updateDoc(doc(dbA, 'productos_alexpress', 'prod_blocked'), {
+      stock: 10,
+      disponible: true,
+      updated_at: serverTimestamp(),
+    })
+  );
+});
