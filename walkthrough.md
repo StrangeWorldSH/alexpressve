@@ -11,29 +11,29 @@ Este documento resume las protecciones aplicadas en la rama `security/phase-2-ha
    - `/api/orders/fiado/create` y `/api/orders/create`: leen idempotencia, comprador, todas las tiendas y todos los productos únicos antes de ejecutar cualquier escritura; corrigen `foto_url || imagen_url` en subpedidos; preservan **20% comisión / 80% tienda / 0% delivery**.
    - `/api/admin/delivery-proofs/:proofId/approve`: valida `revisada_admin !== true`, `sub.estado === 'Entregado'` y `sub.estado_pago === 'approved'` antes de liberar saldo.
    - `/api/admin/orders/:subOrderId/resolve-cancellation`: nuevo endpoint admin atómico que reemplaza las escrituras directas del cliente.
-2. **Sorteos imparciales en servidor y conciliación histórica (`server/securityRoutes.ts`, `firestore.rules`, `console.txt`, `MerchantDashboard.tsx`)**:
-   - `/api/raffles/:raffleId/draw` rechaza cualquier `winnerNumber` enviado por el cliente (`HTTP 400`).
-   - Filtra estrictamente boletos `confirmado` + `pago_verificado_admin === true` + evidencia válida en `pagos_privados` (`verificado_admin === true`, referencia >= 4 chars, mismo `comprador_uid`).
-   - Usa muestreo sin sesgo (`HMAC-SHA256` con rejection sampling) y bloqueo contra sorteos concurrentes (`HTTP 409`).
-   - Nuevo endpoint opcional `/api/raffles/:raffleId/commit` (colección server-only `sorteo_compromisos`, denegada en reglas cliente). Si hubo compromiso previo reporta `commit_reveal_previo`; si no, reporta honestamente `csprng_servidor_sin_compromiso_previo`.
+2. **Eliminación completa del sistema de rifas y sorteos (`server/securityRoutes.ts`, `src/`, `firestore.rules`, `console.txt`, `firebase-blueprint.json`, `tests/`)**:
+   - Retirados los 4 endpoints backend (`/api/raffles/:raffleId/{participate,commit,draw}` y `/entries/:entryId/review`), helpers criptográficos, tipos (`RaffleRecord`, `RaffleEntryRecord`, `rifa_resultado`), funciones de `src/lib/api.ts`, pestañas/modales/accesos en `MerchantDashboard.tsx`, `BuyerMarketplace.tsx`, `AdminConsole.tsx`, y respuestas de ayuda local en `src/lib/localAiEngine.ts`.
+   - Eliminados los bloques `match /rifas_alexpress` y `match /sorteo_compromisos` de `firestore.rules` y sincronizado `console.txt` byte a byte. **No se borró ninguna colección ni documento histórico en Firestore**: quedan protegidos e inaccesibles desde cliente por *default deny*.
+   - Conservadas las dependencias `qrcode`, `@types/qrcode` y `html5-qrcode` porque siguen siendo usadas por el póster promocional QR y el escáner con cámara.
 3. **Detección de claims administrativos obsoletos (`scripts/sync-admin-claims.mjs`, `scripts/admin-claims-planner.mjs`)**:
    - Pagina `auth.listUsers(1000, pageToken)` para detectar cuentas huérfanas que conservan `admin: true` o `role`.
    - Preserva el correo bootstrap verificado (`carlosescalonash@gmail.com`).
    - Aborta sin escribir si falla alguna lectura (`fail-safe`). Mantiene `--dry-run` por defecto y exige `--apply` / `--revoke-stale`.
 4. **Validación de credenciales Admin SDK (`server/firebaseAdmin.ts`)**:
    - Deja de asumir permisos IAM por presencia de `K_SERVICE` o `GOOGLE_CLOUD_PROJECT`. Valida estructura JSON de cuenta de servicio sin exponer secretos e informa `iamVerified: false`.
+   - `render.yaml` declara `GOOGLE_APPLICATION_CREDENTIALS` con `sync: false` sin secretos embebidos.
 5. **Alineación cliente con reglas endurecidas (`src/lib/api.ts`, `AdminConsole.tsx`)**:
    - Rechazo por tienda (`updateSubOrderFulfillment`) y resolución de cancelación (`adminResolveCancellationRequest`) migrados a endpoints backend.
    - Eliminadas mutaciones cliente de `ventas_totales` en transacciones POS/Fiado (`createDespensaSale`, `confirmBuyerFiadoRequest`, `confirmSellerFiadoAndDeductStock`, `verifyDespensaSalePayment`).
    - Casilla obligatoria de verificación bancaria manual en `AdminConsole.tsx` con aviso explícito de ausencia de integración bancaria automática.
 6. **Electron (`electron/main.cjs`)**:
-   - `isTrustedFileUrl()` ahora usa `fs.realpathSync` cuando los archivos existen para evitar bypass mediante enlaces simbólicos fuera de `dist/`.
+   - `isTrustedFileUrl()` usa `fs.realpathSync` cuando los archivos existen para evitar bypass mediante enlaces simbólicos fuera de `dist/`.
 7. **Póster promocional QR descargable y escáner en Compradores (`src/lib/storePoster.ts`, `MerchantDashboard.tsx`, `PublicStorefront.tsx`, `BuyerMarketplace.tsx`)**:
-   - Botón **"Descargar poster promocional"** en el inicio de cada tienda (`MerchantDashboard.tsx`) y en la ficha pública (`PublicStorefront.tsx`) que exporta un **PNG 1080×1520** con nombre de tienda, hasta 4 fotos de productos (fallback con `/api/image-proxy` y placeholder) y código QR hacia `?tienda=<slug>`.
-   - Escáner con cámara de `BuyerMarketplace.tsx` (`Html5Qrcode`) actualizado para detectar QR de tienda y abrirla directamente mediante `openStoreDetail(slug)`, conservando el escaneo de códigos de barras.
+   - Botón **«Descargar póster promocional»** en el inicio de cada tienda (`MerchantDashboard.tsx`) y en la ficha pública (`PublicStorefront.tsx`) que exporta un **PNG 1080×1520** con nombre de tienda, insignia de verificación cuando corresponde, **hasta 4 fotos reales aisladas estrictamente al `merchantId` de la tienda** (`fotoUrl → imageUrl → imagenUrl`, bloqueo de esquemas inseguros/SVG), fallback CORS + `/api/image-proxy` (incluido Cloudinary) con tarjeta placeholder coherente si falla, y código QR hacia `?tienda=<slug>` sin datos privados.
+   - Escáner con cámara de `BuyerMarketplace.tsx` (`Html5Qrcode`) detecta QR de tienda (`openStoreDetail(slug)`) y códigos de barras como EAN-13 (`setSearchQuery(code)`).
 
-## PoC Verification
-- Suite de integración transaccional real (`tests/security-transactions.test.ts`): **ejecutada** contra un doble estricto de transacciones Firestore que falla ante cualquier lectura posterior a una escritura (`tx.get` tras `tx.set`/`tx.update`). Cubre los 10 escenarios obligatorios (aprobación multi-subpedido, cancelación multi-producto, doble cancelación concurrente, doble sorteo concurrente, sorteo solo pendientes/antiguos, `winnerNumber` del cliente, aprobación sin admin, idempotencia de orden, claims obsoletos + bootstrap + fail-safe, y parser QR de tienda).
+## Verification Notes
+- Suite transaccional y de seguridad (`tests/security-transactions.test.ts`): cubre los 10 escenarios vigentes (aprobación multi-subpedido, cancelación multi-producto, doble cancelación concurrente, eliminación total de rifas, aislamiento/prioridad de fotos en póster QR, fallback CORS + `/api/image-proxy`, checkout Fiado, creación idempotente 20%/80%/0%, liberación de evidencia/cancelación admin, claims obsoletos + bootstrap + validador de cuenta de servicio y parser QR).
 - Firebase Emulator Suite (`tests/firebase-emulator/firestore.rules.test.ts`, `storage.rules.test.ts`): **BLOQUEADA POR ENTORNO** (`java` no está instalado en este contenedor).
-- `bun audit`: **6 vulnerabilidades transitivas** reportadas en dependencias (`@grpc/grpc-js`, `websocket-driver`, `minimatch`). No se ejecutaron upgrades mayores ciegos.
-- Despliegue a producción, publicación de reglas y merge a `main`: **NO ejecutados**.
+- Prueba física de cámara y verificación visual de PNG descargado en navegador real: **NO EJECUTADAS** en este contenedor.
+- Despliegue a producción, publicación de reglas, push remoto y merge a `main`: **NO ejecutados**.

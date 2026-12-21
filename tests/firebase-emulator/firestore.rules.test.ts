@@ -362,49 +362,38 @@ test('merchant cannot self-release payout status or archive subpedido; non-admin
   );
 });
 
-test('raffle participaciones and pagos_privados block all client writes; private refs isolated to buyer/owner/admin', async (t) => {
+test('legacy raffle collections are completely inaccessible from clients via default deny', async (t) => {
   if (skipIfNoEmulator(t)) return;
+  const unauth = testEnv.unauthenticatedContext().firestore();
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
-  const buyerB = testEnv.authenticatedContext('buyer_b').firestore();
   const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
   const adminClaim = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
 
-  // No direct writes or self-confirmation
+  // Client reads denied across all roles (historical data preserved untouched in Firestore)
+  await assertFails(getDoc(doc(unauth, 'rifas_alexpress', 'raffle_a')));
+  await assertFails(getDoc(doc(buyerA, 'rifas_alexpress', 'raffle_a')));
+  await assertFails(getDoc(doc(merchantA, 'rifas_alexpress', 'raffle_a')));
+  await assertFails(getDoc(doc(adminClaim, 'rifas_alexpress', 'raffle_a')));
+
+  await assertFails(getDoc(doc(buyerA, 'rifas_alexpress', 'raffle_a', 'participaciones', 'num_1')));
+  await assertFails(getDoc(doc(merchantA, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1')));
+  await assertFails(getDoc(doc(adminClaim, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1')));
+  await assertFails(getDoc(doc(adminClaim, 'sorteo_compromisos', 'raffle_a')));
+
+  // Client writes/updates/deletes denied across all roles
   await assertFails(
     setDoc(doc(buyerA, 'rifas_alexpress', 'raffle_a', 'participaciones', 'num_2'), {
       numero: 2,
       comprador_uid: 'buyer_a',
-      estado: 'confirmado',
-      pago_verificado_admin: true,
     })
   );
   await assertFails(
-    updateDoc(doc(merchantA, 'rifas_alexpress', 'raffle_a', 'participaciones', 'num_1'), {
-      estado: 'confirmado',
-      pago_verificado_admin: true,
-    })
-  );
-  // Merchant cannot directly draw winner on raffle doc
-  await assertFails(
-    updateDoc(doc(merchantA, 'rifas_alexpress', 'raffle_a'), {
-      estado: 'sorteada',
-      ganador_numero: 1,
-      updated_at: serverTimestamp(),
-    })
-  );
-  // Merchant CAN cancel their own active raffle
-  await assertSucceeds(
     updateDoc(doc(merchantA, 'rifas_alexpress', 'raffle_a'), {
       estado: 'cancelada',
       updated_at: serverTimestamp(),
     })
   );
-
-  // Private payment reference readable by buyer_a, merchant_a, and admin claim, DENIED to buyer_b
-  await assertSucceeds(getDoc(doc(buyerA, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1')));
-  await assertSucceeds(getDoc(doc(merchantA, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1')));
-  await assertSucceeds(getDoc(doc(adminClaim, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1')));
-  await assertFails(getDoc(doc(buyerB, 'rifas_alexpress', 'raffle_a', 'pagos_privados', 'num_1')));
+  await assertFails(deleteDoc(doc(adminClaim, 'rifas_alexpress', 'raffle_a')));
 });
 
 test('buyer private KYC/banking doc is isolated from other buyers and unauthenticated users', async (t) => {

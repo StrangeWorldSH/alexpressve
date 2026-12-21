@@ -2,12 +2,16 @@ import QRCode from 'qrcode';
 import { resolveProductImageSrc } from './api';
 
 export interface PosterProductItem {
+  merchantId?: string;
   name: string;
   priceUsd?: number;
   imageUrl?: string;
+  fotoUrl?: string;
+  imagenUrl?: string;
 }
 
 export interface StorePosterInput {
+  merchantId?: string;
   storeName: string;
   slug: string;
   description?: string;
@@ -132,17 +136,88 @@ function loadCanvasImage(src: string, timeoutMs = 6000): Promise<HTMLImageElemen
   });
 }
 
-async function loadImageWithCorsFallback(rawUrl?: string): Promise<HTMLImageElement | null> {
-  const clean = (rawUrl || '').trim();
-  if (!clean) return null;
-  if (clean.startsWith('data:') || clean.startsWith('./') || clean.startsWith('/')) {
-    return loadCanvasImage(clean);
+function isSafePosterImageUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('data:image/')) {
+    return /^data:image\/(jpeg|jpg|png|webp|gif|avif);base64,/i.test(trimmed);
   }
-  const direct = await loadCanvasImage(clean);
+  if (lower.startsWith('https://') || lower.startsWith('http://')) {
+    return true;
+  }
+  if (trimmed.startsWith('./') || (trimmed.startsWith('/') && !trimmed.startsWith('//'))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves the best safe image URL for a poster product, prioritizing
+ * `fotoUrl`, then `imageUrl`, then legacy `imagenUrl`.
+ */
+export function resolvePosterProductImageUrl(item: PosterProductItem): string {
+  const candidates = [item.fotoUrl, item.imageUrl, item.imagenUrl];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && isSafePosterImageUrl(candidate)) {
+      return candidate.trim();
+    }
+  }
+  return '';
+}
+
+/**
+ * Selects up to `limit` (default 4) showcase products belonging ONLY to the target store,
+ * prioritizing items with valid real product photos without mixing stores.
+ */
+export function selectPosterShowcaseProducts(
+  products: PosterProductItem[],
+  expectedMerchantId?: string,
+  limit = 4
+): PosterProductItem[] {
+  const cleanMerchantId = (expectedMerchantId || '').trim();
+  const safeLimit = Math.max(0, Math.min(4, Math.floor(limit)));
+  const ownProducts = products.filter((item) => {
+    if (!item || typeof item.name !== 'string' || !item.name.trim()) return false;
+    if (cleanMerchantId && item.merchantId && item.merchantId.trim() !== cleanMerchantId) {
+      return false;
+    }
+    return true;
+  });
+
+  return ownProducts
+    .map((item, idx) => ({ item, idx, hasImg: Boolean(resolvePosterProductImageUrl(item)) }))
+    .sort((a, b) => Number(b.hasImg) - Number(a.hasImg) || a.idx - b.idx)
+    .slice(0, safeLimit)
+    .map((entry) => entry.item);
+}
+
+/**
+ * Loads an image for Canvas rendering with CORS proxy fallback.
+ * Returns null cleanly when an image fails so the poster renders a styled placeholder card.
+ */
+export async function loadImageWithCorsFallback(
+  rawUrl?: string,
+  loader: (src: string) => Promise<HTMLImageElement | null> = loadCanvasImage
+): Promise<HTMLImageElement | null> {
+  const clean = (rawUrl || '').trim();
+  if (!clean || !isSafePosterImageUrl(clean)) return null;
+  if (clean.startsWith('data:') || clean.startsWith('./') || clean.startsWith('/')) {
+    return loader(clean);
+  }
+  const direct = await loader(clean);
   if (direct) return direct;
-  const proxied = resolveProductImageSrc(clean);
-  if (proxied && proxied !== clean) {
-    return loadCanvasImage(proxied);
+  const resolved = resolveProductImageSrc(clean);
+  if (resolved && resolved !== clean) {
+    const viaResolved = await loader(resolved);
+    if (viaResolved) return viaResolved;
+  }
+  // Retry through backend SSRF-protected image proxy even for hosts normally bypassed (e.g., Cloudinary)
+  if (/^https?:\/\//i.test(clean)) {
+    const proxyPath = resolveProductImageSrc(`/api/image-proxy?url=${encodeURIComponent(clean)}`);
+    if (proxyPath && proxyPath !== clean && proxyPath !== resolved) {
+      return loader(proxyPath);
+    }
   }
   return null;
 }
@@ -238,13 +313,8 @@ export async function generateStorePromotionalPosterBlob(
     throw new Error('No se pudo inicializar el generador gráfico para el póster.');
   }
 
-  // Pick up to 4 showcase products (prefer products with images)
-  const sortedProducts = [...input.products].sort((a, b) => {
-    const ha = a.imageUrl ? 1 : 0;
-    const hb = b.imageUrl ? 1 : 0;
-    return hb - ha;
-  });
-  const showcase = sortedProducts.slice(0, 4);
+  // Pick up to 4 showcase products from THIS store only (prioritize products with real images)
+  const showcase = selectPosterShowcaseProducts(input.products, input.merchantId, 4);
 
   // Load assets in parallel
   const [qrDataUrl, logoImg, ...productImgs] = await Promise.all([
@@ -258,7 +328,7 @@ export async function generateStorePromotionalPosterBlob(
       },
     }),
     loadImageWithCorsFallback(input.logoUrl),
-    ...showcase.map((p) => loadImageWithCorsFallback(p.imageUrl)),
+    ...showcase.map((p) => loadImageWithCorsFallback(resolvePosterProductImageUrl(p))),
   ]);
   const qrImg = await loadCanvasImage(qrDataUrl);
   if (!qrImg) {

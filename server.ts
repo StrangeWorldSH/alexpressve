@@ -7338,7 +7338,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     });
   });
 
-  // Phase 2 Admin SDK authoritative transactional routes (orders, Fiado, inventory, raffles, admin review)
+  // Phase 2 Admin SDK authoritative transactional routes (orders, Fiado, inventory, admin review)
   registerPhase2SecurityRoutes({
     app,
     requireFirebaseAuth,

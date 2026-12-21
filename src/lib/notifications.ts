@@ -66,10 +66,6 @@ export const NOTIFICATION_EVENT_LABELS: Record<
     title: 'Alertas de stock bajo',
     description: 'Avisos cuando un producto alcanza su umbral mínimo de inventario.',
   },
-  rifa_resultado: {
-    title: 'Resultados de rifas',
-    description: 'Aviso de número ganador o resultado final en rifas participadas.',
-  },
 };
 
 export interface InAppNotificationToast {

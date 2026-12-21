@@ -96,7 +96,6 @@ import {
   pingAdminOnline,
   replyToAiQuestionAsAdmin,
   revokeAdminAuthorizedDevice,
-  reviewRaffleEntry,
   sendNotification,
   sendPinRecoveryMessage,
   sendSupportMessage,
@@ -113,7 +112,6 @@ import {
   subscribeAllMerchantsForAdmin,
   subscribeAllPayoutsForAdmin,
   subscribeAllProductsForAdmin,
-  subscribeAllRaffles,
   subscribeAllRefundsForAdmin,
   subscribeAllSubOrdersForAdmin,
   subscribeAllSupportChatsForAdmin,
@@ -127,8 +125,6 @@ import {
   subscribePinRecoveryMessages,
   subscribePinRecoveryRequestsForAdmin,
   subscribePrimaryAdminDeviceLock,
-  subscribeRaffleEntries,
-  subscribeRafflePrivatePayments,
   subscribeSupportMessages,
   subscribeTicketReplies,
   toIpDocKey,
@@ -160,8 +156,6 @@ import type {
   PinRecoveryRequest,
   PrimaryAdminDeviceRecord,
   Product,
-  RaffleEntryRecord,
-  RaffleRecord,
   RefundRecord,
   StorePayoutRecord,
   SubOrder,
@@ -254,12 +248,6 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [allAdminDeviceRecords, setAllAdminDeviceRecords] = useState<PrimaryAdminDeviceRecord[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [accountingRecords, setAccountingRecords] = useState<LegalAccountingRecord[]>([]);
-  const [adminRaffles, setAdminRaffles] = useState<RaffleRecord[]>([]);
-  const [selectedAdminRaffleId, setSelectedAdminRaffleId] = useState('');
-  const [adminRaffleEntries, setAdminRaffleEntries] = useState<RaffleEntryRecord[]>([]);
-  const [adminRafflePayRefs, setAdminRafflePayRefs] = useState<
-    Record<string, { reference: string; adminVerified: boolean }>
-  >({});
   const currentDeviceId = useMemo(() => getLocalDeviceId(), []);
 
   // Section filters & forms
@@ -425,25 +413,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
       }),
       subscribeAuditLogs(setAuditLogs, onSubError),
       subscribeAccountingRecords(setAccountingRecords, onSubError),
-      subscribeAllRaffles(setAdminRaffles),
     ];
     return () => unsubs.forEach((u) => u());
   }, [adminUid]);
-
-  useEffect(() => {
-    const activeId = selectedAdminRaffleId || adminRaffles[0]?.id || '';
-    if (!activeId) {
-      setAdminRaffleEntries([]);
-      setAdminRafflePayRefs({});
-      return;
-    }
-    const u1 = subscribeRaffleEntries(activeId, setAdminRaffleEntries);
-    const u2 = subscribeRafflePrivatePayments(activeId, setAdminRafflePayRefs);
-    return () => {
-      u1();
-      u2();
-    };
-  }, [selectedAdminRaffleId, adminRaffles]);
 
   useEffect(() => {
     if (!selectedPinReqId) {
@@ -2732,107 +2704,6 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   ))}
                 </div>
               )}
-
-              <div className="pt-5 border-t border-slate-200 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="font-display text-base font-extrabold text-slate-950">
-                      Conciliación y verificación de pagos de rifas
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Solo Administración puede confirmar boletos tras verificar evidencia en pagos_privados. Los boletos antiguos sin estado quedan en pendiente de conciliación.
-                    </p>
-                  </div>
-                  {adminRaffles.length > 0 && (
-                    <select
-                      value={selectedAdminRaffleId || adminRaffles[0]?.id || ''}
-                      onChange={(e) => setSelectedAdminRaffleId(e.target.value)}
-                      className="px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-300 text-xs font-bold"
-                    >
-                      {adminRaffles.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.title} · {r.storeName}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
-                {adminRaffleEntries.length === 0 ? (
-                  <p className="text-xs text-slate-500">Sin participaciones registradas para esta rifa.</p>
-                ) : (
-                  <div className="divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden">
-                    {adminRaffleEntries.map((en) => {
-                      const activeRaffleId = selectedAdminRaffleId || adminRaffles[0]?.id || '';
-                      const priv = adminRafflePayRefs[en.id];
-                      const hasEvidence = Boolean(priv?.reference && priv.reference.trim().length >= 4);
-                      return (
-                        <div
-                          key={en.id}
-                          className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs bg-white"
-                        >
-                          <div className="space-y-0.5">
-                            <p className="font-bold text-slate-900">
-                              <span className="font-mono text-emerald-700">#{en.number}</span> · {en.buyerAlias}
-                            </p>
-                            <p className="text-[11px] text-slate-600 font-mono">
-                              Estado: {en.status} · Ref privada: {priv?.reference || 'SIN EVIDENCIA'}
-                            </p>
-                          </div>
-                          {en.status !== 'confirmado' && en.status !== 'rechazado' && (
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                disabled={!hasEvidence || busyId === en.id}
-                                onClick={async () => {
-                                  setBusyId(en.id);
-                                  try {
-                                    await reviewRaffleEntry({
-                                      raffleId: activeRaffleId,
-                                      entryId: en.id,
-                                      decision: 'approve',
-                                    });
-                                    showToast('success', `Boleto #${en.number} verificado y confirmado.`);
-                                  } catch (err) {
-                                    showToast('error', err instanceof Error ? err.message : 'Error confirmando boleto.');
-                                  } finally {
-                                    setBusyId(null);
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-45 cursor-pointer"
-                              >
-                                Aprobar pago
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busyId === en.id}
-                                onClick={async () => {
-                                  setBusyId(en.id);
-                                  try {
-                                    await reviewRaffleEntry({
-                                      raffleId: activeRaffleId,
-                                      entryId: en.id,
-                                      decision: 'reject',
-                                      reason: 'Evidencia de pago inválida o no conciliada por Administración',
-                                    });
-                                    showToast('success', `Boleto #${en.number} rechazado.`);
-                                  } catch (err) {
-                                    showToast('error', err instanceof Error ? err.message : 'Error rechazando boleto.');
-                                  } finally {
-                                    setBusyId(null);
-                                  }
-                                }}
-                                className="px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
-                              >
-                                Rechazar
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
             </section>
           )}
 

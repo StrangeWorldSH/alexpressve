@@ -10,9 +10,7 @@ import {
   Download,
   ExternalLink,
   Eye,
-  Gift,
   Home,
-  ImagePlus,
   Landmark,
   Loader2,
   LogOut,
@@ -30,31 +28,21 @@ import {
   Store,
   Ticket,
   TrendingUp,
-  Trophy,
   Truck,
   X,
   XCircle,
 } from 'lucide-react';
 import {
   addTicketReply,
-  cancelMerchantRaffle,
-  commitMerchantRaffleSeed,
-  createMerchantRaffle,
   createSupportTicket,
-  drawMerchantRaffleWinner,
   getProducts,
   getPublicStorePreview,
   mapFirebaseError,
-  normalizeImageFileToDataUrl,
   resolveProductImageSrc,
-  reviewRaffleEntry,
   subscribeMerchantDespensaSales,
   subscribeMerchantPayouts,
-  subscribeMerchantRaffles,
   subscribeMerchantStoreChats,
   subscribeMerchantSubOrders,
-  subscribeRaffleEntries,
-  subscribeRafflePrivatePayments,
   subscribeTicketReplies,
   subscribeUserTickets,
   syncCurrentUserIp,
@@ -77,8 +65,6 @@ import type {
   MerchantAccount,
   Product,
   PublicStorePreview,
-  RaffleEntryRecord,
-  RaffleRecord,
   StoreChatThread,
   StoreLocation,
   StorePayoutRecord,
@@ -102,7 +88,6 @@ type DashboardView =
   | 'verificacion'
   | 'productos'
   | 'despensa'
-  | 'rifas'
   | 'pedidos'
   | 'mensajeria'
   | 'finanzas'
@@ -127,7 +112,6 @@ const VIEW_LABELS: Record<DashboardView, string> = {
   verificacion: 'Verificar cuenta',
   productos: 'Catálogo de productos',
   despensa: 'Almacén / Despensa (Ventas y Fiados)',
-  rifas: 'Rifas de mi tienda',
   pedidos: 'Pedidos y despacho',
   mensajeria: 'Mensajería con clientes',
   finanzas: 'Finanzas y liquidaciones (80%)',
@@ -163,25 +147,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [refreshing, setRefreshing] = useState(false);
   const menuContainerRef = useRef<HTMLDivElement | null>(null);
 
-  // Store Raffles
-  const [raffles, setRaffles] = useState<RaffleRecord[]>([]);
-  const [raffleTitle, setRaffleTitle] = useState('');
-  const [raffleDesc, setRaffleDesc] = useState('');
-  const [raffleProductsText, setRaffleProductsText] = useState('');
-  const [raffleProductIds, setRaffleProductIds] = useState<string[]>([]);
-  const [raffleTotalNumbers, setRaffleTotalNumbers] = useState('50');
-  const [raffleTicketPrice, setRaffleTicketPrice] = useState('1.00');
-  const [raffleImageUrl, setRaffleImageUrl] = useState('');
-  const [raffleImageFile, setRaffleImageFile] = useState<File | null>(null);
-  const [raffleBusy, setRaffleBusy] = useState(false);
-  const [raffleFeedback, setRaffleFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
-  const [manageRaffleId, setManageRaffleId] = useState<string>('');
-  const [manageRaffleEntries, setManageRaffleEntries] = useState<RaffleEntryRecord[]>([]);
-  const [manageRafflePayRefs, setManageRafflePayRefs] = useState<
-    Record<string, { reference: string; adminVerified: boolean }>
-  >({});
-  const [drawingWinner, setDrawingWinner] = useState(false);
-  const [committingRaffle, setCommittingRaffle] = useState(false);
+  // Store Promotional QR Poster
   const [downloadingPoster, setDownloadingPoster] = useState(false);
   const [posterFeedback, setPosterFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
@@ -221,10 +187,6 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const lowStockProducts = useMemo(
     () => products.filter((p) => p.stock <= (p.minStockAlert ?? 5)),
     [products]
-  );
-  const manageRaffle = useMemo(
-    () => raffles.find((r) => r.id === manageRaffleId) || null,
-    [raffles, manageRaffleId]
   );
 
   useEffect(() => {
@@ -297,7 +259,6 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     };
     const unsubOrders = subscribeMerchantSubOrders(merchant.id, setSubOrders, onSubError);
     const unsubPayouts = subscribeMerchantPayouts(merchant.id, setPayouts, onSubError);
-    const unsubRaffles = subscribeMerchantRaffles(merchant.id, setRaffles);
     const unsubDespensa = subscribeMerchantDespensaSales(
       merchant.id,
       (rows) => {
@@ -323,25 +284,10 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
     return () => {
       unsubOrders();
       unsubPayouts();
-      unsubRaffles();
       unsubDespensa();
       unsubChats();
     };
   }, [loadProducts, merchant.id]);
-
-  useEffect(() => {
-    if (!manageRaffleId) {
-      setManageRaffleEntries([]);
-      setManageRafflePayRefs({});
-      return;
-    }
-    const unsubEntries = subscribeRaffleEntries(manageRaffleId, setManageRaffleEntries);
-    const unsubRefs = subscribeRafflePrivatePayments(manageRaffleId, setManageRafflePayRefs);
-    return () => {
-      unsubEntries();
-      unsubRefs();
-    };
-  }, [manageRaffleId]);
 
   useEffect(() => {
     if (view !== 'tienda' || merchant.suspended) return;
@@ -541,13 +487,6 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
       shortLabel: 'Despensa',
       icon: <ShoppingBasket className="w-4 h-4 shrink-0" />,
       badge: pendingDespensaCount,
-    },
-    {
-      id: 'rifas',
-      label: 'Rifas de tienda',
-      shortLabel: 'Rifas',
-      icon: <Gift className="w-4 h-4 shrink-0" />,
-      badge: raffles.filter((r) => r.status === 'activa').length,
     },
     {
       id: 'pedidos',
@@ -1067,9 +1006,10 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                         setPosterFeedback(null);
                         try {
                           const activeProds = products
-                            .filter((p) => p.available && p.stock > 0)
-                            .slice(0, 6)
+                            .filter((p) => p.available && p.stock > 0 && p.merchantId === merchant.id)
+                            .slice(0, 8)
                             .map((p) => ({
+                              merchantId: p.merchantId,
                               name: p.name,
                               priceUsd: p.priceUsd || p.price,
                               imageUrl: p.imageUrl,
@@ -1077,14 +1017,19 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                           const showcaseProds =
                             activeProds.length > 0
                               ? activeProds
-                              : products.slice(0, 4).map((p) => ({
-                                  name: p.name,
-                                  priceUsd: p.priceUsd || p.price,
-                                  imageUrl: p.imageUrl,
-                                }));
+                              : products
+                                  .filter((p) => p.merchantId === merchant.id)
+                                  .slice(0, 8)
+                                  .map((p) => ({
+                                    merchantId: p.merchantId,
+                                    name: p.name,
+                                    priceUsd: p.priceUsd || p.price,
+                                    imageUrl: p.imageUrl,
+                                  }));
                           const res = await downloadStorePromotionalPoster({
                             storeName: merchant.storeName,
                             slug: merchant.slug,
+                            merchantId: merchant.id,
                             description: merchant.description,
                             address: merchant.address,
                             scheduleSummary: storeScheduleStatus.label,
@@ -1115,15 +1060,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                       ) : (
                         <Download className="w-3.5 h-3.5 text-amber-700" />
                       )}
-                      Descargar poster promocional
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setView('rifas')}
-                      className="px-4 py-2.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Gift className="w-3.5 h-3.5" />
-                      Crear rifa
+                      Descargar póster promocional
                     </button>
                     <button
                       type="button"
@@ -1329,579 +1266,6 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
               />
             )}
 
-            {/* RIFAS DE TIENDA */}
-            {view === 'rifas' && (
-              <div className="space-y-6">
-                <section className="aev-card p-6 space-y-5">
-                  <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100">
-                    <div>
-                      <h2 className="font-display text-xl font-extrabold text-slate-950 flex items-center gap-2">
-                        <Gift className="w-5 h-5 text-amber-600" />
-                        Crear nueva rifa de productos
-                      </h2>
-                      <p className="text-xs text-slate-600 mt-0.5">
-                        Disponible para todas las tiendas (verificadas o no verificadas). Mínimo 50 números, imagen personalizada y notificación automática a ganador y participantes.
-                      </p>
-                    </div>
-                    <VerificationBadge verified={merchant.verified} size="sm" />
-                  </div>
-
-                  <form
-                    onSubmit={async (e) => {
-                      e.preventDefault();
-                      setRaffleFeedback(null);
-                      const totalNums = Math.floor(Number(raffleTotalNumbers || 0));
-                      if (totalNums < 50) {
-                        setRaffleFeedback({
-                          type: 'error',
-                          text: 'La rifa debe tener un mínimo de 50 números.',
-                        });
-                        return;
-                      }
-                      if (!raffleImageUrl && !raffleImageFile) {
-                        setRaffleFeedback({
-                          type: 'error',
-                          text: 'Sube una imagen personalizada o pega el enlace de la imagen de la rifa.',
-                        });
-                        return;
-                      }
-                      setRaffleBusy(true);
-                      try {
-                        await createMerchantRaffle({
-                          merchant,
-                          title: raffleTitle,
-                          description: raffleDesc,
-                          productsText: raffleProductsText,
-                          productIds: raffleProductIds,
-                          imageUrl: raffleImageUrl,
-                          imageFile: raffleImageFile,
-                          totalNumbers: totalNums,
-                          ticketPriceUsd: Number(raffleTicketPrice || 0),
-                        });
-                        setRaffleTitle('');
-                        setRaffleDesc('');
-                        setRaffleProductsText('');
-                        setRaffleProductIds([]);
-                        setRaffleTotalNumbers('50');
-                        setRaffleTicketPrice('1.00');
-                        setRaffleImageUrl('');
-                        setRaffleImageFile(null);
-                        setRaffleFeedback({
-                          type: 'success',
-                          text: '¡Rifa publicada! Los compradores ya pueden elegir sus números en la sección Rifas.',
-                        });
-                      } catch (err) {
-                        setRaffleFeedback({
-                          type: 'error',
-                          text: mapFirebaseError(err),
-                        });
-                      } finally {
-                        setRaffleBusy(false);
-                      }
-                    }}
-                    className="space-y-4"
-                  >
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                      <div className="sm:col-span-1">
-                        <label htmlFor="raffle-title" className="block text-xs font-bold text-slate-800">
-                          Título de la rifa *
-                        </label>
-                        <input
-                          id="raffle-title"
-                          type="text"
-                          required
-                          minLength={4}
-                          maxLength={140}
-                          value={raffleTitle}
-                          onChange={(e) => setRaffleTitle(e.target.value)}
-                          placeholder="Ej. Gran Rifa Combo Mercado Familiar"
-                          className="mt-1 w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="raffle-total" className="block text-xs font-bold text-slate-800">
-                          Cantidad de números (mín. 50) *
-                        </label>
-                        <input
-                          id="raffle-total"
-                          type="number"
-                          required
-                          min={50}
-                          max={1000}
-                          step={1}
-                          value={raffleTotalNumbers}
-                          onChange={(e) => setRaffleTotalNumbers(e.target.value)}
-                          className="mt-1 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-xl"
-                        />
-                      </div>
-                      <div>
-                        <label htmlFor="raffle-price" className="block text-xs font-bold text-slate-800">
-                          Valor por número (USD)
-                        </label>
-                        <input
-                          id="raffle-price"
-                          type="number"
-                          min={0}
-                          step="0.01"
-                          value={raffleTicketPrice}
-                          onChange={(e) => setRaffleTicketPrice(e.target.value)}
-                          className="mt-1 w-full px-3.5 py-2.5 text-sm tabular-nums border border-slate-300 rounded-xl"
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label htmlFor="raffle-products-text" className="block text-xs font-bold text-slate-800">
-                        Productos que se rifan *
-                      </label>
-                      <textarea
-                        id="raffle-products-text"
-                        rows={2}
-                        required
-                        minLength={3}
-                        maxLength={600}
-                        value={raffleProductsText}
-                        onChange={(e) => setRaffleProductsText(e.target.value)}
-                        placeholder="Detalla los productos o premios exactos de esta rifa..."
-                        className="mt-1 w-full px-3.5 py-2 text-sm border border-slate-300 rounded-xl"
-                      />
-                      {products.length > 0 && (
-                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                          <span className="text-[11px] font-semibold text-slate-500">
-                            Agregar de tu catálogo:
-                          </span>
-                          {products.slice(0, 8).map((p) => {
-                            const selected = raffleProductIds.includes(p.id);
-                            return (
-                              <button
-                                key={p.id}
-                                type="button"
-                                onClick={() => {
-                                  if (selected) {
-                                    setRaffleProductIds((prev) => prev.filter((id) => id !== p.id));
-                                  } else {
-                                    setRaffleProductIds((prev) => [...prev, p.id]);
-                                    setRaffleProductsText((prev) =>
-                                      prev.trim() ? `${prev.trim()}, ${p.name}` : p.name
-                                    );
-                                  }
-                                }}
-                                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer border ${
-                                  selected
-                                    ? 'bg-amber-400 text-slate-950 border-amber-500'
-                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                                }`}
-                              >
-                                + {p.name}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-
-                    <div>
-                      <label htmlFor="raffle-desc" className="block text-xs font-bold text-slate-800">
-                        Condiciones / Descripción adicional
-                      </label>
-                      <input
-                        id="raffle-desc"
-                        type="text"
-                        maxLength={500}
-                        value={raffleDesc}
-                        onChange={(e) => setRaffleDesc(e.target.value)}
-                        placeholder="Ej. Sorteo en vivo al completar los números o este domingo a las 8:00 p.m."
-                        className="mt-1 w-full px-3.5 py-2 text-sm border border-slate-300 rounded-xl"
-                      />
-                    </div>
-
-                    <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold text-slate-900">
-                          Imagen personalizada de la rifa *
-                        </span>
-                        <ImagePlus className="w-4 h-4 text-slate-500" />
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <input
-                          type="file"
-                          accept="image/*"
-                          onChange={async (e) => {
-                            const f = e.target.files?.[0];
-                            if (!f) return;
-                            try {
-                              const dataUrl = await normalizeImageFileToDataUrl(f, 900, 180000);
-                              setRaffleImageFile(f);
-                              setRaffleImageUrl(dataUrl);
-                            } catch (err) {
-                              setRaffleFeedback({
-                                type: 'error',
-                                text: mapFirebaseError(err),
-                              });
-                            }
-                          }}
-                          className="block w-full text-xs text-slate-600 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-amber-100 file:text-amber-950"
-                        />
-                        <input
-                          type="url"
-                          value={raffleImageUrl.startsWith('data:') ? '' : raffleImageUrl}
-                          onChange={(e) => {
-                            setRaffleImageFile(null);
-                            setRaffleImageUrl(e.target.value);
-                          }}
-                          placeholder="O pega URL de imagen (https://...)"
-                          className="px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
-                        />
-                      </div>
-                      {raffleImageUrl && (
-                        <div className="flex items-center gap-3">
-                          <img
-                            src={resolveProductImageSrc(raffleImageUrl)}
-                            alt="Vista previa rifa"
-                            className="w-20 h-20 rounded-xl object-cover border border-slate-300 bg-white"
-                          />
-                          <span className="text-xs font-semibold text-emerald-700">
-                            Imagen personalizada lista
-                          </span>
-                        </div>
-                      )}
-                    </div>
-
-                    {raffleFeedback && (
-                      <div
-                        className={`p-3 rounded-xl border text-xs flex items-center gap-2 ${
-                          raffleFeedback.type === 'success'
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                            : 'bg-red-50 border-red-200 text-red-900'
-                        }`}
-                      >
-                        {raffleFeedback.type === 'success' ? (
-                          <CheckCircle2 className="w-4 h-4 shrink-0" />
-                        ) : (
-                          <AlertCircle className="w-4 h-4 shrink-0" />
-                        )}
-                        <span>{raffleFeedback.text}</span>
-                      </div>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={raffleBusy || isSuspendedOrMaxStrikes}
-                      className="px-5 py-2.5 aev-btn-primary text-xs inline-flex items-center gap-2 disabled:opacity-50"
-                    >
-                      {raffleBusy && <Loader2 className="w-4 h-4 animate-spin" />}
-                      Publicar rifa ({Math.max(50, Math.floor(Number(raffleTotalNumbers || 50)))} números)
-                    </button>
-                  </form>
-                </section>
-
-                <section className="aev-card p-6 space-y-4">
-                  <h3 className="font-display text-lg font-extrabold text-slate-950">
-                    Mis rifas ({raffles.length})
-                  </h3>
-                  {raffles.length === 0 ? (
-                    <p className="text-sm text-slate-500 text-center py-8">
-                      Aún no has creado rifas. Publica la primera usando el formulario superior.
-                    </p>
-                  ) : (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {raffles.map((r) => (
-                        <article
-                          key={r.id}
-                          className="rounded-2xl border border-slate-200 bg-white overflow-hidden flex flex-col justify-between"
-                        >
-                          <div>
-                            <div className="relative aspect-[16/9] bg-slate-100 overflow-hidden">
-                              <img
-                                src={resolveProductImageSrc(r.imageUrl)}
-                                alt={r.title}
-                                className="w-full h-full object-cover"
-                              />
-                              <span
-                                className={`absolute top-2.5 right-2.5 px-2.5 py-1 rounded-lg text-[10px] font-extrabold ${
-                                  r.status === 'activa'
-                                    ? 'bg-emerald-600 text-white'
-                                    : r.status === 'finalizada'
-                                      ? 'bg-amber-400 text-slate-950'
-                                      : 'bg-slate-700 text-white'
-                                }`}
-                              >
-                                {r.status === 'activa'
-                                  ? 'ACTIVA'
-                                  : r.status === 'finalizada'
-                                    ? `GANADOR #${r.winnerNumber}`
-                                    : 'CANCELADA'}
-                              </span>
-                            </div>
-                            <div className="p-4 space-y-2">
-                              <h4 className="font-display text-base font-extrabold text-slate-950">
-                                {r.title}
-                              </h4>
-                              <p className="text-xs text-slate-700">
-                                <strong>Premio:</strong> {r.productsText}
-                              </p>
-                              <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
-                                <span>
-                                  {r.soldCount}/{r.totalNumbers} números tomados
-                                </span>
-                                <span className="font-bold text-emerald-700">
-                                  ${r.ticketPriceUsd.toFixed(2)} / número
-                                </span>
-                              </div>
-                              {r.status === 'finalizada' && r.winnerNumber && (
-                                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-center gap-2">
-                                  <Trophy className="w-4 h-4 text-amber-700 shrink-0" />
-                                  <span>
-                                    Número ganador: <strong>#{r.winnerNumber}</strong> ·{' '}
-                                    {r.winnerBuyerName || 'Participante'}
-                                  </span>
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                          <div className="px-4 py-3 border-t border-slate-100 flex flex-wrap gap-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setManageRaffleId(r.id);
-                              }}
-                              className="flex-1 px-3 py-2 aev-btn-primary text-xs"
-                            >
-                              {r.status === 'activa' ? 'Ver números / Sortear ganador' : 'Ver resultados'}
-                            </button>
-                            {r.status === 'activa' && (
-                              <button
-                                type="button"
-                                onClick={() => void cancelMerchantRaffle(r)}
-                                className="px-3 py-2 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-700 text-xs font-bold cursor-pointer"
-                              >
-                                Cancelar
-                              </button>
-                            )}
-                          </div>
-                        </article>
-                      ))}
-                    </div>
-                  )}
-                </section>
-
-                {/* Modal: Manage Raffle & Draw Winner */}
-                {manageRaffle && (
-                  <div
-                    role="dialog"
-                    aria-modal="true"
-                    className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
-                  >
-                    <div className="w-full max-w-3xl bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
-                      <header className="px-5 py-4 bg-slate-950 text-white flex items-center justify-between gap-3">
-                        <div className="min-w-0">
-                          <p className="font-display text-base font-extrabold truncate">
-                            {manageRaffle.title}
-                          </p>
-                          <p className="text-[11px] text-amber-300">
-                            {manageRaffleEntries.length} de {manageRaffle.totalNumbers} números tomados
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setManageRaffleId('')}
-                          className="p-1.5 rounded-lg hover:bg-slate-800 cursor-pointer"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      </header>
-
-                      <div className="p-5 overflow-y-auto space-y-5 flex-1">
-                        {manageRaffle.status === 'activa' && (
-                          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 space-y-3">
-                            <p className="text-xs font-extrabold text-slate-950 flex items-center gap-1.5">
-                              <Trophy className="w-4 h-4 text-amber-700" />
-                              Sorteo aleatorio imparcial en servidor (solo boletos verificados)
-                            </p>
-                            <p className="text-[11px] text-slate-700">
-                              Por transparencia e integridad, ni la tienda ni el cliente pueden elegir el número ganador. El servidor selecciona al azar (CSPRNG) únicamente entre boletos confirmados por Administración con evidencia válida en pagos privados.
-                            </p>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <button
-                                type="button"
-                                disabled={committingRaffle || drawingWinner}
-                                onClick={async () => {
-                                  setCommittingRaffle(true);
-                                  try {
-                                    const res = await commitMerchantRaffleSeed(manageRaffle.id);
-                                    setRaffleFeedback({
-                                      type: 'success',
-                                      text: res.alreadyCommitted
-                                        ? `Compromiso SHA-256 ya registrado: ${res.commitHash.slice(0, 18)}…`
-                                        : `Compromiso SHA-256 registrado antes del sorteo: ${res.commitHash.slice(0, 18)}…`,
-                                    });
-                                  } catch (err) {
-                                    setRaffleFeedback({
-                                      type: 'error',
-                                      text: mapFirebaseError(err),
-                                    });
-                                  } finally {
-                                    setCommittingRaffle(false);
-                                  }
-                                }}
-                                className="px-3 py-2 rounded-xl bg-white border border-amber-300 text-xs font-bold text-slate-900 hover:bg-amber-100 cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
-                              >
-                                {committingRaffle && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                                Registrar compromiso previo (SHA-256)
-                              </button>
-                              <button
-                                type="button"
-                                disabled={
-                                  drawingWinner ||
-                                  manageRaffleEntries.filter((e) => e.status === 'confirmado' && e.adminVerified)
-                                    .length === 0
-                                }
-                                onClick={async () => {
-                                  setDrawingWinner(true);
-                                  try {
-                                    const res = await drawMerchantRaffleWinner({
-                                      raffle: manageRaffle,
-                                    });
-                                    setRaffleFeedback({
-                                      type: 'success',
-                                      text: `¡Ganador #${res.winnerNumber} (${res.winnerBuyerName}) sorteado en servidor! (${res.method} · ${res.eligibleCount} elegibles · hash ${res.resultHash.slice(0, 12)}…)`,
-                                    });
-                                  } catch (err) {
-                                    setRaffleFeedback({
-                                      type: 'error',
-                                      text: mapFirebaseError(err),
-                                    });
-                                  } finally {
-                                    setDrawingWinner(false);
-                                  }
-                                }}
-                                className="px-4 py-2 aev-btn-primary text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
-                              >
-                                {drawingWinner && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                                Sortear ganador al azar en servidor
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        <div>
-                          <p className="text-xs font-bold text-slate-700 mb-2">
-                            Tablero de números (solo boletos confirmados por Administración pueden ganar)
-                          </p>
-                          <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5">
-                            {Array.from({ length: manageRaffle.totalNumbers }, (_, idx) => {
-                              const num = idx + 1;
-                              const entry = manageRaffleEntries.find((e) => e.number === num);
-                              const isWinner = manageRaffle.winnerNumber === num;
-                              const isConfirmed = entry?.status === 'confirmado' && entry.adminVerified;
-                              const isPending =
-                                entry?.status === 'pendiente_verificacion' ||
-                                entry?.status === 'pendiente_conciliacion';
-                              return (
-                                <button
-                                  key={num}
-                                  type="button"
-                                  disabled
-                                  title={
-                                    entry
-                                      ? `#${num} · ${entry.buyerAlias} (${entry.status})`
-                                      : `#${num} libre`
-                                  }
-                                  className={`py-2 px-1 rounded-lg text-[11px] font-extrabold tabular-nums border cursor-pointer ${
-                                    isWinner
-                                      ? 'bg-amber-400 text-slate-950 border-amber-600 ring-2 ring-amber-400'
-                                      : isConfirmed
-                                        ? 'bg-emerald-600 text-white border-emerald-700'
-                                        : isPending
-                                          ? 'bg-amber-100 text-amber-900 border-amber-400'
-                                          : 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100'
-                                  }`}
-                                >
-                                  #{num}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-
-                        {manageRaffleEntries.length > 0 && (
-                          <div className="space-y-1.5">
-                            <p className="text-xs font-bold text-slate-800">
-                              Participantes registrados ({manageRaffleEntries.length}) · Confirmación de pago exclusiva de Administración
-                            </p>
-                            <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 border border-slate-200 rounded-xl">
-                              {manageRaffleEntries.map((en) => {
-                                const priv = manageRafflePayRefs[en.id];
-                                const statusLabel =
-                                  en.status === 'confirmado' && en.adminVerified
-                                    ? 'Confirmado (Admin)'
-                                    : en.status === 'pendiente_conciliacion'
-                                      ? 'Pendiente de conciliación'
-                                      : en.status === 'rechazado'
-                                        ? 'Rechazado'
-                                        : 'Pendiente de verificación';
-                                const statusCls =
-                                  en.status === 'confirmado' && en.adminVerified
-                                    ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
-                                    : en.status === 'rechazado'
-                                      ? 'text-red-700 bg-red-50 border-red-200'
-                                      : 'text-amber-800 bg-amber-50 border-amber-200';
-                                return (
-                                  <div
-                                    key={en.id}
-                                    className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
-                                  >
-                                    <div className="min-w-0">
-                                      <strong className="font-mono text-emerald-700">#{en.number}</strong> ·{' '}
-                                      {en.buyerAlias}{' '}
-                                      <span className={`ml-1 px-1.5 py-0.5 rounded border text-[10px] font-bold ${statusCls}`}>
-                                        {statusLabel}
-                                      </span>
-                                      {priv?.reference && (
-                                        <span className="ml-2 text-[11px] font-mono text-slate-600">
-                                          Ref: {priv.reference}
-                                        </span>
-                                      )}
-                                    </div>
-                                    {(en.status === 'pendiente_verificacion' || en.status === 'pendiente_conciliacion') && (
-                                      <button
-                                        type="button"
-                                        onClick={async () => {
-                                          try {
-                                            await reviewRaffleEntry({
-                                              raffleId: manageRaffle.id,
-                                              entryId: en.id,
-                                              decision: 'reject',
-                                              reason: 'Rechazado por comercio tras revisión de referencia',
-                                            });
-                                            setRaffleFeedback({
-                                              type: 'success',
-                                              text: `Boleto #${en.number} rechazado y liberado.`,
-                                            });
-                                          } catch (err) {
-                                            setRaffleFeedback({
-                                              type: 'error',
-                                              text: mapFirebaseError(err),
-                                            });
-                                          }
-                                        }}
-                                        className="px-2.5 py-1 rounded-lg bg-red-50 border border-red-200 text-red-700 font-bold text-[11px] hover:bg-red-100 cursor-pointer"
-                                      >
-                                        Rechazar inválido
-                                      </button>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
 
             {/* PEDIDOS (SUBPEDIDOS MULTITIENDA) */}
             {view === 'pedidos' && (

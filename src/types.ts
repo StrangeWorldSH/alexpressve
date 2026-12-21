@@ -77,7 +77,6 @@ export type NotificationEventKey =
   | 'reembolso_procesado'
   | 'transferencia_comercio'
   | 'soporte_tickets'
-  | 'rifa_resultado'
   | 'alerta_stock'
   | 'alerta_antifraude';
 
@@ -1214,49 +1213,6 @@ export interface FavoriteItemRecord {
   targetName: string;
   targetSlug?: string;
   imageUrl?: string;
-  createdAt: string;
-}
-
-export interface RaffleRecord {
-  id: string;
-  merchantId: string;
-  storeName: string;
-  storeSlug: string;
-  storeVerified: boolean;
-  title: string;
-  description: string;
-  productsText: string;
-  productIds: string[];
-  imageUrl: string;
-  totalNumbers: number;
-  ticketPriceUsd: number;
-  soldCount: number;
-  status: 'activa' | 'finalizada' | 'cancelada';
-  winnerNumber?: number | null;
-  winnerBuyerUid?: string | null;
-  winnerBuyerName?: string | null;
-  drawnAt?: string | null;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export type RaffleEntryStatus =
-  | 'pendiente_conciliacion'
-  | 'pendiente_verificacion'
-  | 'confirmado'
-  | 'rechazado';
-
-export interface RaffleEntryRecord {
-  id: string;
-  raffleId: string;
-  merchantId: string;
-  number: number;
-  buyerUid: string;
-  buyerAlias: string;
-  status: RaffleEntryStatus;
-  adminVerified: boolean;
-  rejectionReason?: string;
-  paymentReference?: string;
   createdAt: string;
 }
 

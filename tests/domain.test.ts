@@ -1114,11 +1114,13 @@ test('Merchant delivery & schedule rules, blueprint, atomic profile sync, and UI
     true,
     'createProduct/updateProduct should mark zero-stock products unavailable'
   );
+  const securityRoutesCode = fs.readFileSync('server/securityRoutes.ts', 'utf8');
   assert.equal(
-    apiCode.includes("nextStock > 0 && !Boolean(pData.bloqueado_admin) && pData.estado_aprobacion !== 'rejected'") &&
-      apiCode.includes('...(shouldEnable ? { disponible: true } : {})'),
+    securityRoutesCode.includes("!Boolean(cached.data.bloqueado_admin) &&") &&
+      securityRoutesCode.includes("cached.data.estado_aprobacion !== 'rejected'") &&
+      securityRoutesCode.includes('...(shouldEnable ? { disponible: true } : { disponible: false })'),
     true,
-    'restoreSubOrderStock should restore disponible when stock returns above zero'
+    'backend stock restoration should only restore disponible when product is not blocked or rejected'
   );
 
   // SettingsView & MerchantDashboard fixes
@@ -1844,24 +1846,21 @@ test('Store fuzzy search, Venezuela open/closed schedule, bulk discount pricing,
   assert.equal(isStrikeEntryActive(history[2], refMs), false);
   assert.equal(countActiveMerchantStrikes(history, 3, refMs), 1);
 
-  // 5) Feature contracts across codebase
+  // 5) Feature contracts across codebase (raffles removed)
   const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
   for (const col of [
     'favoritos_compradores',
-    'rifas_alexpress',
-    'participaciones',
     'ips_bloqueadas',
     'alertas_antifraude',
   ]) {
     assert.equal(rulesCode.includes(col), true, `firestore.rules missing ${col}`);
   }
-  assert.equal(rulesCode.includes('total_numeros >= 50'), true);
+  assert.equal(rulesCode.includes('match /rifas_alexpress'), false);
+  assert.equal(rulesCode.includes('match /participaciones'), false);
+  assert.equal(rulesCode.includes('total_numeros >= 50'), false);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   for (const fn of [
-    'createMerchantRaffle',
-    'participateInRaffle',
-    'drawMerchantRaffleWinner',
     'bulkUpdateMerchantProducts',
     'adminBlockIp',
     'adminUnblockIp',
@@ -1869,6 +1868,13 @@ test('Store fuzzy search, Venezuela open/closed schedule, bulk discount pricing,
     'reportAntifraudAlert',
   ]) {
     assert.equal(apiCode.includes(fn), true, `api.ts missing ${fn}`);
+  }
+  for (const removedFn of [
+    'createMerchantRaffle',
+    'participateInRaffle',
+    'drawMerchantRaffleWinner',
+  ]) {
+    assert.equal(apiCode.includes(removedFn), false, `api.ts still has ${removedFn}`);
   }
 
   const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
@@ -1991,10 +1997,10 @@ test('Local AI flags unmatched queries for cloud LLM escalation and covers core 
       databaseId: grounded.stats.databaseId,
     });
 
-  // Core feature intents should match locally
+  // Core feature intents should match locally (raffles removed)
   assert.equal(ask('como compro en la app?').matchedIntent, true);
   assert.equal(ask('que hace el modo invitado?').matchedIntent, true);
-  assert.equal(ask('como funcionan las rifas?').matchedIntent, true);
+  assert.equal(ask('como funcionan las rifas?').matchedIntent, false);
   assert.equal(ask('cuantos strikes suspenden al vendedor?').matchedIntent, true);
   assert.equal(ask('como cambio mi contraseña y PIN?').matchedIntent, true);
   assert.equal(ask('necesito soporte humano').matchedIntent, true);
@@ -2053,13 +2059,12 @@ test('RedTeam security hardening invariants across Firestore rules, Storage rule
   assert.equal(termsCode.includes('Administración</strong> revisa y aprueba la evidencia'), true);
   assert.equal(helpCode.includes('Administración revisa y aprueba la evidencia'), true);
 
-  // 5) Privacy isolation: raffle pagos_privados, Zero-PII IP blocklist, redacted error logs
-  assert.equal(rules.includes('match /pagos_privados/{entryId}'), true);
-  const participacionesBlock = rules.match(/match \/participaciones\/\{entryId\}[\s\S]*?match \/pagos_privados/)?.[0] || '';
-  assert.equal(participacionesBlock.includes('referencia_pago'), false);
-  assert.equal(participacionesBlock.includes('allow get: if isSignedIn()'), true);
-  assert.equal(participacionesBlock.includes('allow create, update, delete: if false;'), true);
-  assert.equal(apiCode.includes('COLLECTIONS.RAFFLE_PRIVATE_PAYMENTS'), true);
+  // 5) Privacy isolation: legacy raffle collections protected by default deny, Zero-PII IP blocklist, redacted error logs
+  assert.equal(rules.includes('match /rifas_alexpress'), false);
+  assert.equal(rules.includes('match /pagos_privados'), false);
+  assert.equal(rules.includes('match /participaciones'), false);
+  assert.equal(rules.includes('match /sorteo_compromisos'), false);
+  assert.equal(apiCode.includes('RAFFLE_PRIVATE_PAYMENTS'), false);
   const ipBlockSection = rules.match(/match \/seguridad_ips_bloqueadas\/\{ipId\}[\s\S]*?match \/alertas_antifraude/)?.[0] || '';
   assert.equal(ipBlockSection.includes('target_uid'), false);
   assert.equal(ipBlockSection.includes('target_email'), false);
@@ -2104,7 +2109,7 @@ test('RedTeam security hardening invariants across Firestore rules, Storage rule
   assert.equal(appCode.includes('authenticatedMerchant.isAdmin'), false);
 });
 
-test('Phase 2 hardening: unified admin claims, legacy raffle reconciliation, backend-only order/raffle writes, and Storage MIME coherence', async () => {
+test('Phase 2 hardening: unified admin claims, raffles fully removed, backend-only order writes, and Storage MIME coherence', async () => {
   // 1) Unit test: isAdminClaimOrBootstrap strictly rejects spoofed/unverified claims
   const { isAdminClaimOrBootstrap } = await import('../server/firebaseAdmin.ts');
   assert.equal(isAdminClaimOrBootstrap({ admin: true }), true);
@@ -2114,18 +2119,7 @@ test('Phase 2 hardening: unified admin claims, legacy raffle reconciliation, bac
   assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: true }), true);
   assert.equal(isAdminClaimOrBootstrap({ email: 'CARLOSESCALONASH@GMAIL.COM', emailVerified: true }), true);
 
-  // 2) Unit test: legacy raffle tickets without estado NEVER auto-confirm (pendiente_conciliacion)
-  const { mapRaffleEntryStatus } = await import('../src/lib/api.ts');
-  assert.equal(mapRaffleEntryStatus(undefined), 'pendiente_conciliacion');
-  assert.equal(mapRaffleEntryStatus(null), 'pendiente_conciliacion');
-  assert.equal(mapRaffleEntryStatus(''), 'pendiente_conciliacion');
-  assert.equal(mapRaffleEntryStatus('estado_desconocido'), 'pendiente_conciliacion');
-  assert.equal(mapRaffleEntryStatus('pendiente_verificacion'), 'pendiente_verificacion');
-  assert.equal(mapRaffleEntryStatus('pendiente_conciliacion'), 'pendiente_conciliacion');
-  assert.equal(mapRaffleEntryStatus('confirmado'), 'confirmado');
-  assert.equal(mapRaffleEntryStatus('rechazado'), 'rechazado');
-
-  // 3) Static contract: Firestore & Storage share unified Custom Claim isAdmin()
+  // 2) Static contract: Firestore & Storage share unified Custom Claim isAdmin()
   const rules = fs.readFileSync('firestore.rules', 'utf8');
   const storageRules = fs.readFileSync('storage.rules', 'utf8');
   const secRoutes = fs.readFileSync('server/securityRoutes.ts', 'utf8');
@@ -2139,11 +2133,8 @@ test('Phase 2 hardening: unified admin claims, legacy raffle reconciliation, bac
   assert.equal(storageRules.includes('function isSafeVideo(fileName)'), true);
   assert.equal(storageRules.includes('function isSafePlainText(fileName)'), true);
 
-  // 4) Backend-only raffle approval, draw verification, and audit logging
-  assert.equal(secRoutes.includes("'/api/raffles/:raffleId/participate'"), true);
-  assert.equal(secRoutes.includes("'/api/raffles/:raffleId/entries/:entryId/review'"), true);
-  assert.equal(secRoutes.includes("'/api/raffles/:raffleId/draw'"), true);
-  assert.equal(secRoutes.includes('pago_verificado_admin'), true);
+  // 3) Backend-only order/payment routes preserved; all raffle routes removed
+  assert.equal(secRoutes.includes('/api/raffles'), false);
   assert.equal(secRoutes.includes('audit_logs'), true);
   assert.equal(secRoutes.includes("'/api/orders/create'"), true);
   assert.equal(secRoutes.includes("'/api/orders/fiado/create'"), true);

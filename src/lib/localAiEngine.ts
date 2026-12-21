@@ -741,7 +741,7 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
 
   // KYC, RIF, publicación de productos y código de barras
   if (
-    /(kyc|identidad|cedula|rif|biometr|validar\s+producto|aprobar\s+producto|publicar\s+(un\s+)?producto|codigo\s+de\s+barra|barcode|camara|pantalla)/.test(
+    /(\bkyc\b|identidad|cedula|\brif\b|biometr|validar\s+producto|aprobar\s+producto|publicar\s+(un\s+)?producto|codigo\s+de\s+barra|barcode|camara|pantalla)/.test(
       norm
     )
   ) {
@@ -792,14 +792,7 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
   // Modo invitado
   if (/\b(invitado|invitada|sin\s+cuenta|sin\s+registr|modo\s+demo|prueba|probar\s+sin)\b/.test(norm)) {
     responses.push(
-      `Modo invitado: pulsa "Iniciar sesión como invitado" en la pantalla de entrada para explorar todas las tiendas reales, buscar productos, usar el escáner, mapas y filtros. En este modo las compras (Pago Móvil, Transferencia, Fiado y entrega), las reseñas, los favoritos, las rifas y el chat con tiendas se simulan localmente en tu dispositivo sin tocar la base de datos.`
-    );
-  }
-
-  // Rifas de productos
-  if (/\b(rifa|rifas|sorteo|sorteos|boleto|boletos|ganador)\b/.test(norm)) {
-    responses.push(
-      `Rifas en AlExpressVE: los comercios pueden crear rifas de productos con mínimo 50 números e imagen personalizada (incluso si aún no están verificados). Al cerrar, el vendedor elige el número ganador y la app envía notificación automática tanto a quien ganó como al resto de participantes.`
+      `Modo invitado: pulsa "Iniciar sesión como invitado" en la pantalla de entrada para explorar todas las tiendas reales, buscar productos, usar el escáner, mapas y filtros. En este modo las compras (Pago Móvil, Transferencia, Fiado y entrega), las reseñas, los favoritos y el chat con tiendas se simulan localmente en tu dispositivo sin tocar la base de datos.`
     );
   }
 
@@ -1005,9 +998,9 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
           `Esa consulta queda fuera de las reglas locales (${liveQuick}). Si deseas respuestas conversacionales amplias, configura Groq o Gemini en Consola Admin → API Keys o en las variables del servidor.`,
         ]
       : [
-          `No encontré una consulta directa en "${rawClean.slice(0, 60)}" (${liveQuick}). Puedo responderte ahora mismo sobre: tiendas activas, precios y conversión a tasa BCV, Pago Móvil/Transferencia, Fiado, cómo comprar, modo invitado, rifas, cambiar contraseña/PIN o estado de tus pedidos.`,
+          `No encontré una consulta directa en "${rawClean.slice(0, 60)}" (${liveQuick}). Puedo responderte ahora mismo sobre: tiendas activas, precios y conversión a tasa BCV, Pago Móvil/Transferencia, Fiado, cómo comprar, modo invitado, cambiar contraseña/PIN o estado de tus pedidos.`,
           `Ahora estoy usando el motor local conectado a Firestore (${liveQuick}), por eso no pude interpretar "${rawClean.slice(0, 60)}". Pregúntame algo puntual —por ejemplo "¿qué tiendas tienen delivery?", "¿cuánto es $10 en bolívares?" o "¿cómo compro?"— y te respondo al instante.`,
-          `Dime qué necesitas revisar en AlExpressVE (${liveQuick}): buscar un producto, ver tiendas con delivery, calcular un monto a tasa BCV, dudas sobre Pago Móvil, Fiado, rifas o hablar con soporte humano.`,
+          `Dime qué necesitas revisar en AlExpressVE (${liveQuick}): buscar un producto, ver tiendas con delivery, calcular un monto a tasa BCV, dudas sobre Pago Móvil, Fiado o hablar con soporte humano.`,
         ];
     responses.push(openReplies[turnVariant]);
   }

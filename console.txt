@@ -1500,11 +1500,6 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // 5c. Server-side raffle CSPRNG pre-draw commitments (Admin SDK exclusive)
-    match /sorteo_compromisos/{raffleId} {
-      allow read, write: if false;
-    }
-
     // 6. Per-Store Sub-Orders (subpedidos_alexpress) — Phase 2: created exclusively by backend Admin SDK
     match /subpedidos_alexpress/{subOrderId} {
       allow get: if isSignedIn() && isValidId(subOrderId) && (
@@ -2276,75 +2271,7 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(favId) && (existing().comprador_uid == request.auth.uid || isAdmin());
     }
 
-    // 19. Product Raffles (any non-suspended merchant verified or unverified, min 50 numbers, custom image)
-    match /rifas_alexpress/{raffleId} {
-      allow get: if isValidId(raffleId);
-      allow list: if true;
-      allow create: if isSignedIn()
-        && isValidId(raffleId)
-        && incoming().keys().hasAll([
-          'vendedor_uid', 'nombre_tienda', 'slug_tienda', 'tienda_verificada',
-          'titulo', 'descripcion', 'productos_texto', 'productos_ids', 'imagen_url',
-          'total_numeros', 'precio_boleto_usd', 'numeros_vendidos', 'estado',
-          'created_at', 'updated_at'
-        ])
-        && incoming().vendedor_uid == request.auth.uid
-        && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
-        && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
-        && incoming().nombre_tienda is string && incoming().nombre_tienda.size() >= 2 && incoming().nombre_tienda.size() <= 120
-        && incoming().titulo is string && incoming().titulo.size() >= 4 && incoming().titulo.size() <= 140
-        && incoming().descripcion is string && incoming().descripcion.size() <= 500
-        && incoming().productos_texto is string && incoming().productos_texto.size() >= 3 && incoming().productos_texto.size() <= 600
-        && incoming().productos_ids is list && incoming().productos_ids.size() <= 20
-        && incoming().imagen_url is string && incoming().imagen_url.size() >= 5 && incoming().imagen_url.size() <= 500000
-        && incoming().total_numeros is int && incoming().total_numeros >= 50 && incoming().total_numeros <= 1000
-        && (incoming().precio_boleto_usd is int || incoming().precio_boleto_usd is float)
-        && incoming().precio_boleto_usd >= 0 && incoming().precio_boleto_usd <= 10000
-        && incoming().numeros_vendidos == 0
-        && incoming().estado == 'activa'
-        && incoming().created_at == request.time
-        && incoming().updated_at == request.time;
-      allow update: if isSignedIn()
-        && isValidId(raffleId)
-        && incoming().vendedor_uid == existing().vendedor_uid
-        && incoming().created_at == existing().created_at
-        && incoming().total_numeros == existing().total_numeros
-        && incoming().updated_at == request.time
-        && (
-          (
-            // Phase 2: Merchant may only cancel an active raffle directly.
-            // Draws and numeros_vendidos increments run exclusively via backend Admin SDK
-            // after verifying estado == 'confirmado', pago_verificado_admin == true, and pagos_privados evidence.
-            existing().vendedor_uid == request.auth.uid
-            && existing().estado == 'activa'
-            && incoming().estado == 'cancelada'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'updated_at'])
-          ) || isAdmin()
-        );
-      allow delete: if isAdmin() && isValidId(raffleId);
-
-      // Public participation slots — Phase 2: written exclusively by backend Admin SDK (no client writes)
-      match /participaciones/{entryId} {
-        allow get: if isSignedIn() && isValidId(raffleId) && isValidId(entryId);
-        allow list: if isSignedIn() && isValidId(raffleId);
-        allow create, update, delete: if false;
-      }
-
-      // Private raffle payment references — written exclusively by backend Admin SDK; read strictly buyer/owner/admin
-      match /pagos_privados/{entryId} {
-        allow get: if isSignedIn() && isValidId(raffleId) && isValidId(entryId) && (
-          existing().comprador_uid == request.auth.uid
-          || existing().vendedor_uid == request.auth.uid
-          || isAdmin()
-        );
-        allow list: if isSignedIn() && isValidId(raffleId) && (
-          existing().comprador_uid == request.auth.uid
-          || existing().vendedor_uid == request.auth.uid
-          || isAdmin()
-        );
-        allow create, update, delete: if false;
-      }
-    }
+    // (Legacy raffle collections removed from rules; default deny protects historical data without deletion.)
 
     // 20. Blocked IPs (Strictly Zero PII — point get allowed so client checks block state immediately)
     match /seguridad_ips_bloqueadas/{ipId} {

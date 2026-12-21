@@ -42,7 +42,6 @@ import {
   Star,
   Store,
   Tag,
-  Ticket,
   Trash2,
   Truck,
   Upload,
@@ -58,7 +57,6 @@ import {
   loadPublicStoreBySlug,
   logoutFirebase,
   mapFirebaseError,
-  participateInRaffle,
   requestPostPrepCancellation,
   resolveProductImageSrc,
   resubmitRejectedMasterPayment,
@@ -66,14 +64,12 @@ import {
   submitMultiStoreCheckout,
   submitNoDeliveryStoreRating,
   submitVerifiedReview,
-  subscribeAllRaffles,
   subscribeBuyerDespensaFiados,
   subscribeBuyerFavorites,
   subscribeBuyerPurchasesAndSubOrders,
   subscribeBuyerRefunds,
   subscribeBuyerStoreChats,
   subscribeCategories,
-  subscribeRaffleEntries,
   subscribeStoreReviews,
   syncCurrentUserIp,
   toggleBuyerFavorite,
@@ -112,8 +108,6 @@ import type {
   Product,
   PublicStoreDirectoryItem,
   PublicStorePreview,
-  RaffleEntryRecord,
-  RaffleRecord,
   RefundRecord,
   StoreChatThread,
   StoreLocation,
@@ -161,7 +155,7 @@ interface BuyerMarketplaceProps {
   onExitGuest?: () => void;
 }
 
-type BuyerTab = 'home' | 'stores' | 'favorites' | 'raffles' | 'cart' | 'orders' | 'profile';
+type BuyerTab = 'home' | 'stores' | 'favorites' | 'cart' | 'orders' | 'profile';
 
 const ORDER_STEPS: SubOrderStatus[] = [
   'Comprobante enviado',
@@ -184,7 +178,6 @@ function effectiveUnitPriceUsd(p: Product): number {
 const GUEST_ORDERS_KEY = 'aev_guest_orders_v1';
 const GUEST_FAVORITES_KEY = 'aev_guest_favorites_v1';
 const GUEST_REVIEWS_KEY = 'aev_guest_reviews_v1';
-const GUEST_RAFFLES_KEY = 'aev_guest_raffle_entries_v1';
 
 interface GuestOrdersBundle {
   purchases: MasterPurchase[];
@@ -253,14 +246,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [filterTopRated, setFilterTopRated] = useState(false);
   const [filterZeroStrikes, setFilterZeroStrikes] = useState(false);
 
-  // Favorites & Raffles
+  // Favorites
   const [favorites, setFavorites] = useState<FavoriteItemRecord[]>([]);
-  const [raffles, setRaffles] = useState<RaffleRecord[]>([]);
-  const [selectedRaffle, setSelectedRaffle] = useState<RaffleRecord | null>(null);
-  const [selectedRaffleEntries, setSelectedRaffleEntries] = useState<RaffleEntryRecord[]>([]);
-  const [selectedRaffleNumber, setSelectedRaffleNumber] = useState<number | null>(null);
-  const [rafflePayRef, setRafflePayRef] = useState('');
-  const [raffleBusy, setRaffleBusy] = useState(false);
 
   // Barcode camera scanner modal for buyers
   const [barcodeScannerOpen, setBarcodeScannerOpen] = useState(false);
@@ -314,9 +301,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [ordersSubTab, setOrdersSubTab] = useState<'activos' | 'historial' | 'reembolsos'>('activos');
   const [guestReviews, setGuestReviews] = useState<VerifiedReview[]>(() =>
     isGuest ? readLocalJson<VerifiedReview[]>(GUEST_REVIEWS_KEY, []) : []
-  );
-  const [guestRaffleEntries, setGuestRaffleEntries] = useState<RaffleEntryRecord[]>(() =>
-    isGuest ? readLocalJson<RaffleEntryRecord[]>(GUEST_RAFFLES_KEY, []) : []
   );
 
   // Checkout state
@@ -465,7 +449,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setSubError(mapFirebaseError(err));
     };
     const unsubCat = subscribeCategories(setCategories);
-    const unsubRaffles = subscribeAllRaffles(setRaffles, onSubError);
     void refreshCatalog();
 
     if (isGuest) {
@@ -481,17 +464,14 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setRefunds(savedOrders.refunds || []);
       setFavorites(readLocalJson<FavoriteItemRecord[]>(GUEST_FAVORITES_KEY, []));
       setGuestReviews(readLocalJson<VerifiedReview[]>(GUEST_REVIEWS_KEY, []));
-      setGuestRaffleEntries(readLocalJson<RaffleEntryRecord[]>(GUEST_RAFFLES_KEY, []));
       setStoreChats([]);
       setSubError(null);
       return () => {
         unsubCat();
-        unsubRaffles();
       };
     }
 
     setGuestReviews([]);
-    setGuestRaffleEntries([]);
     const unsubOrders = subscribeBuyerPurchasesAndSubOrders(
       buyer.id,
       (data) => {
@@ -513,18 +493,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       unsubRefunds();
       unsubStoreChats();
       unsubFavorites();
-      unsubRaffles();
     };
   }, [buyer.id, isGuest]);
-
-  useEffect(() => {
-    if (!selectedRaffle?.id) {
-      setSelectedRaffleEntries([]);
-      setSelectedRaffleNumber(null);
-      return;
-    }
-    return subscribeRaffleEntries(selectedRaffle.id, setSelectedRaffleEntries);
-  }, [selectedRaffle?.id]);
 
   const stopBuyerBarcodeScanner = async () => {
     if (buyerScannerRef.current) {
@@ -757,20 +727,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     const average = count > 0 ? round2((baseTotal + localTotal) / count) : 0;
     return { count, average };
   }, [activeStore, guestReviews, isGuest]);
-
-  const displayedRaffleEntries = useMemo(() => {
-    if (!selectedRaffle) return selectedRaffleEntries;
-    const localForRaffle = isGuest
-      ? guestRaffleEntries.filter((e) => e.raffleId === selectedRaffle.id)
-      : [];
-    const merged = [...selectedRaffleEntries];
-    for (const entry of localForRaffle) {
-      if (!merged.some((m) => m.number === entry.number)) {
-        merged.push(entry);
-      }
-    }
-    return merged;
-  }, [selectedRaffle, selectedRaffleEntries, guestRaffleEntries, isGuest]);
 
   const handleToggleFavorite = async (payload: {
     kind: 'producto' | 'tienda';
@@ -1235,70 +1191,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const activeFiadoOrders = fiadoOrders.filter((f) => !f.paymentVerified);
   const verifiedFiadoOrders = fiadoOrders.filter((f) => f.paymentVerified);
   const totalActiveOrdersCount = activeSubOrders.length + activeFiadoOrders.length;
-  const activeRafflesCount = raffles.filter((r) => r.status === 'activa').length;
   const unreadStoreChatsCount = useMemo(
     () => storeChats.reduce((acc, t) => acc + t.unreadBuyer, 0),
     [storeChats]
   );
   const totalCartItemsCount = cart.reduce((a, b) => a + b.quantity, 0);
-
-  const handleParticipateInRaffle = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedRaffle || !selectedRaffleNumber) {
-      showToast('Selecciona un número libre de la cuadrícula.');
-      return;
-    }
-    if (isGuest) {
-      const taken = displayedRaffleEntries.some((entry) => entry.number === selectedRaffleNumber);
-      if (taken) {
-        showToast(`El número #${selectedRaffleNumber} ya está ocupado.`);
-        return;
-      }
-      const simEntry: RaffleEntryRecord = {
-        id: `sim_rifa_${Date.now().toString(36)}`,
-        raffleId: selectedRaffle.id,
-        merchantId: selectedRaffle.merchantId,
-        number: selectedRaffleNumber,
-        buyerUid: buyer.id,
-        buyerAlias: 'Invitado (Simulación)',
-        status: 'pendiente_verificacion',
-        adminVerified: false,
-        paymentReference: rafflePayRef.trim() || 'SIM-INVITADO',
-        createdAt: new Date().toISOString(),
-      };
-      const next = [...guestRaffleEntries, simEntry];
-      setGuestRaffleEntries(next);
-      writeLocalJson(GUEST_RAFFLES_KEY, next);
-      showToast(
-        `Participación simulada (modo invitado): apartaste el #${selectedRaffleNumber} en "${selectedRaffle.title}".`
-      );
-      setSelectedRaffleNumber(null);
-      setRafflePayRef('');
-      return;
-    }
-    if (rafflePayRef.trim().length < 4) {
-      showToast('Ingresa una referencia de pago válida (mínimo 4 caracteres) para reservar el boleto.');
-      return;
-    }
-    setRaffleBusy(true);
-    try {
-      await participateInRaffle({
-        raffle: selectedRaffle,
-        number: selectedRaffleNumber,
-        buyerAlias: buyer.fullName,
-        paymentReference: rafflePayRef,
-      });
-      showToast(
-        `Boleto #${selectedRaffleNumber} reservado como "Pendiente de verificación". Administración confirmará el pago antes del sorteo.`
-      );
-      setSelectedRaffleNumber(null);
-      setRafflePayRef('');
-    } catch (err) {
-      showToast(mapFirebaseError(err));
-    } finally {
-      setRaffleBusy(false);
-    }
-  };
 
   const executeFiadoSubmission = async () => {
     setCheckoutError(null);
@@ -2053,26 +1950,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     type="button"
                     onClick={() => {
                       setHeaderKebabOpen(false);
-                      setTab('raffles');
-                    }}
-                    className={`w-full text-left px-3 py-2.5 rounded-xl font-bold flex items-center justify-between gap-2 cursor-pointer ${
-                      tab === 'raffles' ? 'bg-amber-100 text-slate-950' : 'text-slate-700 hover:bg-slate-50'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Ticket className="w-4 h-4 text-amber-600" />
-                      Rifas de tiendas
-                    </span>
-                    {activeRafflesCount > 0 && (
-                      <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold tabular-nums">
-                        {activeRafflesCount}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setHeaderKebabOpen(false);
                       setChatInitialTarget(null);
                       setChatModalOpen(true);
                     }}
@@ -2181,7 +2058,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   ['home', 'Inicio', Home],
                   ['stores', 'Tiendas', Store],
                   ['favorites', `Favoritos (${favorites.length})`, Heart],
-                  ['raffles', `Rifas (${activeRafflesCount})`, Ticket],
                   ['cart', `Carrito (${totalCartItemsCount})`, ShoppingCart],
                   ['orders', `Mis pedidos (${totalActiveOrdersCount})`, PackageCheck],
                   ['profile', 'Mi perfil', User],
@@ -2278,7 +2154,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   </h1>
                   <p className="text-xs sm:text-sm font-medium text-slate-900/90 max-w-2xl">
                     {isGuest
-                      ? 'Navega, busca productos y explora tiendas reales al instante. Las compras, entregas, rifas y reseñas funcionan de forma simulada.'
+                      ? 'Navega, busca productos y explora tiendas reales al instante. Las compras, entregas y reseñas funcionan de forma simulada.'
                       : 'Sigue tus pedidos, revisa ofertas verificadas cerca de ti y busca cualquier producto debajo.'}
                   </p>
                 </div>
@@ -2537,7 +2413,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 </select>
               </div>
 
-              {/* Quick Filters + Shortcuts to Favorites & Raffles */}
+              {/* Quick Filters + Shortcut to Favorites */}
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -2612,14 +2488,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   >
                     <Heart className="w-3.5 h-3.5 text-rose-600" />
                     Favoritos ({favorites.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTab('raffles')}
-                    className="px-3 py-1.5 rounded-xl bg-amber-100 hover:bg-amber-200 border border-amber-300 text-xs font-extrabold text-slate-950 inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <Ticket className="w-3.5 h-3.5 text-amber-700" />
-                    Rifas ({activeRafflesCount})
                   </button>
                 </div>
               </div>
@@ -3761,120 +3629,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
           </div>
         )}
 
-        {/* ================= RAFFLES TAB ================= */}
-        {tab === 'raffles' && (
-          <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h1 className="font-display text-xl font-extrabold text-slate-950 flex items-center gap-2">
-                  <Ticket className="w-5 h-5 text-amber-600" />
-                  Rifas de tiendas AlExpressVE ({raffles.filter((r) => r.status !== 'cancelada').length})
-                </h1>
-                <p className="text-xs text-slate-600">
-                  Participa eligiendo tus números disponibles. Recibirás una notificación automática cuando la tienda anuncie al ganador.
-                </p>
-              </div>
-            </div>
-
-            {raffles.filter((r) => r.status !== 'cancelada').length === 0 ? (
-              <div className="aev-card p-10 text-center space-y-2">
-                <Ticket className="w-10 h-10 text-slate-300 mx-auto" />
-                <p className="text-sm font-bold text-slate-800">No hay rifas publicadas en este momento</p>
-                <p className="text-xs text-slate-500">
-                  Cuando cualquier tienda (verificada o no verificada) cree una rifa, aparecerá aquí al instante.
-                </p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {raffles
-                  .filter((r) => r.status !== 'cancelada')
-                  .map((rf) => {
-                    const guestExtraCount = isGuest
-                      ? guestRaffleEntries.filter((e) => e.raffleId === rf.id).length
-                      : 0;
-                    const effectiveSoldCount = rf.soldCount + guestExtraCount;
-                    const pct = Math.min(100, Math.round((effectiveSoldCount / Math.max(1, rf.totalNumbers)) * 100));
-                    return (
-                      <article key={rf.id} className="aev-card overflow-hidden flex flex-col justify-between">
-                        <div>
-                          <div className="aspect-[16/10] bg-slate-100 relative overflow-hidden">
-                            <img
-                              src={resolveProductImageSrc(rf.imageUrl)}
-                              alt={rf.title}
-                              onError={(e) => {
-                                e.currentTarget.onerror = null;
-                                e.currentTarget.src = './assets/aistudio/favicon_36039323.jpeg';
-                              }}
-                              className="w-full h-full object-cover"
-                            />
-                            <span
-                              className={`absolute top-2.5 left-2.5 px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase ${
-                                rf.status === 'finalizada'
-                                  ? 'bg-slate-950 text-amber-300'
-                                  : 'bg-emerald-600 text-white'
-                              }`}
-                            >
-                              {rf.status === 'finalizada' ? `Finalizada · Ganador #${rf.winnerNumber}` : 'Rifa activa'}
-                            </span>
-                            <span className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg bg-white/95 text-slate-950 text-xs font-mono font-extrabold shadow-xs">
-                              {rf.ticketPriceUsd > 0 ? `$${rf.ticketPriceUsd.toFixed(2)} / número` : 'Cortesía / Gratis'}
-                            </span>
-                          </div>
-                          <div className="p-4 space-y-2">
-                            <div className="flex items-center justify-between gap-2">
-                              <button
-                                type="button"
-                                onClick={() => void openStoreDetail(rf.storeSlug)}
-                                className="text-xs font-bold text-amber-700 hover:underline truncate cursor-pointer"
-                              >
-                                {rf.storeName}
-                              </button>
-                              <VerificationBadge verified={rf.storeVerified} size="sm" />
-                            </div>
-                            <h2 className="font-display text-base font-extrabold text-slate-950">{rf.title}</h2>
-                            <p className="text-xs font-semibold text-slate-800 bg-amber-50 border border-amber-200 px-2.5 py-1.5 rounded-xl">
-                              Premio: {rf.productsText}
-                            </p>
-                            {rf.description && <p className="text-xs text-slate-600 line-clamp-2">{rf.description}</p>}
-                            <div className="space-y-1 pt-1">
-                              <div className="flex justify-between text-[11px] font-mono text-slate-600">
-                                <span>Números tomados</span>
-                                <span className="font-bold text-slate-950 tabular-nums">
-                                  {effectiveSoldCount} / {rf.totalNumbers}
-                                </span>
-                              </div>
-                              <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
-                                <div className="h-full bg-amber-400" style={{ width: `${pct}%` }} />
-                              </div>
-                            </div>
-                            {rf.status === 'finalizada' && rf.winnerNumber && (
-                              <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-900">
-                                🏆 Ganador elegido: Número #{rf.winnerNumber} ({rf.winnerBuyerName || 'Confirmado'})
-                              </div>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="p-4 pt-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedRaffle(rf);
-                              setSelectedRaffleNumber(null);
-                              setRafflePayRef('');
-                            }}
-                            className="w-full py-2.5 rounded-xl aev-btn-dark text-xs font-extrabold cursor-pointer"
-                          >
-                            {rf.status === 'activa' ? 'Ver números y participar' : 'Ver tablero de resultados'}
-                          </button>
-                        </div>
-                      </article>
-                    );
-                  })}
-              </div>
-            )}
-          </div>
-        )}
 
         {/* ================= UNIFIED MULTI-STORE CART & SINGLE CHECKOUT ================= */}
         {tab === 'cart' && (
@@ -4985,7 +4739,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 </h1>
                 <p className="text-xs font-mono text-slate-600">
                   {isGuest
-                    ? 'Navegación completa · Compras, rifas y reseñas simuladas localmente'
+                    ? 'Navegación completa · Compras y reseñas simuladas localmente'
                     : `Cédula ${buyer.cedula} · ${buyer.email} · Identidad KYC aprobada`}
                 </p>
               </div>
@@ -5114,7 +4868,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
           [
             ['home', 'Inicio', Home],
             ['stores', 'Tiendas', Store],
-            ['raffles', 'Rifas', Ticket],
+            ['favorites', 'Favoritos', Heart],
             ['cart', `Carrito (${totalCartItemsCount})`, ShoppingCart],
             ['orders', 'Pedidos', ShoppingBag],
           ] as const
@@ -5513,142 +5267,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         </div>
       )}
 
-      {/* Raffle Interactive Grid Modal */}
-      {selectedRaffle && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
-        >
-          <form
-            onSubmit={handleParticipateInRaffle}
-            className="w-full max-w-2xl aev-card p-5 sm:p-6 space-y-4 bg-white max-h-[92vh] overflow-y-auto"
-          >
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <h3 className="font-display text-lg font-extrabold text-slate-950">
-                  {selectedRaffle.title}
-                </h3>
-                <p className="text-xs text-slate-600">
-                  {selectedRaffle.storeName} · Premio: {selectedRaffle.productsText}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSelectedRaffle(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer"
-                aria-label="Cerrar rifa"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {selectedRaffle.status === 'finalizada' && selectedRaffle.winnerNumber && (
-              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-bold text-emerald-950">
-                🏆 Rifa finalizada · Número ganador: #{selectedRaffle.winnerNumber} ({selectedRaffle.winnerBuyerName || 'Confirmado'})
-              </div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold text-slate-700">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-3 h-3 rounded bg-slate-100 border border-slate-300 inline-block" /> Libre
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-3 h-3 rounded bg-slate-300 inline-block" /> Ocupado
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-3 h-3 rounded bg-emerald-600 inline-block" /> Tu número
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-3 h-3 rounded bg-amber-400 border border-amber-600 inline-block" /> Seleccionado
-              </span>
-            </div>
-
-            <div className="grid grid-cols-5 sm:grid-cols-10 gap-1.5 max-h-72 overflow-y-auto p-1">
-              {Array.from({ length: selectedRaffle.totalNumbers }, (_, idx) => idx + 1).map((num) => {
-                const taken = displayedRaffleEntries.find((e) => e.number === num);
-                const isMine = taken?.buyerUid === buyer.id;
-                const isWinner = selectedRaffle.winnerNumber === num;
-                const isSelected = selectedRaffleNumber === num;
-                return (
-                  <button
-                    key={num}
-                    type="button"
-                    disabled={Boolean(taken) || selectedRaffle.status !== 'activa'}
-                    onClick={() => setSelectedRaffleNumber(num)}
-                    title={taken ? `Tomado por ${taken.buyerAlias}` : `Elegir #${num}`}
-                    className={`py-2 rounded-lg text-xs font-mono font-extrabold border transition-colors ${
-                      isWinner
-                        ? 'bg-amber-400 border-amber-700 text-slate-950 ring-2 ring-emerald-500'
-                        : isMine
-                          ? 'bg-emerald-600 border-emerald-700 text-white cursor-default'
-                          : taken
-                            ? 'bg-slate-200 border-slate-300 text-slate-400 cursor-not-allowed line-through'
-                            : isSelected
-                              ? 'bg-amber-400 border-amber-600 text-slate-950 cursor-pointer'
-                              : 'bg-white border-slate-200 text-slate-800 hover:border-amber-400 cursor-pointer'
-                    }`}
-                  >
-                    {num}
-                  </button>
-                );
-              })}
-            </div>
-
-            {selectedRaffle.status === 'activa' && (
-              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-3 text-xs">
-                <p className="font-bold text-slate-900">
-                  {selectedRaffleNumber
-                    ? `Has elegido el número #${selectedRaffleNumber} (${
-                        selectedRaffle.ticketPriceUsd > 0
-                          ? `$${selectedRaffle.ticketPriceUsd.toFixed(2)} USD`
-                          : 'Participación con referencia verificable'
-                      })${isGuest ? ' · Simulación' : ' · Queda pendiente de verificación'}`
-                    : 'Toca cualquier número libre arriba para apartarlo.'}
-                </p>
-                {!isGuest && (
-                  <p className="text-[11px] text-amber-900">
-                    Por seguridad, ningún boleto entra al sorteo hasta que Administración valide su pago en privado.
-                  </p>
-                )}
-                <input
-                  type="text"
-                  required={!isGuest}
-                  minLength={isGuest ? 0 : 4}
-                  value={rafflePayRef}
-                  onChange={(e) => setRafflePayRef(e.target.value)}
-                  placeholder={
-                    isGuest
-                      ? 'Referencia de pago simulada (opcional)'
-                      : 'Referencia de pago obligatoria (mín. 4 caracteres)'
-                  }
-                  className="w-full px-3 py-2 rounded-xl bg-white border border-slate-300 text-xs font-mono"
-                />
-                <div className="flex justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedRaffle(null)}
-                    className="px-4 py-2 rounded-xl bg-white border border-slate-300 font-bold text-slate-700 cursor-pointer"
-                  >
-                    Cerrar
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={!selectedRaffleNumber || raffleBusy || (!isGuest && rafflePayRef.trim().length < 4)}
-                    className="px-4 py-2 rounded-xl aev-btn-dark text-xs font-extrabold disabled:opacity-45 cursor-pointer"
-                  >
-                    {raffleBusy
-                      ? 'Enviando...'
-                      : isGuest
-                        ? `Simular participación #${selectedRaffleNumber || '?'}`
-                        : `Reservar #${selectedRaffleNumber || '?'} (por verificar)`}
-                  </button>
-                </div>
-              </div>
-            )}
-          </form>
-        </div>
-      )}
 
       {chatModalOpen && (
         <StoreChatModal

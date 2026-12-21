@@ -359,6 +359,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                     setDownloadingPoster(true);
                     try {
                       await downloadStorePromotionalPoster({
+                        merchantId,
                         storeName: store.storeName,
                         slug: store.slug,
                         description: store.description,
@@ -366,11 +367,15 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                         scheduleSummary: store.scheduleSummary,
                         verified: store.verified,
                         logoUrl: store.logoUrl,
-                        products: store.products.slice(0, 6).map((p) => ({
-                          name: p.name,
-                          priceUsd: p.priceUsd || p.price,
-                          imageUrl: p.imageUrl,
-                        })),
+                        products: store.products
+                          .filter((p) => !merchantId || p.merchantId === merchantId)
+                          .slice(0, 8)
+                          .map((p) => ({
+                            merchantId: p.merchantId,
+                            name: p.name,
+                            priceUsd: p.priceUsd || p.price,
+                            imageUrl: p.imageUrl,
+                          })),
                       });
                     } finally {
                       setDownloadingPoster(false);
@@ -383,7 +388,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   ) : (
                     <Download className="w-3.5 h-3.5 text-amber-700" />
                   )}
-                  Descargar poster promocional
+                  Descargar póster promocional
                 </button>
                 <button
                   type="button"

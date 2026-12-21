@@ -317,7 +317,6 @@ export function defaultNotificationPreferences(): NotificationPreferences {
     reembolso_procesado: true,
     transferencia_comercio: true,
     soporte_tickets: true,
-    rifa_resultado: true,
     alerta_stock: true,
     alerta_antifraude: true,
   };

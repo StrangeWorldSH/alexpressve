@@ -714,48 +714,6 @@
       },
       "required": ["comprador_uid", "tipo", "target_id", "vendedor_uid", "target_nombre", "created_at"]
     },
-    "Raffle": {
-      "title": "Raffle",
-      "description": "Product raffle created by any merchant (verified or unverified) with at least 50 numbers and custom image.",
-      "type": "object",
-      "properties": {
-        "vendedor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "nombre_tienda": { "type": "string", "minLength": 2, "maxLength": 120 },
-        "slug_tienda": { "type": "string", "maxLength": 80 },
-        "tienda_verificada": { "type": "boolean" },
-        "titulo": { "type": "string", "minLength": 4, "maxLength": 140 },
-        "descripcion": { "type": "string", "maxLength": 500 },
-        "productos_texto": { "type": "string", "minLength": 3, "maxLength": 600 },
-        "productos_ids": { "type": "array" },
-        "imagen_url": { "type": "string", "minLength": 5, "maxLength": 500000 },
-        "total_numeros": { "type": "integer" },
-        "precio_boleto_usd": { "type": "number" },
-        "numeros_vendidos": { "type": "integer" },
-        "estado": { "type": "string", "enum": ["activa", "finalizada", "cancelada"] },
-        "numero_ganador": { "type": "integer" },
-        "ganador_uid": { "type": "string", "maxLength": 128 },
-        "ganador_nombre": { "type": "string", "maxLength": 120 },
-        "sorteo_at": { "type": "string", "maxLength": 60 },
-        "created_at": { "type": "string", "format": "date-time" },
-        "updated_at": { "type": "string", "format": "date-time" }
-      },
-      "required": ["vendedor_uid", "nombre_tienda", "titulo", "productos_texto", "imagen_url", "total_numeros", "estado", "created_at", "updated_at"]
-    },
-    "RaffleEntry": {
-      "title": "RaffleEntry",
-      "description": "Zero-PII buyer number reservation inside a product raffle.",
-      "type": "object",
-      "properties": {
-        "rifa_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "vendedor_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "numero": { "type": "integer" },
-        "comprador_uid": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "comprador_alias": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "referencia_pago": { "type": "string", "maxLength": 100 },
-        "created_at": { "type": "string", "format": "date-time" }
-      },
-      "required": ["rifa_id", "vendedor_uid", "numero", "comprador_uid", "comprador_alias", "created_at"]
-    },
     "BlockedIp": {
       "title": "BlockedIp",
       "description": "Zero-PII IP block status entry managed by admins and unlocked after support ticket review.",
@@ -823,8 +781,6 @@
     "/mensajes_tiendas/{chatId}": { "schema": { "$ref": "#/entities/StoreChat" }, "description": "Direct buyer-to-store conversation threads." },
     "/mensajes_tiendas/{chatId}/mensajes/{msgId}": { "schema": { "$ref": "#/entities/StoreChatMessage" }, "description": "Messages inside a buyer-to-store conversation thread." },
     "/favoritos_compradores/{favId}": { "schema": { "$ref": "#/entities/FavoriteItem" }, "description": "Saved favorite stores and products per buyer." },
-    "/rifas_alexpress/{raffleId}": { "schema": { "$ref": "#/entities/Raffle" }, "description": "Seller product raffles (>= 50 numbers, custom image, open to verified and unverified stores)." },
-    "/rifas_alexpress/{raffleId}/participaciones/{entryId}": { "schema": { "$ref": "#/entities/RaffleEntry" }, "description": "Per-number raffle entries without buyer PII." },
     "/seguridad_ips_bloqueadas/{ipId}": { "schema": { "$ref": "#/entities/BlockedIp" }, "description": "IP block statuses enforced by Admin with ticket appeal unlock." },
     "/alertas_antifraude/{alertId}": { "schema": { "$ref": "#/entities/AntifraudAlert" }, "description": "Admin security alerts for failed PIN attempts and repeated rejected payments." }
   }

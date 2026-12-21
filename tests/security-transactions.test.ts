@@ -1,25 +1,27 @@
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import test from 'node:test';
 import type { Firestore } from 'firebase-admin/firestore';
+import fs from 'node:fs';
 import {
   executeAdminReviewPaymentTransaction,
   executeApproveDeliveryProofTransaction,
   executeCancelSubOrderTransaction,
   executeCreateFiadoTransaction,
   executeCreateOrderTransaction,
-  executeRaffleCommitTransaction,
-  executeRaffleDrawTransaction,
   executeResolveCancellationTransaction,
-  resolveRaffleEntryStatus,
-  selectUnbiasedWinnerIndex,
 } from '../server/securityRoutes.ts';
 import { validateServiceAccountJson } from '../server/firebaseAdmin.ts';
 import {
   BOOTSTRAP_SUPER_ADMIN_EMAIL,
   planAdminClaimReconciliation,
 } from '../scripts/admin-claims-planner.mjs';
-import { buildStorePublicUrl, extractStoreSlugFromQr } from '../src/lib/storePoster.ts';
+import {
+  buildStorePublicUrl,
+  extractStoreSlugFromQr,
+  loadImageWithCorsFallback,
+  resolvePosterProductImageUrl,
+  selectPosterShowcaseProducts,
+} from '../src/lib/storePoster.ts';
 
 /* ----------------------------------------------------------------------------
  * Strict In-Memory Firestore Test Double
@@ -415,121 +417,109 @@ test('Scenario 3: Two concurrent cancellations restore stock EXACTLY ONCE', asyn
   assert.equal(mock.listCollection('reembolsos_alexpress').length, 1);
 });
 
-test('Scenario 4: Two concurrent raffle draw requests produce EXACTLY ONE winner', async () => {
-  const mock = new StrictMockFirestore();
-  mock.seed('rifas_alexpress/r1', {
-    vendedor_uid: 'sellerA',
-    estado: 'activa',
-    total_numeros: 50,
-  });
-  for (const num of [5, 12, 33]) {
-    mock.seed(`rifas_alexpress/r1/participaciones/num_${num}`, {
-      numero: num,
-      comprador_uid: `buyer_${num}`,
-      comprador_alias: `Alias ${num}`,
-      estado: 'confirmado',
-      pago_verificado_admin: true,
-    });
-    mock.seed(`rifas_alexpress/r1/pagos_privados/num_${num}`, {
-      comprador_uid: `buyer_${num}`,
-      referencia_pago: `REF-00${num}`,
-      verificado_admin: true,
-    });
-  }
+test('Scenario 4: Raffle system is completely removed from backend, frontend, rules, and blueprint', () => {
+  const secRoutes = fs.readFileSync('server/securityRoutes.ts', 'utf8');
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const consoleTxt = fs.readFileSync('console.txt', 'utf8');
+  const blueprint = fs.readFileSync('firebase-blueprint.json', 'utf8');
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  const typesCode = fs.readFileSync('src/types.ts', 'utf8');
+  const merchantCode = fs.readFileSync('src/components/MerchantDashboard.tsx', 'utf8');
+  const buyerCode = fs.readFileSync('src/components/BuyerMarketplace.tsx', 'utf8');
+  const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
 
-  // Optional commit before draw
-  const commit = await executeRaffleCommitTransaction(mock.asFirestore(), {
-    raffleId: 'r1',
-    actorUid: 'sellerA',
-    actorEmail: 'seller@alfa.ve',
-    isAdmin: false,
-  });
-  assert.match(commit.commitHash, /^[0-9a-f]{64}$/);
-
-  const settled = await Promise.allSettled([
-    executeRaffleDrawTransaction(mock.asFirestore(), {
-      raffleId: 'r1',
-      actorUid: 'sellerA',
-      actorEmail: 'seller@alfa.ve',
-      isAdmin: false,
-    }),
-    executeRaffleDrawTransaction(mock.asFirestore(), {
-      raffleId: 'r1',
-      actorUid: 'admin1',
-      actorEmail: 'admin@ve.app',
-      isAdmin: true,
-    }),
-  ]);
-
-  const fulfilled = settled.filter((s) => s.status === 'fulfilled');
-  const rejected = settled.filter((s) => s.status === 'rejected');
-  assert.equal(fulfilled.length, 1);
-  assert.equal(rejected.length, 1);
-
-  const outcome = (fulfilled[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof executeRaffleDrawTransaction>>>).value;
-  assert.equal(outcome.method, 'commit_reveal_previo');
-  assert.ok([5, 12, 33].includes(outcome.winnerNumber));
-  assert.equal(crypto.createHash('sha256').update(outcome.revealedSeed).digest('hex'), commit.commitHash);
-  assert.equal(mock.getDocData('rifas_alexpress/r1')?.estado, 'finalizada');
+  assert.equal(secRoutes.includes('/api/raffles'), false);
+  assert.equal(secRoutes.includes('executeRaffleDrawTransaction'), false);
+  assert.equal(secRoutes.includes('executeRaffleCommitTransaction'), false);
+  assert.equal(rules, consoleTxt);
+  assert.equal(rules.includes('match /rifas_alexpress'), false);
+  assert.equal(rules.includes('match /sorteo_compromisos'), false);
+  assert.equal(rules.includes('match /participaciones'), false);
+  assert.equal(rules.includes('match /pagos_privados'), false);
+  assert.equal(blueprint.includes('rifas_alexpress'), false);
+  assert.equal(blueprint.includes('RaffleEntry'), false);
+  assert.equal(apiCode.includes('createMerchantRaffle'), false);
+  assert.equal(apiCode.includes('participateInRaffle'), false);
+  assert.equal(apiCode.includes('drawMerchantRaffleWinner'), false);
+  assert.equal(typesCode.includes('RaffleRecord'), false);
+  assert.equal(typesCode.includes('rifa_resultado'), false);
+  assert.equal(merchantCode.includes("view === 'rifas'"), false);
+  assert.equal(buyerCode.includes("tab === 'raffles'"), false);
+  assert.equal(adminCode.includes('adminRaffles'), false);
 });
 
-test('Scenario 5: Raffle draw with only pending/legacy unverified tickets is rejected and never promotes legacy tickets', async () => {
-  const mock = new StrictMockFirestore();
-  mock.seed('rifas_alexpress/rLegacy', {
-    vendedor_uid: 'sellerA',
-    estado: 'activa',
-    total_numeros: 50,
-  });
-  mock.seed('rifas_alexpress/rLegacy/participaciones/num_1', {
-    numero: 1,
-    comprador_uid: 'buyer1',
-    comprador_alias: 'Legacy sin estado',
-  });
-  mock.seed('rifas_alexpress/rLegacy/participaciones/num_2', {
-    numero: 2,
-    comprador_uid: 'buyer2',
-    comprador_alias: 'Pendiente',
-    estado: 'pendiente_verificacion',
-    pago_verificado_admin: false,
-  });
-
-  assert.equal(resolveRaffleEntryStatus({ numero: 1 }), 'pendiente_conciliacion');
-
-  await assert.rejects(
-    () =>
-      executeRaffleDrawTransaction(mock.asFirestore(), {
-        raffleId: 'rLegacy',
-        actorUid: 'sellerA',
-        actorEmail: 'seller@alfa.ve',
-        isAdmin: false,
-      }),
-    /No existen boletos confirmados/i
+test('Scenario 5: Promotional store QR poster strictly isolates single store, prioritizes fotoUrl/imageUrl/imagenUrl, and caps at 4 products', () => {
+  const picked = selectPosterShowcaseProducts(
+    [
+      { merchantId: 'sellerA', name: 'Harina PAN', priceUsd: 1.5, fotoUrl: 'https://cdn.example.com/harina.jpg' },
+      { merchantId: 'sellerB', name: 'Producto Otra Tienda', priceUsd: 9.9, fotoUrl: 'https://cdn.example.com/intruder.jpg' },
+      { merchantId: 'sellerA', name: 'Sin Foto', priceUsd: 2.0 },
+      { merchantId: 'sellerA', name: 'Arroz Mary', priceUsd: 2.2, imagenUrl: 'https://cdn.example.com/arroz.png' },
+      { merchantId: 'sellerA', name: 'Pasta', priceUsd: 1.8, imageUrl: 'https://cdn.example.com/pasta.webp' },
+      { merchantId: 'sellerA', name: 'URL Insegura', priceUsd: 3.0, imageUrl: 'javascript:alert(1)' },
+      { merchantId: 'sellerA', name: 'SVG Inseguro', priceUsd: 3.0, imageUrl: 'data:image/svg+xml;base64,PHN2Zz4=' },
+      { merchantId: 'sellerA', name: 'Aceite', priceUsd: 4.0, fotoUrl: 'https://cdn.example.com/aceite.jpg' },
+      { merchantId: 'sellerA', name: 'Extra 5', priceUsd: 5.0, fotoUrl: 'https://cdn.example.com/extra.jpg' },
+    ],
+    'sellerA',
+    4
   );
 
-  // Without prior commit, selectUnbiasedWinnerIndex remains bounded and unbiased
-  const idx = selectUnbiasedWinnerIndex(crypto.randomBytes(32).toString('hex'), 10);
-  assert.ok(idx >= 0 && idx < 10);
+  assert.equal(picked.length, 4);
+  assert.equal(picked.some((p) => p.merchantId === 'sellerB'), false);
+  assert.equal(picked.some((p) => p.name === 'Sin Foto'), false);
+  assert.deepEqual(
+    picked.map((p) => p.name),
+    ['Harina PAN', 'Arroz Mary', 'Pasta', 'Aceite']
+  );
+
+  assert.equal(
+    resolvePosterProductImageUrl({
+      name: 'Test',
+      priceUsd: 1,
+      fotoUrl: 'https://cdn.example.com/f.jpg',
+      imageUrl: 'https://cdn.example.com/i.jpg',
+      imagenUrl: 'https://cdn.example.com/im.jpg',
+    }),
+    'https://cdn.example.com/f.jpg'
+  );
+  assert.equal(
+    resolvePosterProductImageUrl({ name: 'Bad', priceUsd: 1, fotoUrl: 'javascript:alert(1)' }),
+    ''
+  );
+  assert.equal(
+    resolvePosterProductImageUrl({ name: 'Svg', priceUsd: 1, imageUrl: 'data:image/svg+xml,<svg/>' }),
+    ''
+  );
 });
 
-test('Scenario 6: Raffle draw rejects client-supplied winnerNumber (400)', async () => {
-  const mock = new StrictMockFirestore();
-  mock.seed('rifas_alexpress/rCheat', {
-    vendedor_uid: 'sellerA',
-    estado: 'activa',
-    total_numeros: 50,
-  });
+test('Scenario 6: Store poster image loader retries direct -> proxy fallback (including Cloudinary) and returns null for placeholder card', async () => {
+  const attempted: string[] = [];
+  const fakeImg = { width: 100, height: 100 } as HTMLImageElement;
 
-  await assert.rejects(
-    () =>
-      executeRaffleDrawTransaction(mock.asFirestore(), {
-        raffleId: 'rCheat',
-        actorUid: 'sellerA',
-        actorEmail: 'seller@alfa.ve',
-        isAdmin: false,
-        clientSuppliedWinnerNumber: 7,
-      }),
-    (err: Error & { status?: number }) => err.status === 400
-  );
+  // Proxy fallback succeeds when direct load fails (even for Cloudinary URLs)
+  const cloudUrl = 'https://res.cloudinary.com/demo/image/upload/sample.jpg';
+  const loaded = await loadImageWithCorsFallback(cloudUrl, async (candidate) => {
+    attempted.push(candidate);
+    if (candidate.startsWith('/api/image-proxy?url=')) return fakeImg;
+    return null;
+  });
+  assert.equal(loaded, fakeImg);
+  assert.equal(attempted[0], cloudUrl);
+  assert.ok(attempted.some((u) => u.startsWith('/api/image-proxy?url=')));
+
+  // When all attempts fail, returns null cleanly so poster draws coherent placeholder card
+  const fallback = await loadImageWithCorsFallback('https://cdn.example.com/broken.jpg', async () => null);
+  assert.equal(fallback, null);
+
+  // Unsafe URLs never invoke the loader
+  let called = false;
+  const blocked = await loadImageWithCorsFallback('javascript:alert(1)', async () => {
+    called = true;
+    return fakeImg;
+  });
+  assert.equal(blocked, null);
+  assert.equal(called, false);
 });
 
 test('Scenario 7: Multi-store Fiado checkout passes strict read-before-write transaction ordering', async () => {
