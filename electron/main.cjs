@@ -76,10 +76,16 @@ function isTrustedFileUrl(rawUrl) {
     // Strip query/hash so packaged ?modulo=... loads remain trusted while blocking traversal.
     const cleanFileUrl = `file://${parsed.pathname}`;
     const candidatePath = path.resolve(fileURLToPath(cleanFileUrl));
+    const canonicalExpected = fs.existsSync(PACKAGED_INDEX_PATH)
+      ? fs.realpathSync(PACKAGED_INDEX_PATH)
+      : PACKAGED_INDEX_PATH;
+    const canonicalCandidate = fs.existsSync(candidatePath)
+      ? fs.realpathSync(candidatePath)
+      : candidatePath;
     if (process.platform === 'win32') {
-      return candidatePath.toLowerCase() === PACKAGED_INDEX_PATH.toLowerCase();
+      return canonicalCandidate.toLowerCase() === canonicalExpected.toLowerCase();
     }
-    return candidatePath === PACKAGED_INDEX_PATH;
+    return canonicalCandidate === canonicalExpected;
   } catch {
     return false;
   }

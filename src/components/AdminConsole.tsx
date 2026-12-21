@@ -271,6 +271,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [kycRejectNotes, setKycRejectNotes] = useState<Record<string, string>>({});
   const [productRejectNotes, setProductRejectNotes] = useState<Record<string, string>>({});
   const [paymentRejectNotes, setPaymentRejectNotes] = useState<Record<string, string>>({});
+  const [paymentBankConfirmed, setPaymentBankConfirmed] = useState<Record<string, boolean>>({});
   const [cancelNotes, setCancelNotes] = useState<Record<string, string>>({});
 
   // Merchant suspension & strike modals
@@ -587,14 +588,27 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const handleVerifyPayment = async (p: MasterPurchase, approve: boolean) => {
     const linked = subOrders.filter((s) => s.masterPurchaseId === p.id);
     const reason = (paymentRejectNotes[p.id] || '').trim();
+    const bankConfirmed = Boolean(paymentBankConfirmed[p.id]);
+    if (approve && !bankConfirmed) {
+      showToast(
+        'error',
+        'Confirma primero la casilla de verificación bancaria manual. Subir comprobante no verifica fondos automáticamente.'
+      );
+      return;
+    }
     if (!approve && reason.length < 4) {
       showToast('error', 'Indica el motivo del rechazo antes de rechazar el comprobante.');
       return;
     }
     setBusyId(p.id);
     try {
-      await adminVerifyMasterPayment(p, linked, approve, reason, adminActor);
-      showToast('success', approve ? `Pago #${p.id.slice(0, 6)} aprobado.` : `Pago #${p.id.slice(0, 6)} rechazado.`);
+      await adminVerifyMasterPayment(p, linked, approve, reason, adminActor, bankConfirmed);
+      showToast(
+        'success',
+        approve
+          ? `Pago #${p.id.slice(0, 6)} aprobado manualmente por Administración.`
+          : `Pago #${p.id.slice(0, 6)} rechazado.`
+      );
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : 'Error verificando pago.');
     } finally {
@@ -2670,30 +2684,48 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       </div>
 
                       {mp.paymentStatus === 'submitted' && (
-                        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-200">
-                          <input
-                            type="text"
-                            value={paymentRejectNotes[mp.id] || ''}
-                            onChange={(e) => setPaymentRejectNotes((p) => ({ ...p, [mp.id]: e.target.value }))}
-                            placeholder="Motivo (obligatorio solo si rechazas)"
-                            className="flex-1 min-w-[200px] px-3 py-2 bg-white border border-slate-300 rounded-xl"
-                          />
-                          <button
-                            type="button"
-                            disabled={busyId === mp.id}
-                            onClick={() => void handleVerifyPayment(mp, true)}
-                            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
-                          >
-                            Aprobar pago
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busyId === mp.id}
-                            onClick={() => void handleVerifyPayment(mp, false)}
-                            className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
-                          >
-                            Rechazar pago
-                          </button>
+                        <div className="space-y-2.5 pt-2 border-t border-slate-200">
+                          <label className="flex items-start gap-2 text-[11px] font-semibold text-slate-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(paymentBankConfirmed[mp.id])}
+                              onChange={(e) =>
+                                setPaymentBankConfirmed((prev) => ({
+                                  ...prev,
+                                  [mp.id]: e.target.checked,
+                                }))
+                              }
+                              className="mt-0.5 accent-emerald-600"
+                            />
+                            <span>
+                              Confirmo manualmente que verifiqué el abono real en la cuenta bancaria (no existe integración bancaria automática en AlExpressVE).
+                            </span>
+                          </label>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="text"
+                              value={paymentRejectNotes[mp.id] || ''}
+                              onChange={(e) => setPaymentRejectNotes((p) => ({ ...p, [mp.id]: e.target.value }))}
+                              placeholder="Nota de conciliación o motivo (obligatorio si rechazas)"
+                              className="flex-1 min-w-[200px] px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                            />
+                            <button
+                              type="button"
+                              disabled={busyId === mp.id || !paymentBankConfirmed[mp.id]}
+                              onClick={() => void handleVerifyPayment(mp, true)}
+                              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold disabled:opacity-45 cursor-pointer"
+                            >
+                              Aprobar pago
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busyId === mp.id}
+                              onClick={() => void handleVerifyPayment(mp, false)}
+                              className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold cursor-pointer"
+                            >
+                              Rechazar pago
+                            </button>
+                          </div>
                         </div>
                       )}
                     </div>

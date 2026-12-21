@@ -1,24 +1,33 @@
 /**
  * Secure CLI utility to synchronize Firebase Auth Custom Claims (`admin`, `role`)
- * from `/admins_alexpress` documents in the named Firestore database.
+ * from `/admins_alexpress` documents in the named Firestore database AND detect
+ * stale/orphaned accounts that still hold `admin: true` or `role`.
  *
  * SECURITY:
  * - Never run this as an HTTP endpoint.
  * - Uses ADC / GOOGLE_APPLICATION_CREDENTIALS from your local shell only.
- * - Defaults to --dry-run (read-only preview). Pass --apply to persist changes.
+ * - Defaults to --dry-run (read-only preview).
+ * - Requires explicit --apply to write grants/inactive revocations.
+ * - Requires explicit --apply --revoke-stale to revoke orphaned accounts.
+ * - Fails safe: aborts completely on any Firestore/Auth read error before making changes.
  *
  * Usage:
  *   GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json node scripts/sync-admin-claims.mjs
  *   GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json node scripts/sync-admin-claims.mjs --apply
+ *   GOOGLE_APPLICATION_CREDENTIALS=/path/to/sa.json node scripts/sync-admin-claims.mjs --apply --revoke-stale
  */
 import { applicationDefault, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore } from 'firebase-admin/firestore';
 import fs from 'fs';
 import path from 'path';
+import {
+  BOOTSTRAP_SUPER_ADMIN_EMAIL,
+  planAdminClaimReconciliation,
+} from './admin-claims-planner.mjs';
 
 const APPLY = process.argv.includes('--apply');
-const BOOTSTRAP_EMAIL = 'carlosescalonash@gmail.com';
+const REVOKE_STALE = process.argv.includes('--revoke-stale');
 
 const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
 if (!fs.existsSync(configPath)) {
@@ -34,9 +43,9 @@ if (!projectId) {
   process.exit(1);
 }
 
-if (!process.env.GOOGLE_APPLICATION_CREDENTIALS) {
+if (!process.env.GOOGLE_APPLICATION_CREDENTIALS || !fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS)) {
   console.error(
-    'Set GOOGLE_APPLICATION_CREDENTIALS pointing to your service account JSON file (outside this repo) before running.'
+    'Set GOOGLE_APPLICATION_CREDENTIALS pointing to an existing service account JSON file (outside this repo) before running.'
   );
   process.exit(1);
 }
@@ -51,73 +60,93 @@ const app = getApps().length
 const db = databaseId && databaseId !== '(default)' ? getFirestore(app, databaseId) : getFirestore(app);
 const auth = getAuth(app);
 
+async function listAllAuthUsers() {
+  const users = [];
+  let pageToken;
+  do {
+    const page = await auth.listUsers(1000, pageToken);
+    for (const u of page.users) {
+      users.push({
+        uid: u.uid,
+        email: u.email,
+        emailVerified: u.emailVerified,
+        customClaims: u.customClaims || {},
+      });
+    }
+    pageToken = page.pageToken;
+  } while (pageToken);
+  return users;
+}
+
 async function main() {
-  console.log(`Mode: ${APPLY ? 'APPLY (will update Firebase Auth claims)' : 'DRY-RUN (read-only)'}`);
+  console.log(
+    `Mode: ${APPLY ? (REVOKE_STALE ? 'APPLY + REVOKE_STALE' : 'APPLY (stale preserved for review)') : 'DRY-RUN (read-only)'}`
+  );
   console.log(`Project: ${projectId} | Database: ${databaseId || '(default)'}`);
+  console.log(`Bootstrap preserved (verified email only): ${BOOTSTRAP_SUPER_ADMIN_EMAIL}`);
 
-  const snap = await db.collection('admins_alexpress').get();
-  let updated = 0;
-  let skipped = 0;
-  let revoked = 0;
+  // Fail-safe phase: read ALL Firestore docs and ALL Auth users BEFORE writing anything.
+  const [snap, authUsers] = await Promise.all([
+    db.collection('admins_alexpress').get(),
+    listAllAuthUsers(),
+  ]);
 
-  for (const docSnap of snap.docs) {
-    const uid = docSnap.id;
-    const data = docSnap.data() || {};
-    const active = data.activo === true;
-    const role = data.rol === 'super_admin' ? 'super_admin' : data.rol === 'admin' ? 'admin' : '';
+  const adminDocs = snap.docs.map((docSnap) => {
+    const d = docSnap.data() || {};
+    return {
+      uid: docSnap.id,
+      activo: d.activo === true,
+      rol: typeof d.rol === 'string' ? d.rol : '',
+    };
+  });
 
-    let userRecord;
-    try {
-      userRecord = await auth.getUser(uid);
-    } catch {
-      console.warn(`SKIP uid=${uid}: Auth user not found`);
-      skipped += 1;
+  const plan = planAdminClaimReconciliation({
+    adminDocs,
+    authUsers,
+    bootstrapEmail: BOOTSTRAP_SUPER_ADMIN_EMAIL,
+  });
+
+  for (const uid of plan.missingAuthUids) {
+    console.warn(`SKIP uid=${uid}: existe en /admins_alexpress pero no en Firebase Auth`);
+  }
+
+  let appliedCount = 0;
+  let staleSkippedCount = 0;
+
+  for (const action of plan.actions) {
+    if (action.kind === 'unchanged') continue;
+    if (action.kind === 'revoke_stale') {
+      const willApply = APPLY && REVOKE_STALE;
+      console.log(
+        `${willApply ? 'REVOKE-STALE' : 'STALE-DETECTED'} uid=${action.uid} (${action.reason})`
+      );
+      if (willApply) {
+        await auth.setCustomUserClaims(action.uid, action.nextClaims);
+        appliedCount += 1;
+      } else {
+        staleSkippedCount += 1;
+      }
       continue;
-    }
-
-    const isBootstrap =
-      userRecord.email?.toLowerCase() === BOOTSTRAP_EMAIL && userRecord.emailVerified === true;
-    const currentClaims = userRecord.customClaims || {};
-    const shouldBeAdmin = isBootstrap || (active && (role === 'admin' || role === 'super_admin'));
-    const nextRole = isBootstrap ? 'super_admin' : shouldBeAdmin ? role : null;
-
-    const alreadySynced =
-      currentClaims.admin === shouldBeAdmin &&
-      (shouldBeAdmin ? currentClaims.role === nextRole : !currentClaims.role);
-
-    if (alreadySynced) {
-      console.log(`OK   uid=${uid} admin=${shouldBeAdmin} role=${nextRole || 'none'} (already synced)`);
-      skipped += 1;
-      continue;
-    }
-
-    const nextClaims = { ...currentClaims };
-    if (shouldBeAdmin) {
-      nextClaims.admin = true;
-      nextClaims.role = nextRole;
-    } else {
-      delete nextClaims.admin;
-      delete nextClaims.role;
     }
 
     console.log(
-      `${APPLY ? 'SET ' : 'PLAN'} uid=${uid} -> admin=${shouldBeAdmin} role=${nextRole || 'none'}`
+      `${APPLY ? 'SET ' : 'PLAN'} [${action.kind}] uid=${action.uid} -> admin=${action.shouldBeAdmin} role=${action.nextRole || 'none'}`
     );
-
     if (APPLY) {
-      await auth.setCustomUserClaims(uid, nextClaims);
-      if (shouldBeAdmin) updated += 1;
-      else revoked += 1;
-    } else {
-      if (shouldBeAdmin) updated += 1;
-      else revoked += 1;
+      await auth.setCustomUserClaims(action.uid, action.nextClaims);
+      appliedCount += 1;
     }
   }
 
   console.log(
-    `Summary (${APPLY ? 'APPLIED' : 'DRY-RUN'}): grants=${updated}, revocations=${revoked}, unchanged_or_skipped=${skipped}`
+    `Summary (${APPLY ? 'APPLIED' : 'DRY-RUN'}): grants=${plan.summary.grants}, roleUpdates=${plan.summary.roleUpdates}, inactiveRevocations=${plan.summary.inactiveRevocations}, staleDetected=${plan.summary.staleDetected}, unchanged=${plan.summary.unchanged}, missingAuthUsers=${plan.summary.missingAuthUsers}, appliedWrites=${appliedCount}, staleLeftPending=${staleSkippedCount}`
   );
-  if (APPLY && (updated > 0 || revoked > 0)) {
+  if (!REVOKE_STALE && plan.summary.staleDetected > 0) {
+    console.log(
+      'NOTE: To revoke stale/orphaned admin claims, re-run explicitly with --apply --revoke-stale after manual review.'
+    );
+  }
+  if (APPLY && appliedCount > 0) {
     console.log(
       'NOTE: Affected users must sign out/in or call getIdToken(true) to refresh their ID token claims.'
     );
@@ -125,6 +154,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error('Claim sync failed:', err instanceof Error ? err.message : String(err));
+  console.error('Claim sync ABORTED safely before continuing:', err instanceof Error ? err.message : String(err));
   process.exit(1);
 });

@@ -5454,133 +5454,110 @@ export async function updateSubOrderFulfillment(
   const cleanProofNotes = (deliveryProof?.notes || '').trim().slice(0, 400);
   const proofType: DeliveryProofMediaType = deliveryProof?.mediaType === 'video' ? 'video' : 'image';
 
-  if (nextStatus === 'Entregado') {
-    if (cleanProofUrl.length < 5) {
-      throw new Error('Debes capturar una foto o adjuntar una imagen/video obligatorio para confirmar la entrega.');
-    }
-    // Security rule: sellers CANNOT self-release payout status.
-    // Funds remain locked until Administración validates the mandatory delivery evidence.
-    updates.evidencia_entrega_url = cleanProofUrl;
-    updates.evidencia_entrega_tipo = proofType;
-    updates.evidencia_entrega_at = deliveredAt;
-    if (cleanProofNotes) {
-      updates.evidencia_entrega_notas = cleanProofNotes;
-    }
-  } else if (nextStatus === 'Rechazado por tienda') {
+  if (nextStatus === 'Rechazado por tienda') {
     const cleanReason = (rejectionReason || '').trim().slice(0, 300);
-    if (cleanReason.length < 4) throw new Error('Indica el motivo del rechazo para notificar al comprador.');
-    updates.motivo_rechazo = cleanReason;
-    updates.estado_liquidacion = 'Cancelado';
-    updates.archivado = true;
-  }
-
-  try {
-    await updateDoc(doc(db, COLLECTIONS.SUBORDERS, subOrder.id), updates);
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.SUBORDERS}/${subOrder.id}`);
+    if (cleanReason.length < 4) {
+      throw new Error('Indica el motivo del rechazo para notificar al comprador.');
     }
-    throw err;
-  }
-
-  if (nextStatus === 'Entregado') {
-    const buyerNameSafe = (subOrder.buyerName || '').trim().slice(0, 120);
-    const storeNameSafe = (subOrder.storeName || '').trim().slice(0, 120);
-    const addressSafe = (subOrder.deliveryAddress || '').trim().slice(0, 300);
-    try {
-      await setDoc(doc(db, COLLECTIONS.DELIVERY_PROOFS, `subpedido_${subOrder.id}`), {
-        tipo_origen: 'subpedido',
-        referencia_id: subOrder.id,
-        compra_general_id: subOrder.masterPurchaseId,
-        vendedor_uid: subOrder.merchantId,
-        nombre_tienda: storeNameSafe.length >= 1 ? storeNameSafe : 'Tienda AlExpressVE',
-        ...(subOrder.storeSlug ? { slug_tienda: subOrder.storeSlug.slice(0, 80) } : {}),
-        comprador_uid: subOrder.buyerUid,
-        nombre_comprador: buyerNameSafe.length >= 2 ? buyerNameSafe : 'Comprador AlExpressVE',
-        ...(subOrder.buyerPhone ? { telefono_comprador: subOrder.buyerPhone.slice(0, 30) } : {}),
-        direccion_entrega: addressSafe.length >= 3 ? addressSafe : 'Entrega coordinada en Venezuela',
-        evidencia_url: cleanProofUrl,
-        evidencia_tipo: proofType,
-        ...(cleanProofNotes ? { notas: cleanProofNotes } : {}),
-        total_usd: round2(subOrder.totalChargeUsd || 0),
-        revisada_admin: false,
-        entregado_at: deliveredAt,
-        created_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-      });
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.CREATE, `${COLLECTIONS.DELIVERY_PROOFS}/subpedido_${subOrder.id}`);
-      }
-      console.warn('No se pudo enviar evidencia de entrega a administración:', err);
-    }
-
-    await writeAuditLog({
-      actorName: storeNameSafe || 'Comercio',
-      actorRole: 'vendedor',
-      action: 'ENTREGA_CONFIRMADA_CON_EVIDENCIA',
-      targetType: 'subpedido',
-      targetId: subOrder.id,
-      details: `Evidencia (${proofType === 'video' ? 'video' : 'foto'}) enviada a Administración · ${cleanProofNotes || 'Sin nota adicional'}`,
+    await apiFetch<{ ok: boolean }>(`/api/orders/${encodeURIComponent(subOrder.id)}/cancel`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: cleanReason }),
     });
-
-    void notifyAdminsBroadcast({
-      eventKey: 'pedido_entregado',
-      title: `Evidencia de entrega recibida: ${storeNameSafe || 'Tienda'}`,
-      body: `Pedido #${subOrder.id.slice(0, 8)} entregado con ${proofType === 'video' ? 'video' : 'foto'} para revisión admin.`,
-      referenceId: subOrder.id,
-    });
-
-    try {
-      await addDoc(collection(db, COLLECTIONS.ACCOUNTING_RECORDS), {
-        subpedido_id: subOrder.id,
-        compra_general_id: subOrder.masterPurchaseId,
-        comprador_uid: subOrder.buyerUid,
-        vendedor_uid: subOrder.merchantId,
-        nombre_tienda: subOrder.storeName,
-        subtotal_productos_usd: subOrder.productsSubtotalUsd,
-        costo_delivery_usd: subOrder.deliveryCostUsd,
-        comision_alexpress_usd: subOrder.alExpressCommissionUsd,
-        ganancia_tienda_usd: subOrder.storeNetProductsUsd,
-        tasa_bcv: subOrder.exchangeRate,
-        referencia_pago: subOrder.masterPurchaseId,
-        confirmado_at: deliveredAt,
-        retencion_hasta: retainedUntil,
-        created_at: serverTimestamp(),
-      });
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.ACCOUNTING_RECORDS);
+  } else {
+    if (nextStatus === 'Entregado') {
+      if (cleanProofUrl.length < 5) {
+        throw new Error('Debes capturar una foto o adjuntar una imagen/video obligatorio para confirmar la entrega.');
       }
-      console.warn('No se pudo registrar asiento contable de entrega:', err);
+      // Security rule: sellers CANNOT self-release payout status.
+      // Funds remain locked until Administración validates the mandatory delivery evidence.
+      updates.evidencia_entrega_url = cleanProofUrl;
+      updates.evidencia_entrega_tipo = proofType;
+      updates.evidencia_entrega_at = deliveredAt;
+      if (cleanProofNotes) {
+        updates.evidencia_entrega_notas = cleanProofNotes;
+      }
     }
-  } else if (nextStatus === 'Rechazado por tienda') {
-    await restoreSubOrderStock(subOrder);
-    const buyerSnap = await getDoc(doc(db, COLLECTIONS.BUYERS, subOrder.buyerUid)).catch(() => null);
-    const pm = (buyerSnap?.data()?.pago_movil_reembolso as Record<string, string>) || {};
+
     try {
-      await addDoc(collection(db, COLLECTIONS.REFUNDS), {
-        compra_general_id: subOrder.masterPurchaseId,
-        subpedido_id: subOrder.id,
-        comprador_uid: subOrder.buyerUid,
-        nombre_comprador: subOrder.buyerName,
-        vendedor_uid: subOrder.merchantId,
-        nombre_tienda: subOrder.storeName,
-        monto_usd: subOrder.totalChargeUsd,
-        moneda: 'VES',
-        monto_pagado: round2(subOrder.totalChargeUsd * (subOrder.exchangeRate || 1)),
-        tasa_bcv: subOrder.exchangeRate,
-        motivo: `Rechazado por tienda: ${(rejectionReason || '').trim()}`,
-        pago_movil_comprador: pm,
-        estado: 'Pendiente',
-        created_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-      });
+      await updateDoc(doc(db, COLLECTIONS.SUBORDERS, subOrder.id), updates);
     } catch (err) {
       if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.REFUNDS);
+        handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.SUBORDERS}/${subOrder.id}`);
       }
       throw err;
+    }
+
+    if (nextStatus === 'Entregado') {
+      const buyerNameSafe = (subOrder.buyerName || '').trim().slice(0, 120);
+      const storeNameSafe = (subOrder.storeName || '').trim().slice(0, 120);
+      const addressSafe = (subOrder.deliveryAddress || '').trim().slice(0, 300);
+      try {
+        await setDoc(doc(db, COLLECTIONS.DELIVERY_PROOFS, `subpedido_${subOrder.id}`), {
+          tipo_origen: 'subpedido',
+          referencia_id: subOrder.id,
+          compra_general_id: subOrder.masterPurchaseId,
+          vendedor_uid: subOrder.merchantId,
+          nombre_tienda: storeNameSafe.length >= 1 ? storeNameSafe : 'Tienda AlExpressVE',
+          ...(subOrder.storeSlug ? { slug_tienda: subOrder.storeSlug.slice(0, 80) } : {}),
+          comprador_uid: subOrder.buyerUid,
+          nombre_comprador: buyerNameSafe.length >= 2 ? buyerNameSafe : 'Comprador AlExpressVE',
+          ...(subOrder.buyerPhone ? { telefono_comprador: subOrder.buyerPhone.slice(0, 30) } : {}),
+          direccion_entrega: addressSafe.length >= 3 ? addressSafe : 'Entrega coordinada en Venezuela',
+          evidencia_url: cleanProofUrl,
+          evidencia_tipo: proofType,
+          ...(cleanProofNotes ? { notas: cleanProofNotes } : {}),
+          total_usd: round2(subOrder.totalChargeUsd || 0),
+          revisada_admin: false,
+          entregado_at: deliveredAt,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        });
+      } catch (err) {
+        if (isPermissionDenied(err)) {
+          handleFirestoreError(err, OperationType.CREATE, `${COLLECTIONS.DELIVERY_PROOFS}/subpedido_${subOrder.id}`);
+        }
+        console.warn('No se pudo enviar evidencia de entrega a administración:', err);
+      }
+
+      await writeAuditLog({
+        actorName: storeNameSafe || 'Comercio',
+        actorRole: 'vendedor',
+        action: 'ENTREGA_CONFIRMADA_CON_EVIDENCIA',
+        targetType: 'subpedido',
+        targetId: subOrder.id,
+        details: `Evidencia (${proofType === 'video' ? 'video' : 'foto'}) enviada a Administración · ${cleanProofNotes || 'Sin nota adicional'}`,
+      });
+
+      void notifyAdminsBroadcast({
+        eventKey: 'pedido_entregado',
+        title: `Evidencia de entrega recibida: ${storeNameSafe || 'Tienda'}`,
+        body: `Pedido #${subOrder.id.slice(0, 8)} entregado con ${proofType === 'video' ? 'video' : 'foto'} para revisión admin.`,
+        referenceId: subOrder.id,
+      });
+
+      try {
+        await addDoc(collection(db, COLLECTIONS.ACCOUNTING_RECORDS), {
+          subpedido_id: subOrder.id,
+          compra_general_id: subOrder.masterPurchaseId,
+          comprador_uid: subOrder.buyerUid,
+          vendedor_uid: subOrder.merchantId,
+          nombre_tienda: subOrder.storeName,
+          subtotal_productos_usd: subOrder.productsSubtotalUsd,
+          costo_delivery_usd: subOrder.deliveryCostUsd,
+          comision_alexpress_usd: subOrder.alExpressCommissionUsd,
+          ganancia_tienda_usd: subOrder.storeNetProductsUsd,
+          tasa_bcv: subOrder.exchangeRate,
+          referencia_pago: subOrder.masterPurchaseId,
+          confirmado_at: deliveredAt,
+          retencion_hasta: retainedUntil,
+          created_at: serverTimestamp(),
+        });
+      } catch (err) {
+        if (isPermissionDenied(err)) {
+          handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.ACCOUNTING_RECORDS);
+        }
+        console.warn('No se pudo registrar asiento contable de entrega:', err);
+      }
     }
   }
 
@@ -6125,7 +6102,8 @@ export async function adminVerifyMasterPayment(
   linkedSubOrders: SubOrder[],
   approve: boolean,
   reason: string,
-  _admin: { uid: string; name: string }
+  _admin: { uid: string; name: string },
+  confirmBankVerified = false
 ): Promise<void> {
   await apiFetch<{ ok: boolean }>('/api/admin/orders/review-payment', {
     method: 'POST',
@@ -6133,6 +6111,7 @@ export async function adminVerifyMasterPayment(
       masterPurchaseId: purchase.id,
       decision: approve ? 'approve' : 'reject',
       reason: reason.trim().slice(0, 300),
+      confirmBankVerified: approve ? confirmBankVerified : false,
     }),
   });
 
@@ -6377,53 +6356,18 @@ export async function adminResolveCancellationRequest(
   subOrder: SubOrder,
   approve: boolean,
   note: string,
-  admin: { uid: string; name: string }
+  _admin: { uid: string; name: string }
 ): Promise<void> {
-  try {
-    await updateDoc(doc(db, COLLECTIONS.SUBORDERS, subOrder.id), {
-      estado_cancelacion: approve ? 'approved' : 'rejected',
-      estado: approve ? 'Cancelado' : subOrder.status,
-      estado_liquidacion: approve ? 'Cancelado' : subOrder.payoutStatus,
-      motivo_cancelacion: `${subOrder.cancellationReason || ''} | Admin: ${note}`.slice(0, 350),
-      archivado: approve,
-      updated_at: serverTimestamp(),
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.SUBORDERS}/${subOrder.id}`);
+  await apiFetch<{ ok: boolean }>(
+    `/api/admin/orders/${encodeURIComponent(subOrder.id)}/resolve-cancellation`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        approve,
+        note: note.trim().slice(0, 300),
+      }),
     }
-    throw err;
-  }
-
-  if (approve) {
-    await restoreSubOrderStock(subOrder);
-    const buyerSnap = await getDoc(doc(db, COLLECTIONS.BUYERS, subOrder.buyerUid)).catch(() => null);
-    const pm = (buyerSnap?.data()?.pago_movil_reembolso as Record<string, string>) || {};
-    try {
-      await addDoc(collection(db, COLLECTIONS.REFUNDS), {
-        compra_general_id: subOrder.masterPurchaseId,
-        subpedido_id: subOrder.id,
-        comprador_uid: subOrder.buyerUid,
-        nombre_comprador: subOrder.buyerName,
-        vendedor_uid: subOrder.merchantId,
-        nombre_tienda: subOrder.storeName,
-        monto_usd: subOrder.totalChargeUsd,
-        moneda: 'VES',
-        monto_pagado: round2(subOrder.totalChargeUsd * (subOrder.exchangeRate || 1)),
-        tasa_bcv: subOrder.exchangeRate,
-        motivo: `Cancelación aprobada por admin: ${note || subOrder.cancellationReason || ''}`,
-        pago_movil_comprador: pm,
-        estado: 'Pendiente',
-        created_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-      });
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.CREATE, COLLECTIONS.REFUNDS);
-      }
-      throw err;
-    }
-  }
+  );
 
   await sendNotification({
     targetUid: subOrder.buyerUid,
@@ -8789,11 +8733,10 @@ export async function createDespensaSale(payload: {
           const snap = prodSnapshots[i];
           const pData = snap.data() as Record<string, unknown>;
           const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-          const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
           const nextStock = Math.max(0, currentStock - item.quantity);
+          // Phase 2 security rules restrict client POS updates to stock/disponible/updated_at (no ventas_totales tampering)
           tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
             stock: nextStock,
-            ventas_totales: currentSales + item.quantity,
             disponible: nextStock > 0 ? pData.disponible !== false : false,
             updated_at: serverTimestamp(),
           });
@@ -9001,7 +8944,6 @@ export async function confirmBuyerFiadoRequest(
       for (const u of updates) {
         tx.update(u.ref, {
           stock: u.nextStock,
-          ventas_totales: u.nextSales,
           disponible: u.nextAvailable,
           updated_at: serverTimestamp(),
         });
@@ -9073,11 +9015,10 @@ export async function confirmSellerFiadoAndDeductStock(sale: DespensaSaleRecord)
         const pData = snap.data() as Record<string, unknown>;
         if (String(pData.vendedor_uid || '') !== user.uid) continue;
         const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-        const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
         const nextStock = Math.max(0, currentStock - item.quantity);
+        // Phase 2 security rules forbid client ventas_totales mutation
         tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
           stock: nextStock,
-          ventas_totales: currentSales + item.quantity,
           disponible: nextStock > 0 ? pData.disponible !== false : false,
           updated_at: serverTimestamp(),
         });
@@ -9368,11 +9309,10 @@ export async function verifyDespensaSalePayment(
           const pData = snap.data() as Record<string, unknown>;
           if (String(pData.vendedor_uid || '') !== user.uid) continue;
           const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-          const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
           const nextStock = Math.max(0, currentStock - item.quantity);
+          // Phase 2 security rules forbid client ventas_totales mutation
           tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
             stock: nextStock,
-            ventas_totales: currentSales + item.quantity,
             disponible: nextStock > 0 ? pData.disponible !== false : false,
             updated_at: serverTimestamp(),
           });
@@ -11500,32 +11440,62 @@ export async function reviewRaffleEntry(payload: {
   );
 }
 
+export async function commitMerchantRaffleSeed(
+  raffleId: string
+): Promise<{ commitHash: string; committedAt: string; alreadyCommitted: boolean }> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Inicia sesión para generar el compromiso del sorteo.');
+  }
+  return apiFetch<{
+    ok: boolean;
+    commitHash: string;
+    committedAt: string;
+    alreadyCommitted: boolean;
+  }>(`/api/raffles/${encodeURIComponent(raffleId)}/commit`, {
+    method: 'POST',
+  });
+}
+
 export async function drawMerchantRaffleWinner(payload: {
   raffle: RaffleRecord;
+}): Promise<{
   winnerNumber: number;
-}): Promise<{ winnerBuyerUid: string | null; winnerBuyerName: string; notifiedCount: number }> {
+  winnerBuyerName: string;
+  eligibleCount: number;
+  method: string;
+  commitHash: string;
+  revealedSeed: string;
+  resultHash: string;
+}> {
   const user = auth.currentUser;
   if (!user) {
     throw new Error('Inicia sesión para realizar el sorteo.');
   }
-  const winNum = Math.floor(Number(payload.winnerNumber));
-  if (!Number.isFinite(winNum) || winNum < 1 || winNum > payload.raffle.totalNumbers) {
-    throw new Error(`Número ganador inválido (debe estar entre 1 y ${payload.raffle.totalNumbers}).`);
-  }
 
+  // Never send winnerNumber from client: server selects unbiasedly via CSPRNG among verified tickets.
   const res = await apiFetch<{
     ok: boolean;
     winnerNumber: number;
     winnerBuyerName: string;
+    eligibleCount: number;
+    method: string;
+    commitHash: string;
+    revealedSeed: string;
+    resultHash: string;
   }>(`/api/raffles/${encodeURIComponent(payload.raffle.id)}/draw`, {
     method: 'POST',
-    body: JSON.stringify({ winnerNumber: winNum }),
+    body: JSON.stringify({}),
   });
 
   return {
-    winnerBuyerUid: null,
-    winnerBuyerName: res.winnerBuyerName || `Número #${winNum}`,
-    notifiedCount: 0,
+    winnerNumber: res.winnerNumber,
+    winnerBuyerName: res.winnerBuyerName || `Número #${res.winnerNumber}`,
+    eligibleCount: res.eligibleCount,
+    method: res.method,
+    commitHash: res.commitHash,
+    revealedSeed: res.revealedSeed,
+    resultHash: res.resultHash,
   };
 }
 

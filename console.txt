@@ -1500,6 +1500,11 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // 5c. Server-side raffle CSPRNG pre-draw commitments (Admin SDK exclusive)
+    match /sorteo_compromisos/{raffleId} {
+      allow read, write: if false;
+    }
+
     // 6. Per-Store Sub-Orders (subpedidos_alexpress) — Phase 2: created exclusively by backend Admin SDK
     match /subpedidos_alexpress/{subOrderId} {
       allow get: if isSignedIn() && isValidId(subOrderId) && (

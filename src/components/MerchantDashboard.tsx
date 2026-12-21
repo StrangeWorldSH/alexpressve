@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   Gift,
@@ -37,6 +38,7 @@ import {
 import {
   addTicketReply,
   cancelMerchantRaffle,
+  commitMerchantRaffleSeed,
   createMerchantRaffle,
   createSupportTicket,
   drawMerchantRaffleWinner,
@@ -65,6 +67,7 @@ import {
   isStrikeEntryActive,
   round2,
 } from '../lib/commission';
+import { downloadStorePromotionalPoster } from '../lib/storePoster';
 import { formatCoords } from '../lib/venezuela';
 import type {
   AppModule,
@@ -177,8 +180,10 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
   const [manageRafflePayRefs, setManageRafflePayRefs] = useState<
     Record<string, { reference: string; adminVerified: boolean }>
   >({});
-  const [winnerNumberInput, setWinnerNumberInput] = useState('');
   const [drawingWinner, setDrawingWinner] = useState(false);
+  const [committingRaffle, setCommittingRaffle] = useState(false);
+  const [downloadingPoster, setDownloadingPoster] = useState(false);
+  const [posterFeedback, setPosterFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Order fulfillment action state
   const [orderFilter, setOrderFilter] = useState<'all' | 'actionable' | 'in_progress' | 'completed'>('all');
@@ -1056,6 +1061,64 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                     )}
                     <button
                       type="button"
+                      disabled={downloadingPoster}
+                      onClick={async () => {
+                        setDownloadingPoster(true);
+                        setPosterFeedback(null);
+                        try {
+                          const activeProds = products
+                            .filter((p) => p.available && p.stock > 0)
+                            .slice(0, 6)
+                            .map((p) => ({
+                              name: p.name,
+                              priceUsd: p.priceUsd || p.price,
+                              imageUrl: p.imageUrl,
+                            }));
+                          const showcaseProds =
+                            activeProds.length > 0
+                              ? activeProds
+                              : products.slice(0, 4).map((p) => ({
+                                  name: p.name,
+                                  priceUsd: p.priceUsd || p.price,
+                                  imageUrl: p.imageUrl,
+                                }));
+                          const res = await downloadStorePromotionalPoster({
+                            storeName: merchant.storeName,
+                            slug: merchant.slug,
+                            description: merchant.description,
+                            address: merchant.address,
+                            scheduleSummary: storeScheduleStatus.label,
+                            verified: merchant.verified,
+                            logoUrl: merchant.logoUrl,
+                            products: showcaseProds,
+                          });
+                          setPosterFeedback({
+                            type: 'success',
+                            text: `Póster PNG descargado (${res.filename}) con código QR de tu tienda.`,
+                          });
+                        } catch (err) {
+                          setPosterFeedback({
+                            type: 'error',
+                            text:
+                              err instanceof Error
+                                ? err.message
+                                : 'No se pudo generar el póster promocional.',
+                          });
+                        } finally {
+                          setDownloadingPoster(false);
+                        }
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-white hover:bg-amber-50 border border-amber-300 text-slate-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-55"
+                    >
+                      {downloadingPoster ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5 text-amber-700" />
+                      )}
+                      Descargar poster promocional
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setView('rifas')}
                       className="px-4 py-2.5 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-950 text-xs font-extrabold inline-flex items-center gap-1.5 cursor-pointer"
                     >
@@ -1071,6 +1134,26 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                     </button>
                   </div>
                 </section>
+
+                {posterFeedback && (
+                  <div
+                    className={`px-4 py-3 rounded-2xl text-xs font-bold flex items-center justify-between gap-3 border ${
+                      posterFeedback.type === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-red-50 border-red-200 text-red-900'
+                    }`}
+                  >
+                    <span>{posterFeedback.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setPosterFeedback(null)}
+                      className="p-1 rounded-lg hover:bg-black/5 cursor-pointer"
+                      aria-label="Cerrar aviso"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
                   <article className="aev-card p-5">
@@ -1581,11 +1664,10 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                               type="button"
                               onClick={() => {
                                 setManageRaffleId(r.id);
-                                setWinnerNumberInput(r.winnerNumber ? String(r.winnerNumber) : '');
                               }}
                               className="flex-1 px-3 py-2 aev-btn-primary text-xs"
                             >
-                              {r.status === 'activa' ? 'Ver números / Elegir ganador' : 'Ver resultados'}
+                              {r.status === 'activa' ? 'Ver números / Sortear ganador' : 'Ver resultados'}
                             </button>
                             {r.status === 'activa' && (
                               <button
@@ -1634,51 +1716,55 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                           <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 space-y-3">
                             <p className="text-xs font-extrabold text-slate-950 flex items-center gap-1.5">
                               <Trophy className="w-4 h-4 text-amber-700" />
-                              Elegir número ganador y notificar a todos los participantes
+                              Sorteo aleatorio imparcial en servidor (solo boletos verificados)
                             </p>
                             <p className="text-[11px] text-slate-700">
-                              El comprador del número elegido recibirá una notificación de que ganó; los demás participantes recibirán un mensaje alentador deseándoles más suerte para la próxima.
+                              Por transparencia e integridad, ni la tienda ni el cliente pueden elegir el número ganador. El servidor selecciona al azar (CSPRNG) únicamente entre boletos confirmados por Administración con evidencia válida en pagos privados.
                             </p>
                             <div className="flex flex-wrap items-center gap-2">
-                              <input
-                                type="number"
-                                min={1}
-                                max={manageRaffle.totalNumbers}
-                                value={winnerNumberInput}
-                                onChange={(e) => setWinnerNumberInput(e.target.value)}
-                                placeholder={`Número (1-${manageRaffle.totalNumbers})`}
-                                className="w-40 px-3 py-2 text-sm tabular-nums bg-white border border-slate-300 rounded-xl font-bold"
-                              />
-                              {manageRaffleEntries.filter((e) => e.status === 'confirmado' && e.adminVerified).length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const eligible = manageRaffleEntries.filter(
-                                      (e) => e.status === 'confirmado' && e.adminVerified
-                                    );
-                                    const pick = eligible[Math.floor(Math.random() * eligible.length)];
-                                    if (pick) setWinnerNumberInput(String(pick.number));
-                                  }}
-                                  className="px-3 py-2 rounded-xl bg-white border border-amber-300 text-xs font-bold text-slate-900 hover:bg-amber-100 cursor-pointer"
-                                >
-                                  Sugerir al azar (solo verificados)
-                                </button>
-                              )}
                               <button
                                 type="button"
-                                disabled={drawingWinner || !winnerNumberInput}
+                                disabled={committingRaffle || drawingWinner}
                                 onClick={async () => {
-                                  const num = Math.floor(Number(winnerNumberInput));
-                                  if (!num || num < 1 || num > manageRaffle.totalNumbers) return;
+                                  setCommittingRaffle(true);
+                                  try {
+                                    const res = await commitMerchantRaffleSeed(manageRaffle.id);
+                                    setRaffleFeedback({
+                                      type: 'success',
+                                      text: res.alreadyCommitted
+                                        ? `Compromiso SHA-256 ya registrado: ${res.commitHash.slice(0, 18)}…`
+                                        : `Compromiso SHA-256 registrado antes del sorteo: ${res.commitHash.slice(0, 18)}…`,
+                                    });
+                                  } catch (err) {
+                                    setRaffleFeedback({
+                                      type: 'error',
+                                      text: mapFirebaseError(err),
+                                    });
+                                  } finally {
+                                    setCommittingRaffle(false);
+                                  }
+                                }}
+                                className="px-3 py-2 rounded-xl bg-white border border-amber-300 text-xs font-bold text-slate-900 hover:bg-amber-100 cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+                              >
+                                {committingRaffle && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                                Registrar compromiso previo (SHA-256)
+                              </button>
+                              <button
+                                type="button"
+                                disabled={
+                                  drawingWinner ||
+                                  manageRaffleEntries.filter((e) => e.status === 'confirmado' && e.adminVerified)
+                                    .length === 0
+                                }
+                                onClick={async () => {
                                   setDrawingWinner(true);
                                   try {
                                     const res = await drawMerchantRaffleWinner({
                                       raffle: manageRaffle,
-                                      winnerNumber: num,
                                     });
                                     setRaffleFeedback({
                                       type: 'success',
-                                      text: `¡Ganador #${num} (${res.winnerBuyerName}) confirmado en servidor!`,
+                                      text: `¡Ganador #${res.winnerNumber} (${res.winnerBuyerName}) sorteado en servidor! (${res.method} · ${res.eligibleCount} elegibles · hash ${res.resultHash.slice(0, 12)}…)`,
                                     });
                                   } catch (err) {
                                     setRaffleFeedback({
@@ -1692,7 +1778,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                                 className="px-4 py-2 aev-btn-primary text-xs inline-flex items-center gap-1.5 disabled:opacity-50"
                               >
                                 {drawingWinner && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                                Confirmar ganador
+                                Sortear ganador al azar en servidor
                               </button>
                             </div>
                           </div>
@@ -1715,11 +1801,7 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                                 <button
                                   key={num}
                                   type="button"
-                                  onClick={() => {
-                                    if (manageRaffle.status === 'activa' && isConfirmed) {
-                                      setWinnerNumberInput(String(num));
-                                    }
-                                  }}
+                                  disabled
                                   title={
                                     entry
                                       ? `#${num} · ${entry.buyerAlias} (${entry.status})`

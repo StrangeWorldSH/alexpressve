@@ -28,6 +28,7 @@ import {
   PackageCheck,
   Phone,
   Plus,
+  QrCode,
   RefreshCw,
   RotateCcw,
   ScanBarcode,
@@ -130,6 +131,7 @@ import {
   openAppPermissionsPrompt,
   requestNativeCameraPermissionIfAvailable,
 } from '../lib/device';
+import { extractStoreSlugFromQr } from '../lib/storePoster';
 
 const BUYER_BARCODE_FORMATS = [
   Html5QrcodeSupportedFormats.EAN_13,
@@ -584,8 +586,15 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         preferredCamId || barcodeCameraId ? preferredCamId || barcodeCameraId : { facingMode: 'environment' };
       await scanner.start(
         camCfg,
-        { fps: 12, qrbox: { width: 250, height: 140 }, aspectRatio: 1.6 },
+        { fps: 12, qrbox: { width: 220, height: 220 }, aspectRatio: 1.33 },
         (decodedText) => {
+          const storeSlug = extractStoreSlugFromQr(decodedText);
+          if (storeSlug) {
+            void stopBuyerBarcodeScanner();
+            void openStoreDetail(storeSlug);
+            showToast(`Abriendo tienda escaneada: ${storeSlug}`);
+            return;
+          }
           const code = normalizeBarcodeValue(decodedText);
           if (!code) return;
           setSearchQuery(code);
@@ -2510,8 +2519,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   onClick={() => void startBuyerBarcodeScanner()}
                   className="px-4 py-3 rounded-2xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                 >
-                  <ScanBarcode className="w-4 h-4" />
-                  Escanear código
+                  <QrCode className="w-4 h-4" />
+                  Escanear QR / código
                 </button>
                 <select
                   aria-label="Ordenar productos"
@@ -5450,8 +5459,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
           <div className="w-full max-w-md aev-card p-5 space-y-3 bg-white">
             <div className="flex items-center justify-between gap-2">
               <h3 className="font-display text-base font-extrabold text-slate-950 flex items-center gap-2">
-                <ScanBarcode className="w-4 h-4 text-amber-600" />
-                Escanear código de barras
+                <QrCode className="w-4 h-4 text-amber-600" />
+                Escanear QR de tienda o código de barras
               </h3>
               <button
                 type="button"
@@ -5463,7 +5472,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               </button>
             </div>
             <p className="text-xs text-slate-600">
-              Apunta la cámara al código de barras del producto para buscarlo y comparar precios en Venezuela.
+              Apunta la cámara al código QR del póster promocional de una tienda para abrirla directamente, o al código de barras de un producto para comparar precios.
             </p>
             {barcodeCameras.length > 1 && (
               <select

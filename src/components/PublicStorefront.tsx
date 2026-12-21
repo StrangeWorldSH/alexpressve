@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Clock,
+  Download,
   ExternalLink,
   Globe2,
   Loader2,
@@ -22,6 +23,7 @@ import {
   subscribeStoreReviews,
 } from '../lib/api';
 import { isStoreDeliveryAvailable, isStoreOpenNow } from '../lib/commission';
+import { downloadStorePromotionalPoster } from '../lib/storePoster';
 import type { ExchangeRateInfo, Product, PublicStorePreview, VerifiedReview } from '../types';
 import { VerificationBadge } from './VerificationBadge';
 
@@ -46,6 +48,7 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const [reviews, setReviews] = useState<VerifiedReview[]>([]);
   const [categoryFilter, setCategoryFilter] = useState('Todas');
   const [failedImgs, setFailedImgs] = useState<Record<string, boolean>>({});
+  const [downloadingPoster, setDownloadingPoster] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -348,6 +351,40 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                     WhatsApp
                   </a>
                 )}
+                <button
+                  type="button"
+                  disabled={downloadingPoster}
+                  onClick={async () => {
+                    if (!store) return;
+                    setDownloadingPoster(true);
+                    try {
+                      await downloadStorePromotionalPoster({
+                        storeName: store.storeName,
+                        slug: store.slug,
+                        description: store.description,
+                        address: store.address,
+                        scheduleSummary: store.scheduleSummary,
+                        verified: store.verified,
+                        logoUrl: store.logoUrl,
+                        products: store.products.slice(0, 6).map((p) => ({
+                          name: p.name,
+                          priceUsd: p.priceUsd || p.price,
+                          imageUrl: p.imageUrl,
+                        })),
+                      });
+                    } finally {
+                      setDownloadingPoster(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white hover:bg-amber-50 border border-amber-300 text-xs font-extrabold text-slate-950 whitespace-nowrap cursor-pointer disabled:opacity-55"
+                >
+                  {downloadingPoster ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5 text-amber-700" />
+                  )}
+                  Descargar poster promocional
+                </button>
                 <button
                   type="button"
                   onClick={() => onRequireBuyerLogin(store.slug)}
