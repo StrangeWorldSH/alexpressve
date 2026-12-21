@@ -363,6 +363,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   };
 
   const finalizeEmailRegistration = async (verifiedSeniat?: SeniatVerificationResult | null) => {
+    if (!regCaptchaToken.trim()) {
+      throw new Error('Completa la verificación CAPTCHA de Cloudflare antes de finalizar el registro.');
+    }
     const res = await registerMerchant({
       sellerName,
       storeName,
@@ -382,6 +385,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       logoUrl: regLogoPreview && !regLogoPreview.startsWith('blob:') ? regLogoPreview : '',
       location: storeLocation,
       verifiedSeniat: verifiedSeniat || undefined,
+      turnstileToken: regCaptchaToken,
     });
 
     setSellerName('');
@@ -460,7 +464,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
     setRegLoading(true);
     try {
-      await verifyTurnstileCaptcha(regCaptchaToken, 'merchant_register');
       const geoCheck = await checkVenezuelaGeo({
         lat: storeLocation.lat,
         lng: storeLocation.lng,
@@ -509,8 +512,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       if (e2.seniat) setSeniatResult(e2.seniat);
       setRegError(e2.message || 'No se pudo completar el registro.');
     } finally {
-      setRegCaptchaToken('');
-      setRegCaptchaReset((n) => n + 1);
       setRegLoading(false);
     }
   };
@@ -535,6 +536,8 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       if (e2.seniat) setSeniatResult(e2.seniat);
       setRegError(e2.message || 'No se pudo finalizar el registro.');
     } finally {
+      setRegCaptchaToken('');
+      setRegCaptchaReset((n) => n + 1);
       setRegLoading(false);
     }
   };
@@ -1684,7 +1687,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                               </label>
 
                               <TurnstileCaptcha
-                                action="merchant_register"
+                                action="signup_merchant"
                                 token={regCaptchaToken}
                                 onTokenChange={setRegCaptchaToken}
                                 resetNonce={regCaptchaReset}

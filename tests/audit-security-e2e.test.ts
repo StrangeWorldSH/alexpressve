@@ -1,0 +1,821 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import test from 'node:test';
+import {
+  DUPLICATE_IDENTITY_ERROR_MESSAGE,
+  IDENTITIES_COLLECTION,
+  IDENTITY_AUDIT_COLLECTION,
+  deriveIdentityHmacKey,
+  executeAdminReleaseIdentityTransaction,
+  executeSecureAccountRegistration,
+  normalizeIdentityDocument,
+  type BuyerSignupInput,
+  type MerchantSignupInput,
+  type RegistrationAuthAdapter,
+  type RegistrationDbAdapter,
+  type RegistrationDocRef,
+  type RegistrationTx,
+} from '../server/registration.ts';
+import {
+  computeSeniatCheckDigit,
+  executeAdminReviewRifTransaction,
+} from '../server/fiscal.ts';
+import { InMemoryTurnstileReplayCache, type TurnstileReplayStore } from '../server/turnstile.ts';
+
+const TEST_HMAC_SECRET = 'test_only_hmac_secret_min_32_bytes_alexpressve_2026!';
+const TEST_TURNSTILE_SECRET = 'test_only_turnstile_secret_value';
+const TEST_ALLOWED_HOSTS = ['strangeworldsh.github.io'];
+
+function makeValidRif(letter: 'J' | 'V' | 'E' | 'G' | 'P' | 'C', body8: string): string {
+  const padded = body8.padStart(8, '0').slice(-8);
+  const digit = computeSeniatCheckDigit(letter, padded);
+  return `${letter}-${padded}-${digit}`;
+}
+
+/**
+ * Real serialized transactional in-memory Firestore test harness.
+ * Executes transactions with optimistic locking/serialization and enforces
+ * `create` failing on existing docs, matching Admin SDK Firestore semantics.
+ */
+class TransactionalMemoryDb implements RegistrationDbAdapter {
+  public store = new Map<string, Record<string, unknown>>();
+  public txLock: Promise<void> = Promise.resolve();
+  public failNextWriteMatching?: (path: string) => boolean;
+  public timestampCounter = 0;
+
+  doc(collectionPath: string, docId: string): RegistrationDocRef {
+    return { path: `${collectionPath}/${docId}`, id: docId };
+  }
+
+  serverTimestamp(): unknown {
+    this.timestampCounter += 1;
+    return `SERVER_TS_${this.timestampCounter}`;
+  }
+
+  async runTransaction<T>(fn: (tx: RegistrationTx) => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const prev = this.txLock;
+    this.txLock = new Promise<void>((res) => {
+      release = res;
+    });
+    await prev;
+    try {
+      const staged = new Map<string, Record<string, unknown> | null>();
+      const tx: RegistrationTx = {
+        get: async (ref) => {
+          const val = staged.has(ref.path) ? staged.get(ref.path) : this.store.get(ref.path);
+          if (!val) return { exists: false, data: () => undefined };
+          return { exists: true, data: () => structuredClone(val) };
+        },
+        create: (ref, data) => {
+          const existsNow = staged.has(ref.path)
+            ? staged.get(ref.path) !== null
+            : this.store.has(ref.path);
+          if (existsNow) {
+            throw new Error(`ALREADY_EXISTS: ${ref.path}`);
+          }
+          if (this.failNextWriteMatching?.(ref.path)) {
+            throw new Error(`INJECTED_WRITE_FAILURE: ${ref.path}`);
+          }
+          staged.set(ref.path, structuredClone(data));
+        },
+        set: (ref, data, options) => {
+          if (this.failNextWriteMatching?.(ref.path)) {
+            throw new Error(`INJECTED_WRITE_FAILURE: ${ref.path}`);
+          }
+          if (options?.merge) {
+            const current = staged.has(ref.path)
+              ? staged.get(ref.path) || {}
+              : this.store.get(ref.path) || {};
+            staged.set(ref.path, { ...structuredClone(current), ...structuredClone(data) });
+          } else {
+            staged.set(ref.path, structuredClone(data));
+          }
+        },
+        update: (ref, data) => {
+          const existsNow = staged.has(ref.path)
+            ? staged.get(ref.path) !== null
+            : this.store.has(ref.path);
+          if (!existsNow) {
+            throw new Error(`NOT_FOUND: ${ref.path}`);
+          }
+          if (this.failNextWriteMatching?.(ref.path)) {
+            throw new Error(`INJECTED_WRITE_FAILURE: ${ref.path}`);
+          }
+          const current = staged.has(ref.path)
+            ? staged.get(ref.path)!
+            : this.store.get(ref.path)!;
+          staged.set(ref.path, { ...structuredClone(current), ...structuredClone(data) });
+        },
+        delete: (ref) => {
+          staged.set(ref.path, null);
+        },
+      };
+      const result = await fn(tx);
+      for (const [k, v] of staged.entries()) {
+        if (v === null) {
+          this.store.delete(k);
+        } else {
+          this.store.set(k, v);
+        }
+      }
+      return result;
+    } finally {
+      release();
+    }
+  }
+}
+
+class MemoryAuth implements RegistrationAuthAdapter {
+  public users = new Map<string, { uid: string; email: string; displayName: string }>();
+  public createCalls = 0;
+  public deleteCalls = 0;
+  public failCreate = false;
+  public failDelete = false;
+  private seq = 0;
+
+  async createUser(params: { email: string; password: string; displayName: string }) {
+    this.createCalls += 1;
+    if (this.failCreate) {
+      throw new Error('auth/internal-error');
+    }
+    for (const u of this.users.values()) {
+      if (u.email === params.email) {
+        const err = new Error('The email address is already in use.') as Error & { code?: string };
+        err.code = 'auth/email-already-in-use';
+        throw err;
+      }
+    }
+    this.seq += 1;
+    const uid = `uid_${this.seq}`;
+    this.users.set(uid, { uid, email: params.email, displayName: params.displayName });
+    return { uid };
+  }
+
+  async deleteUser(uid: string) {
+    this.deleteCalls += 1;
+    if (this.failDelete) {
+      throw new Error('auth/delete-failed');
+    }
+    this.users.delete(uid);
+  }
+}
+
+function makeTurnstileFetch(options: {
+  success?: boolean;
+  action?: string;
+  hostname?: string;
+  errorCodes?: string[];
+  networkFail?: boolean;
+}): typeof fetch {
+  return (async () => {
+    if (options.networkFail) {
+      throw new Error('ECONNREFUSED');
+    }
+    return new Response(
+      JSON.stringify({
+        success: options.success ?? true,
+        action: options.action ?? 'signup_buyer',
+        hostname: options.hostname ?? 'strangeworldsh.github.io',
+        'error-codes': options.errorCodes ?? [],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+}
+
+function makeBuyerInput(overrides: Partial<BuyerSignupInput> = {}): BuyerSignupInput {
+  return {
+    accountType: 'comprador',
+    turnstileToken: `tok_buyer_${Math.random().toString(36).slice(2)}_1234567890`,
+    remoteIp: '186.24.10.5',
+    email: `buyer_${Math.random().toString(36).slice(2)}@example.com`,
+    password: 'StrongPassword123!',
+    docType: 'CEDULA',
+    docNumber: 'V-19876543',
+    phone: '04121234567',
+    address: 'Av. Bolívar, Caracas, Venezuela',
+    location: { lat: 10.4806, lng: -66.9036, source: 'gps' },
+    fullName: 'María Pérez',
+    birthDate: '1992-05-15',
+    biometricConsentAccepted: true,
+    refundPagoMovil: {
+      bankName: 'Banesco',
+      phone: '04121234567',
+      documentId: 'V-19876543',
+      holderName: 'María Pérez',
+    },
+    ...overrides,
+  };
+}
+
+function makeMerchantInput(overrides: Partial<MerchantSignupInput> = {}): MerchantSignupInput {
+  return {
+    accountType: 'comercio',
+    turnstileToken: `tok_merchant_${Math.random().toString(36).slice(2)}_1234567890`,
+    remoteIp: '186.24.10.6',
+    email: `merchant_${Math.random().toString(36).slice(2)}@example.com`,
+    password: 'StrongPassword123!',
+    docType: 'CEDULA',
+    docNumber: 'V-19876543',
+    phone: '04141234567',
+    address: 'Centro Comercial Sambil, Caracas',
+    location: { lat: 10.488, lng: -66.854, source: 'map_click' },
+    sellerName: 'Carlos Gómez',
+    storeName: 'Tienda Segura VE',
+    description: 'Venta de accesorios y electrónica verificada.',
+    website: 'https://tiendasegura.example.com',
+    deliveryEnabled: true,
+    logoUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAwUBAO2d7g0AAAAASUVORK5CYII=',
+    payoutBank: 'Mercantil',
+    payoutPhone: '04141234567',
+    payoutDocument: 'V-19876543',
+    ...overrides,
+  };
+}
+
+function makeFirestoreBackedReplayStore(db: TransactionalMemoryDb): TurnstileReplayStore {
+  return {
+    has: async (tokenHash) => db.store.has(`turnstile_tokens_usados/${tokenHash}`),
+    markUsed: async (tokenHash, expiresAtMs) => {
+      db.store.set(`turnstile_tokens_usados/${tokenHash}`, { expires_at_ms: expiresAtMs });
+    },
+  };
+}
+
+// =========================================================================
+// 1. TURNSTILE HARDENING TESTS (signup_buyer / signup_merchant)
+// =========================================================================
+
+test('Turnstile: rejects missing, empty, fake, expired, wrong-action, wrong-hostname, down, missing-secret with ZERO Auth users created', async () => {
+  const cases: Array<{
+    name: string;
+    token: unknown;
+    secret?: string;
+    fetchFn: typeof fetch;
+    expectedStatus: number;
+  }> = [
+    { name: 'missing token', token: undefined, fetchFn: makeTurnstileFetch({}), expectedStatus: 400 },
+    { name: 'empty token', token: '   ', fetchFn: makeTurnstileFetch({}), expectedStatus: 400 },
+    {
+      name: 'invalid/fake token',
+      token: 'fake_token_123456789012',
+      fetchFn: makeTurnstileFetch({ success: false, errorCodes: ['invalid-input-response'] }),
+      expectedStatus: 403,
+    },
+    {
+      name: 'expired token',
+      token: 'expired_token_1234567890',
+      fetchFn: makeTurnstileFetch({ success: false, errorCodes: ['timeout-or-duplicate'] }),
+      expectedStatus: 403,
+    },
+    {
+      name: 'wrong action (merchant token sent to buyer endpoint)',
+      token: 'wrong_action_tok_123456789',
+      fetchFn: makeTurnstileFetch({ success: true, action: 'signup_merchant', hostname: 'strangeworldsh.github.io' }),
+      expectedStatus: 403,
+    },
+    {
+      name: 'wrong hostname',
+      token: 'wrong_host_tok_1234567890',
+      fetchFn: makeTurnstileFetch({ success: true, action: 'signup_buyer', hostname: 'evil.example.net' }),
+      expectedStatus: 403,
+    },
+    {
+      name: 'Cloudflare unreachable',
+      token: 'net_fail_token_1234567890',
+      fetchFn: makeTurnstileFetch({ networkFail: true }),
+      expectedStatus: 502,
+    },
+    {
+      name: 'missing TURNSTILE_SECRET in production',
+      token: 'valid_token_123456789012',
+      secret: '',
+      fetchFn: makeTurnstileFetch({}),
+      expectedStatus: 503,
+    },
+  ];
+
+  for (const tc of cases) {
+    const db = new TransactionalMemoryDb();
+    const auth = new MemoryAuth();
+    const res = await executeSecureAccountRegistration(makeBuyerInput({ turnstileToken: tc.token }), {
+      turnstileSecret: tc.secret ?? TEST_TURNSTILE_SECRET,
+      allowedHostnames: TEST_ALLOWED_HOSTS,
+      isProduction: true,
+      identityHmacSecret: TEST_HMAC_SECRET,
+      adminConfigured: true,
+      db,
+      auth,
+      fetchFn: tc.fetchFn,
+      replayStore: new InMemoryTurnstileReplayCache(),
+    });
+    assert.equal(res.httpStatus, tc.expectedStatus, `Case "${tc.name}" expected ${tc.expectedStatus}, got ${res.httpStatus}`);
+    assert.equal(res.body.ok, false, `Case "${tc.name}" must fail`);
+    assert.equal(auth.createCalls, 0, `Case "${tc.name}" must NOT create Firebase Auth user`);
+    assert.equal(db.store.size, 0, `Case "${tc.name}" must NOT write to Firestore`);
+  }
+});
+
+test('Turnstile: replayed token blocked across separate calls via shared Firestore-backed replay store', async () => {
+  const db = new TransactionalMemoryDb();
+  const auth = new MemoryAuth();
+  const sharedReplay = makeFirestoreBackedReplayStore(db);
+  const reusedToken = 'tok_shared_replay_1234567890abcdef';
+
+  const first = await executeSecureAccountRegistration(
+    makeBuyerInput({ turnstileToken: reusedToken, docNumber: 'V-11223344', email: 'uno@example.com' }),
+    {
+      turnstileSecret: TEST_TURNSTILE_SECRET,
+      allowedHostnames: TEST_ALLOWED_HOSTS,
+      isProduction: true,
+      identityHmacSecret: TEST_HMAC_SECRET,
+      adminConfigured: true,
+      db,
+      auth,
+      fetchFn: makeTurnstileFetch({ success: true, action: 'signup_buyer', hostname: 'strangeworldsh.github.io' }),
+      replayStore: sharedReplay,
+    }
+  );
+  assert.equal(first.httpStatus, 201);
+
+  const second = await executeSecureAccountRegistration(
+    makeBuyerInput({ turnstileToken: reusedToken, docNumber: 'V-22334455', email: 'dos@example.com' }),
+    {
+      turnstileSecret: TEST_TURNSTILE_SECRET,
+      allowedHostnames: TEST_ALLOWED_HOSTS,
+      isProduction: true,
+      identityHmacSecret: TEST_HMAC_SECRET,
+      adminConfigured: true,
+      db,
+      auth,
+      fetchFn: makeTurnstileFetch({ success: true, action: 'signup_buyer', hostname: 'strangeworldsh.github.io' }),
+      replayStore: sharedReplay,
+    }
+  );
+  assert.equal(second.httpStatus, 403);
+  assert.equal(auth.createCalls, 1);
+});
+
+test('Turnstile: server forces signup_merchant on merchant endpoint even when buyer action is returned', async () => {
+  const db = new TransactionalMemoryDb();
+  const auth = new MemoryAuth();
+  const res = await executeSecureAccountRegistration(makeMerchantInput(), {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    adminConfigured: true,
+    db,
+    auth,
+    fetchFn: makeTurnstileFetch({ success: true, action: 'signup_buyer', hostname: 'strangeworldsh.github.io' }),
+    replayStore: new InMemoryTurnstileReplayCache(),
+  });
+  assert.equal(res.httpStatus, 403);
+  assert.equal(auth.createCalls, 0);
+});
+
+// =========================================================================
+// 2. GLOBAL UNIQUE IDENTITY TESTS (HMAC-SHA256 + ATOMIC TX + CONCURRENCY)
+// =========================================================================
+
+test('Unique identity: normalization strips dots/spaces/dashes and preserves docType & prefix', () => {
+  const c1 = normalizeIdentityDocument('CEDULA', 'v. 19.876-543');
+  const c2 = normalizeIdentityDocument('CEDULA', 'V19876543');
+  assert.equal(c1.canonicalKeyInput, c2.canonicalKeyInput);
+  assert.equal(c1.normalized, 'V-19876543');
+
+  const cForeign = normalizeIdentityDocument('CEDULA', 'E-19876543');
+  assert.notEqual(c1.canonicalKeyInput, cForeign.canonicalKeyInput);
+
+  const validJ = makeValidRif('J', '19876543');
+  const rifJ = normalizeIdentityDocument('RIF', validJ.replace(/-/g, '.'));
+  assert.equal(rifJ.normalized, validJ);
+  assert.notEqual(c1.canonicalKeyInput, rifJ.canonicalKeyInput);
+
+  const k1 = deriveIdentityHmacKey(c1, TEST_HMAC_SECRET);
+  const k2 = deriveIdentityHmacKey(c2, TEST_HMAC_SECRET);
+  const kForeign = deriveIdentityHmacKey(cForeign, TEST_HMAC_SECRET);
+  assert.equal(k1, k2);
+  assert.notEqual(k1, kForeign);
+  assert.match(k1, /^[a-f0-9]{64}$/);
+
+  assert.throws(() => normalizeIdentityDocument('CEDULA', '   '));
+  assert.throws(() => normalizeIdentityDocument('RIF', 'J-12345678-0'.replace('0', String((computeSeniatCheckDigit('J', '12345678') + 1) % 10))));
+  assert.throws(() => deriveIdentityHmacKey(c1, 'short'));
+});
+
+test('Unique identity: blocks duplicate buyer (different email/phone/format) and buyer+merchant cross-role reuse with zero PII', async () => {
+  const db = new TransactionalMemoryDb();
+  const auth = new MemoryAuth();
+  const deps = {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    adminConfigured: true,
+    db,
+    auth,
+    replayStore: new InMemoryTurnstileReplayCache(),
+  };
+
+  const first = await executeSecureAccountRegistration(
+    makeBuyerInput({ docNumber: 'V-15222333', email: 'first@example.com', phone: '04121112233' }),
+    { ...deps, fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }) }
+  );
+  assert.equal(first.httpStatus, 201);
+
+  // Second buyer with same document formatted differently + different email & phone
+  const dupBuyer = await executeSecureAccountRegistration(
+    makeBuyerInput({ docNumber: 'v.15.222.333', email: 'second@example.com', phone: '04249998877' }),
+    { ...deps, fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }) }
+  );
+  assert.equal(dupBuyer.httpStatus, 409);
+  assert.equal(dupBuyer.body.error, DUPLICATE_IDENTITY_ERROR_MESSAGE);
+  assert.equal(JSON.stringify(dupBuyer.body).includes('first@example.com'), false);
+  assert.equal(JSON.stringify(dupBuyer.body).includes('04121112233'), false);
+
+  // Merchant attempting to reuse same cédula
+  const dupMerchant = await executeSecureAccountRegistration(
+    makeMerchantInput({ docType: 'CEDULA', docNumber: 'V 15222333', email: 'store@example.com' }),
+    { ...deps, fetchFn: makeTurnstileFetch({ action: 'signup_merchant' }) }
+  );
+  assert.equal(dupMerchant.httpStatus, 409);
+  assert.equal(dupMerchant.body.error, DUPLICATE_IDENTITY_ERROR_MESSAGE);
+
+  // Merchant with distinct RIF J-... succeeds (no false collision across doc types)
+  const distinctRif = makeValidRif('J', '15222333');
+  const okMerchant = await executeSecureAccountRegistration(
+    makeMerchantInput({ docType: 'RIF', docNumber: distinctRif, email: 'corp@example.com' }),
+    { ...deps, fetchFn: makeTurnstileFetch({ action: 'signup_merchant' }) }
+  );
+  assert.equal(okMerchant.httpStatus, 201);
+  assert.equal(okMerchant.body.fiscalStatus, 'pending');
+  assert.equal(auth.users.size, 2);
+});
+
+test('Unique identity: concurrent Promise.all race allows exactly ONE registration and rejects the other with 409', async () => {
+  const db = new TransactionalMemoryDb();
+  const auth = new MemoryAuth();
+  const replay = new InMemoryTurnstileReplayCache();
+
+  const [r1, r2] = await Promise.all([
+    executeSecureAccountRegistration(
+      makeBuyerInput({ docNumber: 'V-20444555', email: 'race1@example.com' }),
+      {
+        turnstileSecret: TEST_TURNSTILE_SECRET,
+        allowedHostnames: TEST_ALLOWED_HOSTS,
+        isProduction: true,
+        identityHmacSecret: TEST_HMAC_SECRET,
+        adminConfigured: true,
+        db,
+        auth,
+        fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }),
+        replayStore: replay,
+      }
+    ),
+    executeSecureAccountRegistration(
+      makeBuyerInput({ docNumber: 'v.20.444.555', email: 'race2@example.com' }),
+      {
+        turnstileSecret: TEST_TURNSTILE_SECRET,
+        allowedHostnames: TEST_ALLOWED_HOSTS,
+        isProduction: true,
+        identityHmacSecret: TEST_HMAC_SECRET,
+        adminConfigured: true,
+        db,
+        auth,
+        fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }),
+        replayStore: replay,
+      }
+    ),
+  ]);
+
+  const statuses = [r1.httpStatus, r2.httpStatus].sort();
+  assert.deepEqual(statuses, [201, 409]);
+  const loser = r1.httpStatus === 409 ? r1 : r2;
+  assert.equal(loser.body.error, DUPLICATE_IDENTITY_ERROR_MESSAGE);
+  assert.equal(auth.users.size, 1);
+});
+
+test('Unique identity: Auth failure releases reservation; profile write failure rolls back Auth and reservation; Auth delete failure keeps pendiente_perfil locked', async () => {
+  // Case A: Auth creation fails -> identity reservation released cleanly
+  const dbA = new TransactionalMemoryDb();
+  const authA = new MemoryAuth();
+  authA.failCreate = true;
+  const resA = await executeSecureAccountRegistration(makeBuyerInput({ docNumber: 'V-21111111' }), {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    adminConfigured: true,
+    db: dbA,
+    auth: authA,
+    fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }),
+    replayStore: new InMemoryTurnstileReplayCache(),
+  });
+  assert.equal(resA.httpStatus, 502);
+  const keyA = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', 'V-21111111'), TEST_HMAC_SECRET);
+  assert.equal(dbA.store.has(`${IDENTITIES_COLLECTION}/${keyA}`), false);
+
+  // Case B: Profile write fails -> Auth user deleted + identity reservation released
+  const dbB = new TransactionalMemoryDb();
+  const authB = new MemoryAuth();
+  dbB.failNextWriteMatching = (p) => p.startsWith('compradores_alexpress/');
+  const resB = await executeSecureAccountRegistration(makeBuyerInput({ docNumber: 'V-22222222' }), {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    adminConfigured: true,
+    db: dbB,
+    auth: authB,
+    fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }),
+    replayStore: new InMemoryTurnstileReplayCache(),
+  });
+  assert.equal(resB.httpStatus, 500);
+  assert.equal(resB.body.code, 'profile_write_failed_rolled_back');
+  assert.equal(authB.users.size, 0);
+  const keyB = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', 'V-22222222'), TEST_HMAC_SECRET);
+  assert.equal(dbB.store.has(`${IDENTITIES_COLLECTION}/${keyB}`), false);
+
+  // Case C: Profile write fails AND auth.deleteUser fails -> locked as pendiente_perfil
+  const dbC = new TransactionalMemoryDb();
+  const authC = new MemoryAuth();
+  authC.failDelete = true;
+  dbC.failNextWriteMatching = (p) => p.startsWith('compradores_alexpress/');
+  const resC = await executeSecureAccountRegistration(makeBuyerInput({ docNumber: 'V-23333333' }), {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    adminConfigured: true,
+    db: dbC,
+    auth: authC,
+    fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }),
+    replayStore: new InMemoryTurnstileReplayCache(),
+  });
+  assert.equal(resC.httpStatus, 500);
+  assert.equal(resC.body.code, 'profile_write_pending_recovery');
+  const keyC = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', 'V-23333333'), TEST_HMAC_SECRET);
+  assert.equal(dbC.store.get(`${IDENTITIES_COLLECTION}/${keyC}`)?.estado, 'pendiente_perfil');
+
+  // Subsequent duplicate MUST stay blocked while in pendiente_perfil
+  const retryC = await executeSecureAccountRegistration(makeBuyerInput({ docNumber: 'V-23333333' }), {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    adminConfigured: true,
+    db: dbC,
+    auth: authC,
+    fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }),
+    replayStore: new InMemoryTurnstileReplayCache(),
+  });
+  assert.equal(retryC.httpStatus, 409);
+});
+
+test('Unique identity: fail-closed 503 when IDENTITY_HMAC_SECRET or Admin SDK missing; admin-only audited release works', async () => {
+  const db = new TransactionalMemoryDb();
+  const auth = new MemoryAuth();
+
+  const noHmac = await executeSecureAccountRegistration(makeBuyerInput(), {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: '',
+    adminConfigured: true,
+    db,
+    auth,
+    fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }),
+    replayStore: new InMemoryTurnstileReplayCache(),
+  });
+  assert.equal(noHmac.httpStatus, 503);
+  assert.equal(noHmac.body.code, 'identity_hmac_missing');
+
+  const noAdmin = await executeSecureAccountRegistration(makeBuyerInput(), {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    adminConfigured: false,
+    db: null,
+    auth: null,
+    fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }),
+    replayStore: new InMemoryTurnstileReplayCache(),
+  });
+  assert.equal(noAdmin.httpStatus, 503);
+  assert.equal(noAdmin.body.code, 'firebase_admin_unconfigured');
+
+  // Seed an identity, verify non-admin cannot release, admin can release with audit entry
+  const reg = await executeSecureAccountRegistration(makeBuyerInput({ docNumber: 'V-24444555' }), {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    adminConfigured: true,
+    db,
+    auth,
+    fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }),
+    replayStore: new InMemoryTurnstileReplayCache(),
+  });
+  assert.equal(reg.httpStatus, 201);
+  const key = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', 'V-24444555'), TEST_HMAC_SECRET);
+
+  await assert.rejects(
+    executeAdminReleaseIdentityTransaction({
+      identityKey: key,
+      reason: 'Intento no autorizado',
+      actorUid: 'buyer_1',
+      actorRole: 'buyer',
+      db,
+    })
+  );
+
+  const released = await executeAdminReleaseIdentityTransaction({
+    identityKey: key,
+    reason: 'Solicitud legítima de cancelación verificada por soporte.',
+    actorUid: 'admin_1',
+    actorRole: 'admin',
+    db,
+  });
+  assert.equal(released.ok, true);
+  assert.equal(db.store.get(`${IDENTITIES_COLLECTION}/${key}`)?.estado, 'liberada_admin');
+  const auditEntries = [...db.store.entries()].filter(([k]) => k.startsWith(`${IDENTITY_AUDIT_COLLECTION}/`));
+  assert.equal(auditEntries.length, 1);
+  assert.equal(auditEntries[0][1].actor_uid, 'admin_1');
+});
+
+// =========================================================================
+// 3. ATOMIC RIF REVIEW PERSISTENCE TESTS
+// =========================================================================
+
+test('RIF review persistence: atomically updates merchant + writes immutable auditoria_fiscal_rif, enforces RBAC/evidence/doc match', async () => {
+  const db = new TransactionalMemoryDb();
+  const merchantUid = 'merchant_fiscal_1';
+  const validRif = makeValidRif('J', '40123456');
+  const otherRif = makeValidRif('J', '40999999');
+  db.store.set(`comercios_alexpress/${merchantUid}`, {
+    uid: merchantUid,
+    rif_cedula: validRif,
+    fiscal_estado: 'pending',
+    seniat_status: 'valid_format_seniat_unreachable',
+  });
+
+  // Non-admin blocked
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      newStatus: 'verified',
+      source: 'seniat_portal_manual',
+      reference: 'SENIAT-MANUAL-001',
+      actorUid: 'seller_1',
+      actorRole: 'merchant',
+      auditId: 'audit_fail_rbac',
+      db,
+    })
+  );
+
+  // Missing evidence blocked for verified
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      newStatus: 'verified',
+      source: 'seniat_portal_manual',
+      reference: '',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      auditId: 'audit_fail_ev',
+      db,
+    })
+  );
+
+  // math_check source blocked for verified
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      newStatus: 'verified',
+      source: 'math_check',
+      reference: 'MATH-12345',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      auditId: 'audit_fail_math',
+      db,
+    })
+  );
+
+  // Document mismatch blocked
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid,
+      rifNormalized: otherRif,
+      docType: 'RIF',
+      newStatus: 'verified',
+      source: 'seniat_portal_manual',
+      reference: 'SENIAT-MANUAL-002',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      auditId: 'audit_fail_mismatch',
+      db,
+    })
+  );
+
+  // Valid admin manual review persists both docs atomically with officialVerification = false
+  const ok = await executeAdminReviewRifTransaction({
+    merchantUid,
+    rifNormalized: validRif,
+    docType: 'RIF',
+    newStatus: 'verified',
+    source: 'seniat_portal_manual',
+    reference: 'SENIAT-PORTAL-2026-0099',
+    evidenceSummary: 'Comprobante digital revisado manualmente en portal oficial.',
+    actorUid: 'admin_1',
+    actorEmail: 'admin@alexpressve.example',
+    actorRole: 'admin',
+    auditId: 'audit_ok_1',
+    db,
+  });
+  assert.equal(ok.officialVerification, false);
+  assert.equal(ok.previousStatus, 'pending');
+  assert.equal(ok.newStatus, 'verified');
+  assert.equal(db.store.get(`comercios_alexpress/${merchantUid}`)?.fiscal_estado, 'verified');
+  const auditDoc = db.store.get('auditoria_fiscal_rif/audit_ok_1');
+  assert.ok(auditDoc, 'Audit record must be persisted');
+  assert.equal(auditDoc?.verificacion_oficial, false);
+  assert.equal(auditDoc?.admin_uid, 'admin_1');
+  assert.equal(auditDoc?.estado_nuevo, 'verified');
+
+  // Missing merchant returns 404
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid: 'missing_merchant',
+      rifNormalized: validRif,
+      docType: 'RIF',
+      newStatus: 'rejected',
+      source: 'admin_manual_review',
+      notes: 'Comercio no localizado.',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      auditId: 'audit_404',
+      db,
+    }),
+    (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 404
+  );
+});
+
+// =========================================================================
+// 4. FIRESTORE RULES & CODEBASE INVARIANTS
+// =========================================================================
+
+test('Rules & source invariants: backend-only signup, locked internal collections, immutable docs, identical console.txt', () => {
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const consoleTxt = fs.readFileSync('console.txt', 'utf8');
+  assert.equal(rules, consoleTxt, 'firestore.rules and console.txt must match byte-for-byte');
+
+  for (const col of ['identidades_registradas', 'turnstile_tokens_usados']) {
+    const m = rules.match(new RegExp(`match \\/${col}\\/\\{[^}]+\\}\\s*\\{[^}]*allow read, write: if false;`));
+    assert.ok(m, `${col} must deny all client read/write`);
+  }
+
+  for (const col of ['auditoria_identidades', 'auditoria_fiscal_rif']) {
+    const m = rules.match(new RegExp(`match \\/${col}\\/\\{[^}]+\\}\\s*\\{[\\s\\S]*?allow create, update, delete: if false;`));
+    assert.ok(m, `${col} must be immutable to clients`);
+  }
+
+  assert.match(rules, /match \/compradores_alexpress\/\{buyerId\}[\s\S]*?allow create: if false;/);
+  assert.match(rules, /match \/comercios_alexpress\/\{merchantId\}[\s\S]*?allow create: if false;/);
+  assert.match(rules, /match \/tiendas_publicas\/\{slug\}[\s\S]*?allow create: if false;/);
+  assert.match(rules, /incoming\(\)\.cedula == existing\(\)\.cedula/);
+  assert.match(rules, /incoming\(\)\.get\('rif_cedula', ''\) == existing\(\)\.get\('rif_cedula', ''\)/);
+
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  const regBuyerBlock = apiCode.slice(apiCode.indexOf('export async function registerBuyer'));
+  const regBuyerEnd = regBuyerBlock.indexOf('export async function loginBuyer');
+  assert.equal(
+    regBuyerBlock.slice(0, regBuyerEnd).includes('createUserWithEmailAndPassword'),
+    false,
+    'registerBuyer must NOT fall back to client-side createUserWithEmailAndPassword'
+  );
+  assert.equal(regBuyerBlock.slice(0, regBuyerEnd).includes("'/api/auth/register-buyer'"), true);
+
+  const regMerchantBlock = apiCode.slice(apiCode.indexOf('export async function registerMerchant'));
+  const regMerchantEnd = regMerchantBlock.indexOf('export async function loginMerchant');
+  assert.equal(
+    regMerchantBlock.slice(0, regMerchantEnd).includes('createUserWithEmailAndPassword'),
+    false,
+    'registerMerchant must NOT fall back to client-side createUserWithEmailAndPassword'
+  );
+  assert.equal(regMerchantBlock.slice(0, regMerchantEnd).includes("'/api/auth/register-merchant'"), true);
+
+  const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('executeAdminReviewRifTransaction'), true);
+  assert.equal(serverCode.includes("'/api/auth/register-buyer'"), true);
+  assert.equal(serverCode.includes("'/api/auth/register-merchant'"), true);
+  assert.equal(serverCode.includes("'/api/admin/identities/release'"), true);
+  assert.equal(serverCode.includes('Firebase Admin SDK no está configurado'), true);
+});

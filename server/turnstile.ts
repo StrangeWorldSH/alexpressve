@@ -12,6 +12,8 @@ export const TURNSTILE_DEFAULT_TIMEOUT_MS = 5000;
 
 export const ALLOWED_TURNSTILE_ACTIONS = new Set<string>([
   'signup',
+  'signup_buyer',
+  'signup_merchant',
   'buyer_register',
   'buyer_login',
   'merchant_register',
@@ -101,6 +103,11 @@ export class InMemoryTurnstileReplayCache {
   }
 }
 
+export interface TurnstileReplayStore {
+  has(tokenHash: string, nowMs?: number): boolean | Promise<boolean>;
+  markUsed(tokenHash: string, nowMs?: number): void | Promise<void>;
+}
+
 export interface TurnstileVerificationInput {
   token: unknown;
   expectedAction?: unknown;
@@ -112,7 +119,7 @@ export interface TurnstileVerificationDeps {
   allowedHostnames: string[];
   isProduction: boolean;
   fetchFn?: typeof fetch;
-  replayCache?: InMemoryTurnstileReplayCache;
+  replayCache?: TurnstileReplayStore;
   timeoutMs?: number;
   nowMs?: () => number;
 }
@@ -201,7 +208,7 @@ export async function verifyTurnstileSiteverifyToken(
   }
 
   const tokenHash = hashTurnstileToken(rawToken);
-  if (deps.replayCache && deps.replayCache.has(tokenHash, now)) {
+  if (deps.replayCache && (await deps.replayCache.has(tokenHash, now))) {
     return {
       httpStatus: 403,
       body: {
@@ -278,7 +285,7 @@ export async function verifyTurnstileSiteverifyToken(
     }
 
     if (errorCodes.includes('timeout-or-duplicate')) {
-      deps.replayCache?.markUsed(tokenHash, now);
+      await deps.replayCache?.markUsed(tokenHash, now);
       return {
         httpStatus: 403,
         body: {
@@ -299,8 +306,8 @@ export async function verifyTurnstileSiteverifyToken(
     };
   }
 
-  // Mark valid token as consumed so it cannot be replayed against this instance.
-  deps.replayCache?.markUsed(tokenHash, now);
+  // Mark valid token as consumed so it cannot be replayed against this instance or shared store.
+  await deps.replayCache?.markUsed(tokenHash, now);
 
   // Strict action check: if expectedAction was requested, Cloudflare MUST return an exact match.
   const returnedAction = typeof outcome.action === 'string' ? outcome.action.trim() : '';

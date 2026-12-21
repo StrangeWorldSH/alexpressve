@@ -10,14 +10,22 @@ import net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
-import { isAdminClaimOrBootstrap } from './server/firebaseAdmin.ts';
+import { FieldValue } from 'firebase-admin/firestore';
+import { getFirebaseAdmin, isAdminClaimOrBootstrap } from './server/firebaseAdmin.ts';
 import {
-  buildRifVerificationAuditEntry,
+  executeAdminReviewRifTransaction,
   SENIAT_REGULATORY_BASELINE,
   validateSeniatDocumentFormat,
   type CanonicalFiscalStatus,
   type RifVerificationAuditEntry,
 } from './server/fiscal.ts';
+import {
+  executeAdminReleaseIdentityTransaction,
+  executeSecureAccountRegistration,
+  type BuyerSignupInput,
+  type MerchantSignupInput,
+  type RegistrationDbAdapter,
+} from './server/registration.ts';
 import {
   parseStoreDeliveryConfigFromRaw,
   registerPhase2SecurityRoutes,
@@ -28,6 +36,7 @@ import {
   InMemoryTurnstileReplayCache,
   parseAllowedHostnames,
   verifyTurnstileSiteverifyToken,
+  type TurnstileReplayStore,
 } from './server/turnstile.ts';
 import {
   calculateStoreDeliveryFee,
@@ -2883,6 +2892,14 @@ async function createApp() {
       res.status(429).json({ ok: false, error: 'Demasiados intentos CAPTCHA. Espera un minuto.' });
       return;
     }
+    const requestedAction = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
+    if (requestedAction === 'signup_buyer' || requestedAction === 'signup_merchant') {
+      res.status(400).json({
+        ok: false,
+        error: 'Las acciones de registro deben validarse directamente en el endpoint de creación de cuenta.',
+      });
+      return;
+    }
     const rawToken =
       typeof req.body?.['cf-turnstile-response'] === 'string'
         ? req.body['cf-turnstile-response']
@@ -2892,14 +2909,14 @@ async function createApp() {
     const outcome = await verifyTurnstileSiteverifyToken(
       {
         token: rawToken,
-        expectedAction: req.body?.action,
+        expectedAction: requestedAction,
         remoteIp: getClientIp(req),
       },
       {
         secret: process.env.TURNSTILE_SECRET || '',
         allowedHostnames: parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES),
         isProduction: process.env.NODE_ENV === 'production',
-        replayCache: turnstileReplayCache,
+        replayCache: buildFirestoreTurnstileReplayStore(turnstileReplayCache),
       }
     );
     res.status(outcome.httpStatus).json(outcome.body);
@@ -4619,12 +4636,207 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     res.json(buildOsmFallback());
   });
 
+  function buildFirestoreTurnstileReplayStore(fallback: TurnstileReplayStore): TurnstileReplayStore {
+    const adminState = getFirebaseAdmin();
+    if (!adminState.configured || !adminState.db) {
+      return fallback;
+    }
+    const db = adminState.db;
+    return {
+      async has(tokenHash: string, nowMs = Date.now()): Promise<boolean> {
+        if (await fallback.has(tokenHash, nowMs)) return true;
+        const snap = await db.collection('turnstile_tokens_usados').doc(tokenHash).get();
+        if (!snap.exists) return false;
+        const exp = Number(snap.data()?.expires_at_ms || 0);
+        return exp > nowMs;
+      },
+      async markUsed(tokenHash: string, nowMs = Date.now()): Promise<void> {
+        await fallback.markUsed(tokenHash, nowMs);
+        await db.collection('turnstile_tokens_usados').doc(tokenHash).set({
+          expires_at_ms: nowMs + 5 * 60 * 1000,
+          created_at: FieldValue.serverTimestamp(),
+        });
+      },
+    };
+  }
+
+  function createAdminRegistrationDbAdapter(db: NonNullable<ReturnType<typeof getFirebaseAdmin>['db']>): RegistrationDbAdapter {
+    return {
+      doc: (collectionPath, docId) => db.collection(collectionPath).doc(docId) as unknown as ReturnType<RegistrationDbAdapter['doc']>,
+      runTransaction: async (fn) =>
+        db.runTransaction(async (tx) =>
+          fn({
+            get: async (ref) => {
+              const snap = await tx.get(ref as unknown as FirebaseFirestore.DocumentReference);
+              return { exists: snap.exists, data: () => snap.data() as Record<string, unknown> | undefined };
+            },
+            create: (ref, data) => {
+              tx.create(ref as unknown as FirebaseFirestore.DocumentReference, data);
+            },
+            set: (ref, data, options) => {
+              if (options?.merge) {
+                tx.set(ref as unknown as FirebaseFirestore.DocumentReference, data, { merge: true });
+              } else {
+                tx.set(ref as unknown as FirebaseFirestore.DocumentReference, data);
+              }
+            },
+            update: (ref, data) => {
+              tx.update(ref as unknown as FirebaseFirestore.DocumentReference, data);
+            },
+            delete: (ref) => {
+              tx.delete(ref as unknown as FirebaseFirestore.DocumentReference);
+            },
+          })
+        ),
+      serverTimestamp: () => FieldValue.serverTimestamp(),
+    };
+  }
+
+  app.post('/api/auth/register-buyer', async (req, res) => {
+    if (!checkSimpleRateLimit('register-buyer', req, 8, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Demasiados intentos de registro. Espera un minuto.' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const adminState = getFirebaseAdmin();
+    const input: BuyerSignupInput = {
+      accountType: 'comprador',
+      turnstileToken: body['cf-turnstile-response'] ?? body.turnstileToken ?? body.token,
+      remoteIp: getClientIp(req),
+      email: String(body.email || ''),
+      password: String(body.password || ''),
+      docType: 'CEDULA',
+      docNumber: String(body.cedula || body.docNumber || ''),
+      phone: String(body.phone || ''),
+      address: String(body.address || ''),
+      location: body.location as BuyerSignupInput['location'],
+      fullName: String(body.fullName || ''),
+      birthDate: String(body.birthDate || ''),
+      biometricConsentAccepted: body.biometricConsentAccepted === true,
+      refundPagoMovil: (body.refundPagoMovil || {}) as BuyerSignupInput['refundPagoMovil'],
+    };
+
+    const result = await executeSecureAccountRegistration(input, {
+      turnstileSecret: process.env.TURNSTILE_SECRET || '',
+      allowedHostnames: parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES),
+      isProduction: process.env.NODE_ENV === 'production',
+      identityHmacSecret: process.env.IDENTITY_HMAC_SECRET || '',
+      adminConfigured: Boolean(adminState.configured && adminState.db && adminState.auth),
+      db: adminState.db ? createAdminRegistrationDbAdapter(adminState.db) : null,
+      auth: adminState.auth
+        ? {
+            createUser: async (p) => {
+              const u = await adminState.auth!.createUser(p);
+              return { uid: u.uid };
+            },
+            deleteUser: async (u) => {
+              await adminState.auth!.deleteUser(u);
+            },
+          }
+        : null,
+      replayStore: buildFirestoreTurnstileReplayStore(turnstileReplayCache),
+    });
+    res.status(result.httpStatus).json(result.body);
+  });
+
+  app.post('/api/auth/register-merchant', async (req, res) => {
+    if (!checkSimpleRateLimit('register-merchant', req, 8, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Demasiados intentos de registro. Espera un minuto.' });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const adminState = getFirebaseAdmin();
+    const docType: DocType = body.docType === 'RIF' ? 'RIF' : 'CEDULA';
+    const input: MerchantSignupInput = {
+      accountType: 'comercio',
+      turnstileToken: body['cf-turnstile-response'] ?? body.turnstileToken ?? body.token,
+      remoteIp: getClientIp(req),
+      email: String(body.email || ''),
+      password: String(body.password || ''),
+      docType,
+      docNumber: String(body.docNumber || ''),
+      phone: String(body.phone || ''),
+      address: String(body.address || ''),
+      location: body.location as MerchantSignupInput['location'],
+      sellerName: String(body.sellerName || ''),
+      storeName: String(body.storeName || ''),
+      description: String(body.description || ''),
+      website: typeof body.website === 'string' ? body.website : '',
+      deliveryEnabled: Boolean(body.deliveryEnabled),
+      logoUrl: String(body.logoUrl || ''),
+      payoutBank: String(body.payoutBank || ''),
+      payoutPhone: String(body.payoutPhone || ''),
+      payoutDocument: String(body.payoutDocument || ''),
+      storeOriginUrl: typeof body.storeOriginUrl === 'string' ? body.storeOriginUrl : undefined,
+    };
+
+    const result = await executeSecureAccountRegistration(input, {
+      turnstileSecret: process.env.TURNSTILE_SECRET || '',
+      allowedHostnames: parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES),
+      isProduction: process.env.NODE_ENV === 'production',
+      identityHmacSecret: process.env.IDENTITY_HMAC_SECRET || '',
+      adminConfigured: Boolean(adminState.configured && adminState.db && adminState.auth),
+      db: adminState.db ? createAdminRegistrationDbAdapter(adminState.db) : null,
+      auth: adminState.auth
+        ? {
+            createUser: async (p) => {
+              const u = await adminState.auth!.createUser(p);
+              return { uid: u.uid };
+            },
+            deleteUser: async (u) => {
+              await adminState.auth!.deleteUser(u);
+            },
+          }
+        : null,
+      replayStore: buildFirestoreTurnstileReplayStore(turnstileReplayCache),
+    });
+    res.status(result.httpStatus).json(result.body);
+  });
+
+  app.post('/api/admin/identities/release', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({ error: 'Solo administradores autorizados pueden liberar una identidad.' });
+      return;
+    }
+    const adminState = getFirebaseAdmin();
+    if (!adminState.configured || !adminState.db) {
+      res.status(503).json({
+        error: 'Firebase Admin SDK no está configurado en el servidor; no se pudo liberar ni auditar la identidad.',
+      });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as { identityKey?: string; reason?: string };
+      const out = await executeAdminReleaseIdentityTransaction({
+        identityKey: String(body.identityKey || ''),
+        reason: String(body.reason || ''),
+        actorUid: uid,
+        actorRole: role.isSuperAdmin ? 'super_admin' : 'admin',
+        db: createAdminRegistrationDbAdapter(adminState.db),
+      });
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'No se pudo liberar la identidad.',
+      });
+    }
+  });
+
   app.get('/api/fiscal/status', (_req, res) => {
     const hasSecret = Boolean((process.env.TURNSTILE_SECRET || '').trim());
     const configuredHostnames = parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES);
+    const hasHmac = (process.env.IDENTITY_HMAC_SECRET || '').trim().length >= 16;
+    const adminState = getFirebaseAdmin();
     res.json({
       turnstileConfigured: hasSecret,
       turnstileHostnamesConfigured: configuredHostnames.length > 0,
+      identityHmacConfigured: hasHmac,
+      firebaseAdminConfigured: adminState.configured,
+      globalTurnstileReplayBacked: adminState.configured,
       seniat: SENIAT_REGULATORY_BASELINE,
     });
   });
@@ -4653,13 +4865,23 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       });
       return;
     }
+    const adminState = getFirebaseAdmin();
+    if (!adminState.configured || !adminState.db) {
+      res.status(503).json({
+        ok: false,
+        error:
+          'Firebase Admin SDK no está configurado en el servidor. No se puede persistir la revisión fiscal ni la auditoría en Firestore.',
+      });
+      return;
+    }
     const body = (req.body || {}) as {
+      merchantUid?: string;
       rifNormalized?: string;
       docType?: DocType;
-      previousStatus?: CanonicalFiscalStatus;
       newStatus?: CanonicalFiscalStatus;
       source?: RifVerificationAuditEntry['source'];
       reference?: string;
+      evidenceSummary?: string;
       notes?: string;
     };
     if (body.docType !== 'RIF' && body.docType !== 'CEDULA') {
@@ -4685,25 +4907,46 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     const source: RifVerificationAuditEntry['source'] =
       body.source && allowedSources.includes(body.source) ? body.source : 'seniat_portal_manual';
     try {
-      const entry = buildRifVerificationAuditEntry({
+      const db = adminState.db;
+      const result = await executeAdminReviewRifTransaction({
+        merchantUid: String(body.merchantUid || ''),
         rifNormalized: String(body.rifNormalized || ''),
         docType: body.docType,
-        previousStatus:
-          body.previousStatus && allowedStatuses.includes(body.previousStatus)
-            ? body.previousStatus
-            : 'pending',
         newStatus: body.newStatus,
         source,
         reference: body.reference,
+        evidenceSummary: body.evidenceSummary,
         notes: body.notes,
         actorUid: uid,
+        actorEmail: req.claims?.email || '',
         actorRole: role.isSuperAdmin ? 'super_admin' : 'admin',
+        auditId: crypto.randomUUID(),
+        db: {
+          doc: (collectionPath, docId) => db.collection(collectionPath).doc(docId) as unknown as ReturnType<RegistrationDbAdapter['doc']>,
+          runTransaction: async (fn) =>
+            db.runTransaction(async (tx) =>
+              fn({
+                get: async (ref) => {
+                  const snap = await tx.get(ref as unknown as FirebaseFirestore.DocumentReference);
+                  return { exists: snap.exists, data: () => snap.data() as Record<string, unknown> | undefined };
+                },
+                update: (ref, data) => {
+                  tx.update(ref as unknown as FirebaseFirestore.DocumentReference, data);
+                },
+                create: (ref, data) => {
+                  tx.create(ref as unknown as FirebaseFirestore.DocumentReference, data);
+                },
+              })
+            ),
+          serverTimestamp: () => FieldValue.serverTimestamp(),
+        },
       });
-      res.json({ ok: true, audit: entry });
+      res.json({ ok: true, persisted: true, ...result });
     } catch (err) {
-      res.status(400).json({
+      const status = (err as { httpStatus?: number })?.httpStatus || 400;
+      res.status(status).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'No se pudo validar la revisión fiscal.',
+        error: err instanceof Error ? err.message : 'No se pudo persistir la revisión fiscal.',
       });
     }
   });

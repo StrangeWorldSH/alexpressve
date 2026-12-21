@@ -391,7 +391,7 @@ service cloud.firestore {
         && data.estado in ['pending_review', 'approved', 'rejected']
         && (!('nombre_vendedor' in data) || (data.nombre_vendedor is string && data.nombre_vendedor.size() <= 120))
         && (!('slug' in data) || (data.slug is string && data.slug.size() <= 80))
-        && (!('seniat_status' in data) || (data.seniat_status is string && data.seniat_status.size() <= 60))
+        && (!('seniat_status' in data) || (data.seniat_status is string && data.seniat_status.size() <= 60 && !(data.seniat_status in ['verified', 'verified_seniat', 'verified_web_records'])))
         && (!('seniat_razon_social' in data) || (data.seniat_razon_social is string && data.seniat_razon_social.size() <= 200))
         && (!('proveedor' in data) || (data.proveedor is string && data.proveedor.size() <= 80))
         && (!('precheck_resumen' in data) || (data.precheck_resumen is string && data.precheck_resumen.size() <= 350))
@@ -1098,18 +1098,11 @@ service cloud.firestore {
     match /compradores_alexpress/{buyerId} {
       allow get: if (isOwner(buyerId) || isAdmin()) && isValidId(buyerId);
       allow list: if isAdmin();
-      allow create: if isOwner(buyerId)
-        && isValidId(buyerId)
-        && isValidBuyer(incoming(), buyerId)
-        && incoming().kyc_estado in ['unverified', 'pending_review']
-        && incoming().cuenta_suspendida == false
-        && incoming().get('estado_aprobacion', 'pending_review') == 'pending_review'
-        && incoming().get('aprobado_admin', false) == false
-        && incoming().created_at == request.time
-        && incoming().updated_at == request.time;
+      allow create: if false;
       allow update: if isValidId(buyerId)
         && incoming().uid == existing().uid
         && incoming().rol == existing().rol
+        && incoming().cedula == existing().cedula
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && (
@@ -1184,24 +1177,14 @@ service cloud.firestore {
     match /comercios_alexpress/{merchantId} {
       allow get: if (isOwner(merchantId) || isAdmin()) && isValidId(merchantId);
       allow list: if isAdmin();
-      allow create: if isOwner(merchantId)
-        && isValidId(merchantId)
-        && isValidMerchant(incoming(), merchantId)
-        && incoming().verificado == false
-        && incoming().get('verificacion_estado', 'unverified') == 'unverified'
-        && incoming().get('estado_aprobacion', 'pending_review') == 'pending_review'
-        && incoming().get('aprobado_admin', false) == false
-        && incoming().get('strikes', 0) == 0
-        && incoming().cuenta_suspendida == false
-        && incoming().estado_cuenta == 'activa'
-        && incoming().get('es_administrador', false) == false
-        && incoming().created_at == request.time
-        && incoming().updated_at == request.time;
+      allow create: if false;
       allow update: if isValidId(merchantId)
         && incoming().get('uid', merchantId) == existing().get('uid', merchantId)
         && (!('created_at' in existing()) || (('created_at' in incoming()) && incoming().created_at == existing().created_at))
         && incoming().get('rol', 'vendedor') == existing().get('rol', 'vendedor')
         && incoming().get('es_administrador', false) == existing().get('es_administrador', false)
+        && incoming().get('rif_cedula', '') == existing().get('rif_cedula', '')
+        && incoming().get('tipo_documento', '') == existing().get('tipo_documento', '')
         && incoming().updated_at == request.time
         && (
           (
@@ -1221,7 +1204,7 @@ service cloud.firestore {
               'foto_perfil', 'cuenta_suspendida', 'estado_cuenta', 'email',
               'secret_key_hash', 'secret_key_version', 'solicitud_eliminacion',
               'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
-              'tipo_documento', 'rif_cedula', 'seniat_status', 'seniat_razon_social', 'tipo_comercio',
+              'seniat_status', 'seniat_razon_social', 'tipo_comercio',
               'fiscal_tipo_contribuyente', 'fiscal_nombre_comercial', 'fiscal_domicilio', 'fiscal_correo',
               'ultimo_ip', 'updated_at'
             ])
@@ -1290,20 +1273,12 @@ service cloud.firestore {
       allow get: if isValidSlug(slug);
       allow list: if (existing().cuenta_suspendida == false && existing().pais == 'VE')
         || (isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin()));
-      allow create: if isSignedIn()
-        && isValidSlug(slug)
-        && isValidPublicStore(incoming(), slug)
-        && incoming().vendedor_uid == request.auth.uid
-        && incoming().verificado == false
-        && incoming().cuenta_suspendida == false
-        && incoming().get('strikes', 0) == 0
-        && incoming().created_at == request.time
-        && incoming().updated_at == request.time
-        && existsAfter(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid));
+      allow create: if false;
       allow update: if isSignedIn()
         && isValidSlug(slug)
         && incoming().vendedor_uid == existing().vendedor_uid
         && incoming().slug == existing().slug
+        && incoming().get('tipo_documento', '') == existing().get('tipo_documento', '')
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && (
@@ -1322,7 +1297,7 @@ service cloud.firestore {
               'delivery_habilitado', 'delivery_modo', 'delivery_tarifa_fija_usd',
               'delivery_gratis_desde_usd', 'delivery_condiciones', 'delivery_zonas',
               'horarios_resumen', 'horarios_semana', 'foto_perfil',
-              'cuenta_suspendida', 'tipo_documento', 'seniat_status', 'updated_at'
+              'cuenta_suspendida', 'seniat_status', 'updated_at'
             ])
           ) || (
             isAdmin()
@@ -2326,6 +2301,22 @@ service cloud.firestore {
 
     // 19c. RIF fiscal review audit log (append-only via backend Admin SDK; admin read-only)
     match /auditoria_fiscal_rif/{auditId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 19d. Global HMAC-keyed unique identity registry (100% backend Admin SDK exclusive)
+    match /identidades_registradas/{identityId} {
+      allow read, write: if false;
+    }
+
+    // 19e. Shared Cloudflare Turnstile anti-replay store (100% backend Admin SDK exclusive)
+    match /turnstile_tokens_usados/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    // 19f. Identity release audit log (append-only via backend Admin SDK; admin read-only)
+    match /auditoria_identidades/{auditId} {
       allow get, list: if isAdmin();
       allow create, update, delete: if false;
     }

@@ -365,7 +365,6 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
 
     setBusy(true);
     try {
-      await verifyTurnstileCaptcha(regCaptchaToken, 'buyer_register');
       const seniatCedula = await verifySeniat('CEDULA', cedula);
       if (!seniatCedula.valid) {
         throw new Error(seniatCedula.message);
@@ -375,8 +374,6 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo enviar el código al correo.');
     } finally {
-      setRegCaptchaToken('');
-      setRegCaptchaReset((n) => n + 1);
       setBusy(false);
     }
   };
@@ -396,6 +393,9 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
 
     setBusy(true);
     try {
+      if (!regCaptchaToken.trim()) {
+        throw new Error('Completa la verificación CAPTCHA de Cloudflare antes de finalizar el registro.');
+      }
       const { buyer: created } = await registerBuyer({
         cedula,
         fullName,
@@ -412,11 +412,14 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
         email: regEmail,
         password: regPass,
         biometricConsentAccepted: biometricConsent,
+        turnstileToken: regCaptchaToken,
       });
       onAuthenticated(created);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo completar el registro.');
     } finally {
+      setRegCaptchaToken('');
+      setRegCaptchaReset((n) => n + 1);
       setBusy(false);
     }
   };
@@ -1709,7 +1712,7 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                       </div>
 
                       <TurnstileCaptcha
-                        action="buyer_register"
+                        action="signup_buyer"
                         token={regCaptchaToken}
                         onTokenChange={setRegCaptchaToken}
                         resetNonce={regCaptchaReset}

@@ -548,3 +548,159 @@ export function canModifyFiscalDocument(
   }
   return user.role === 'admin' || user.role === 'super_admin';
 }
+
+export interface FiscalReviewDocRef {
+  path: string;
+  id: string;
+}
+
+export interface FiscalReviewTx {
+  get(ref: FiscalReviewDocRef): Promise<{ exists: boolean; data(): Record<string, unknown> | undefined }>;
+  update(ref: FiscalReviewDocRef, data: Record<string, unknown>): void;
+  create(ref: FiscalReviewDocRef, data: Record<string, unknown>): void;
+}
+
+export interface FiscalReviewDbAdapter {
+  doc(collectionPath: string, docId: string): FiscalReviewDocRef;
+  runTransaction<T>(fn: (tx: FiscalReviewTx) => Promise<T>): Promise<T>;
+  serverTimestamp(): unknown;
+}
+
+/**
+ * Atomically updates a merchant's fiscal status in `comercios_alexpress/{merchantUid}`
+ * AND persists an immutable audit entry in `auditoria_fiscal_rif/{auditId}` using
+ * server timestamps. Fails closed if Firebase Admin SDK is not configured.
+ */
+export async function executeAdminReviewRifTransaction(params: {
+  merchantUid: string;
+  rifNormalized: string;
+  docType: DocType;
+  newStatus: CanonicalFiscalStatus;
+  source: RifVerificationAuditEntry['source'];
+  reference?: string | null;
+  evidenceSummary?: string | null;
+  notes?: string;
+  actorUid: string;
+  actorEmail?: string;
+  actorRole: 'admin' | 'super_admin' | 'buyer' | 'merchant';
+  auditId: string;
+  db: FiscalReviewDbAdapter;
+}): Promise<{
+  auditId: string;
+  merchantUid: string;
+  previousStatus: CanonicalFiscalStatus;
+  newStatus: CanonicalFiscalStatus;
+  source: RifVerificationAuditEntry['source'];
+  officialVerification: boolean;
+}> {
+  if (params.actorRole !== 'admin' && params.actorRole !== 'super_admin') {
+    throw new Error('Solo administradores autorizados pueden revisar el estado fiscal de un comercio.');
+  }
+  const cleanMerchantUid = String(params.merchantUid || '').trim();
+  if (!cleanMerchantUid || !/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantUid)) {
+    throw new Error('Identificador de comercio inválido.');
+  }
+  const cleanEvidence = String(params.evidenceSummary || params.reference || '').trim();
+  if (params.newStatus === 'verified' && cleanEvidence.length < 4) {
+    throw new Error('Debes proporcionar evidencia o referencia verificable antes de marcar un RIF como verificado.');
+  }
+  if (params.newStatus === 'rejected' && String(params.notes || cleanEvidence).trim().length < 5) {
+    throw new Error('Debes indicar el motivo del rechazo fiscal.');
+  }
+
+  const merchantRef = params.db.doc('comercios_alexpress', cleanMerchantUid);
+  const auditRef = params.db.doc('auditoria_fiscal_rif', params.auditId);
+
+  let previousStatus: CanonicalFiscalStatus = 'pending';
+  let entry!: RifVerificationAuditEntry;
+
+  await params.db.runTransaction(async (tx) => {
+    const merchantSnap = await tx.get(merchantRef);
+    if (!merchantSnap.exists) {
+      const notFound = new Error('Comercio no encontrado.') as Error & { httpStatus?: number };
+      notFound.httpStatus = 404;
+      throw notFound;
+    }
+    const existing = merchantSnap.data() || {};
+    const storedDoc = String(existing.rif_cedula || '').trim().toUpperCase();
+    const normalizedInput = validateSeniatDocumentFormat(params.docType, params.rifNormalized);
+    if (!normalizedInput.valid && params.newStatus === 'verified') {
+      throw new Error('No se puede verificar un documento con formato o dígito verificador inválido.');
+    }
+    if (storedDoc && storedDoc.replace(/[.\s-]/g, '') !== normalizedInput.normalized.replace(/[.\s-]/g, '')) {
+      throw new Error('El documento enviado no coincide con el documento registrado en el comercio.');
+    }
+
+    const rawPrev = String(existing.fiscal_estado || existing.seniat_status || 'pending');
+    const validStates: CanonicalFiscalStatus[] = [
+      'pending',
+      'verified',
+      'rejected',
+      'manual_review',
+      'unavailable',
+    ];
+    previousStatus = validStates.includes(rawPrev as CanonicalFiscalStatus)
+      ? (rawPrev as CanonicalFiscalStatus)
+      : 'pending';
+
+    entry = buildRifVerificationAuditEntry({
+      rifNormalized: normalizedInput.normalized,
+      docType: params.docType,
+      previousStatus,
+      newStatus: params.newStatus,
+      source: params.source,
+      reference: params.reference || cleanEvidence,
+      notes: params.notes,
+      actorUid: params.actorUid,
+      actorRole: params.actorRole,
+    });
+
+    const seniatLegacyStatus =
+      params.newStatus === 'verified'
+        ? 'verified'
+        : params.newStatus === 'rejected'
+          ? 'rejected'
+          : params.newStatus === 'manual_review'
+            ? 'manual_review'
+            : params.newStatus === 'unavailable'
+              ? 'unavailable'
+              : 'pending';
+
+    tx.update(merchantRef, {
+      fiscal_estado: params.newStatus,
+      fiscal_fuente: entry.source,
+      fiscal_referencia: entry.reference || '',
+      fiscal_fecha_verificacion: params.db.serverTimestamp(),
+      fiscal_verificado_por_uid: params.actorUid,
+      seniat_status: seniatLegacyStatus,
+      updated_at: params.db.serverTimestamp(),
+    });
+
+    tx.create(auditRef, {
+      audit_id: params.auditId,
+      comercio_uid: cleanMerchantUid,
+      doc_type: params.docType,
+      doc_masked: normalizedInput.normalized.replace(/^([A-Z]-)\d+(?=\d{3}(?:-\d)?$)/, '$1****'),
+      estado_anterior: previousStatus,
+      estado_nuevo: params.newStatus,
+      fuente: entry.source,
+      referencia: entry.reference || '',
+      evidencia: cleanEvidence.slice(0, 500),
+      notas: entry.notes,
+      verificacion_oficial: entry.officialVerification,
+      admin_uid: params.actorUid,
+      admin_email: (params.actorEmail || '').slice(0, 150),
+      admin_rol: entry.actorRole,
+      created_at: params.db.serverTimestamp(),
+    });
+  });
+
+  return {
+    auditId: params.auditId,
+    merchantUid: cleanMerchantUid,
+    previousStatus,
+    newStatus: params.newStatus,
+    source: entry.source,
+    officialVerification: entry.officialVerification,
+  };
+}

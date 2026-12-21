@@ -1518,15 +1518,15 @@ test('Cloudflare Turnstile CAPTCHA (0x4AAAAAAG2iseUbkhi2g8ma) is mandatory on al
 
   const buyerAuth = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
   assert.equal(buyerAuth.includes('action="buyer_login"'), true);
-  assert.equal(buyerAuth.includes('action="buyer_register"'), true);
+  assert.equal(buyerAuth.includes('action="signup_buyer"'), true);
   assert.equal(buyerAuth.includes("verifyTurnstileCaptcha(loginCaptchaToken, 'buyer_login')"), true);
-  assert.equal(buyerAuth.includes("verifyTurnstileCaptcha(regCaptchaToken, 'buyer_register')"), true);
+  assert.equal(buyerAuth.includes('turnstileToken: regCaptchaToken'), true);
 
   const merchantAuth = fs.readFileSync('src/components/AuthPortal.tsx', 'utf8');
   assert.equal(merchantAuth.includes('action="merchant_login"'), true);
-  assert.equal(merchantAuth.includes('action="merchant_register"'), true);
+  assert.equal(merchantAuth.includes('action="signup_merchant"'), true);
   assert.equal(merchantAuth.includes("verifyTurnstileCaptcha(loginCaptchaToken, 'merchant_login')"), true);
-  assert.equal(merchantAuth.includes("verifyTurnstileCaptcha(regCaptchaToken, 'merchant_register')"), true);
+  assert.equal(merchantAuth.includes('turnstileToken: regCaptchaToken'), true);
 
   const appCode = fs.readFileSync('src/App.tsx', 'utf8');
   assert.equal(appCode.includes('action="admin_login"'), true);

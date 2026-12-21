@@ -41,6 +41,8 @@ services:
         sync: false
       - key: TURNSTILE_HOSTNAMES
         sync: false
+      - key: IDENTITY_HMAC_SECRET
+        sync: false
       - key: KYC_WEBHOOK_SECRET
         sync: false
       - key: ALLOWED_ORIGINS

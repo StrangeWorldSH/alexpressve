@@ -1,0 +1,828 @@
+import crypto from 'node:crypto';
+import type { DocType } from '../src/types.ts';
+import {
+  InMemoryTurnstileReplayCache,
+  verifyTurnstileSiteverifyToken,
+  type TurnstileReplayStore,
+} from './turnstile.ts';
+import { computeSeniatCheckDigit, validateSeniatDocumentFormat } from './fiscal.ts';
+
+export const IDENTITIES_COLLECTION = 'identidades_registradas';
+export const IDENTITY_AUDIT_COLLECTION = 'auditoria_identidades';
+export const ACCOUNT_REQUESTS_COLLECTION = 'solicitudes_cuentas';
+export const BUYERS_COLLECTION = 'compradores_alexpress';
+export const MERCHANTS_COLLECTION = 'comercios_alexpress';
+export const PUBLIC_STORES_COLLECTION = 'tiendas_publicas';
+
+export const DUPLICATE_IDENTITY_ERROR_MESSAGE =
+  'Este documento de identidad ya está registrado en AlExpressVE.';
+
+export type RegisteredAccountType = 'comprador' | 'comercio';
+export type IdentityRecordStatus = 'reservada' | 'activa' | 'pendiente_perfil' | 'liberada_admin';
+
+export interface NormalizedIdentityDocument {
+  docType: DocType;
+  prefix: string;
+  normalized: string;
+  canonicalKeyInput: string;
+  masked: string;
+}
+
+/**
+ * Centralized, strict normalization and validation for Venezuelan identity documents.
+ *
+ * - Strips whitespace, dots, slashes, and dashes.
+ * - Uppercases prefixes.
+ * - Preserves document type (`CEDULA` vs `RIF`) and prefix (`V`/`E`/`J`/`G`/`P`/`C`)
+ *   so distinct types/prefixes with the same digits never collide.
+ * - Validates RIF Modulo-11 check digit deterministically.
+ * - Rejects empty, incomplete, or invalid documents.
+ */
+export function normalizeIdentityDocument(
+  docType: DocType,
+  rawNumber: string
+): NormalizedIdentityDocument {
+  if (docType !== 'CEDULA' && docType !== 'RIF') {
+    throw new Error('Tipo de documento inválido. Usa CEDULA o RIF.');
+  }
+  const raw = typeof rawNumber === 'string' ? rawNumber.trim() : '';
+  if (!raw) {
+    throw new Error('Debes indicar tu número de documento de identidad.');
+  }
+  const compact = raw.toUpperCase().replace(/[.\s\-/]/g, '');
+
+  if (docType === 'RIF') {
+    const match = compact.match(/^([JVEGPC])(\d{6,8})(\d)$/);
+    if (!match) {
+      throw new Error('Formato de RIF inválido. Usa el formato J-12345678-9 (o V/E/G/P/C).');
+    }
+    const [, letter, rawBody, checkDigit] = match;
+    const body8 = rawBody.padStart(8, '0');
+    const expectedDigit = computeSeniatCheckDigit(letter, body8);
+    if (expectedDigit !== Number(checkDigit)) {
+      throw new Error('El dígito verificador del RIF no coincide con el cálculo Módulo-11.');
+    }
+    const normalized = `${letter}-${body8}-${checkDigit}`;
+    const masked = `${letter}-****${body8.slice(-3)}-${checkDigit}`;
+    return {
+      docType: 'RIF',
+      prefix: letter,
+      normalized,
+      canonicalKeyInput: `RIF:${letter}:${body8}${checkDigit}`,
+      masked,
+    };
+  }
+
+  // CEDULA: V or E prefix (defaults to V only if omitted) followed by 6-9 digits, no leading zeros ambiguity.
+  const match = compact.match(/^([VE])?(\d{6,9})$/);
+  if (!match) {
+    throw new Error('Formato de Cédula inválido. Usa V-12345678 o E-12345678.');
+  }
+  const prefix = match[1] || 'V';
+  const digits = match[2].replace(/^0+/, '');
+  if (digits.length < 5 || digits.length > 9) {
+    throw new Error('Número de Cédula fuera de rango válido.');
+  }
+  const normalized = `${prefix}-${digits}`;
+  const tail = digits.slice(-3);
+  const masked = `${prefix}-****${tail}`;
+  return {
+    docType: 'CEDULA',
+    prefix,
+    normalized,
+    canonicalKeyInput: `CEDULA:${prefix}:${digits}`,
+    masked,
+  };
+}
+
+/**
+ * Derives a keyed HMAC-SHA256 identity key using a server-only secret (`IDENTITY_HMAC_SECRET`).
+ * Never falls back to an unkeyed hash (SHA-256 of a small Venezuelan ID space is trivially reversible).
+ */
+export function deriveIdentityHmacKey(
+  doc: NormalizedIdentityDocument,
+  hmacSecret: string
+): string {
+  const secret = (hmacSecret || '').trim();
+  if (secret.length < 16) {
+    throw new Error(
+      'IDENTITY_HMAC_SECRET no está configurado o es demasiado corto (mínimo 16 caracteres) en el servidor.'
+    );
+  }
+  return crypto
+    .createHmac('sha256', secret)
+    .update(doc.canonicalKeyInput, 'utf8')
+    .digest('hex');
+}
+
+export function isValidVenezuelanPhone(raw: string): string | null {
+  const digits = String(raw || '').replace(/\D/g, '');
+  let local = digits;
+  if (local.startsWith('58') && local.length === 12) {
+    local = `0${local.slice(2)}`;
+  }
+  if (/^0(412|414|416|424|426|2\d{2})\d{7}$/.test(local)) {
+    return local;
+  }
+  return null;
+}
+
+export function buildSafeSlug(storeName: string, uid: string): string {
+  const base = storeName
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 42);
+  const suffix = uid.replace(/[^a-zA-Z0-9]/g, '').toLowerCase().slice(0, 6) || 'store';
+  return `${base || 'comercio'}-${suffix}`.slice(0, 60);
+}
+
+/** Minimal transactional Firestore interface (satisfied by Admin SDK Firestore and real test doubles). */
+export interface RegistrationTx {
+  get(ref: RegistrationDocRef): Promise<{ exists: boolean; data(): Record<string, unknown> | undefined }>;
+  create(ref: RegistrationDocRef, data: Record<string, unknown>): void;
+  set(ref: RegistrationDocRef, data: Record<string, unknown>, options?: { merge?: boolean }): void;
+  update(ref: RegistrationDocRef, data: Record<string, unknown>): void;
+  delete(ref: RegistrationDocRef): void;
+}
+
+export interface RegistrationDocRef {
+  path: string;
+  id: string;
+}
+
+export interface RegistrationDbAdapter {
+  doc(collectionPath: string, docId: string): RegistrationDocRef;
+  runTransaction<T>(fn: (tx: RegistrationTx) => Promise<T>): Promise<T>;
+  serverTimestamp(): unknown;
+}
+
+export interface RegistrationAuthAdapter {
+  createUser(params: {
+    email: string;
+    password: string;
+    displayName: string;
+  }): Promise<{ uid: string }>;
+  deleteUser(uid: string): Promise<void>;
+  setCustomUserClaims?(uid: string, claims: Record<string, unknown>): Promise<void>;
+}
+
+export interface BaseSignupInput {
+  turnstileToken: unknown;
+  remoteIp?: string;
+  email: string;
+  password: string;
+  docType: DocType;
+  docNumber: string;
+  phone: string;
+  address: string;
+  location: { lat: number; lng: number; source: 'gps' | 'map_click' };
+}
+
+export interface BuyerSignupInput extends BaseSignupInput {
+  accountType: 'comprador';
+  fullName: string;
+  birthDate: string;
+  biometricConsentAccepted: boolean;
+  refundPagoMovil: {
+    bankName: string;
+    phone: string;
+    documentId: string;
+    holderName: string;
+  };
+}
+
+export interface MerchantSignupInput extends BaseSignupInput {
+  accountType: 'comercio';
+  sellerName: string;
+  storeName: string;
+  description: string;
+  website?: string;
+  deliveryEnabled: boolean;
+  logoUrl: string;
+  payoutBank: string;
+  payoutPhone: string;
+  payoutDocument: string;
+  storeOriginUrl?: string;
+}
+
+export interface SecureRegistrationDeps {
+  turnstileSecret: string;
+  allowedHostnames: string[];
+  isProduction: boolean;
+  identityHmacSecret: string;
+  adminConfigured: boolean;
+  db: RegistrationDbAdapter | null;
+  auth: RegistrationAuthAdapter | null;
+  fetchFn?: typeof fetch;
+  replayStore?: TurnstileReplayStore;
+  nowIso?: () => string;
+}
+
+export interface SecureRegistrationResult {
+  httpStatus: number;
+  body: {
+    ok: boolean;
+    uid?: string;
+    email?: string;
+    accountType?: RegisteredAccountType;
+    storeSlug?: string;
+    documentMasked?: string;
+    fiscalStatus?: string;
+    error?: string;
+    code?: string;
+  };
+}
+
+function isInsideVenezuelaBounds(lat: number, lng: number): boolean {
+  return (
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    lat >= 0.6 &&
+    lat <= 12.6 &&
+    lng >= -73.5 &&
+    lng <= -59.5
+  );
+}
+
+function checkAdult18Plus(birthDate: string): boolean {
+  const m = String(birthDate || '').trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const birth = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (Number.isNaN(birth.getTime())) return false;
+  const now = new Date();
+  let age = now.getFullYear() - birth.getFullYear();
+  const monthDiff = now.getMonth() - birth.getMonth();
+  if (monthDiff < 0 || (monthDiff === 0 && now.getDate() < birth.getDate())) {
+    age -= 1;
+  }
+  return age >= 18 && age <= 120;
+}
+
+/**
+ * End-to-end hardened server-side account registration.
+ *
+ * Guarantees:
+ * 1. Action is ALWAYS determined by the server (`signup_buyer` or `signup_merchant`),
+ *    never trusted from browser input.
+ * 2. Cloudflare Turnstile is verified FIRST — ZERO Firebase Auth users or Firestore
+ *    documents are created if Turnstile fails, expires, replays, or is unconfigured.
+ * 3. `IDENTITY_HMAC_SECRET` and Firebase Admin SDK are required (fail-closed `503`).
+ * 4. Identity uniqueness is global across BOTH buyers and merchants, keyed by HMAC-SHA256,
+ *    and reserved ATOMICALLY inside a Firestore transaction BEFORE `auth.createUser`.
+ * 5. Concurrent registrations with the same cédula/RIF cannot both succeed; the loser
+ *    receives a controlled `409` with zero PII leakage.
+ * 6. On Auth or profile failure, safe compensation runs using a matching `reservation_token`
+ *    so valid active identities are NEVER released, and orphaned reservations are cleaned up.
+ *    If `auth.deleteUser` fails after profile error, the identity moves to `pendiente_perfil`
+ *    bound to the created `uid` so duplicates remain blocked and recovery is possible.
+ */
+export async function executeSecureAccountRegistration(
+  input: BuyerSignupInput | MerchantSignupInput,
+  deps: SecureRegistrationDeps
+): Promise<SecureRegistrationResult> {
+  const nowIso = deps.nowIso ? deps.nowIso() : new Date().toISOString();
+
+  // 1. Server-determined Turnstile action (NEVER trusted from client payload).
+  const serverAction = input.accountType === 'comprador' ? 'signup_buyer' : 'signup_merchant';
+
+  // 2. Validate core inputs & normalize document BEFORE calling external services.
+  let normalizedDoc: NormalizedIdentityDocument;
+  try {
+    normalizedDoc = normalizeIdentityDocument(input.docType, input.docNumber);
+  } catch (err) {
+    return {
+      httpStatus: 400,
+      body: {
+        ok: false,
+        code: 'invalid_document',
+        error: err instanceof Error ? err.message : 'Documento de identidad inválido.',
+      },
+    };
+  }
+
+  const cleanEmail = String(input.email || '').trim().toLowerCase().slice(0, 150);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    return { httpStatus: 400, body: { ok: false, error: 'Correo electrónico inválido.' } };
+  }
+  const password = String(input.password || '');
+  if (password.length < 8 || password.length > 128) {
+    return {
+      httpStatus: 400,
+      body: { ok: false, error: 'La contraseña debe tener entre 8 y 128 caracteres.' },
+    };
+  }
+  const normalizedPhone = isValidVenezuelanPhone(input.phone);
+  if (!normalizedPhone) {
+    return { httpStatus: 400, body: { ok: false, error: 'Teléfono venezolano inválido.' } };
+  }
+  const cleanAddress = String(input.address || '').trim().slice(0, 300);
+  if (cleanAddress.length < 5) {
+    return { httpStatus: 400, body: { ok: false, error: 'Ingresa una dirección válida en Venezuela.' } };
+  }
+  if (
+    !input.location ||
+    !isInsideVenezuelaBounds(input.location.lat, input.location.lng) ||
+    (input.location.source !== 'gps' && input.location.source !== 'map_click')
+  ) {
+    return { httpStatus: 400, body: { ok: false, error: 'Selecciona una ubicación GPS válida dentro de Venezuela.' } };
+  }
+
+  if (input.accountType === 'comprador') {
+    if (String(input.fullName || '').trim().length < 3) {
+      return { httpStatus: 400, body: { ok: false, error: 'Ingresa tu nombre completo.' } };
+    }
+    if (!checkAdult18Plus(input.birthDate)) {
+      return {
+        httpStatus: 400,
+        body: { ok: false, error: 'Debes ser mayor de 18 años para registrarte en AlExpressVE.' },
+      };
+    }
+    if (!input.biometricConsentAccepted) {
+      return {
+        httpStatus: 400,
+        body: { ok: false, error: 'Debes aceptar el consentimiento biométrico para registrarte.' },
+      };
+    }
+    const pmPhone = isValidVenezuelanPhone(input.refundPagoMovil?.phone || '');
+    if (
+      !input.refundPagoMovil?.bankName?.trim() ||
+      !pmPhone ||
+      String(input.refundPagoMovil?.documentId || '').trim().length < 5 ||
+      String(input.refundPagoMovil?.holderName || '').trim().length < 3
+    ) {
+      return {
+        httpStatus: 400,
+        body: { ok: false, error: 'Completa los datos privados de Pago Móvil para posibles reembolsos.' },
+      };
+    }
+  } else {
+    if (String(input.sellerName || '').trim().length < 2) {
+      return { httpStatus: 400, body: { ok: false, error: 'Introduce el nombre del representante.' } };
+    }
+    if (String(input.storeName || '').trim().length < 2) {
+      return { httpStatus: 400, body: { ok: false, error: 'Introduce el nombre de la tienda.' } };
+    }
+    if (String(input.description || '').trim().length < 5) {
+      return { httpStatus: 400, body: { ok: false, error: 'Describe brevemente tu comercio.' } };
+    }
+    if (!isValidVenezuelanPhone(input.payoutPhone)) {
+      return { httpStatus: 400, body: { ok: false, error: 'Teléfono de Pago Móvil del comercio inválido.' } };
+    }
+    if (!input.payoutBank?.trim() || String(input.payoutDocument || '').trim().length < 5) {
+      return { httpStatus: 400, body: { ok: false, error: 'Completa los datos bancarios del comercio.' } };
+    }
+    if (!String(input.logoUrl || '').trim()) {
+      return { httpStatus: 400, body: { ok: false, error: 'La foto o logo del comercio es obligatoria.' } };
+    }
+  }
+
+  // 3. Fail-closed check for Turnstile + HMAC + Firebase Admin SDK BEFORE mutating anything.
+  const turnstileOutcome = await verifyTurnstileSiteverifyToken(
+    {
+      token: input.turnstileToken,
+      expectedAction: serverAction,
+      remoteIp: input.remoteIp,
+    },
+    {
+      secret: deps.turnstileSecret,
+      allowedHostnames: deps.allowedHostnames,
+      isProduction: deps.isProduction,
+      fetchFn: deps.fetchFn,
+      replayCache: deps.replayStore || new InMemoryTurnstileReplayCache(),
+    }
+  );
+  if (turnstileOutcome.httpStatus !== 200 || turnstileOutcome.body.ok !== true) {
+    return {
+      httpStatus: turnstileOutcome.httpStatus,
+      body: {
+        ok: false,
+        code: 'turnstile_failed',
+        error:
+          turnstileOutcome.body.error ||
+          'Verificación de seguridad Cloudflare Turnstile requerida para crear la cuenta.',
+      },
+    };
+  }
+
+  let identityKey: string;
+  try {
+    identityKey = deriveIdentityHmacKey(normalizedDoc, deps.identityHmacSecret);
+  } catch (err) {
+    return {
+      httpStatus: 503,
+      body: {
+        ok: false,
+        code: 'identity_hmac_missing',
+        error: err instanceof Error ? err.message : 'Configuración de identidad no disponible.',
+      },
+    };
+  }
+
+  if (!deps.adminConfigured || !deps.db || !deps.auth) {
+    return {
+      httpStatus: 503,
+      body: {
+        ok: false,
+        code: 'firebase_admin_unconfigured',
+        error:
+          'El registro seguro requiere Firebase Admin SDK configurado en el servidor (GOOGLE_APPLICATION_CREDENTIALS).',
+      },
+    };
+  }
+
+  const db = deps.db;
+  const auth = deps.auth;
+  const identityRef = db.doc(IDENTITIES_COLLECTION, identityKey);
+  const reservationToken = crypto.randomUUID();
+  const seniatFormat = validateSeniatDocumentFormat(normalizedDoc.docType, normalizedDoc.normalized, nowIso);
+
+  // 4. ATOMIC identity reservation inside Firestore transaction (blocks concurrent duplicates!).
+  try {
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(identityRef);
+      if (snap.exists) {
+        const existingState = String(snap.data()?.estado || 'activa');
+        if (existingState !== 'liberada_admin') {
+          const dupErr = new Error(DUPLICATE_IDENTITY_ERROR_MESSAGE) as Error & { code?: string };
+          dupErr.code = 'identity_duplicate';
+          throw dupErr;
+        }
+      }
+      tx.set(identityRef, {
+        estado: 'reservada' satisfies IdentityRecordStatus,
+        tipo_cuenta: input.accountType,
+        doc_type: normalizedDoc.docType,
+        doc_prefix: normalizedDoc.prefix,
+        doc_masked: normalizedDoc.masked,
+        uid: null,
+        reservation_token: reservationToken,
+        created_at: db.serverTimestamp(),
+        updated_at: db.serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code === 'identity_duplicate') {
+      return {
+        httpStatus: 409,
+        body: {
+          ok: false,
+          code: 'identity_duplicate',
+          error: DUPLICATE_IDENTITY_ERROR_MESSAGE,
+        },
+      };
+    }
+    return {
+      httpStatus: 503,
+      body: {
+        ok: false,
+        code: 'identity_reservation_failed',
+        error: 'No se pudo reservar el documento de identidad de forma segura. Intenta nuevamente.',
+      },
+    };
+  }
+
+  // Helper: safely release ONLY our own unactivated reservation (NEVER an active identity!).
+  const releaseOwnReservation = async (): Promise<void> => {
+    try {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(identityRef);
+        if (!snap.exists) return;
+        const d = snap.data() || {};
+        if (d.estado === 'reservada' && d.reservation_token === reservationToken && d.uid === null) {
+          tx.delete(identityRef);
+        }
+      });
+    } catch {
+      // Best-effort cleanup; reservation holds no PII and can be audited/released by admin.
+    }
+  };
+
+  // 5. Create Firebase Auth user AFTER Turnstile passed AND identity reservation succeeded.
+  let createdUid: string;
+  try {
+    const displayName =
+      input.accountType === 'comprador' ? input.fullName.trim().slice(0, 100) : input.sellerName.trim().slice(0, 100);
+    const created = await auth.createUser({
+      email: cleanEmail,
+      password,
+      displayName,
+    });
+    createdUid = created.uid;
+  } catch (authErr) {
+    await releaseOwnReservation();
+    const errCode = (authErr as { code?: string })?.code || '';
+    if (errCode === 'auth/email-already-exists' || errCode === 'auth/email-already-in-use') {
+      return {
+        httpStatus: 409,
+        body: {
+          ok: false,
+          code: 'email_already_exists',
+          error: 'Este correo electrónico ya está registrado en AlExpressVE. Inicia sesión.',
+        },
+      };
+    }
+    return {
+      httpStatus: 502,
+      body: {
+        ok: false,
+        code: 'auth_create_failed',
+        error: 'No se pudo crear la cuenta de autenticación. La reserva de identidad fue liberada.',
+      },
+    };
+  }
+
+  // 6. Atomically activate identity AND write profile + admin account request.
+  const storeSlug =
+    input.accountType === 'comercio' ? buildSafeSlug(input.storeName, createdUid) : undefined;
+  try {
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(identityRef);
+      const data = snap.data() || {};
+      if (!snap.exists || data.estado !== 'reservada' || data.reservation_token !== reservationToken) {
+        throw new Error('RESERVATION_LOST');
+      }
+
+      tx.update(identityRef, {
+        estado: 'activa' satisfies IdentityRecordStatus,
+        uid: createdUid,
+        reservation_token: null,
+        activated_at: db.serverTimestamp(),
+        updated_at: db.serverTimestamp(),
+      });
+
+      if (input.accountType === 'comprador') {
+        const cleanName = input.fullName.trim().slice(0, 100);
+        const refundPhone = isValidVenezuelanPhone(input.refundPagoMovil.phone) || '';
+        tx.create(db.doc(BUYERS_COLLECTION, createdUid), {
+          uid: createdUid,
+          rol: 'comprador',
+          cedula: normalizedDoc.normalized,
+          nombre_completo: cleanName,
+          fecha_nacimiento: input.birthDate,
+          telefono: normalizedPhone,
+          direccion: cleanAddress,
+          ubicacion_lat: input.location.lat,
+          ubicacion_lng: input.location.lng,
+          ubicacion_fuente: input.location.source,
+          pago_movil_reembolso: {
+            banco: input.refundPagoMovil.bankName.trim().slice(0, 80),
+            telefono: refundPhone,
+            cedula: input.refundPagoMovil.documentId.trim().toUpperCase().slice(0, 20),
+            titular: input.refundPagoMovil.holderName.trim().slice(0, 100),
+          },
+          email: cleanEmail,
+          kyc_estado: 'unverified',
+          kyc_intentos: 0,
+          consentimiento_biometrico: true,
+          consentimiento_fecha: nowIso,
+          cuenta_suspendida: false,
+          estado_aprobacion: 'pending_review',
+          aprobado_admin: false,
+          identidad_verificada_backend: true,
+          pais: 'VE',
+          created_at: db.serverTimestamp(),
+          updated_at: db.serverTimestamp(),
+        });
+        tx.create(db.doc(ACCOUNT_REQUESTS_COLLECTION, `comprador_${createdUid}`), {
+          uid: createdUid,
+          tipo_cuenta: 'comprador',
+          nombre: cleanName,
+          nombre_tienda: '',
+          email: cleanEmail,
+          telefono: normalizedPhone,
+          tipo_documento: normalizedDoc.docType,
+          documento_enmascarado: normalizedDoc.masked,
+          documento: normalizedDoc.normalized,
+          seniat_status: seniatFormat.status,
+          fiscal_estado: 'pending',
+          seniat_razon_social: '',
+          direccion: cleanAddress,
+          estado: 'pending_review',
+          created_at: db.serverTimestamp(),
+          updated_at: db.serverTimestamp(),
+        });
+      } else {
+        const cleanSeller = input.sellerName.trim().slice(0, 100);
+        const cleanStore = input.storeName.trim().slice(0, 100);
+        const cleanDesc = input.description.trim().slice(0, 500);
+        const cleanWebsite = String(input.website || '').trim().slice(0, 300);
+        const payoutPhone = isValidVenezuelanPhone(input.payoutPhone) || '';
+        const slug = storeSlug!;
+        const storeUrl = `${input.storeOriginUrl || 'https://strangeworldsh.github.io/alexpressve/'}?tienda=${encodeURIComponent(slug)}`.slice(0, 300);
+
+        tx.create(db.doc(MERCHANTS_COLLECTION, createdUid), {
+          uid: createdUid,
+          nombre_vendedor: cleanSeller,
+          nombre_tienda: cleanStore,
+          tipo_documento: normalizedDoc.docType,
+          rif_cedula: normalizedDoc.normalized,
+          seniat_status: seniatFormat.status,
+          fiscal_estado: 'pending',
+          seniat_razon_social: '',
+          telefono: normalizedPhone,
+          banco_receptor: input.payoutBank.trim().slice(0, 80),
+          telefono_pago: payoutPhone,
+          cedula_titular_pago: input.payoutDocument.trim().toUpperCase().slice(0, 20),
+          titular_pago_nombre: cleanSeller,
+          email: cleanEmail,
+          descripcion: cleanDesc,
+          slug,
+          url_tienda: storeUrl,
+          tipo_comercio: normalizedDoc.docType === 'RIF' ? 'SUPERMERCADO_GRANDE' : 'PEQUENO_NEGOCIO',
+          rol: 'vendedor',
+          es_administrador: false,
+          pais: 'VE',
+          ubicacion_lat: input.location.lat,
+          ubicacion_lng: input.location.lng,
+          ubicacion_fuente: input.location.source,
+          verificado: false,
+          verificacion_estado: 'unverified',
+          estado_aprobacion: 'pending_review',
+          aprobado_admin: false,
+          cuenta_suspendida: false,
+          strikes: 0,
+          solicitud_eliminacion: false,
+          estado_cuenta: 'activa',
+          delivery_habilitado: Boolean(input.deliveryEnabled),
+          delivery_modo: input.deliveryEnabled ? 'flat' : 'disabled',
+          delivery_tarifa_fija_usd: input.deliveryEnabled ? 2.5 : 0,
+          delivery_gratis_desde_usd: 0,
+          delivery_condiciones: '',
+          delivery_zonas: [],
+          horarios_resumen: 'Lun - Sáb: 8:00 AM - 6:00 PM',
+          horarios_semana: [],
+          direccion: cleanAddress,
+          foto_perfil: String(input.logoUrl || '').slice(0, 500000),
+          pagina_web: cleanWebsite,
+          calificacion_promedio: 0,
+          calificacion_total: 0,
+          identidad_verificada_backend: true,
+          created_at: db.serverTimestamp(),
+          updated_at: db.serverTimestamp(),
+        });
+        tx.create(db.doc(PUBLIC_STORES_COLLECTION, slug), {
+          vendedor_uid: createdUid,
+          slug,
+          nombre_tienda: cleanStore,
+          tipo_documento: normalizedDoc.docType,
+          seniat_status: seniatFormat.status,
+          fiscal_estado: 'pending',
+          descripcion: cleanDesc,
+          pagina_web: cleanWebsite,
+          direccion: cleanAddress,
+          ubicacion_lat: input.location.lat,
+          ubicacion_lng: input.location.lng,
+          ubicacion_fuente: input.location.source,
+          delivery_habilitado: Boolean(input.deliveryEnabled),
+          delivery_modo: input.deliveryEnabled ? 'flat' : 'disabled',
+          delivery_tarifa_fija_usd: input.deliveryEnabled ? 2.5 : 0,
+          delivery_gratis_desde_usd: 0,
+          delivery_condiciones: '',
+          delivery_zonas: [],
+          horarios_resumen: 'Lun - Sáb: 8:00 AM - 6:00 PM',
+          horarios_semana: [],
+          foto_perfil: String(input.logoUrl || '').slice(0, 500000),
+          verificado: false,
+          estado_aprobacion: 'pending_review',
+          cuenta_suspendida: false,
+          strikes: 0,
+          calificacion_promedio: 0,
+          calificacion_total: 0,
+          pais: 'VE',
+          created_at: db.serverTimestamp(),
+          updated_at: db.serverTimestamp(),
+        });
+        tx.create(db.doc(ACCOUNT_REQUESTS_COLLECTION, `comercio_${createdUid}`), {
+          uid: createdUid,
+          tipo_cuenta: 'comercio',
+          nombre: cleanSeller,
+          nombre_tienda: cleanStore,
+          email: cleanEmail,
+          telefono: normalizedPhone,
+          tipo_documento: normalizedDoc.docType,
+          documento_enmascarado: normalizedDoc.masked,
+          documento: normalizedDoc.normalized,
+          seniat_status: seniatFormat.status,
+          fiscal_estado: 'pending',
+          seniat_razon_social: '',
+          direccion: cleanAddress,
+          estado: 'pending_review',
+          created_at: db.serverTimestamp(),
+          updated_at: db.serverTimestamp(),
+        });
+      }
+    });
+  } catch {
+    // Attempt full Auth rollback first.
+    let authDeleted = false;
+    try {
+      await auth.deleteUser(createdUid);
+      authDeleted = true;
+    } catch {
+      authDeleted = false;
+    }
+    if (authDeleted) {
+      await releaseOwnReservation();
+    } else {
+      // Keep identity locked to createdUid in `pendiente_perfil` so NO duplicate can register
+      // while allowing safe admin recovery/completion of the partial account.
+      try {
+        await db.runTransaction(async (tx) => {
+          const snap = await tx.get(identityRef);
+          if (!snap.exists) return;
+          const d = snap.data() || {};
+          if (d.estado === 'reservada' && d.reservation_token === reservationToken) {
+            tx.update(identityRef, {
+              estado: 'pendiente_perfil' satisfies IdentityRecordStatus,
+              uid: createdUid,
+              reservation_token: null,
+              updated_at: db.serverTimestamp(),
+            });
+          }
+        });
+      } catch {
+        // leave reservation intact for admin inspection
+      }
+    }
+    return {
+      httpStatus: 500,
+      body: {
+        ok: false,
+        code: authDeleted ? 'profile_write_failed_rolled_back' : 'profile_write_pending_recovery',
+        error: authDeleted
+          ? 'Error al guardar el perfil. El registro fue revertido de forma segura.'
+          : 'La cuenta requiere recuperación administrativa antes de reintentar.',
+      },
+    };
+  }
+
+  return {
+    httpStatus: 201,
+    body: {
+      ok: true,
+      uid: createdUid,
+      email: cleanEmail,
+      accountType: input.accountType,
+      ...(storeSlug ? { storeSlug } : {}),
+      documentMasked: normalizedDoc.masked,
+      fiscalStatus: 'pending',
+    },
+  };
+}
+
+/**
+ * Admin-only audited identity release (e.g., for legitimate cancellation or orphaned reservation recovery).
+ * Clients can NEVER call this directly or delete documents in `identidades_registradas`.
+ */
+export async function executeAdminReleaseIdentityTransaction(params: {
+  identityKey: string;
+  reason: string;
+  actorUid: string;
+  actorRole: 'admin' | 'super_admin' | 'buyer' | 'merchant';
+  db: RegistrationDbAdapter;
+}): Promise<{ ok: boolean; previousStatus: string }> {
+  if (params.actorRole !== 'admin' && params.actorRole !== 'super_admin') {
+    throw new Error('Solo administradores autorizados pueden liberar una identidad registrada.');
+  }
+  const cleanReason = String(params.reason || '').trim();
+  if (cleanReason.length < 10) {
+    throw new Error('Debes indicar una justificación auditada (mínimo 10 caracteres).');
+  }
+  if (!/^[a-f0-9]{64}$/.test(params.identityKey)) {
+    throw new Error('Clave de identidad inválida.');
+  }
+  const identityRef = params.db.doc(IDENTITIES_COLLECTION, params.identityKey);
+  const auditRef = params.db.doc(IDENTITY_AUDIT_COLLECTION, crypto.randomUUID());
+
+  let previousStatus = 'unknown';
+  await params.db.runTransaction(async (tx) => {
+    const snap = await tx.get(identityRef);
+    if (!snap.exists) {
+      throw new Error('Identidad no encontrada.');
+    }
+    const existing = snap.data() || {};
+    previousStatus = String(existing.estado || 'activa');
+    tx.update(identityRef, {
+      estado: 'liberada_admin' satisfies IdentityRecordStatus,
+      released_by_uid: params.actorUid,
+      released_at: params.db.serverTimestamp(),
+      updated_at: params.db.serverTimestamp(),
+    });
+    tx.create(auditRef, {
+      identity_key_prefix: params.identityKey.slice(0, 12),
+      previous_status: previousStatus,
+      new_status: 'liberada_admin',
+      previous_uid: existing.uid || null,
+      reason: cleanReason.slice(0, 500),
+      actor_uid: params.actorUid,
+      actor_role: params.actorRole,
+      created_at: params.db.serverTimestamp(),
+    });
+  });
+
+  return { ok: true, previousStatus };
+}

@@ -74,7 +74,14 @@ function ensureTurnstileScriptLoaded(): Promise<TurnstileApi> {
 }
 
 interface TurnstileCaptchaProps {
-  action: 'buyer_login' | 'buyer_register' | 'merchant_login' | 'merchant_register' | 'admin_login';
+  action:
+    | 'signup_buyer'
+    | 'signup_merchant'
+    | 'buyer_login'
+    | 'buyer_register'
+    | 'merchant_login'
+    | 'merchant_register'
+    | 'admin_login';
   token: string;
   onTokenChange: (nextToken: string) => void;
   resetNonce?: number;

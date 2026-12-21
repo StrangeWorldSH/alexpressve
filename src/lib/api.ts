@@ -642,11 +642,13 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
 
   const requestTimeoutMs = url.startsWith('/api/help-ai')
     ? 22_000
-    : url.startsWith('/api/seniat/verify')
-      ? 4_500
-      : url.includes('probe=1')
-        ? 10_000
-        : 8_000;
+    : url.startsWith('/api/auth/register-')
+      ? 25_000
+      : url.startsWith('/api/seniat/verify')
+        ? 4_500
+        : url.includes('probe=1')
+          ? 10_000
+          : 8_000;
 
   let resp: Response | null = null;
   let fetchErr: unknown = null;
@@ -2203,8 +2205,14 @@ export async function registerBuyer(payload: {
   email: string;
   password: string;
   biometricConsentAccepted: boolean;
+  turnstileToken: string;
 }): Promise<{ buyer: BuyerAccount }> {
   await persistenceReady;
+
+  const cleanToken = (payload.turnstileToken || '').trim();
+  if (!cleanToken) {
+    throw new Error('Completa la verificación de seguridad Cloudflare Turnstile antes de crear tu cuenta.');
+  }
 
   const cleanName = payload.fullName.trim().slice(0, 120);
   const cleanEmail = payload.email.trim().toLowerCase().slice(0, 150);
@@ -2242,139 +2250,40 @@ export async function registerBuyer(payload: {
   }
 
   try {
-    const registeredUid = await runWithRegistrationAuthHold(async () => {
-      let credUser: User | null = null;
-      let createdNew = false;
-
-      try {
-        const cred = await withTimeout(
-          createUserWithEmailAndPassword(auth, cleanEmail, payload.password),
-          'registrar comprador en Firebase Auth',
-          25000
-        );
-        credUser = cred.user;
-        createdNew = true;
-      } catch (authErr) {
-        const code = (authErr as { code?: string })?.code;
-        if (code !== 'auth/email-already-in-use') throw authErr;
-        let signInCred;
-        try {
-          signInCred = await signInWithEmailAndPassword(auth, cleanEmail, payload.password);
-        } catch {
-          throw new Error(
-            'Este correo electrónico ya está registrado en AlExpressVE. Inicia sesión o usa la contraseña de tu cuenta existente.'
-          );
-        }
-        const existing = await loadBuyerByUid(signInCred.user.uid);
-        if (existing) {
-          const reqRef = doc(db, COLLECTIONS.ACCOUNT_REQUESTS, `comprador_${signInCred.user.uid}`);
-          const reqSnap = await getDoc(reqRef).catch(() => null);
-          if (reqSnap && !reqSnap.exists()) {
-            await setDoc(reqRef, {
-              uid: signInCred.user.uid,
-              tipo_cuenta: 'comprador',
-              nombre: existing.fullName.slice(0, 120),
-              nombre_tienda: '',
-              email: existing.email.slice(0, 150),
-              telefono: existing.phone.slice(0, 30),
-              tipo_documento: 'CEDULA',
-              documento: existing.cedula.slice(0, 30),
-              seniat_status: seniatCedula.status,
-              seniat_razon_social: (seniatCedula.taxpayerName || '').slice(0, 200),
-              direccion: existing.address.slice(0, 300),
-              estado: 'pending_review',
-              created_at: serverTimestamp(),
-              updated_at: serverTimestamp(),
-            }).catch(() => undefined);
-            return signInCred.user.uid;
-          }
-          await signOut(auth).catch(() => undefined);
-          throw new Error('Este correo ya tiene una cuenta de comprador registrada. Inicia sesión.');
-        }
-        credUser = signInCred.user;
-      }
-
-      await credUser.getIdToken(true).catch(() => undefined);
-      const uid = credUser.uid;
-      const nowIso = new Date().toISOString();
-      const retentionUntil = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
-      const prefs = defaultNotificationPreferences();
-
-      const buyerDoc = {
-        uid,
-        rol: 'comprador',
+    const res = await apiFetch<{
+      ok: boolean;
+      uid?: string;
+      email?: string;
+      error?: string;
+    }>('/api/auth/register-buyer', {
+      method: 'POST',
+      body: JSON.stringify({
+        'cf-turnstile-response': cleanToken,
         cedula: seniatCedula.normalized,
-        nombre_completo: cleanName,
-        fecha_nacimiento: payload.birthDate,
-        telefono: normalizedPhone,
-        direccion: cleanAddress,
-        ubicacion_lat: cleanLocation.lat,
-        ubicacion_lng: cleanLocation.lng,
-        ubicacion_fuente: cleanLocation.source,
-        pago_movil_reembolso: {
-          banco: payload.refundPagoMovil.bankName.trim().slice(0, 80),
-          telefono: normalizedRefundPhone,
-          cedula: payload.refundPagoMovil.documentId.trim().toUpperCase().slice(0, 20),
-          titular: payload.refundPagoMovil.holderName.trim().slice(0, 100),
+        fullName: cleanName,
+        birthDate: payload.birthDate,
+        phone: normalizedPhone,
+        address: cleanAddress,
+        location: cleanLocation,
+        refundPagoMovil: {
+          bankName: payload.refundPagoMovil.bankName.trim().slice(0, 80),
+          phone: normalizedRefundPhone,
+          documentId: payload.refundPagoMovil.documentId.trim().toUpperCase().slice(0, 20),
+          holderName: payload.refundPagoMovil.holderName.trim().slice(0, 100),
         },
         email: cleanEmail,
-        kyc_estado: 'unverified',
-        kyc_intentos: 0,
-        consentimiento_biometrico: true,
-        consentimiento_fecha: nowIso,
-        biometria_retencion_hasta: retentionUntil,
-        notificaciones_preferencias: prefs,
-        cuenta_suspendida: false,
-        estado_aprobacion: 'pending_review',
-        aprobado_admin: false,
-        pais: 'VE',
-        created_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-      };
-
-      const reqRef = doc(db, COLLECTIONS.ACCOUNT_REQUESTS, `comprador_${uid}`);
-      const existingReqSnap = await getDoc(reqRef).catch(() => null);
-      const batch = writeBatch(db);
-      batch.set(doc(db, COLLECTIONS.BUYERS, uid), buyerDoc);
-      if (!existingReqSnap?.exists()) {
-        batch.set(reqRef, {
-          uid,
-          tipo_cuenta: 'comprador',
-          nombre: cleanName,
-          nombre_tienda: '',
-          email: cleanEmail,
-          telefono: normalizedPhone,
-          tipo_documento: 'CEDULA',
-          documento: seniatCedula.normalized,
-          seniat_status: seniatCedula.status,
-          seniat_razon_social: (seniatCedula.taxpayerName || '').slice(0, 200),
-          direccion: cleanAddress,
-          estado: 'pending_review',
-          created_at: serverTimestamp(),
-          updated_at: serverTimestamp(),
-        });
-      }
-
-      try {
-        await batch.commit();
-        await updateAuthProfile(credUser, { displayName: cleanName }).catch(() => undefined);
-        if (createdNew) {
-          await sendEmailVerification(credUser).catch(() => undefined);
-        }
-      } catch (writeErr) {
-        if (createdNew) {
-          await credUser.delete().catch(() => undefined);
-        } else {
-          await signOut(auth).catch(() => undefined);
-        }
-        if (isPermissionDenied(writeErr)) {
-          handleFirestoreError(writeErr, OperationType.CREATE, `${COLLECTIONS.ACCOUNT_REQUESTS}/comprador_${uid}`);
-        }
-        throw writeErr;
-      }
-
-      return uid;
+        password: payload.password,
+        biometricConsentAccepted: true,
+      }),
     });
+
+    if (!res?.ok || !res.uid) {
+      throw new Error(res?.error || 'No se pudo completar el registro seguro del comprador.');
+    }
+
+    const registeredUid = res.uid;
+    const signInCred = await signInWithEmailAndPassword(auth, cleanEmail, payload.password);
+    await sendEmailVerification(signInCred.user).catch(() => undefined);
 
     const buyer = await loadBuyerByUid(registeredUid);
     if (!buyer) throw new Error('No se pudo cargar el perfil del comprador.');
@@ -2846,6 +2755,7 @@ export async function registerMerchant(payload: {
   logoUrl?: string;
   location: StoreLocation | null;
   verifiedSeniat?: SeniatVerificationResult;
+  turnstileToken: string;
 }): Promise<{
   email: string;
   storeName: string;
@@ -2853,6 +2763,11 @@ export async function registerMerchant(payload: {
   photoWarning?: string;
 }> {
   await persistenceReady;
+
+  const cleanToken = (payload.turnstileToken || '').trim();
+  if (!cleanToken) {
+    throw new Error('Completa la verificación de seguridad Cloudflare Turnstile antes de registrar tu comercio.');
+  }
 
   const cleanSeller = payload.sellerName.trim().slice(0, 100);
   const cleanStore = payload.storeName.trim().slice(0, 100);
@@ -2885,232 +2800,80 @@ export async function registerMerchant(payload: {
     throw err;
   }
 
+  let resolvedLogoUrl = (payload.logoUrl || '').trim();
+  let photoWarning: string | undefined;
+  if (!resolvedLogoUrl && payload.logoFile) {
+    try {
+      resolvedLogoUrl = await compressAvatarDataUrl(payload.logoFile);
+    } catch {
+      throw new Error('No se pudo procesar la foto de perfil o logo del comercio.');
+    }
+  }
+  if (!resolvedLogoUrl) {
+    throw new Error('La foto de perfil o logo del comercio es obligatoria.');
+  }
+
   try {
-    return await runWithRegistrationAuthHold(async () => {
-      let credUser: User | null = null;
-      let createdNewAuthUser = false;
-
-      try {
-        const cred = await withTimeout(
-          createUserWithEmailAndPassword(auth, cleanEmail, payload.password),
-          'crear el usuario en Firebase Auth',
-          25000
-        );
-        credUser = cred.user;
-        createdNewAuthUser = true;
-      } catch (authErr) {
-        const code = (authErr as { code?: string })?.code;
-        if (code !== 'auth/email-already-in-use') throw authErr;
-        let signInCred;
-        try {
-          signInCred = await signInWithEmailAndPassword(auth, cleanEmail, payload.password);
-        } catch {
-          throw new Error(
-            'Este correo electrónico ya está registrado en AlExpressVE. Inicia sesión o usa la contraseña de tu cuenta existente.'
-          );
-        }
-        const existingStore = await loadMerchantByUid(signInCred.user.uid);
-        if (existingStore) {
-          const reqRef = doc(db, COLLECTIONS.ACCOUNT_REQUESTS, `comercio_${signInCred.user.uid}`);
-          const reqSnap = await getDoc(reqRef).catch(() => null);
-          if (reqSnap && !reqSnap.exists()) {
-            await setDoc(reqRef, {
-              uid: signInCred.user.uid,
-              tipo_cuenta: 'comercio',
-              nombre: existingStore.sellerName.slice(0, 120),
-              nombre_tienda: existingStore.storeName.slice(0, 120),
-              email: existingStore.email.slice(0, 150),
-              telefono: existingStore.phone.slice(0, 30),
-              tipo_documento: existingStore.docType,
-              documento: existingStore.docNumber.slice(0, 30),
-              seniat_status: existingStore.seniatStatus,
-              seniat_razon_social: (existingStore.seniatTaxpayerName || '').slice(0, 200),
-              direccion: existingStore.address.slice(0, 300),
-              estado: 'pending_review',
-              created_at: serverTimestamp(),
-              updated_at: serverTimestamp(),
-            }).catch(() => undefined);
-          }
-          await signOut(auth).catch(() => undefined);
-          throw new Error('Este correo ya tiene una tienda registrada en AlExpressVE. Usa "Iniciar sesión".');
-        }
-        credUser = signInCred.user;
-      }
-
-      await credUser.getIdToken(true).catch(() => undefined);
-      const uid = credUser.uid;
-      let resolvedPhotoUrl = '';
-      let photoWarning: string | undefined;
-      try {
-        const resolved = await resolveMandatoryProfilePhoto(
-          uid,
-          payload.logoFile,
-          payload.logoUrl
-        );
-        resolvedPhotoUrl = resolved.url;
-        photoWarning = resolved.warning;
-      } catch (photoErr) {
-        if (createdNewAuthUser) {
-          await credUser.delete().catch(() => undefined);
-        } else {
-          await signOut(auth).catch(() => undefined);
-        }
-        throw photoErr;
-      }
-
-      const slug = buildStoreSlug(cleanStore, uid);
-      const storeUrl = `${locationOriginSafe()}?tienda=${encodeURIComponent(slug)}`.slice(0, 300);
-      const secretBundle = await createEncryptedSecretKey(payload.password);
-
-      const merchantDoc = {
-        uid,
-        nombre_vendedor: cleanSeller,
-        nombre_tienda: cleanStore,
-        tipo_documento: payload.docType,
-        rif_cedula: seniat.normalized,
-        seniat_status: seniat.status,
-        seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
-        telefono: normalizedPhone,
-        banco_receptor: payload.payoutBank.trim().slice(0, 80),
-        telefono_pago: normalizedPayoutPhone,
-        cedula_titular_pago: cleanPayoutDocument,
-        titular_pago_nombre: cleanSeller,
+    const res = await apiFetch<{
+      ok: boolean;
+      uid?: string;
+      email?: string;
+      storeSlug?: string;
+      error?: string;
+    }>('/api/auth/register-merchant', {
+      method: 'POST',
+      body: JSON.stringify({
+        'cf-turnstile-response': cleanToken,
+        sellerName: cleanSeller,
+        storeName: cleanStore,
+        docType: payload.docType,
+        docNumber: seniat.normalized,
+        phone: normalizedPhone,
+        payoutBank: payload.payoutBank.trim().slice(0, 80),
+        payoutPhone: normalizedPayoutPhone,
+        payoutDocument: cleanPayoutDocument,
         email: cleanEmail,
-        descripcion: cleanDesc,
-        slug,
-        url_tienda: storeUrl,
-        tipo_comercio: payload.docType === 'RIF' ? 'SUPERMERCADO_GRANDE' : 'PEQUENO_NEGOCIO',
-        rol: 'vendedor',
-        es_administrador: false,
-        pais: 'VE',
-        ubicacion_lat: cleanLocation.lat,
-        ubicacion_lng: cleanLocation.lng,
-        ubicacion_fuente: cleanLocation.source,
-        verificado: false,
-        verificacion_estado: 'unverified',
-        estado_aprobacion: 'pending_review',
-        aprobado_admin: false,
-        cuenta_suspendida: false,
-        strikes: 0,
-        solicitud_eliminacion: false,
-        estado_cuenta: 'activa',
-        delivery_habilitado: Boolean(payload.deliveryEnabled),
-        delivery_modo: payload.deliveryEnabled ? 'flat' : 'disabled',
-        delivery_tarifa_fija_usd: payload.deliveryEnabled ? 2.5 : 0,
-        delivery_gratis_desde_usd: 0,
-        delivery_condiciones: payload.deliveryEnabled ? DEFAULT_DELIVERY_CONFIG.conditions || '' : '',
-        delivery_zonas: [],
-        horarios_resumen: 'Lun - Sáb: 8:00 AM - 6:00 PM',
-        horarios_semana: DEFAULT_STORE_SCHEDULE,
-        direccion: cleanAddress,
-        foto_perfil: resolvedPhotoUrl,
-        pagina_web: cleanWebsite,
-        calificacion_promedio: 0,
-        calificacion_total: 0,
-        secret_key_hash: secretBundle.publicFields.secret_key_hash,
-        secret_key_version: secretBundle.publicFields.secret_key_version,
-        created_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-      };
-
-      const publicStoreDoc = {
-        vendedor_uid: uid,
-        slug,
-        nombre_tienda: cleanStore,
-        tipo_documento: payload.docType,
-        seniat_status: seniat.status,
-        descripcion: cleanDesc,
-        pagina_web: cleanWebsite,
-        direccion: cleanAddress,
-        ubicacion_lat: cleanLocation.lat,
-        ubicacion_lng: cleanLocation.lng,
-        ubicacion_fuente: cleanLocation.source,
-        delivery_habilitado: Boolean(payload.deliveryEnabled),
-        delivery_modo: payload.deliveryEnabled ? 'flat' : 'disabled',
-        delivery_tarifa_fija_usd: payload.deliveryEnabled ? 2.5 : 0,
-        delivery_gratis_desde_usd: 0,
-        delivery_condiciones: payload.deliveryEnabled ? DEFAULT_DELIVERY_CONFIG.conditions || '' : '',
-        delivery_zonas: [],
-        horarios_resumen: 'Lun - Sáb: 8:00 AM - 6:00 PM',
-        horarios_semana: DEFAULT_STORE_SCHEDULE,
-        foto_perfil: resolvedPhotoUrl,
-        whatsapp_publico: normalizedPhone,
-        verificado: false,
-        estado_aprobacion: 'pending_review',
-        cuenta_suspendida: false,
-        strikes: 0,
-        calificacion_promedio: 0,
-        calificacion_total: 0,
-        pais: 'VE',
-        created_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-      };
-
-      const reqRef = doc(db, COLLECTIONS.ACCOUNT_REQUESTS, `comercio_${uid}`);
-      const existingReqSnap = await getDoc(reqRef).catch(() => null);
-      const batch = writeBatch(db);
-      batch.set(doc(db, COLLECTIONS.MERCHANTS, uid), merchantDoc);
-      batch.set(doc(db, COLLECTIONS.PUBLIC_STORES, slug), publicStoreDoc);
-      if (!existingReqSnap?.exists()) {
-        batch.set(reqRef, {
-          uid,
-          tipo_cuenta: 'comercio',
-          nombre: cleanSeller,
-          nombre_tienda: cleanStore,
-          email: cleanEmail,
-          telefono: normalizedPhone,
-          tipo_documento: payload.docType,
-          documento: seniat.normalized,
-          seniat_status: seniat.status,
-          seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
-          direccion: cleanAddress,
-          estado: 'pending_review',
-          created_at: serverTimestamp(),
-          updated_at: serverTimestamp(),
-        });
-      }
-      batch.set(
-        doc(db, COLLECTIONS.MERCHANTS, uid, COLLECTIONS.SECURITY, 'secretKey'),
-        secretBundle.privateFields
-      );
-
-      try {
-        await batch.commit();
-      } catch (writeErr) {
-        if (createdNewAuthUser) {
-          await credUser.delete().catch(() => undefined);
-        } else {
-          await signOut(auth).catch(() => undefined);
-        }
-        if (isPermissionDenied(writeErr)) {
-          handleFirestoreError(writeErr, OperationType.CREATE, `${COLLECTIONS.ACCOUNT_REQUESTS}/comercio_${uid}`);
-        }
-        throw writeErr;
-      }
-
-      if (createdNewAuthUser && credUser) {
-        await sendEmailVerification(credUser).catch(() => undefined);
-      }
-
-      void writeAuditLog({
-        actorName: cleanSeller,
-        actorRole: 'vendedor',
-        action: 'MERCHANT_ACCOUNT_CREATED',
-        targetType: 'solicitud_cuenta',
-        targetId: `comercio_${uid}`,
-        details: `Solicitud de cuenta de comercio "${cleanStore}" (${payload.docType}: ${seniat.normalized}) enviada a Consola Admin.`,
-      }).catch(() => undefined);
-
-      await notifyAdminsBroadcast({
-        eventKey: 'soporte_tickets',
-        title: `Nuevo comercio registrado: ${cleanStore}`,
-        body: `${cleanSeller} (${payload.docType}: ${seniat.normalized}) envió su solicitud de comercio.`,
-        referenceId: `comercio_${uid}`,
-      });
-
-      await signOut(auth).catch(() => undefined);
-      return { email: cleanEmail, storeName: cleanStore, seniat, photoWarning };
+        password: payload.password,
+        description: cleanDesc,
+        website: cleanWebsite,
+        address: cleanAddress,
+        deliveryEnabled: Boolean(payload.deliveryEnabled),
+        logoUrl: resolvedLogoUrl,
+        location: cleanLocation,
+        storeOriginUrl: locationOriginSafe(),
+      }),
     });
+
+    if (!res?.ok || !res.uid) {
+      throw new Error(res?.error || 'No se pudo completar el registro seguro del comercio.');
+    }
+
+    const uid = res.uid;
+    try {
+      const signInCred = await signInWithEmailAndPassword(auth, cleanEmail, payload.password);
+      await sendEmailVerification(signInCred.user).catch(() => undefined);
+    } catch {
+      // Verification email is best-effort; account is already created atomically on backend.
+    }
+
+    void writeAuditLog({
+      actorName: cleanSeller,
+      actorRole: 'vendedor',
+      action: 'MERCHANT_ACCOUNT_CREATED',
+      targetType: 'solicitud_cuenta',
+      targetId: `comercio_${uid}`,
+      details: `Solicitud de cuenta de comercio "${cleanStore}" (${payload.docType}: ${seniat.normalized}) enviada a Consola Admin.`,
+    }).catch(() => undefined);
+
+    await notifyAdminsBroadcast({
+      eventKey: 'soporte_tickets',
+      title: `Nuevo comercio registrado: ${cleanStore}`,
+      body: `${cleanSeller} (${payload.docType}: ${seniat.normalized}) envió su solicitud de comercio.`,
+      referenceId: `comercio_${uid}`,
+    });
+
+    await signOut(auth).catch(() => undefined);
+    return { email: cleanEmail, storeName: cleanStore, seniat, photoWarning };
   } catch (err) {
     throw new Error(mapFirebaseError(err));
   }
