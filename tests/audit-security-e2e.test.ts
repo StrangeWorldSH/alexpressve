@@ -2346,7 +2346,39 @@ test('Rules & source invariants: backend-only signup, locked internal collection
   assert.match(rules, /incoming\(\)\.get\('cedula_representante', ''\) == existing\(\)\.get\('cedula_representante', ''\)/);
   assert.match(rules, /incoming\(\)\.get\('seniat_status', ''\) == existing\(\)\.get\('seniat_status', ''\)/);
   assert.match(rules, /incoming\(\)\.get\('fiscal_estado', ''\) == existing\(\)\.get\('fiscal_estado', ''\)/);
-  assert.match(rules, /'correction_required'/);
+
+  const accountReqFn = rules.slice(rules.indexOf('function isValidAccountRequest'), rules.indexOf('function isValidMerchantVerification'));
+  assert.ok(
+    accountReqFn.includes("!(data.seniat_status in ['verified', 'verified_seniat', 'verified_web_records'])"),
+    'isValidAccountRequest must block forged verified seniat_status'
+  );
+  const publicStoreFn = rules.slice(rules.indexOf('function isValidPublicStore('), rules.indexOf('function isValidPublicStoreOwnerUpdate'));
+  assert.ok(
+    publicStoreFn.includes("!(data.seniat_status in ['verified', 'verified_seniat', 'verified_web_records'])"),
+    'isValidPublicStore must block forged verified seniat_status'
+  );
+  const merchantBlock = rules.slice(
+    rules.indexOf('match /comercios_alexpress/{merchantId}'),
+    rules.indexOf('match /tiendas_publicas/{slug}')
+  );
+  assert.equal(merchantBlock.includes("'fiscal_fuente'"), false, 'comercios_alexpress client rules must not allow mutating fiscal_fuente');
+  assert.equal(merchantBlock.includes("'fiscal_referencia'"), false, 'comercios_alexpress client rules must not allow mutating fiscal_referencia');
+  assert.equal(merchantBlock.includes("'fiscal_verificado_por_uid'"), false, 'comercios_alexpress client rules must not allow mutating fiscal_verificado_por_uid');
+  assert.equal(merchantBlock.includes("'fiscal_tipo_contribuyente'"), false, 'comercios_alexpress client rules must not allow mutating fiscal_tipo_contribuyente');
+  assert.equal(merchantBlock.includes("'seniat_razon_social'"), false, 'comercios_alexpress client rules must not allow mutating seniat_razon_social');
+  const merchantUpdateBlock = merchantBlock.slice(merchantBlock.indexOf('allow update:'));
+  assert.equal(
+    merchantUpdateBlock.indexOf("incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')") <
+      merchantUpdateBlock.indexOf('isOwner(merchantId)'),
+    true,
+    'fiscal_estado immutability must apply to both owner and admin client updates'
+  );
+  assert.equal(
+    merchantUpdateBlock.indexOf("incoming().get('seniat_status', '') == existing().get('seniat_status', '')") <
+      merchantUpdateBlock.indexOf('isOwner(merchantId)'),
+    true,
+    'seniat_status immutability must apply to both owner and admin client updates'
+  );
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(/['"`]\/api\/seniat\/verify['"`]/.test(apiCode), false, 'src/lib/api.ts must NOT call /api/seniat/verify');

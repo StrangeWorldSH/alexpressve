@@ -368,7 +368,7 @@ service cloud.firestore {
         && data.estado in ['pending_review', 'approved', 'rejected']
         && (!('nombre_tienda' in data) || (data.nombre_tienda is string && data.nombre_tienda.size() <= 120))
         && (!('telefono' in data) || (data.telefono is string && data.telefono.size() <= 30))
-        && (!('seniat_status' in data) || (data.seniat_status is string && data.seniat_status.size() <= 60))
+        && (!('seniat_status' in data) || (data.seniat_status is string && data.seniat_status.size() <= 60 && !(data.seniat_status in ['verified', 'verified_seniat', 'verified_web_records'])))
         && (!('seniat_razon_social' in data) || (data.seniat_razon_social is string && data.seniat_razon_social.size() <= 200))
         && (!('direccion' in data) || (data.direccion is string && data.direccion.size() <= 300))
         && (!('revisado_por_uid' in data) || (data.revisado_por_uid is string && data.revisado_por_uid.size() <= 128))
@@ -423,6 +423,8 @@ service cloud.firestore {
         && isValidSlug(data.slug)
         && data.nombre_tienda is string && data.nombre_tienda.size() >= 2 && data.nombre_tienda.size() <= 100
         && data.tipo_documento in ['RIF', 'CEDULA']
+        && data.seniat_status is string && data.seniat_status.size() >= 4 && data.seniat_status.size() <= 50
+        && !(data.seniat_status in ['verified', 'verified_seniat', 'verified_web_records'])
         && data.descripcion is string && data.descripcion.size() <= 500
         && isInVenezuela(data.ubicacion_lat, data.ubicacion_lng)
         && data.delivery_habilitado is bool
@@ -1186,6 +1188,8 @@ service cloud.firestore {
         && incoming().get('rif_cedula', '') == existing().get('rif_cedula', '')
         && incoming().get('tipo_documento', '') == existing().get('tipo_documento', '')
         && incoming().get('cedula_representante', '') == existing().get('cedula_representante', '')
+        && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
+        && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
         && incoming().updated_at == request.time
         && (
           (
@@ -1195,8 +1199,6 @@ service cloud.firestore {
             && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
             && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
             && incoming().get('verificacion_estado', existing().get('verificacion_estado', 'unverified')) in ['unverified', 'pending_review', existing().get('verificacion_estado', 'unverified')]
-            && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
-            && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'telefono', 'descripcion', 'pagina_web', 'direccion',
               'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
@@ -1207,9 +1209,7 @@ service cloud.firestore {
               'foto_perfil', 'cuenta_suspendida', 'estado_cuenta', 'email',
               'secret_key_hash', 'secret_key_version', 'solicitud_eliminacion',
               'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
-              'seniat_razon_social', 'tipo_comercio',
-              'fiscal_tipo_contribuyente', 'fiscal_nombre_comercial', 'fiscal_domicilio', 'fiscal_correo',
-              'ultimo_ip', 'updated_at'
+              'tipo_comercio', 'ultimo_ip', 'updated_at'
             ])
             && (
               existing().get('cuenta_suspendida', false) == false
@@ -1221,14 +1221,12 @@ service cloud.firestore {
             && incoming().cuenta_suspendida is bool
             && incoming().estado_cuenta in ['activa', 'suspendida', 'eliminacion_solicitada']
             && incoming().get('estado_aprobacion', 'approved') in ['pending_review', 'approved', 'rejected']
-            && (!('fiscal_estado' in incoming()) || incoming().fiscal_estado in ['pending', 'verified', 'rejected', 'correction_required', 'manual_review', 'unavailable'])
             && (!('strikes' in incoming()) || (incoming().strikes is int && incoming().strikes >= 0 && incoming().strikes <= 10))
             && (!('strike_motivo' in incoming()) || (incoming().strike_motivo is string && incoming().strike_motivo.size() <= 400))
             && (!('strike_historial' in incoming()) || (incoming().strike_historial is list && incoming().strike_historial.size() <= 25))
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'verificado', 'fecha_verificacion', 'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
               'estado_aprobacion', 'aprobado_admin', 'aprobacion_motivo',
-              'seniat_status', 'seniat_razon_social', 'fiscal_estado', 'fiscal_fuente', 'fiscal_referencia', 'fiscal_mensaje_comercio', 'fiscal_fecha_verificacion', 'fiscal_verificado_por_uid',
               'cuenta_suspendida', 'estado_cuenta', 'suspension_motivo', 'suspension_hasta',
               'strikes', 'strike_motivo', 'strike_historial',
               'updated_at'
