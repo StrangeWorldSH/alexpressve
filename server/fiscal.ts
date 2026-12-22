@@ -591,6 +591,20 @@ export function buildProtectedRifIdentifier(
   return normalized.replace(/^([A-Z]-)\d+(?=\d{3}(?:-\d)?$)/, '$1****');
 }
 
+export const ALLOWED_MANUAL_RIF_SOURCES = [
+  'admin_manual_review',
+  'seniat_portal_manual',
+] as const;
+
+export type AllowedManualRifSource = (typeof ALLOWED_MANUAL_RIF_SOURCES)[number];
+
+const ALLOWED_MANUAL_RIF_ACTIONS: readonly ManualRifReviewAction[] = [
+  'approve',
+  'reject',
+  'request_correction',
+  'mark_manual_review',
+];
+
 /**
  * Atomically updates a merchant's fiscal status in `comercios_alexpress/{merchantUid}`
  * AND persists an immutable audit entry in `auditoria_fiscal_rif/{auditId}` using
@@ -625,10 +639,41 @@ export async function executeAdminReviewRifTransaction(params: {
   if (params.actorRole !== 'admin' && params.actorRole !== 'super_admin') {
     throw new Error('Solo administradores autorizados pueden revisar el estado fiscal de un comercio.');
   }
+  const cleanActorUid = String(params.actorUid || '').trim();
+  if (cleanActorUid.length < 3) {
+    throw new Error('Identificador de administrador inválido.');
+  }
+  if (
+    typeof params.source !== 'string' ||
+    !(ALLOWED_MANUAL_RIF_SOURCES as readonly string[]).includes(params.source)
+  ) {
+    throw new Error(
+      'Fuente de revisión no permitida. Solo se admite revisión manual administrativa (admin_manual_review o seniat_portal_manual).'
+    );
+  }
   const cleanMerchantUid = String(params.merchantUid || '').trim();
   if (!cleanMerchantUid || !/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantUid)) {
     throw new Error('Identificador de comercio inválido.');
   }
+
+  const expectedStatusForAction: Record<ManualRifReviewAction, CanonicalFiscalStatus> = {
+    approve: 'verified',
+    reject: 'rejected',
+    request_correction: 'correction_required',
+    mark_manual_review: 'manual_review',
+  };
+
+  if (params.action !== undefined && !ALLOWED_MANUAL_RIF_ACTIONS.includes(params.action)) {
+    throw new Error('Acción de revisión fiscal inválida.');
+  }
+  if (
+    params.action !== undefined &&
+    params.newStatus !== undefined &&
+    params.newStatus !== expectedStatusForAction[params.action]
+  ) {
+    throw new Error('La acción de revisión no coincide con el estado fiscal solicitado.');
+  }
+
   const resolvedAction: ManualRifReviewAction =
     params.action ||
     (params.newStatus === 'verified'
@@ -639,13 +684,18 @@ export async function executeAdminReviewRifTransaction(params: {
           ? 'request_correction'
           : 'mark_manual_review');
 
-  const expectedStatusForAction: Record<ManualRifReviewAction, CanonicalFiscalStatus> = {
-    approve: 'verified',
-    reject: 'rejected',
-    request_correction: 'correction_required',
-    mark_manual_review: 'manual_review',
-  };
+  const validTargetStatuses: CanonicalFiscalStatus[] = [
+    'pending',
+    'verified',
+    'rejected',
+    'correction_required',
+    'manual_review',
+    'unavailable',
+  ];
   const targetStatus = params.action ? expectedStatusForAction[params.action] : params.newStatus;
+  if (!validTargetStatuses.includes(targetStatus)) {
+    throw new Error('Estado fiscal objetivo inválido.');
+  }
 
   const cleanEvidence = String(params.evidenceSummary || params.reference || '').trim();
   const cleanNotes = String(params.notes || '').trim();
@@ -684,6 +734,9 @@ export async function executeAdminReviewRifTransaction(params: {
     if (!normalizedInput.valid && targetStatus === 'verified') {
       throw new Error('No se puede aprobar un documento con formato o dígito de control inválido.');
     }
+    if (targetStatus === 'verified' && !storedDoc) {
+      throw new Error('El comercio no tiene un documento fiscal registrado para aprobar.');
+    }
     if (storedDoc && storedDoc.replace(/[.\s-]/g, '') !== normalizedInput.normalized.replace(/[.\s-]/g, '')) {
       throw new Error('El documento enviado no coincide con el documento registrado en el comercio.');
     }
@@ -709,7 +762,7 @@ export async function executeAdminReviewRifTransaction(params: {
       source: params.source,
       reference: params.reference || cleanEvidence,
       notes: cleanNotes,
-      actorUid: params.actorUid,
+      actorUid: cleanActorUid,
       actorRole: params.actorRole,
     });
 

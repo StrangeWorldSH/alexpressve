@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
   DUPLICATE_IDENTITY_ERROR_MESSAGE,
@@ -18,11 +21,13 @@ import {
   type RegistrationTx,
 } from '../server/registration.ts';
 import {
+  ALLOWED_MANUAL_RIF_SOURCES,
   computeSeniatCheckDigit,
   executeAdminReviewRifTransaction,
 } from '../server/fiscal.ts';
 import { InMemoryTurnstileReplayCache, type TurnstileReplayStore } from '../server/turnstile.ts';
 import {
+  buildBackupExportManifest,
   buildReconciliationManifest,
   computeCanonicalCollectionsSha256,
   planLegacyIdentityReconciliation,
@@ -974,6 +979,187 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
     }),
     (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 404
   );
+
+  // Explicit reject audit trail verification
+  const rej = await executeAdminReviewRifTransaction({
+    merchantUid,
+    rifNormalized: validRif,
+    docType: 'RIF',
+    action: 'reject',
+    newStatus: 'rejected',
+    source: 'seniat_portal_manual',
+    notes: 'Documento RIF vencido o no coincide con razón social.',
+    actorUid: 'admin_1',
+    actorRole: 'admin',
+    identityHmacSecret: TEST_HMAC_SECRET,
+    auditId: 'audit_reject_1',
+    db,
+  });
+  assert.equal(rej.newStatus, 'rejected');
+  assert.equal(rej.officialVerification, false);
+  const rejectAudit = db.store.get('auditoria_fiscal_rif/audit_reject_1');
+  assert.equal(rejectAudit?.accion, 'reject');
+  assert.equal(rejectAudit?.fuente, 'seniat_portal_manual');
+  assert.equal(rejectAudit?.verificacion_oficial, false);
+
+  // Authorized seniat_portal_manual source succeeds with explicit true confirmation
+  const portalOk = await executeAdminReviewRifTransaction({
+    merchantUid,
+    rifNormalized: validRif,
+    docType: 'RIF',
+    action: 'approve',
+    newStatus: 'verified',
+    source: 'seniat_portal_manual',
+    manualReviewConfirmed: true,
+    reference: 'PORTAL-MANUAL-2026-88',
+    actorUid: 'admin_2',
+    actorRole: 'super_admin',
+    identityHmacSecret: TEST_HMAC_SECRET,
+    auditId: 'audit_portal_ok_1',
+    db,
+  });
+  assert.equal(portalOk.newStatus, 'verified');
+  assert.equal(portalOk.source, 'seniat_portal_manual');
+  assert.equal(portalOk.officialVerification, false);
+});
+
+test('RIF review internal source & confirmation enforcement: blocks automatic/unknown/empty/forged sources, wrong-type confirmation, empty actorUid, action mismatch, and empty storedDoc', async () => {
+  assert.deepEqual([...ALLOWED_MANUAL_RIF_SOURCES], ['admin_manual_review', 'seniat_portal_manual']);
+  const db = new TransactionalMemoryDb();
+  const merchantUid = 'merchant_src_guard';
+  const emptyDocMerchantUid = 'merchant_empty_doc';
+  const validRif = makeValidRif('J', '40555666');
+
+  db.store.set(`comercios_alexpress/${merchantUid}`, {
+    uid: merchantUid,
+    rif_cedula: validRif,
+    fiscal_estado: 'pending',
+    seniat_status: 'pending',
+  });
+  db.store.set(`comercios_alexpress/${emptyDocMerchantUid}`, {
+    uid: emptyDocMerchantUid,
+    rif_cedula: '',
+    fiscal_estado: 'pending',
+    seniat_status: 'pending',
+  });
+
+  // Blocked sources (automatic, unknown, empty, forged client strings)
+  const badSources = [
+    'authorized_provider',
+    'math_check',
+    'format_check',
+    'unknown_source',
+    'seniat_api_auto',
+    '',
+    '   ',
+    undefined,
+    'admin_manual_review ',
+    'client_forged_approval',
+  ];
+  for (const badSource of badSources) {
+    await assert.rejects(
+      executeAdminReviewRifTransaction({
+        merchantUid,
+        rifNormalized: validRif,
+        docType: 'RIF',
+        action: 'approve',
+        newStatus: 'verified',
+        source: badSource as 'admin_manual_review',
+        manualReviewConfirmed: true,
+        reference: 'REF-SRC-TEST-01',
+        actorUid: 'admin_1',
+        actorRole: 'admin',
+        identityHmacSecret: TEST_HMAC_SECRET,
+        auditId: `audit_bad_src_${String(badSource)}`,
+        db,
+      }),
+      `Source ${JSON.stringify(badSource)} MUST be rejected inside executeAdminReviewRifTransaction`
+    );
+  }
+
+  // Wrong-type manualReviewConfirmed values MUST be rejected
+  for (const badConfirm of [undefined, false, 'true', 1, {}, []]) {
+    await assert.rejects(
+      executeAdminReviewRifTransaction({
+        merchantUid,
+        rifNormalized: validRif,
+        docType: 'RIF',
+        action: 'approve',
+        newStatus: 'verified',
+        source: 'admin_manual_review',
+        manualReviewConfirmed: badConfirm as boolean,
+        reference: 'REF-CONFIRM-TEST-01',
+        actorUid: 'admin_1',
+        actorRole: 'admin',
+        identityHmacSecret: TEST_HMAC_SECRET,
+        auditId: `audit_bad_confirm_${typeof badConfirm}`,
+        db,
+      }),
+      `manualReviewConfirmed=${JSON.stringify(badConfirm)} MUST be rejected`
+    );
+  }
+
+  // Empty actorUid MUST be rejected
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      action: 'approve',
+      newStatus: 'verified',
+      source: 'admin_manual_review',
+      manualReviewConfirmed: true,
+      reference: 'REF-ACTOR-01',
+      actorUid: '   ',
+      actorRole: 'admin',
+      identityHmacSecret: TEST_HMAC_SECRET,
+      auditId: 'audit_empty_actor',
+      db,
+    })
+  );
+
+  // Contradictory action vs newStatus MUST be rejected
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      action: 'reject',
+      newStatus: 'verified',
+      source: 'admin_manual_review',
+      manualReviewConfirmed: true,
+      reference: 'REF-CONFLICT-01',
+      notes: 'Intento de contradicción acción/estado.',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      identityHmacSecret: TEST_HMAC_SECRET,
+      auditId: 'audit_action_mismatch',
+      db,
+    })
+  );
+
+  // Empty storedDoc on merchant MUST fail closed on approve
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid: emptyDocMerchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      action: 'approve',
+      newStatus: 'verified',
+      source: 'admin_manual_review',
+      manualReviewConfirmed: true,
+      reference: 'REF-EMPTY-DOC-01',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      identityHmacSecret: TEST_HMAC_SECRET,
+      auditId: 'audit_empty_stored_doc',
+      db,
+    })
+  );
+
+  // Verify merchant state remained completely untouched after all rejected attempts
+  assert.equal(db.store.get(`comercios_alexpress/${merchantUid}`)?.fiscal_estado, 'pending');
+  assert.equal(db.store.get(`comercios_alexpress/${emptyDocMerchantUid}`)?.fiscal_estado, 'pending');
 });
 
 // =========================================================================
@@ -1206,10 +1392,11 @@ test('Representative cédula: missing or invalid value on RIF merchant signup re
   assert.equal(db.store.size, 0, 'Zero Firestore records written');
 });
 
-test('Reconciliation backup verification: rejects missing/empty/corrupt/wrong-project/wrong-db/incomplete/checksum-mismatch and validates good backup with manifest', () => {
+test('Reconciliation backup verification & provenance: enforces mandatory checksums, duplicate ID rejection, export manifest provenance, and CLI --apply guards', () => {
   const verify = verifyReconciliationBackup as unknown as (args: {
     backupFilePath: string;
     rawContent: string | null | undefined;
+    rawManifestContent?: string | null | undefined;
     expectedProjectId: string;
     expectedDatabaseId: string;
   }) => {
@@ -1221,42 +1408,87 @@ test('Reconciliation backup verification: rejects missing/empty/corrupt/wrong-pr
     projectId?: string;
     databaseId?: string;
     createdAt?: string;
+    exportedAt?: string;
+    verifiedAt?: string;
+    exportSource?: string;
     backupFileName?: string;
     collectionCounts?: Record<string, number>;
+    provenanceVerified: boolean;
+    provenanceVerifiedBy: string;
+    cryptographicOriginSignature: boolean;
   };
   const sha = computeCanonicalCollectionsSha256 as unknown as (c: Record<string, unknown>) => string;
+  const makeExportManifest = buildBackupExportManifest as unknown as (args: {
+    projectId: string;
+    databaseId: string;
+    exportedAt: string;
+    exportSource: string;
+    rawBackupContent: string;
+    collections: Record<string, unknown>;
+  }) => Record<string, unknown>;
   const buildManifest = buildReconciliationManifest as unknown as (args: Record<string, unknown>) => {
     manifestVersion: number;
     mode: string;
     dryRun: boolean;
     projectId: string;
     databaseId: string;
+    exportedAt: string;
+    verifiedAt: string;
+    backupFileSha256: string;
+    collectionsSha256: string;
+    collectionCounts: Record<string, number>;
+    validationResult: {
+      ok: boolean;
+      provenanceVerified: boolean;
+      provenanceVerifiedBy: string;
+      exportSource: string;
+      cryptographicOriginSignature: boolean;
+    };
     backup: { fileSha256: string; collectionsSha256: string; collectionCounts: Record<string, number> };
     reconciliationSummary: { toCreateCount: number; conflictsUnresolved: number };
   };
 
   const expectedProjectId = 'marketplaceomnicanal';
   const expectedDatabaseId = 'ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702';
+  const exportedAt = '2026-12-22T00:00:00.000Z';
   const goodCollections = {
     compradores_alexpress: [{ uid: 'b1', cedula: 'V-19000001' }],
     comercios_alexpress: [{ uid: 'm1', tipo_documento: 'RIF', rif_cedula: makeValidRif('J', '43000222'), cedula_representante: 'V-19000002' }],
     identidades_registradas: [],
   };
   const goodSha = sha(goodCollections);
+  const validRaw = JSON.stringify({
+    projectId: expectedProjectId,
+    databaseId: expectedDatabaseId,
+    createdAt: exportedAt,
+    collectionsSha256: goodSha,
+    checksumSha256: goodSha,
+    collections: goodCollections,
+  });
+  const validManifestObj = makeExportManifest({
+    projectId: expectedProjectId,
+    databaseId: expectedDatabaseId,
+    exportedAt,
+    exportSource: 'firestore_admin_export',
+    rawBackupContent: validRaw,
+    collections: goodCollections,
+  });
+  const validManifestRaw = JSON.stringify(validManifestObj);
 
   // 1. Missing/unreadable
-  assert.equal(verify({ backupFilePath: 'x.json', rawContent: undefined, expectedProjectId, expectedDatabaseId }).ok, false);
+  assert.equal(verify({ backupFilePath: 'x.json', rawContent: undefined, rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId }).ok, false);
   // 2. Empty & whitespace-only
-  assert.equal(verify({ backupFilePath: 'empty.json', rawContent: '', expectedProjectId, expectedDatabaseId }).ok, false);
-  assert.equal(verify({ backupFilePath: 'ws.json', rawContent: '   \n\t ', expectedProjectId, expectedDatabaseId }).ok, false);
+  assert.equal(verify({ backupFilePath: 'empty.json', rawContent: '', rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId }).ok, false);
+  assert.equal(verify({ backupFilePath: 'ws.json', rawContent: '   \n\t ', rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId }).ok, false);
   // 3. Corrupt JSON & non-object root
-  assert.equal(verify({ backupFilePath: 'bad.json', rawContent: '{corrupt', expectedProjectId, expectedDatabaseId }).ok, false);
-  assert.equal(verify({ backupFilePath: 'arr.json', rawContent: '[]', expectedProjectId, expectedDatabaseId }).ok, false);
+  assert.equal(verify({ backupFilePath: 'bad.json', rawContent: '{corrupt', rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId }).ok, false);
+  assert.equal(verify({ backupFilePath: 'arr.json', rawContent: '[]', rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId }).ok, false);
   // 4. Wrong project
   assert.equal(
     verify({
       backupFilePath: 'proj.json',
-      rawContent: JSON.stringify({ projectId: 'other-project', databaseId: expectedDatabaseId, createdAt: '2026-12-22T00:00:00Z', collections: goodCollections }),
+      rawContent: JSON.stringify({ projectId: 'other-project', databaseId: expectedDatabaseId, createdAt: exportedAt, collectionsSha256: goodSha, collections: goodCollections }),
+      rawManifestContent: validManifestRaw,
       expectedProjectId,
       expectedDatabaseId,
     }).ok,
@@ -1266,17 +1498,29 @@ test('Reconciliation backup verification: rejects missing/empty/corrupt/wrong-pr
   assert.equal(
     verify({
       backupFilePath: 'db.json',
-      rawContent: JSON.stringify({ projectId: expectedProjectId, databaseId: '(default)', createdAt: '2026-12-22T00:00:00Z', collections: goodCollections }),
+      rawContent: JSON.stringify({ projectId: expectedProjectId, databaseId: '(default)', createdAt: exportedAt, collectionsSha256: goodSha, collections: goodCollections }),
+      rawManifestContent: validManifestRaw,
       expectedProjectId,
       expectedDatabaseId,
     }).ok,
     false
   );
-  // 6. Incomplete collections / malformed entry
+  // 6. Missing collections / malformed collections / malformed record
   assert.equal(
     verify({
       backupFilePath: 'inc.json',
-      rawContent: JSON.stringify({ projectId: expectedProjectId, databaseId: expectedDatabaseId, createdAt: '2026-12-22T00:00:00Z', collections: { compradores_alexpress: [] } }),
+      rawContent: JSON.stringify({ projectId: expectedProjectId, databaseId: expectedDatabaseId, createdAt: exportedAt, collectionsSha256: goodSha, collections: { compradores_alexpress: [] } }),
+      rawManifestContent: validManifestRaw,
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+  assert.equal(
+    verify({
+      backupFilePath: 'malformed-col.json',
+      rawContent: JSON.stringify({ projectId: expectedProjectId, databaseId: expectedDatabaseId, createdAt: exportedAt, collectionsSha256: goodSha, collections: { ...goodCollections, compradores_alexpress: 'not-an-array' } }),
+      rawManifestContent: validManifestRaw,
       expectedProjectId,
       expectedDatabaseId,
     }).ok,
@@ -1288,40 +1532,148 @@ test('Reconciliation backup verification: rejects missing/empty/corrupt/wrong-pr
       rawContent: JSON.stringify({
         projectId: expectedProjectId,
         databaseId: expectedDatabaseId,
-        createdAt: '2026-12-22T00:00:00Z',
+        createdAt: exportedAt,
+        collectionsSha256: goodSha,
         collections: { ...goodCollections, compradores_alexpress: [{ cedula: 'V-19000001' }] },
       }),
+      rawManifestContent: validManifestRaw,
       expectedProjectId,
       expectedDatabaseId,
     }).ok,
     false
   );
-  // 7. Declared checksum mismatch
-  assert.equal(
-    verify({
-      backupFilePath: 'tampered.json',
-      rawContent: JSON.stringify({
-        projectId: expectedProjectId,
-        databaseId: expectedDatabaseId,
-        createdAt: '2026-12-22T00:00:00Z',
-        collectionsSha256: '0'.repeat(64),
-        collections: goodCollections,
-      }),
-      expectedProjectId,
-      expectedDatabaseId,
-    }).ok,
-    false
-  );
-  // 8. Valid backup + manifest creation
-  const validRaw = JSON.stringify({
+  // 7. Duplicate document IDs inside collection MUST be rejected
+  const dupCollections = {
+    ...goodCollections,
+    compradores_alexpress: [
+      { uid: 'b_dup', cedula: 'V-19000001' },
+      { uid: 'b_dup', cedula: 'V-19000099' },
+    ],
+  };
+  const dupSha = sha(dupCollections);
+  const dupRaw = JSON.stringify({
     projectId: expectedProjectId,
     databaseId: expectedDatabaseId,
-    createdAt: '2026-12-22T00:00:00Z',
-    collectionsSha256: goodSha,
+    createdAt: exportedAt,
+    collectionsSha256: dupSha,
+    collections: dupCollections,
+  });
+  const dupManifestRaw = JSON.stringify(
+    makeExportManifest({
+      projectId: expectedProjectId,
+      databaseId: expectedDatabaseId,
+      exportedAt,
+      exportSource: 'firestore_admin_export',
+      rawBackupContent: dupRaw,
+      collections: dupCollections,
+    })
+  );
+  const dupRes = verify({ backupFilePath: 'dup.json', rawContent: dupRaw, rawManifestContent: dupManifestRaw, expectedProjectId, expectedDatabaseId });
+  assert.equal(dupRes.ok, false);
+  assert.ok(dupRes.errors.some((e) => e.includes('duplicado')));
+
+  // 8. Missing mandatory collectionsSha256 MUST be rejected
+  const noChecksumRaw = JSON.stringify({
+    projectId: expectedProjectId,
+    databaseId: expectedDatabaseId,
+    createdAt: exportedAt,
     collections: goodCollections,
   });
-  const ok = verify({ backupFilePath: '/tmp/backup-ok.json', rawContent: validRaw, expectedProjectId, expectedDatabaseId });
+  const noChecksumRes = verify({
+    backupFilePath: 'nochecksum.json',
+    rawContent: noChecksumRaw,
+    rawManifestContent: JSON.stringify(
+      makeExportManifest({
+        projectId: expectedProjectId,
+        databaseId: expectedDatabaseId,
+        exportedAt,
+        exportSource: 'firestore_admin_export',
+        rawBackupContent: noChecksumRaw,
+        collections: goodCollections,
+      })
+    ),
+    expectedProjectId,
+    expectedDatabaseId,
+  });
+  assert.equal(noChecksumRes.ok, false);
+  assert.ok(noChecksumRes.errors.some((e) => e.includes('collectionsSha256')));
+
+  // 9. Wrong / malformed collectionsSha256 & tampered checksumSha256
+  assert.equal(
+    verify({
+      backupFilePath: 'bad-sha.json',
+      rawContent: JSON.stringify({ projectId: expectedProjectId, databaseId: expectedDatabaseId, createdAt: exportedAt, collectionsSha256: '0'.repeat(64), collections: goodCollections }),
+      rawManifestContent: validManifestRaw,
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+  assert.equal(
+    verify({
+      backupFilePath: 'tampered-checksum.json',
+      rawContent: JSON.stringify({ projectId: expectedProjectId, databaseId: expectedDatabaseId, createdAt: exportedAt, collectionsSha256: goodSha, checksumSha256: 'f'.repeat(64), collections: goodCollections }),
+      rawManifestContent: validManifestRaw,
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+
+  // 10. Valid backup WITHOUT manifest (undemonstrable provenance) MUST be rejected
+  const noManifestRes = verify({ backupFilePath: '/tmp/backup-ok.json', rawContent: validRaw, rawManifestContent: undefined, expectedProjectId, expectedDatabaseId });
+  assert.equal(noManifestRes.ok, false);
+  assert.equal(noManifestRes.provenanceVerified, false);
+  assert.equal(noManifestRes.cryptographicOriginSignature, false);
+
+  // 11. Altered manifest (tampered hash / unauthorized exportSource / mismatched count / corrupt JSON)
+  assert.equal(
+    verify({
+      backupFilePath: '/tmp/backup-ok.json',
+      rawContent: validRaw,
+      rawManifestContent: JSON.stringify({ ...validManifestObj, backupFileSha256: 'a'.repeat(64) }),
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+  assert.equal(
+    verify({
+      backupFilePath: '/tmp/backup-ok.json',
+      rawContent: validRaw,
+      rawManifestContent: JSON.stringify({ ...validManifestObj, exportSource: 'manual_laptop_copy' }),
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+  assert.equal(
+    verify({
+      backupFilePath: '/tmp/backup-ok.json',
+      rawContent: validRaw,
+      rawManifestContent: JSON.stringify({ ...validManifestObj, collectionCounts: { ...goodCollections, compradores_alexpress: 99 } }),
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+  assert.equal(
+    verify({
+      backupFilePath: '/tmp/backup-ok.json',
+      rawContent: validRaw,
+      rawManifestContent: '{not-json',
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+
+  // 12. Valid backup + valid manifest succeeds, honestly reports cryptographicOriginSignature: false
+  const ok = verify({ backupFilePath: '/tmp/backup-ok.json', rawContent: validRaw, rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId });
   assert.equal(ok.ok, true);
+  assert.equal(ok.provenanceVerified, true);
+  assert.equal(ok.provenanceVerifiedBy, 'export_manifest_checksum');
+  assert.equal(ok.cryptographicOriginSignature, false);
   assert.equal(ok.collectionsSha256, goodSha);
   assert.match(ok.fileSha256 || '', /^[a-f0-9]{64}$/);
   assert.equal(ok.collectionCounts?.compradores_alexpress, 1);
@@ -1336,8 +1688,43 @@ test('Reconciliation backup verification: rejects missing/empty/corrupt/wrong-pr
   assert.equal(manifest.manifestVersion, 1);
   assert.equal(manifest.mode, 'dry-run');
   assert.equal(manifest.dryRun, true);
-  assert.equal(manifest.backup.collectionsSha256, goodSha);
+  assert.equal(manifest.projectId, expectedProjectId);
+  assert.equal(manifest.databaseId, expectedDatabaseId);
+  assert.equal(manifest.exportedAt, exportedAt);
+  assert.ok(manifest.verifiedAt);
+  assert.equal(manifest.backupFileSha256, ok.fileSha256);
+  assert.equal(manifest.collectionsSha256, goodSha);
+  assert.equal(manifest.validationResult.ok, true);
+  assert.equal(manifest.validationResult.provenanceVerified, true);
+  assert.equal(manifest.validationResult.cryptographicOriginSignature, false);
   assert.equal(manifest.reconciliationSummary.toCreateCount, 3);
+
+  // 13. CLI --apply guard: refuses execution when --apply-confirmed or --backup-manifest is missing
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alexpressve-reconcile-test-'));
+  const tmpBackup = path.join(tmpDir, 'backup.json');
+  const tmpManifest = path.join(tmpDir, 'backup.manifest.json');
+  try {
+    fs.writeFileSync(tmpBackup, validRaw, 'utf8');
+    fs.writeFileSync(tmpManifest, validManifestRaw, 'utf8');
+
+    const baseEnv = { ...process.env, IDENTITY_HMAC_SECRET: TEST_HMAC_SECRET };
+    const cliInvocations = [
+      ['--apply'],
+      ['--apply', '--backup-confirmed', `--backup-file=${tmpBackup}`],
+      ['--apply', '--backup-confirmed', '--apply-confirmed', `--backup-file=${tmpBackup}`],
+      ['--apply', '--backup-confirmed', '--apply-confirmed', `--backup-file=${tmpBackup}`, '--backup-manifest=/nonexistent/manifest.json'],
+    ];
+    for (const args of cliInvocations) {
+      assert.throws(() => {
+        execFileSync('node', ['scripts/reconcile-identities.mjs', ...args], {
+          env: baseEnv,
+          stdio: 'pipe',
+        });
+      }, `CLI ${args.join(' ')} MUST fail closed`);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 // =========================================================================

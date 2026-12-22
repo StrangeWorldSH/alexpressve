@@ -7,14 +7,18 @@
  * - NEVER deletes or modifies Firebase Auth users.
  * - NEVER overwrites existing active identities.
  * - NEVER auto-picks a winner when duplicate documents exist (marks conflict for admin review).
- * - Writing (`--apply`) requires BOTH `--backup-confirmed` AND an existing `--backup-file=<path>`.
+ * - Writing (`--apply`) requires ALL of:
+ *   `--backup-confirmed`, `--apply-confirmed`, `--backup-file=<path>`, and `--backup-manifest=<path>`.
+ * - Aborts if live Firestore collections differ from the verified backup's `collectionsSha256`.
+ * - Note: Integrity + export manifest do NOT represent a Google/Firestore cryptographic origin signature.
  *
  * Usage (dry-run simulation):
  *   GOOGLE_APPLICATION_CREDENTIALS=/path/sa.json IDENTITY_HMAC_SECRET=... node scripts/reconcile-identities.mjs
  *
- * Usage (apply after backup):
+ * Usage (apply after verified backup + export manifest):
  *   GOOGLE_APPLICATION_CREDENTIALS=/path/sa.json IDENTITY_HMAC_SECRET=... \
- *     node scripts/reconcile-identities.mjs --apply --backup-confirmed --backup-file=/path/backup.json
+ *     node scripts/reconcile-identities.mjs --apply --apply-confirmed --backup-confirmed \
+ *     --backup-file=/path/backup.json --backup-manifest=/path/backup.manifest.json
  */
 import { applicationDefault, getApps, initializeApp } from 'firebase-admin/app';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
@@ -22,14 +26,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildReconciliationManifest,
+  computeCanonicalCollectionsSha256,
   planLegacyIdentityReconciliation,
   verifyReconciliationBackup,
 } from './identity-reconcile-planner.mjs';
 
 const APPLY = process.argv.includes('--apply');
+const APPLY_CONFIRMED = process.argv.includes('--apply-confirmed');
 const BACKUP_CONFIRMED = process.argv.includes('--backup-confirmed');
 const backupArg = process.argv.find((a) => a.startsWith('--backup-file='));
 const backupFilePath = backupArg ? backupArg.slice('--backup-file='.length).trim() : '';
+const backupManifestArg = process.argv.find((a) => a.startsWith('--backup-manifest='));
+const backupManifestPath = backupManifestArg ? backupManifestArg.slice('--backup-manifest='.length).trim() : '';
 const manifestOutArg = process.argv.find((a) => a.startsWith('--manifest-out='));
 const manifestOutPath = manifestOutArg ? manifestOutArg.slice('--manifest-out='.length).trim() : '';
 
@@ -51,12 +59,6 @@ if (hmacSecret.length < 16) {
   console.error('Configura IDENTITY_HMAC_SECRET (mínimo 16 caracteres) en el entorno antes de ejecutar.');
   process.exit(1);
 }
-if (!process.env.GOOGLE_APPLICATION_CREDENTIALS || !fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS)) {
-  console.error(
-    'Configura GOOGLE_APPLICATION_CREDENTIALS apuntando a un archivo JSON de cuenta de servicio válido (fuera del repositorio).'
-  );
-  process.exit(1);
-}
 
 let verifiedBackup = null;
 if (APPLY) {
@@ -64,8 +66,16 @@ if (APPLY) {
     console.error('Modo --apply bloqueado: falta la confirmación explícita --backup-confirmed.');
     process.exit(1);
   }
+  if (!APPLY_CONFIRMED) {
+    console.error('Modo --apply bloqueado: falta la confirmación explícita --apply-confirmed.');
+    process.exit(1);
+  }
   if (!backupFilePath || !fs.existsSync(backupFilePath)) {
     console.error('Modo --apply bloqueado: falta --backup-file=<ruta_existente>.');
+    process.exit(1);
+  }
+  if (!backupManifestPath || !fs.existsSync(backupManifestPath)) {
+    console.error('Modo --apply bloqueado: falta --backup-manifest=<ruta_existente>.');
     process.exit(1);
   }
   const stat = fs.statSync(backupFilePath);
@@ -73,23 +83,37 @@ if (APPLY) {
     console.error('Modo --apply bloqueado: el archivo de respaldo no es válido o está vacío.');
     process.exit(1);
   }
+  const manifestStat = fs.statSync(backupManifestPath);
+  if (!manifestStat.isFile() || manifestStat.size === 0) {
+    console.error('Modo --apply bloqueado: el manifiesto de exportación no es válido o está vacío.');
+    process.exit(1);
+  }
   const rawBackup = fs.readFileSync(backupFilePath, 'utf8');
+  const rawManifest = fs.readFileSync(backupManifestPath, 'utf8');
   verifiedBackup = verifyReconciliationBackup({
     backupFilePath,
     rawContent: rawBackup,
+    rawManifestContent: rawManifest,
     expectedProjectId: projectId,
     expectedDatabaseId: databaseId,
   });
-  if (!verifiedBackup.ok) {
-    console.error('Modo --apply bloqueado: el respaldo no superó las comprobaciones de integridad:');
+  if (!verifiedBackup.ok || !verifiedBackup.provenanceVerified) {
+    console.error('Modo --apply bloqueado: el respaldo o su manifiesto no superaron las comprobaciones de integridad y procedencia:');
     for (const msg of verifiedBackup.errors) {
       console.error(`  - ${msg}`);
     }
     process.exit(1);
   }
   console.log(
-    `Respaldo verificado (SHA-256 archivo: ${verifiedBackup.fileSha256.slice(0, 16)}... | colecciones: ${verifiedBackup.collectionsSha256.slice(0, 16)}...).`
+    `Respaldo y manifiesto verificados (SHA-256 archivo: ${verifiedBackup.fileSha256.slice(0, 16)}... | colecciones: ${verifiedBackup.collectionsSha256.slice(0, 16)}... | origen declarado: ${verifiedBackup.exportSource} | firma criptográfica de Google: NO).`
   );
+}
+
+if (!process.env.GOOGLE_APPLICATION_CREDENTIALS || !fs.existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS)) {
+  console.error(
+    'Configura GOOGLE_APPLICATION_CREDENTIALS apuntando a un archivo JSON de cuenta de servicio válido (fuera del repositorio).'
+  );
+  process.exit(1);
 }
 
 const app = getApps().length
@@ -113,6 +137,24 @@ async function main() {
   const buyers = buyersSnap.docs.map((d) => ({ uid: d.id, ...(d.data() || {}) }));
   const merchants = merchantsSnap.docs.map((d) => ({ uid: d.id, ...(d.data() || {}) }));
   const existingIdentities = identitiesSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
+
+  if (APPLY) {
+    if (!verifiedBackup || !verifiedBackup.ok || !verifiedBackup.provenanceVerified) {
+      console.error('Abortando: respaldo o manifiesto de procedencia no verificados antes de escribir.');
+      process.exit(1);
+    }
+    const liveCollectionsSha256 = computeCanonicalCollectionsSha256({
+      compradores_alexpress: buyers,
+      comercios_alexpress: merchants,
+      identidades_registradas: existingIdentities,
+    });
+    if (liveCollectionsSha256 !== verifiedBackup.collectionsSha256) {
+      console.error(
+        'Modo --apply bloqueado: los datos actuales en Firestore NO coinciden con collectionsSha256 del respaldo verificado. Genera un respaldo y manifiesto frescos antes de continuar.'
+      );
+      process.exit(1);
+    }
+  }
 
   const plan = planLegacyIdentityReconciliation({
     buyers,
@@ -140,11 +182,6 @@ async function main() {
   if (!APPLY) {
     console.log('Simulación completada. Ningún documento fue modificado en Firestore ni en Firebase Auth.');
     return;
-  }
-
-  if (!verifiedBackup || !verifiedBackup.ok) {
-    console.error('Abortando: respaldo no verificado antes de escribir.');
-    process.exit(1);
   }
 
   let created = 0;

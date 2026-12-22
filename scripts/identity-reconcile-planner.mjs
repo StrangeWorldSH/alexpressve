@@ -218,6 +218,13 @@ export const REQUIRED_BACKUP_COLLECTIONS = [
   'identidades_registradas',
 ];
 
+export const ALLOWED_BACKUP_EXPORT_SOURCES = [
+  'firestore_admin_export',
+  'gcloud_firestore_export',
+];
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
 function stableSortValue(val) {
   if (Array.isArray(val)) return val.map(stableSortValue);
   if (val && typeof val === 'object') {
@@ -244,23 +251,81 @@ export function computeCanonicalCollectionsSha256(collections) {
 }
 
 /**
- * Strictly verifies a Firestore JSON backup file before allowing reconciliation `--apply`.
+ * Helper to generate a separate provenance manifest alongside a Firestore JSON backup.
+ * Note: This provides verifiable integrity + declared export metadata, NOT a
+ * Google/Firestore cryptographic origin signature.
+ */
+export function buildBackupExportManifest({
+  projectId,
+  databaseId,
+  exportedAt,
+  exportSource = 'firestore_admin_export',
+  rawBackupContent,
+  collections,
+}) {
+  if (!ALLOWED_BACKUP_EXPORT_SOURCES.includes(exportSource)) {
+    throw new Error(`exportSource inválido: "${exportSource}".`);
+  }
+  const exportedAtMs = Date.parse(String(exportedAt || ''));
+  if (Number.isNaN(exportedAtMs)) {
+    throw new Error('exportedAt debe ser una fecha ISO válida.');
+  }
+  const collectionCounts = {};
+  for (const colName of REQUIRED_BACKUP_COLLECTIONS) {
+    if (!Array.isArray(collections?.[colName])) {
+      throw new Error(`Falta la colección obligatoria "${colName}" para construir el manifiesto.`);
+    }
+    collectionCounts[colName] = collections[colName].length;
+  }
+  const backupFileSha256 = crypto
+    .createHash('sha256')
+    .update(String(rawBackupContent || ''), 'utf8')
+    .digest('hex');
+  const collectionsSha256 = computeCanonicalCollectionsSha256(collections);
+
+  return {
+    manifestVersion: 1,
+    projectId: String(projectId || '').trim(),
+    databaseId: String(databaseId || '(default)').trim() || '(default)',
+    exportedAt: new Date(exportedAtMs).toISOString(),
+    exportSource,
+    backupFileSha256,
+    collectionsSha256,
+    collectionCounts,
+    cryptographicOriginSignature: false,
+  };
+}
+
+/**
+ * Strictly verifies a Firestore JSON backup file AND its separate export provenance manifest
+ * before allowing reconciliation `--apply`.
  *
  * Rejects:
- * - missing or unreadable files
+ * - missing or unreadable backup or manifest files
  * - empty files (0 bytes or whitespace-only)
  * - corrupt / non-JSON files or non-object roots
  * - mismatched `projectId` or `databaseId`
  * - missing or invalid `createdAt` ISO timestamp
  * - missing or non-array required collections
  * - malformed record entries (must be plain objects with non-empty string `id` or `uid`)
- * - mismatched `collectionsSha256` or `checksumSha256` when provided in the backup
+ * - duplicate document IDs within the same collection
+ * - missing, malformed, or mismatched `collectionsSha256` (MANDATORY)
+ * - malformed or mismatched `checksumSha256` (when present)
+ * - missing, invalid, altered, or mismatched provenance manifest
+ *   (`manifestVersion`, `projectId`, `databaseId`, `exportedAt`, `exportSource`,
+ *    `backupFileSha256`, `collectionsSha256`, `collectionCounts`)
+ *
+ * Honest provenance boundary:
+ * Even when both backup and manifest pass validation, `cryptographicOriginSignature`
+ * is always `false` because neither file carries a cryptographic signature issued by Google/Firestore.
  */
 export function verifyReconciliationBackup({
   backupFilePath,
   rawContent,
+  rawManifestContent,
   expectedProjectId,
   expectedDatabaseId,
+  verifiedAt = new Date().toISOString(),
 }) {
   const errors = [];
   const cleanExpectedProject = String(expectedProjectId || '').trim();
@@ -271,11 +336,23 @@ export function verifyReconciliationBackup({
   }
 
   if (typeof rawContent !== 'string') {
-    return { ok: false, errors: ['Contenido del respaldo no disponible o ilegible.'] };
+    return {
+      ok: false,
+      errors: ['Contenido del respaldo no disponible o ilegible.'],
+      provenanceVerified: false,
+      provenanceVerifiedBy: 'none',
+      cryptographicOriginSignature: false,
+    };
   }
   const byteLength = Buffer.byteLength(rawContent, 'utf8');
   if (byteLength === 0 || !rawContent.trim()) {
-    return { ok: false, errors: ['El archivo de respaldo está vacío.'] };
+    return {
+      ok: false,
+      errors: ['El archivo de respaldo está vacío.'],
+      provenanceVerified: false,
+      provenanceVerifiedBy: 'none',
+      cryptographicOriginSignature: false,
+    };
   }
 
   const fileSha256 = crypto.createHash('sha256').update(rawContent, 'utf8').digest('hex');
@@ -287,6 +364,9 @@ export function verifyReconciliationBackup({
     return {
       ok: false,
       errors: ['El archivo de respaldo está corrupto o no contiene JSON válido.'],
+      provenanceVerified: false,
+      provenanceVerifiedBy: 'none',
+      cryptographicOriginSignature: false,
     };
   }
 
@@ -294,6 +374,9 @@ export function verifyReconciliationBackup({
     return {
       ok: false,
       errors: ['La raíz del respaldo debe ser un objeto JSON con metadatos y colecciones.'],
+      provenanceVerified: false,
+      provenanceVerifiedBy: 'none',
+      cryptographicOriginSignature: false,
     };
   }
 
@@ -333,19 +416,28 @@ export function verifyReconciliationBackup({
         continue;
       }
       collectionCounts[colName] = list.length;
+      const seenIds = new Set();
       for (let i = 0; i < list.length; i += 1) {
         const entry = list[i];
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
           errors.push(`Registro inválido en "${colName}[${i}]": debe ser un objeto.`);
           break;
         }
-        const hasKey =
-          (typeof entry.id === 'string' && entry.id.trim().length > 0) ||
-          (typeof entry.uid === 'string' && entry.uid.trim().length > 0);
-        if (!hasKey) {
+        const rawId =
+          typeof entry.id === 'string' && entry.id.trim().length > 0
+            ? entry.id.trim()
+            : typeof entry.uid === 'string' && entry.uid.trim().length > 0
+              ? entry.uid.trim()
+              : '';
+        if (!rawId) {
           errors.push(`Registro inválido en "${colName}[${i}]": falta campo string "id" o "uid".`);
           break;
         }
+        if (seenIds.has(rawId)) {
+          errors.push(`Documento duplicado detectado en "${colName}": identificador "${rawId}" repetido.`);
+          break;
+        }
+        seenIds.add(rawId);
       }
     }
   }
@@ -355,22 +447,111 @@ export function verifyReconciliationBackup({
       ? computeCanonicalCollectionsSha256(collections)
       : null;
 
-  if (typeof parsed.collectionsSha256 === 'string' && parsed.collectionsSha256.trim()) {
-    const declared = parsed.collectionsSha256.trim().toLowerCase();
-    if (!collectionsSha256 || declared !== collectionsSha256) {
+  // MANDATORY collectionsSha256 check
+  const rawDeclaredCollectionsSha =
+    typeof parsed.collectionsSha256 === 'string' ? parsed.collectionsSha256.trim().toLowerCase() : '';
+  if (!rawDeclaredCollectionsSha) {
+    errors.push('El respaldo no incluye la suma de verificación obligatoria collectionsSha256.');
+  } else if (!SHA256_HEX_RE.test(rawDeclaredCollectionsSha)) {
+    errors.push('La suma de verificación collectionsSha256 tiene un formato inválido (se requiere SHA-256 hexadecimal de 64 caracteres).');
+  } else if (!collectionsSha256 || rawDeclaredCollectionsSha !== collectionsSha256) {
+    errors.push(
+      'La suma de verificación collectionsSha256 del respaldo no coincide con las colecciones leídas.'
+    );
+  }
+
+  // Optional checksumSha256 must also match canonical collections hash when present
+  if (parsed.checksumSha256 !== undefined) {
+    const rawDeclaredChecksum =
+      typeof parsed.checksumSha256 === 'string' ? parsed.checksumSha256.trim().toLowerCase() : '';
+    if (!SHA256_HEX_RE.test(rawDeclaredChecksum)) {
+      errors.push('La suma de verificación checksumSha256 tiene un formato inválido.');
+    } else if (!collectionsSha256 || rawDeclaredChecksum !== collectionsSha256) {
       errors.push(
-        'La suma de verificación collectionsSha256 del respaldo no coincide con las colecciones leídas.'
+        'La suma de verificación checksumSha256 del respaldo no coincide con el contenido.'
       );
     }
   }
 
-  if (typeof parsed.checksumSha256 === 'string' && parsed.checksumSha256.trim()) {
-    const declaredFile = parsed.checksumSha256.trim().toLowerCase();
-    // checksumSha256 validates canonical collections payload (since embedding a file's own hash inside itself is circular).
-    if (!collectionsSha256 || declaredFile !== collectionsSha256) {
-      errors.push(
-        'La suma de verificación checksumSha256 del respaldo no coincide con el contenido.'
-      );
+  // Separate provenance manifest verification (mandatory to prove declared export origin + file integrity)
+  let provenanceVerified = false;
+  let exportSource = null;
+  let exportedAtIso = null;
+
+  if (typeof rawManifestContent !== 'string' || !rawManifestContent.trim()) {
+    errors.push(
+      'Falta el manifiesto de exportación independiente (--backup-manifest) necesario para verificar la procedencia del respaldo.'
+    );
+  } else {
+    let manifest;
+    try {
+      manifest = JSON.parse(rawManifestContent);
+    } catch {
+      errors.push('El manifiesto de exportación está corrupto o no contiene JSON válido.');
+      manifest = null;
+    }
+
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+      if (manifest !== null) {
+        errors.push('La raíz del manifiesto de exportación debe ser un objeto JSON.');
+      }
+    } else {
+      const manifestErrorsBefore = errors.length;
+      if (typeof manifest.manifestVersion !== 'number' || !Number.isInteger(manifest.manifestVersion) || manifest.manifestVersion < 1) {
+        errors.push('El manifiesto de exportación no incluye un manifestVersion entero válido (>= 1).');
+      }
+      const mProject = String(manifest.projectId || '').trim();
+      if (mProject !== cleanExpectedProject) {
+        errors.push(`El manifiesto pertenece al proyecto "${mProject || '(vacío)'}", pero se esperaba "${cleanExpectedProject}".`);
+      }
+      const mDb = String(manifest.databaseId || '').trim();
+      if (mDb !== cleanExpectedDb) {
+        errors.push(`El manifiesto pertenece a la base de datos "${mDb || '(vacía)'}", pero se esperaba "${cleanExpectedDb}".`);
+      }
+      const rawExportedAt = String(manifest.exportedAt || '').trim();
+      const exportedAtMs = rawExportedAt ? Date.parse(rawExportedAt) : Number.NaN;
+      if (!rawExportedAt || Number.isNaN(exportedAtMs)) {
+        errors.push('El manifiesto de exportación no incluye una fecha exportedAt ISO válida.');
+      } else {
+        exportedAtIso = new Date(exportedAtMs).toISOString();
+        if (!Number.isNaN(createdAtMs) && exportedAtIso !== new Date(createdAtMs).toISOString()) {
+          errors.push('La fecha exportedAt del manifiesto no coincide con createdAt del respaldo.');
+        }
+      }
+      const mSource = String(manifest.exportSource || '').trim();
+      if (!ALLOWED_BACKUP_EXPORT_SOURCES.includes(mSource)) {
+        errors.push(
+          `El origen exportSource "${mSource || '(vacío)'}" del manifiesto no está autorizado. Permitidos: ${ALLOWED_BACKUP_EXPORT_SOURCES.join(', ')}.`
+        );
+      } else {
+        exportSource = mSource;
+      }
+      const mFileSha =
+        typeof manifest.backupFileSha256 === 'string' ? manifest.backupFileSha256.trim().toLowerCase() : '';
+      if (!SHA256_HEX_RE.test(mFileSha) || mFileSha !== fileSha256) {
+        errors.push('El hash backupFileSha256 del manifiesto no coincide con el archivo de respaldo real.');
+      }
+      const mCollectionsSha =
+        typeof manifest.collectionsSha256 === 'string' ? manifest.collectionsSha256.trim().toLowerCase() : '';
+      if (!SHA256_HEX_RE.test(mCollectionsSha) || !collectionsSha256 || mCollectionsSha !== collectionsSha256) {
+        errors.push('El hash collectionsSha256 del manifiesto no coincide con las colecciones del respaldo.');
+      }
+      const mCounts = manifest.collectionCounts;
+      if (!mCounts || typeof mCounts !== 'object' || Array.isArray(mCounts)) {
+        errors.push('El manifiesto de exportación no incluye el objeto obligatorio collectionCounts.');
+      } else {
+        for (const colName of REQUIRED_BACKUP_COLLECTIONS) {
+          if (typeof collectionCounts[colName] === 'number' && mCounts[colName] !== collectionCounts[colName]) {
+            errors.push(
+              `El conteo de "${colName}" en el manifiesto (${mCounts[colName]}) no coincide con el respaldo (${collectionCounts[colName]}).`
+            );
+          }
+        }
+      }
+
+      if (errors.length === manifestErrorsBefore) {
+        provenanceVerified = true;
+      }
     }
   }
 
@@ -380,6 +561,9 @@ export function verifyReconciliationBackup({
       errors,
       fileSha256,
       byteLength,
+      provenanceVerified: false,
+      provenanceVerifiedBy: 'none',
+      cryptographicOriginSignature: false,
     };
   }
 
@@ -390,10 +574,16 @@ export function verifyReconciliationBackup({
     projectId: backupProjectId,
     databaseId: backupDatabaseId,
     createdAt: new Date(createdAtMs).toISOString(),
+    exportedAt: exportedAtIso,
+    verifiedAt,
+    exportSource,
     byteLength,
     fileSha256,
     collectionsSha256,
     collectionCounts,
+    provenanceVerified,
+    provenanceVerifiedBy: provenanceVerified ? 'export_manifest_checksum' : 'none',
+    cryptographicOriginSignature: false,
   };
 }
 
@@ -410,13 +600,26 @@ export function buildReconciliationManifest({
   return {
     manifestVersion: 1,
     generatedAt: nowIso,
+    verifiedAt: backupVerification.verifiedAt || nowIso,
+    exportedAt: backupVerification.exportedAt || backupVerification.createdAt,
     mode: dryRun ? 'dry-run' : 'apply',
     dryRun: Boolean(dryRun),
     projectId: backupVerification.projectId,
     databaseId: backupVerification.databaseId,
+    backupFileSha256: backupVerification.fileSha256,
+    collectionsSha256: backupVerification.collectionsSha256,
+    collectionCounts: backupVerification.collectionCounts,
+    validationResult: {
+      ok: Boolean(backupVerification.ok),
+      provenanceVerified: Boolean(backupVerification.provenanceVerified),
+      provenanceVerifiedBy: backupVerification.provenanceVerifiedBy || 'none',
+      exportSource: backupVerification.exportSource || null,
+      cryptographicOriginSignature: false,
+    },
     backup: {
       fileName: backupVerification.backupFileName || '',
       createdAt: backupVerification.createdAt,
+      exportedAt: backupVerification.exportedAt || backupVerification.createdAt,
       byteLength: backupVerification.byteLength,
       fileSha256: backupVerification.fileSha256,
       collectionsSha256: backupVerification.collectionsSha256,
