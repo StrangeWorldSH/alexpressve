@@ -99,7 +99,9 @@ export const MerchantFiscalPanel: React.FC<{
 }> = ({ merchant, subOrders }) => {
   const effectiveStatus = merchant.fiscalStatus || merchant.seniatStatus || 'pending';
   const statusMeta = getCanonicalStatusMeta(effectiveStatus);
-  const [newDocType, setNewDocType] = useState<DocType>(merchant.docType || 'RIF');
+  const [newDocType, setNewDocType] = useState<DocType>(
+    merchant.docType === 'CEDULA' ? 'CEDULA' : 'RIF'
+  );
   const [newDocNumber, setNewDocNumber] = useState(merchant.docNumber || '');
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -383,7 +385,10 @@ export const AdminFiscalPanel: React.FC<{
     if (selectedMerchant.docType !== 'RIF') {
       setActionFeedback({
         kind: 'err',
-        text: 'Este flujo es exclusivo para comercios registrados con RIF. Las cuentas con Cédula se revisan en la sección de verificación de identidad.',
+        text:
+          selectedMerchant.docType === 'CEDULA'
+            ? 'Este flujo es exclusivo para comercios registrados con RIF. Las cuentas con Cédula se revisan en la sección de verificación de identidad.'
+            : 'Este comercio tiene un tipo de documento ausente o no reconocido. Corrige el registro antes de ejecutar una revisión fiscal de RIF.',
       });
       return;
     }
@@ -704,7 +709,9 @@ export const AdminFiscalPanel: React.FC<{
 
             {selectedMerchant.docType !== 'RIF' && (
               <p className="text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
-                Este comercio está registrado con Cédula ({selectedMerchant.docNumber}). El flujo de revisión fiscal es exclusivo para documentos tipo RIF.
+                {selectedMerchant.docType === 'CEDULA'
+                  ? `Este comercio está registrado con Cédula (${selectedMerchant.docNumber}). El flujo de revisión fiscal es exclusivo para documentos tipo RIF.`
+                  : `Este comercio tiene un tipo de documento ausente o no reconocido (${selectedMerchant.docNumber || 'sin documento'}). El flujo de revisión fiscal permanece bloqueado hasta regularizar tipo_documento.`}
               </p>
             )}
 

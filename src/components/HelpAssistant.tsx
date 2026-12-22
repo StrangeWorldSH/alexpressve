@@ -39,19 +39,19 @@ import {
 import type {
   AiMediaAttachment,
   BuyerAccount,
-  DocType,
   HelpChatMessage,
   MerchantAccount,
   SupportChatMessage,
   SupportChatSession,
   SupportTicket,
   SupportTicketMessage,
+  StoredMerchantDocType,
   TicketPriority,
 } from '../types';
 
 interface HelpAssistantProps {
   screen: 'auth' | 'dashboard' | 'buyer' | 'admin';
-  docType?: DocType;
+  docType?: StoredMerchantDocType;
   isAndroid: boolean;
   merchant?: MerchantAccount | null;
   buyer?: BuyerAccount | null;
@@ -528,7 +528,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         verified: Boolean(merchant?.verified || buyer?.kycStatus === 'approved'),
         suspended: Boolean(merchant?.suspended || buyer?.suspended),
         storeSlug: merchant?.slug,
-        docType: merchant?.docType || 'CEDULA',
+        docType: merchant?.docType === 'RIF' || merchant?.docType === 'CEDULA' ? merchant.docType : 'CEDULA',
         contextSummary: merchant
           ? `Tienda ${merchant.storeName} (${merchant.docNumber})`
           : `Comprador ${buyer?.fullName} (KYC: ${buyer?.kycStatus})`,
@@ -638,7 +638,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         context: {
           screen,
           userRole: activeUserRole,
-          docType,
+          docType: docType === 'RIF' || docType === 'CEDULA' ? docType : undefined,
           isAndroid,
           adminPanel: screen === 'admin' ? true : undefined,
         },

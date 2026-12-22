@@ -6,8 +6,13 @@ on:
     branches: ['main', 'master']
     paths:
       - 'server.ts'
+      - 'server/**'
+      - 'scripts/run-prod.mjs'
       - 'Dockerfile'
+      - '.dockerignore'
       - 'package.json'
+      - 'package-lock.json'
+      - 'firebase-applet-config.json'
       - 'src/lib/commission.ts'
       - 'src/lib/venezuela.ts'
       - 'src/types.ts'
@@ -23,26 +28,55 @@ env:
 
 jobs:
   deploy-backend:
-    if: ${{ secrets.GCP_SA_KEY != '' }}
     runs-on: ubuntu-latest
     steps:
+      - name: Check Cloud Run credentials availability
+        id: check-creds
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+        run: |
+          if [ -z "${GCP_SA_KEY}" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Secret GCP_SA_KEY no está configurado en GitHub Actions. Se omite el despliegue a Cloud Run."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: steps.check-creds.outputs.configured == 'true'
         uses: actions/checkout@v4
 
+      - name: Setup Node.js
+        if: steps.check-creds.outputs.configured == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies and verify before deploy
+        if: steps.check-creds.outputs.configured == 'true'
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps || npm install --legacy-peer-deps --no-audit --no-fund
+          else
+            npm install --legacy-peer-deps --no-audit --no-fund
+          fi
+          npm run lint:rules
+          npm run lint
+          npm test
+          npm run test:security
+
       - name: Authenticate to Google Cloud
+        if: steps.check-creds.outputs.configured == 'true'
         uses: google-github-actions/auth@v2
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
 
       - name: Setup Cloud SDK
+        if: steps.check-creds.outputs.configured == 'true'
         uses: google-github-actions/setup-gcloud@v2
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
       - name: Prepare Cloud Run env file safely
+        if: steps.check-creds.outputs.configured == 'true'
         env:
           GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
@@ -62,6 +96,11 @@ jobs:
           KYC_PROVIDER_API_URL: ${{ secrets.KYC_PROVIDER_API_URL }}
           KYC_PROVIDER_API_KEY: ${{ secrets.KYC_PROVIDER_API_KEY }}
           KYC_WEBHOOK_SECRET: ${{ secrets.KYC_WEBHOOK_SECRET }}
+          TURNSTILE_SECRET: ${{ secrets.TURNSTILE_SECRET }}
+          TURNSTILE_HOSTNAMES: ${{ secrets.TURNSTILE_HOSTNAMES }}
+          IDENTITY_HMAC_SECRET: ${{ secrets.IDENTITY_HMAC_SECRET }}
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          BOOTSTRAP_SUPER_ADMIN_EMAIL: ${{ secrets.BOOTSTRAP_SUPER_ADMIN_EMAIL }}
           ALLOWED_ORIGINS: ${{ secrets.ALLOWED_ORIGINS }}
           VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
           VITE_GOOGLE_MAPS_API_KEY: ${{ secrets.VITE_GOOGLE_MAPS_API_KEY }}
@@ -75,7 +114,9 @@ jobs:
               'CEREBRAS_API_KEYS','CEREBRAS_API_KEY',
               'GOOGLE_MAPS_API_KEY','ADMIN_PAYMENT_ACCESS_KEY','AL_CAMBIO_API_URL','AL_CAMBIO_API_TOKEN',
               'KYC_PROVIDER_NAME','KYC_PROVIDER_API_URL','KYC_PROVIDER_API_KEY',
-              'KYC_WEBHOOK_SECRET','ALLOWED_ORIGINS','VITE_API_BASE_URL',
+              'KYC_WEBHOOK_SECRET','TURNSTILE_SECRET','TURNSTILE_HOSTNAMES',
+              'IDENTITY_HMAC_SECRET','FIREBASE_SERVICE_ACCOUNT_JSON','BOOTSTRAP_SUPER_ADMIN_EMAIL',
+              'ALLOWED_ORIGINS','VITE_API_BASE_URL',
               'VITE_GOOGLE_MAPS_API_KEY','VITE_WEB_PUSH_VAPID_PUBLIC_KEY'
             ];
             const lines = ['NODE_ENV: \"production\"'];
@@ -83,10 +124,11 @@ jobs:
               const v = (process.env[k] || '').trim();
               if (v) lines.push(k + ': ' + JSON.stringify(v));
             }
-            fs.writeFileSync('/tmp/cloudrun-env.yaml', lines.join('\n') + '\n');
+            fs.writeFileSync('/tmp/cloudrun-env.yaml', lines.join('\n') + '\n', { mode: 0o600 });
           "
 
       - name: Deploy Express + AI Backend to Cloud Run
+        if: steps.check-creds.outputs.configured == 'true'
         run: |
           gcloud run deploy "$CLOUD_RUN_SERVICE" \
             --source . \
@@ -95,4 +137,7 @@ jobs:
             --allow-unauthenticated \
             --port 8080 \
             --env-vars-file /tmp/cloudrun-env.yaml
-          rm -f /tmp/cloudrun-env.yaml
+
+      - name: Clean temporary env file
+        if: always()
+        run: rm -f /tmp/cloudrun-env.yaml

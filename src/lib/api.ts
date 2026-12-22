@@ -85,7 +85,11 @@ import {
   type GroundedStatsSummary,
   type GroundedStructuredCatalog,
 } from './localAiEngine';
-import { isInsideVenezuela } from './venezuela';
+import {
+  isInsideVenezuela,
+  resolveStoredMerchantDocType,
+  sanitizeVerificationSeniatStatus,
+} from './venezuela';
 import type {
   AccountApprovalStatus,
   AccountCreationRequest,
@@ -1596,9 +1600,10 @@ function mapFirestoreMerchant(
   data: Record<string, unknown>,
   devices: DeviceRecord[]
 ): MerchantAccount {
-  const rawDocType = String(data.tipo_documento || data.docType || '').toUpperCase();
-  const docType: DocType =
-    rawDocType === 'CEDULA' || data.tipo_comercio === 'PEQUENO_NEGOCIO' ? 'CEDULA' : 'RIF';
+  const docType = resolveStoredMerchantDocType(
+    data.tipo_documento ?? data.docType,
+    data.tipo_comercio
+  );
   const lat = typeof data.ubicacion_lat === 'number' ? data.ubicacion_lat : null;
   const lng = typeof data.ubicacion_lng === 'number' ? data.ubicacion_lng : null;
   const location: StoreLocation | null =
@@ -1831,7 +1836,7 @@ function mapMerchantVerificationRequest(id: string, d: Record<string, unknown>):
         : d.tipo_solicitud === 'verificacion_identidad'
           ? 'verificacion_identidad'
           : 'verificacion_rif_identidad',
-    docType: String(d.tipo_documento || '').toUpperCase() === 'CEDULA' ? 'CEDULA' : 'RIF',
+    docType: resolveStoredMerchantDocType(d.tipo_documento, d.tipo_comercio),
     docNumber: String(d.rif_cedula || ''),
     seniatStatus: String(d.seniat_status || 'valid_format_seniat_unreachable'),
     seniatTaxpayerName:
@@ -3288,6 +3293,13 @@ export async function submitMerchantVerificationToAdmin(payload: {
     },
   };
 
+  if (payload.merchant.docType !== 'RIF' && payload.merchant.docType !== 'CEDULA') {
+    throw new Error(
+      'Tu cuenta tiene un tipo de documento no válido o sin definir. Contacta a soporte antes de reenviar documentación.'
+    );
+  }
+  const safeSeniatStatus = sanitizeVerificationSeniatStatus(payload.merchant.seniatStatus);
+
   let createdReqId = '';
   try {
     const reqRef = await addDoc(collection(db, COLLECTIONS.MERCHANT_VERIFICATIONS), {
@@ -3299,7 +3311,7 @@ export async function submitMerchantVerificationToAdmin(payload: {
         payload.merchant.docType === 'RIF' ? 'verificacion_rif_identidad' : 'verificacion_identidad',
       tipo_documento: payload.merchant.docType,
       rif_cedula: payload.merchant.docNumber.slice(0, 30),
-      seniat_status: payload.merchant.seniatStatus,
+      seniat_status: safeSeniatStatus,
       seniat_razon_social: (payload.merchant.seniatTaxpayerName || '').slice(0, 200),
       estado: 'pending_review',
       proveedor: 'human_admin_review',
@@ -4483,7 +4495,7 @@ export async function listActivePublicStores(): Promise<PublicStoreDirectoryItem
           merchantId: String(data.vendedor_uid || ''),
           slug: String(data.slug || d.id),
           storeName: String(data.nombre_tienda || 'Tienda'),
-          docType: data.tipo_documento === 'CEDULA' ? ('CEDULA' as const) : ('RIF' as const),
+          docType: resolveStoredMerchantDocType(data.tipo_documento, data.tipo_comercio),
           description: String(data.descripcion || ''),
           address: String(data.direccion || ''),
           location:
@@ -4535,7 +4547,7 @@ export async function loadPublicStoreBySlug(slug: string): Promise<{
       merchantId: vendedorUid,
       storeName: String(data.nombre_tienda || 'Tienda'),
       slug: cleanSlug,
-      docType: data.tipo_documento === 'CEDULA' ? 'CEDULA' : 'RIF',
+      docType: resolveStoredMerchantDocType(data.tipo_documento, data.tipo_comercio),
       seniatStatus: (data.seniat_status as PublicStorePreview['seniatStatus']) || 'valid_format_seniat_unreachable',
       description: String(data.descripcion || ''),
       website: String(data.pagina_web || ''),

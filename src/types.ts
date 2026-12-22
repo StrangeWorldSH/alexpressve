@@ -1,6 +1,7 @@
 export type AppModule = 'compradores' | 'comercios' | 'admin';
 
 export type DocType = 'RIF' | 'CEDULA';
+export type StoredMerchantDocType = DocType | 'UNKNOWN';
 export type UserRole = 'comprador' | 'vendedor' | 'admin' | 'super_admin';
 
 export type BuyerKycStatus = 'unverified' | 'pending_review' | 'approved' | 'rejected';
@@ -144,7 +145,7 @@ export interface MerchantAccount {
   sellerName: string;
   storeName: string;
   slug: string;
-  docType: DocType;
+  docType: StoredMerchantDocType;
   docNumber: string;
   seniatStatus:
     | 'verified_seniat'
@@ -250,7 +251,7 @@ export interface MerchantVerificationRequest {
   storeName: string;
   slug: string;
   requestType: 'verificacion_rif_identidad' | 'verificacion_identidad' | 'actualizacion_a_rif';
-  docType: DocType;
+  docType: StoredMerchantDocType;
   docNumber: string;
   seniatStatus: string;
   seniatTaxpayerName?: string;
@@ -399,7 +400,7 @@ export interface PublicStorePreview {
   merchantId: string;
   storeName: string;
   slug: string;
-  docType: DocType;
+  docType: StoredMerchantDocType;
   seniatStatus: MerchantAccount['seniatStatus'];
   description: string;
   website: string;
@@ -425,7 +426,7 @@ export interface PublicStoreDirectoryItem {
   merchantId: string;
   slug: string;
   storeName: string;
-  docType: DocType;
+  docType: StoredMerchantDocType;
   description: string;
   address: string;
   location: StoreLocation | null;

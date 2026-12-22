@@ -34,10 +34,12 @@ jobs:
             npm install --legacy-peer-deps --no-audit --no-fund
           fi
 
-      - name: Run domain tests & typecheck
+      - name: Run rules lint, typecheck, domain & security tests
         run: |
-          npm test
+          npm run lint:rules
           npm run lint
+          npm test
+          npm run test:security
 
       - name: Build Vite production bundle
         env:
@@ -50,6 +52,9 @@ jobs:
           npm run build
           cp dist/index.html dist/404.html
           touch dist/.nojekyll
+
+      - name: Verify public dist artifact safety
+        run: npm run verify:dist
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

@@ -2426,3 +2426,76 @@ test('Rules & source invariants: backend-only signup, locked internal collection
   const fiscalPanels = fs.readFileSync('src/components/FiscalPanels.tsx', 'utf8');
   assert.equal(fiscalPanels.includes("selectedMerchant.docType !== 'RIF'"), true, 'AdminFiscalPanel must guard RIF review actions for non-RIF merchants');
 });
+
+test('Compatibility & CI hygiene: strict stored docType, verified-merchant resubmission sanitization, clean public/, valid workflows', async () => {
+  const { resolveStoredMerchantDocType, sanitizeVerificationSeniatStatus } = await import(
+    '../src/lib/venezuela.ts'
+  );
+
+  // Strict docType resolution (never silently defaults missing/unknown to RIF)
+  assert.equal(resolveStoredMerchantDocType('RIF'), 'RIF');
+  assert.equal(resolveStoredMerchantDocType(' rif '), 'RIF');
+  assert.equal(resolveStoredMerchantDocType('CEDULA'), 'CEDULA');
+  assert.equal(resolveStoredMerchantDocType('cedula'), 'CEDULA');
+  assert.equal(resolveStoredMerchantDocType(undefined, 'PEQUENO_NEGOCIO'), 'CEDULA');
+  assert.equal(resolveStoredMerchantDocType('', 'PEQUENO_NEGOCIO'), 'CEDULA');
+  assert.equal(resolveStoredMerchantDocType(null, 'PEQUENO_NEGOCIO'), 'CEDULA');
+  assert.equal(resolveStoredMerchantDocType('PASAPORTE', 'PEQUENO_NEGOCIO'), 'UNKNOWN');
+  assert.equal(resolveStoredMerchantDocType(undefined, 'SUPERMERCADO_GRANDE'), 'UNKNOWN');
+  assert.equal(resolveStoredMerchantDocType('', undefined), 'UNKNOWN');
+  assert.equal(resolveStoredMerchantDocType(null), 'UNKNOWN');
+  assert.equal(resolveStoredMerchantDocType(123), 'UNKNOWN');
+  assert.equal(resolveStoredMerchantDocType(['RIF']), 'UNKNOWN');
+  assert.equal(resolveStoredMerchantDocType({ value: 'RIF' }), 'UNKNOWN');
+  assert.equal(resolveStoredMerchantDocType('PASAPORTE'), 'UNKNOWN');
+
+  // Verification resubmission seniat_status sanitization (prevents permission-denied for verified merchants)
+  assert.equal(sanitizeVerificationSeniatStatus('verified'), 'pending');
+  assert.equal(sanitizeVerificationSeniatStatus('verified_seniat'), 'pending');
+  assert.equal(sanitizeVerificationSeniatStatus('verified_web_records'), 'pending');
+  assert.equal(sanitizeVerificationSeniatStatus('VERIFIED'), 'pending');
+  assert.equal(sanitizeVerificationSeniatStatus(''), 'pending');
+  assert.equal(sanitizeVerificationSeniatStatus(null), 'pending');
+  assert.equal(sanitizeVerificationSeniatStatus('x'.repeat(61)), 'pending');
+  assert.equal(sanitizeVerificationSeniatStatus('pending'), 'pending');
+  assert.equal(sanitizeVerificationSeniatStatus('manual_review'), 'manual_review');
+
+  // Old insecure rules & internal logs must NOT exist inside public/
+  assert.equal(fs.existsSync('public/assets/aistudio/firestore_5ebb4ed9.rules'), false);
+  assert.equal(fs.existsSync('public/assets/aistudio/logs_807fa1bd.txt'), false);
+  assert.equal(fs.existsSync('public/assets/aistudio/index_4479a787.html'), false);
+  assert.equal(fs.existsSync('public/assets/aistudio/package_14dc4f81.json'), false);
+  assert.equal(fs.existsSync('public/assets/aistudio/package-lock_6fda5cf7.json'), false);
+  assert.equal(fs.existsSync('public/assets/aistudio/main_635eef9f.js'), false);
+  // Active brand logo must remain intact
+  assert.equal(fs.existsSync('public/assets/aistudio/favicon_36039323.jpeg'), true);
+
+  // deploy-backend.yml must NOT use secrets in job-level if: expression (GitHub Actions parse error)
+  const deployBackend = fs.readFileSync('.github/workflows/deploy-backend.yml', 'utf8');
+  assert.equal(/if:\s*\$\{\{\s*secrets\./.test(deployBackend), false);
+  assert.equal(deployBackend.includes("if: always()"), true);
+  assert.equal(deployBackend.includes("'server/**'"), true);
+  assert.equal(deployBackend.includes('TURNSTILE_SECRET'), true);
+  assert.equal(deployBackend.includes('IDENTITY_HMAC_SECRET'), true);
+  assert.equal(deployBackend.includes('FIREBASE_SERVICE_ACCOUNT_JSON'), true);
+
+  // ci.yml must execute rules lint, TypeScript, domain tests, security tests, Vite build, and dist check
+  const ciYml = fs.readFileSync('.github/workflows/ci.yml', 'utf8');
+  for (const required of ['npm run lint:rules', 'npm run lint', 'npm test', 'npm run test:security', 'npm run build', 'npm run verify:dist']) {
+    assert.equal(ciYml.includes(required), true, `ci.yml must include ${required}`);
+  }
+  const deployPagesYml = fs.readFileSync('.github/workflows/deploy.yml', 'utf8');
+  assert.equal(deployPagesYml.includes('npm run verify:dist'), true);
+  assert.equal(deployPagesYml.includes('npm run test:security'), true);
+  assert.equal(deployPagesYml.includes('npm run lint:rules'), true);
+
+  // src/lib/api.ts submitMerchantVerificationToAdmin must sanitize seniat_status and reject non-RIF/CEDULA docType
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  const submitStart = apiCode.indexOf('export async function submitMerchantVerificationToAdmin');
+  const submitEnd = apiCode.indexOf('export async function upgradeMerchantToRif', submitStart);
+  const submitBlock = apiCode.slice(submitStart, submitEnd);
+  assert.equal(submitBlock.includes('sanitizeVerificationSeniatStatus('), true);
+  assert.equal(submitBlock.includes("payload.merchant.docType !== 'RIF' && payload.merchant.docType !== 'CEDULA'"), true);
+  assert.equal(apiCode.includes("resolveStoredMerchantDocType("), true);
+});
+

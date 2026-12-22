@@ -36,6 +36,11 @@ if (fs.existsSync(tsxCli)) {
   });
 }
 
+child.on('error', (err) => {
+  console.error('[run-prod] No se pudo iniciar el servidor backend con tsx:', err.message);
+  process.exit(1);
+});
+
 child.on('exit', (code) => {
   process.exit(code ?? 0);
 });

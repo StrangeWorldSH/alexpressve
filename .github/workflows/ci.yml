@@ -2,9 +2,9 @@ name: CI - AlExpressVE
 
 on:
   pull_request:
-    branches: ['main']
+    branches: ['main', 'master']
   push:
-    branches: ['ai/groq-only']
+    branches: ['main', 'master', 'security/phase-2-hardening', 'ai/groq-only']
 
 permissions:
   contents: read
@@ -22,13 +22,32 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies
-        run: npm install --legacy-peer-deps --no-audit --no-fund
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --legacy-peer-deps || npm install --legacy-peer-deps --no-audit --no-fund
+          else
+            npm install --legacy-peer-deps --no-audit --no-fund
+          fi
+
+      - name: Lint Firestore rules (ANTLR4 syntax)
+        run: npm run lint:rules
+
+      - name: Type-check (TypeScript)
+        run: npm run lint
 
       - name: Run domain tests
         run: npm test
 
-      - name: Type-check
-        run: npm run lint
+      - name: Run security and backend tests
+        run: npm run test:security
 
-      - name: Build production app
+      - name: Build production app (Vite)
         run: npm run build
+
+      - name: Verify public dist artifact safety
+        run: npm run verify:dist
+
+      - name: Emulator test note
+        run: |
+          echo "Nota: Las pruebas dinámicas con Firebase Emulator Suite no se ejecutan en este job."
+          echo "Para ejecutarlas localmente o en CI con Java 17+: npx firebase emulators:exec --only firestore,storage \"npm run test:emulator\""
