@@ -833,10 +833,13 @@ export async function executeAdminReviewRifTransaction(params: {
       throw notFound;
     }
     const existing = merchantSnap.data() || {};
-    const storedDocType = String(existing.tipo_documento || '').trim().toUpperCase();
-    if (storedDocType && storedDocType !== 'RIF') {
+    const storedDocType =
+      typeof existing.tipo_documento === 'string'
+        ? existing.tipo_documento.trim().toUpperCase()
+        : '';
+    if (storedDocType !== 'RIF') {
       const err = new Error(
-        'El comercio no está registrado con documento tipo RIF. Usa el flujo de revisión de identidad correspondiente.'
+        'El comercio no está registrado explícitamente con documento tipo RIF. Usa el flujo de revisión de identidad correspondiente.'
       ) as Error & { httpStatus?: number };
       err.httpStatus = 400;
       throw err;

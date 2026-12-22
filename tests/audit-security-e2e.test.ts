@@ -1395,6 +1395,149 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
   assert.equal(db.store.get(`comercios_alexpress/${emptyDocMerchantUid}`)?.fiscal_estado, 'pending');
 });
 
+test('RIF review strict stored tipo_documento enforcement: requires explicit RIF, rejects CEDULA/absent/undefined/null/empty/unknown/non-string with zero mutation or audit', async () => {
+  const db = new TransactionalMemoryDb();
+  const validRif = makeValidRif('J', '40777888');
+  const authorizeAdmin = makeTokenAuthorizer({
+    tok_admin: { uid: 'admin_strict_1', email: 'admin@alexpressve.example', emailVerified: true, admin: true },
+  });
+
+  // Positive cases: explicit 'RIF' and whitespace/lowercase normalized ' rif '
+  const allowedCases: Array<{ id: string; data: Record<string, unknown> }> = [
+    {
+      id: 'merchant_explicit_rif',
+      data: {
+        uid: 'merchant_explicit_rif',
+        tipo_documento: 'RIF',
+        rif_cedula: validRif,
+        fiscal_estado: 'pending',
+        seniat_status: 'pending',
+      },
+    },
+    {
+      id: 'merchant_normalized_rif',
+      data: {
+        uid: 'merchant_normalized_rif',
+        tipo_documento: '  rif  ',
+        rif_cedula: validRif,
+        fiscal_estado: 'pending',
+        seniat_status: 'pending',
+      },
+    },
+  ];
+  for (const okCase of allowedCases) {
+    db.store.set(`comercios_alexpress/${okCase.id}`, okCase.data);
+    const res = await executeAdminReviewRifTransaction({
+      idToken: 'tok_admin',
+      authorizeAdmin,
+      merchantUid: okCase.id,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      action: 'approve',
+      newStatus: 'verified',
+      source: 'admin_manual_review',
+      manualReviewConfirmed: true,
+      reference: `REF-OK-${okCase.id}`,
+      identityHmacSecret: TEST_HMAC_SECRET,
+      auditId: `audit_ok_${okCase.id}`,
+      db,
+    });
+    assert.equal(res.newStatus, 'verified');
+    assert.equal(res.officialVerification, false);
+    assert.equal(db.store.get(`comercios_alexpress/${okCase.id}`)?.fiscal_estado, 'verified');
+    assert.ok(db.store.has(`auditoria_fiscal_rif/audit_ok_${okCase.id}`));
+  }
+
+  // Rejected cases: client always attempts docType: 'RIF' and action: 'approve',
+  // yet Firestore does NOT explicitly store tipo_documento === 'RIF'.
+  const rejectedCases: Array<{ id: string; label: string; data: Record<string, unknown> }> = [
+    {
+      id: 'm_stored_cedula',
+      label: 'CEDULA',
+      data: { uid: 'm_stored_cedula', tipo_documento: 'CEDULA', rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+    {
+      id: 'm_absent_field',
+      label: 'missing field',
+      data: { uid: 'm_absent_field', rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+    {
+      id: 'm_undefined_field',
+      label: 'undefined',
+      data: { uid: 'm_undefined_field', tipo_documento: undefined, rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+    {
+      id: 'm_null_field',
+      label: 'null',
+      data: { uid: 'm_null_field', tipo_documento: null, rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+    {
+      id: 'm_empty_string',
+      label: 'empty string',
+      data: { uid: 'm_empty_string', tipo_documento: '', rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+    {
+      id: 'm_whitespace_string',
+      label: 'whitespace string',
+      data: { uid: 'm_whitespace_string', tipo_documento: '   ', rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+    {
+      id: 'm_unknown_string',
+      label: 'unknown string (PASAPORTE)',
+      data: { uid: 'm_unknown_string', tipo_documento: 'PASAPORTE', rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+    {
+      id: 'm_non_string_number',
+      label: 'number (123)',
+      data: { uid: 'm_non_string_number', tipo_documento: 123, rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+    {
+      id: 'm_non_string_bool',
+      label: 'boolean (true)',
+      data: { uid: 'm_non_string_bool', tipo_documento: true, rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+    {
+      id: 'm_non_string_array',
+      label: "array (['RIF'])",
+      data: { uid: 'm_non_string_array', tipo_documento: ['RIF'], rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+    {
+      id: 'm_non_string_object',
+      label: 'object ({ toString: () => RIF })',
+      data: { uid: 'm_non_string_object', tipo_documento: { value: 'RIF' }, rif_cedula: validRif, fiscal_estado: 'pending', seniat_status: 'pending' },
+    },
+  ];
+
+  for (const tc of rejectedCases) {
+    db.store.set(`comercios_alexpress/${tc.id}`, tc.data);
+    const auditId = `audit_reject_${tc.id}`;
+    await assert.rejects(
+      executeAdminReviewRifTransaction({
+        idToken: 'tok_admin',
+        authorizeAdmin,
+        merchantUid: tc.id,
+        rifNormalized: validRif,
+        docType: 'RIF',
+        action: 'approve',
+        newStatus: 'verified',
+        source: 'admin_manual_review',
+        manualReviewConfirmed: true,
+        reference: `REF-REJECT-${tc.id}`,
+        identityHmacSecret: TEST_HMAC_SECRET,
+        auditId,
+        db,
+      }),
+      (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 400,
+      `Expected HTTP 400 for stored tipo_documento=${tc.label}`
+    );
+    const storedAfter = db.store.get(`comercios_alexpress/${tc.id}`);
+    assert.equal(storedAfter?.fiscal_estado, 'pending', `fiscal_estado must stay pending for ${tc.label}`);
+    assert.equal(storedAfter?.seniat_status, 'pending', `seniat_status must stay pending for ${tc.label}`);
+    assert.equal(storedAfter?.fiscal_verificado_por_uid, undefined, `must not record verifier uid for ${tc.label}`);
+    assert.equal(db.store.has(`auditoria_fiscal_rif/${auditId}`), false, `must not create audit entry for ${tc.label}`);
+  }
+});
+
 // =========================================================================
 // 3b. REPRESENTATIVE CEDULA UNIQUENESS & MERCHANT RESUBMISSION
 // =========================================================================
