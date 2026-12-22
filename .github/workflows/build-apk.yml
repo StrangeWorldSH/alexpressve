@@ -35,7 +35,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
+
+      - name: Setup Bun (single package manager)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
@@ -46,31 +50,69 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install dependencies and Capacitor Android plugins
+      - name: Verify bun.lock and install strictly
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install --no-audit --no-fund
+          if [ ! -f bun.lock ]; then
+            echo "::error::Falta bun.lock en la raíz del repositorio. La instalación reproducible está bloqueada."
+            exit 1
           fi
-          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android @capacitor/geolocation @capacitor/camera @capacitor/app @capacitor/push-notifications
+          bun install --frozen-lockfile
+
+      - name: Verify pinned Capacitor dependencies in package.json and bun.lock
+        run: |
+          node -e "
+            const fs = require('fs');
+            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+            const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+            const lock = fs.readFileSync('bun.lock', 'utf8');
+            const required = [
+              '@capacitor/core',
+              '@capacitor/cli',
+              '@capacitor/android',
+              '@capacitor/geolocation',
+              '@capacitor/camera',
+              '@capacitor/app',
+              '@capacitor/push-notifications',
+            ];
+            const exactSemver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+            const errors = [];
+            for (const name of required) {
+              const ver = deps[name];
+              if (!ver) {
+                errors.push('Falta ' + name + ' en package.json');
+              } else if (!exactSemver.test(String(ver))) {
+                errors.push(name + ' debe tener versión exacta fijada (actual: ' + ver + ')');
+              }
+              if (!lock.includes('\"' + name + '\"')) {
+                errors.push('Falta ' + name + ' en bun.lock');
+              }
+            }
+            if (errors.length > 0) {
+              console.error('::error::Compilación APK bloqueada: dependencias de Capacitor no están fijadas en package.json/bun.lock.');
+              for (const e of errors) console.error('  - ' + e);
+              process.exit(1);
+            }
+          "
 
       - name: Build production web bundle
         env:
           VITE_DEFAULT_MODULE: ${{ inputs.modulo }}
           VITE_API_BASE_URL: https://alexpressve-backend.onrender.com
           VITE_PUBLIC_WEB_URL: https://alexpressve-backend.onrender.com
-        run: npm run build
+        run: bun run build
+
+      - name: Verify public dist artifact safety
+        run: bun run verify:dist
 
       - name: Initialize and sync Capacitor Android with google-services.json
         run: |
           if [ ! -d "android" ]; then
-            npx cap add android
+            bunx cap add android
           fi
           if [ -f "google-services.json" ] && [ -d "android/app" ]; then
             cp google-services.json android/app/google-services.json
           fi
-          npx cap sync android
+          bunx cap sync android
 
       - name: Configure AndroidManifest permissions
         run: |

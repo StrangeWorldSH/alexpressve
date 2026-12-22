@@ -21,33 +21,38 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install dependencies
+      - name: Setup Bun (single package manager)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - name: Verify bun.lock and install strictly
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --legacy-peer-deps
-          else
-            npm install --legacy-peer-deps --no-audit --no-fund
+          if [ ! -f bun.lock ]; then
+            echo "::error::Falta bun.lock en la raíz del repositorio. La instalación reproducible está bloqueada."
+            exit 1
           fi
+          bun install --frozen-lockfile
 
       - name: Lint Firestore rules (ANTLR4 syntax)
-        run: npm run lint:rules
+        run: bun run lint:rules
 
       - name: Type-check (TypeScript)
-        run: npm run lint
+        run: bun run lint
 
       - name: Run domain tests
-        run: npm test
+        run: bun run test
 
       - name: Run security and backend tests
-        run: npm run test:security
+        run: bun run test:security
 
       - name: Build production app (Vite)
-        run: npm run build
+        run: bun run build
 
       - name: Verify public dist artifact safety
-        run: npm run verify:dist
+        run: bun run verify:dist
 
       - name: Emulator test note
         run: |
           echo "Nota: Las pruebas dinámicas con Firebase Emulator Suite no se ejecutan en este job."
-          echo "Para ejecutarlas localmente o en CI con Java 17+: npx firebase emulators:exec --only firestore,storage \"npm run test:emulator\""
+          echo "Para ejecutarlas localmente o en CI con Java 17+: npx firebase emulators:exec --only firestore,storage \"bun run test:emulator\""

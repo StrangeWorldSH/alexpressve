@@ -3,7 +3,7 @@ services:
     name: alexpressve-backend
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
+    buildCommand: test -f bun.lock && bun install --frozen-lockfile && bun run build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:

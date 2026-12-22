@@ -2484,31 +2484,47 @@ test('Compatibility & CI hygiene: strict stored docType, verified-merchant resub
   assert.equal(deployBackend.includes('IDENTITY_HMAC_SECRET'), true);
   assert.equal(deployBackend.includes('FIREBASE_SERVICE_ACCOUNT_JSON'), true);
 
-  // Zero silent `npm ci || npm install` fallbacks across all workflows and Dockerfile
+  // Single package manager (Bun 1.4.5 + bun.lock --frozen-lockfile) and ZERO npm install/npm ci fallbacks across workflows, Dockerfile, and render.yaml
   for (const wfPath of [
     '.github/workflows/deploy-backend.yml',
     '.github/workflows/ci.yml',
     '.github/workflows/deploy.yml',
     '.github/workflows/build-apk.yml',
     'Dockerfile',
+    'render.yaml',
   ]) {
     const content = fs.readFileSync(wfPath, 'utf8');
     assert.equal(
-      /npm\s+ci\b[^\n]*\|\|\s*npm\s+install\b/.test(content),
+      /\bnpm\s+install\b/.test(content),
       false,
-      `${wfPath} must NOT silently fall back from npm ci to npm install`
+      `${wfPath} must NOT contain npm install`
+    );
+    assert.equal(
+      /bun\s+install\s+--frozen-lockfile/.test(content),
+      true,
+      `${wfPath} must enforce bun install --frozen-lockfile`
+    );
+    assert.equal(
+      content.includes('bun.lock'),
+      true,
+      `${wfPath} must verify bun.lock explicitly`
     );
   }
+  const buildApkYml = fs.readFileSync('.github/workflows/build-apk.yml', 'utf8');
+  assert.equal(buildApkYml.includes('npm install --no-save @capacitor'), false);
+  assert.equal(buildApkYml.includes('exactSemver'), true);
 
   // ci.yml must execute rules lint, TypeScript, domain tests, security tests, Vite build, and dist check
   const ciYml = fs.readFileSync('.github/workflows/ci.yml', 'utf8');
-  for (const required of ['npm run lint:rules', 'npm run lint', 'npm test', 'npm run test:security', 'npm run build', 'npm run verify:dist']) {
+  for (const required of ['bun run lint:rules', 'bun run lint', 'bun run test', 'bun run test:security', 'bun run build', 'bun run verify:dist']) {
     assert.equal(ciYml.includes(required), true, `ci.yml must include ${required}`);
   }
   const deployPagesYml = fs.readFileSync('.github/workflows/deploy.yml', 'utf8');
-  assert.equal(deployPagesYml.includes('npm run verify:dist'), true);
-  assert.equal(deployPagesYml.includes('npm run test:security'), true);
-  assert.equal(deployPagesYml.includes('npm run lint:rules'), true);
+  assert.equal(deployPagesYml.includes('bun run verify:dist'), true);
+  assert.equal(deployPagesYml.includes('bun run test:security'), true);
+  assert.equal(deployPagesYml.includes('bun run lint:rules'), true);
+  assert.equal(/^\s*push:/m.test(deployPagesYml), true, 'deploy.yml push trigger must remain unchanged until authorized');
+  assert.equal(deployPagesYml.includes('puede publicar el frontend'), true);
 
   // src/lib/api.ts submitMerchantVerificationToAdmin must sanitize seniat_status and reject non-RIF/CEDULA docType
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
@@ -2519,63 +2535,210 @@ test('Compatibility & CI hygiene: strict stored docType, verified-merchant resub
   assert.equal(submitBlock.includes("payload.merchant.docType !== 'RIF' && payload.merchant.docType !== 'CEDULA'"), true);
   assert.equal(apiCode.includes("resolveStoredMerchantDocType("), true);
 
-  // Upgraded verify-dist-safety scanner: catches secrets without printing values, rejects forbidden/uninspected entries, avoids false positives
+  // Deep binary & archive verify-dist-safety scanner tests
   const { scanDirectoryForSecretsAndForbiddenFiles } = await import(
     '../scripts/verify-dist-safety.mjs'
   );
+  const zlibMod = await import('node:zlib');
+
+  function makePngChunk(type: string, data: Buffer): Buffer {
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const typeBuf = Buffer.from(type, 'ascii');
+    const crc = Buffer.alloc(4); // scanner validates structure/content, not CRC
+    return Buffer.concat([len, typeBuf, data, crc]);
+  }
+  function makeValidPng(extraChunks: Buffer[] = [], trailing = Buffer.alloc(0)): Buffer {
+    const magic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const ihdr = makePngChunk('IHDR', Buffer.from([0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+    const iend = makePngChunk('IEND', Buffer.alloc(0));
+    return Buffer.concat([magic, ihdr, ...extraChunks, iend, trailing]);
+  }
+  function makeValidJpeg(segments: Buffer[] = [], trailing = Buffer.alloc(0)): Buffer {
+    const soi = Buffer.from([0xff, 0xd8]);
+    const sos = Buffer.from([0xff, 0xda, 0x00, 0x03, 0x00, 0x00]);
+    const eoi = Buffer.from([0xff, 0xd9]);
+    return Buffer.concat([soi, ...segments, sos, eoi, trailing]);
+  }
+  function makeZip(entries: Array<{ name: string; data: Buffer; method?: number; encrypted?: boolean }>): Buffer {
+    const localParts: Buffer[] = [];
+    const cdParts: Buffer[] = [];
+    let offset = 0;
+    for (const e of entries) {
+      const nameBuf = Buffer.from(e.name, 'utf8');
+      const method = e.method ?? 0;
+      const compData = method === 8 ? zlibMod.deflateRawSync(e.data) : e.data;
+      const flags = e.encrypted ? 0x1 : 0;
+
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt16LE(flags, 6);
+      local.writeUInt16LE(method, 8);
+      local.writeUInt32LE(compData.length, 18);
+      local.writeUInt32LE(e.data.length, 22);
+      local.writeUInt16LE(nameBuf.length, 26);
+      localParts.push(local, nameBuf, compData);
+
+      const cd = Buffer.alloc(46);
+      cd.writeUInt32LE(0x02014b50, 0);
+      cd.writeUInt16LE(20, 4);
+      cd.writeUInt16LE(20, 6);
+      cd.writeUInt16LE(flags, 8);
+      cd.writeUInt16LE(method, 10);
+      cd.writeUInt32LE(compData.length, 20);
+      cd.writeUInt32LE(e.data.length, 24);
+      cd.writeUInt16LE(nameBuf.length, 28);
+      cd.writeUInt32LE(offset, 42);
+      cdParts.push(cd, nameBuf);
+
+      offset += local.length + nameBuf.length + compData.length;
+    }
+    const cdBuf = Buffer.concat(cdParts);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(entries.length, 8);
+    eocd.writeUInt16LE(entries.length, 10);
+    eocd.writeUInt32LE(cdBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...localParts, cdBuf, eocd]);
+  }
+
   const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'alexpressve-dist-scan-'));
   try {
-    // 1. Clean bundle + benign mention of TURNSTILE_SECRET + public AIza key + image asset => ok: true with infoWarning (value hidden)
+    // 1. Valid bundle + benign text + public AIza key + real PNG + real JPEG => ok: true with infoWarning (value hidden)
     const fakePublicKey = 'AIza' + 'B'.repeat(35);
     fs.writeFileSync(
       path.join(tmpDist, 'index.js'),
       `console.log("Falta configurar TURNSTILE_SECRET"); const k = "${fakePublicKey}";`,
       'utf8'
     );
-    fs.writeFileSync(path.join(tmpDist, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]));
+    fs.writeFileSync(path.join(tmpDist, 'logo.png'), makeValidPng());
+    fs.writeFileSync(path.join(tmpDist, 'photo.jpg'), makeValidJpeg());
     fs.writeFileSync(path.join(tmpDist, '.nojekyll'), '');
     const cleanScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
     assert.equal(cleanScan.ok, true);
     assert.equal(cleanScan.violations.length, 0);
     assert.equal(cleanScan.uninspected.length, 0);
+    assert.equal(cleanScan.binaryFilesDeepScanned, 2);
     assert.equal(cleanScan.infoWarnings.length, 1);
-    assert.equal(JSON.stringify(cleanScan).includes(fakePublicKey), false, 'Scanner must NEVER leak key value');
+    assert.equal(JSON.stringify(cleanScan).includes(fakePublicKey), false);
 
-    // 2. Synthetic secrets (AWS, Stripe live, hardcoded TURNSTILE_SECRET, DB URI, JWT, GOCSPX) => ok: false and values hidden
+    // 2. Synthetic secrets in JS => ok: false and values hidden
     const fakeAws = 'AKIA' + '1234567890ABCDEF';
     const fakeGoc = 'GOCSPX-' + 'x'.repeat(24);
     const fakeDbUri = 'postgres://admin:supersecretpass@db.example.com:5432/app';
     const fakeSecretAssign = 'TURNSTILE_SECRET="0x4AAAAAA_fake_secret_value_12345"';
-    fs.writeFileSync(
-      path.join(tmpDist, 'leak.js'),
-      `${fakeAws}\n${fakeGoc}\n${fakeDbUri}\n${fakeSecretAssign}\n`,
-      'utf8'
-    );
+    fs.writeFileSync(path.join(tmpDist, 'leak.js'), `${fakeAws}\n${fakeGoc}\n${fakeDbUri}\n${fakeSecretAssign}\n`, 'utf8');
     const leakScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
     assert.equal(leakScan.ok, false);
     assert.ok(leakScan.violations.length >= 4);
     const leakSerialized = JSON.stringify(leakScan);
-    assert.equal(leakSerialized.includes(fakeAws), false);
-    assert.equal(leakSerialized.includes(fakeGoc), false);
-    assert.equal(leakSerialized.includes('supersecretpass'), false);
-    assert.equal(leakSerialized.includes('0x4AAAAAA_fake_secret_value_12345'), false);
+    for (const secretVal of [fakeAws, fakeGoc, 'supersecretpass', '0x4AAAAAA_fake_secret_value_12345']) {
+      assert.equal(leakSerialized.includes(secretVal), false);
+    }
     fs.unlinkSync(path.join(tmpDist, 'leak.js'));
 
-    // 3. Unknown binary extension => fails closed via uninspected (NOT silently ignored)
+    // 3. Spoofed extension: plain text/ZIP renamed to .png => rejected
+    fs.writeFileSync(path.join(tmpDist, 'fake.png'), 'not really a png');
+    assert.equal(scanDirectoryForSecretsAndForbiddenFiles(tmpDist).ok, false);
+    fs.unlinkSync(path.join(tmpDist, 'fake.png'));
+
+    // 4. PNG with trailing bytes after IEND => rejected
+    fs.writeFileSync(path.join(tmpDist, 'trail.png'), makeValidPng([], Buffer.from('hidden payload')));
+    assert.equal(scanDirectoryForSecretsAndForbiddenFiles(tmpDist).ok, false);
+    fs.unlinkSync(path.join(tmpDist, 'trail.png'));
+
+    // 5. PNG with secret inside tEXt and compressed zTXt chunk => rejected & value hidden
+    const fakePngSecret = 'gsk_' + 'Z'.repeat(28);
+    fs.writeFileSync(
+      path.join(tmpDist, 'meta_text.png'),
+      makeValidPng([makePngChunk('tEXt', Buffer.from(`Comment\0${fakePngSecret}`, 'latin1'))])
+    );
+    const pngTextScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(pngTextScan.ok, false);
+    assert.equal(JSON.stringify(pngTextScan).includes(fakePngSecret), false);
+    fs.unlinkSync(path.join(tmpDist, 'meta_text.png'));
+
+    fs.writeFileSync(
+      path.join(tmpDist, 'meta_ztxt.png'),
+      makeValidPng([
+        makePngChunk(
+          'zTXt',
+          Buffer.concat([Buffer.from('Comment\0\0', 'latin1'), zlibMod.deflateSync(Buffer.from(fakePngSecret))])
+        ),
+      ])
+    );
+    const pngZtxtScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(pngZtxtScan.ok, false);
+    assert.equal(JSON.stringify(pngZtxtScan).includes(fakePngSecret), false);
+    fs.unlinkSync(path.join(tmpDist, 'meta_ztxt.png'));
+
+    // 6. JPEG with trailing bytes and JPEG with secret in COM segment => rejected & hidden
+    fs.writeFileSync(path.join(tmpDist, 'trail.jpg'), makeValidJpeg([], Buffer.from('extra')));
+    assert.equal(scanDirectoryForSecretsAndForbiddenFiles(tmpDist).ok, false);
+    fs.unlinkSync(path.join(tmpDist, 'trail.jpg'));
+
+    const comPayload = Buffer.from(fakePngSecret, 'latin1');
+    const comLen = Buffer.alloc(2);
+    comLen.writeUInt16BE(comPayload.length + 2, 0);
+    fs.writeFileSync(path.join(tmpDist, 'com.jpg'), makeValidJpeg([Buffer.from([0xff, 0xfe]), comLen, comPayload]));
+    const jpgComScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(jpgComScan.ok, false);
+    assert.equal(JSON.stringify(jpgComScan).includes(fakePngSecret), false);
+    fs.unlinkSync(path.join(tmpDist, 'com.jpg'));
+
+    // 7. ZIP checks: clean ZIP passes; forbidden .rules, secret inside deflate, encrypted, and nested ZIP all rejected
+    fs.writeFileSync(path.join(tmpDist, 'clean.zip'), makeZip([{ name: 'hello.txt', data: Buffer.from('ok'), method: 8 }]));
+    const cleanZipScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(cleanZipScan.ok, true);
+    assert.equal(cleanZipScan.archivesInspected, 1);
+    fs.unlinkSync(path.join(tmpDist, 'clean.zip'));
+
+    fs.writeFileSync(path.join(tmpDist, 'bad_rules.zip'), makeZip([{ name: 'firestore.rules', data: Buffer.from('allow read: if true;') }]));
+    assert.equal(scanDirectoryForSecretsAndForbiddenFiles(tmpDist).ok, false);
+    fs.unlinkSync(path.join(tmpDist, 'bad_rules.zip'));
+
+    fs.writeFileSync(path.join(tmpDist, 'bad_secret.zip'), makeZip([{ name: 'cfg.txt', data: Buffer.from(fakeAws), method: 8 }]));
+    const badZipSecret = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(badZipSecret.ok, false);
+    assert.equal(JSON.stringify(badZipSecret).includes(fakeAws), false);
+    fs.unlinkSync(path.join(tmpDist, 'bad_secret.zip'));
+
+    fs.writeFileSync(path.join(tmpDist, 'enc.zip'), makeZip([{ name: 'a.txt', data: Buffer.from('secret'), encrypted: true }]));
+    assert.equal(scanDirectoryForSecretsAndForbiddenFiles(tmpDist).ok, false);
+    fs.unlinkSync(path.join(tmpDist, 'enc.zip'));
+
+    const innerZip = makeZip([{ name: 'inner.txt', data: Buffer.from('x') }]);
+    fs.writeFileSync(path.join(tmpDist, 'nested.zip'), makeZip([{ name: 'inner.zip', data: innerZip }]));
+    assert.equal(scanDirectoryForSecretsAndForbiddenFiles(tmpDist).ok, false);
+    fs.unlinkSync(path.join(tmpDist, 'nested.zip'));
+
+    // 8. PDF (both .pdf and disguised as .png) => rejected fail-closed
+    fs.writeFileSync(path.join(tmpDist, 'doc.pdf'), Buffer.from('%PDF-1.7\n1 0 obj << /Encrypt 2 0 R >> endobj\n'));
+    assert.equal(scanDirectoryForSecretsAndForbiddenFiles(tmpDist).ok, false);
+    fs.unlinkSync(path.join(tmpDist, 'doc.pdf'));
+
+    fs.writeFileSync(path.join(tmpDist, 'disguised.png'), Buffer.from('%PDF-1.7\nfake'));
+    assert.equal(scanDirectoryForSecretsAndForbiddenFiles(tmpDist).ok, false);
+    fs.unlinkSync(path.join(tmpDist, 'disguised.png'));
+
+    // 9. Unverified binary extensions (.woff2, .dat) => fail-closed via uninspected
+    fs.writeFileSync(path.join(tmpDist, 'font.woff2'), Buffer.from([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01]));
+    const woffScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(woffScan.ok, false);
+    assert.equal(woffScan.uninspected.length, 1);
+    fs.unlinkSync(path.join(tmpDist, 'font.woff2'));
+
     fs.writeFileSync(path.join(tmpDist, 'mystery.dat'), Buffer.from([0x01, 0x02, 0x00, 0x04]));
-    const unknownBinScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
-    assert.equal(unknownBinScan.ok, false);
-    assert.equal(unknownBinScan.uninspected.length, 1);
+    assert.equal(scanDirectoryForSecretsAndForbiddenFiles(tmpDist).uninspected.length, 1);
     fs.unlinkSync(path.join(tmpDist, 'mystery.dat'));
 
-    // 4. Symlink inside dist => fails closed
+    // 10. Symlink, internal directory, and source map => rejected
     fs.symlinkSync(path.join(tmpDist, 'index.js'), path.join(tmpDist, 'link.js'));
-    const symlinkScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
-    assert.equal(symlinkScan.ok, false);
-    assert.ok(symlinkScan.violations.some((v: string) => v.includes('link.js')));
+    assert.equal(scanDirectoryForSecretsAndForbiddenFiles(tmpDist).ok, false);
     fs.unlinkSync(path.join(tmpDist, 'link.js'));
 
-    // 5. Forbidden internal directory & source map => fails closed
     fs.mkdirSync(path.join(tmpDist, 'server'));
     fs.writeFileSync(path.join(tmpDist, 'server', 'x.js'), 'export const x = 1;');
     fs.writeFileSync(path.join(tmpDist, 'app.js.map'), '{}');

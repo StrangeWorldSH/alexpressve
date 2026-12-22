@@ -1,3 +1,8 @@
+# NOTA IMPORTANTE DE DESPLIEGUE:
+# Este workflow conserva el disparo automático en `push` a `main` y `master`.
+# Cualquier push o merge aceptado en `main`/`master` puede publicar el frontend
+# estático en GitHub Pages automáticamente si todas las verificaciones pasan.
+# No se modifica este comportamiento hasta que exista autorización explícita.
 name: Deploy AlExpressVE to GitHub Pages
 
 on:
@@ -26,20 +31,25 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install dependencies
+      - name: Setup Bun (single package manager)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - name: Verify bun.lock and install strictly
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --legacy-peer-deps
-          else
-            npm install --legacy-peer-deps --no-audit --no-fund
+          if [ ! -f bun.lock ]; then
+            echo "::error::Falta bun.lock en la raíz del repositorio. La instalación reproducible está bloqueada."
+            exit 1
           fi
+          bun install --frozen-lockfile
 
       - name: Run rules lint, typecheck, domain & security tests
         run: |
-          npm run lint:rules
-          npm run lint
-          npm test
-          npm run test:security
+          bun run lint:rules
+          bun run lint
+          bun run test
+          bun run test:security
 
       - name: Build Vite production bundle
         env:
@@ -49,12 +59,12 @@ jobs:
           VITE_PUBLIC_WEB_URL: ${{ secrets.VITE_PUBLIC_WEB_URL }}
           VITE_DEFAULT_MODULE: ${{ secrets.VITE_DEFAULT_MODULE }}
         run: |
-          npm run build
+          bun run build
           cp dist/index.html dist/404.html
           touch dist/.nojekyll
 
       - name: Verify public dist artifact safety
-        run: npm run verify:dist
+        run: bun run verify:dist
 
       - name: Setup Pages
         uses: actions/configure-pages@v5
