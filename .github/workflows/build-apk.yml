@@ -48,7 +48,11 @@ jobs:
 
       - name: Install dependencies and Capacitor Android plugins
         run: |
-          npm ci || npm install
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
           npm install --no-save @capacitor/core @capacitor/cli @capacitor/android @capacitor/geolocation @capacitor/camera @capacitor/app @capacitor/push-notifications
 
       - name: Build production web bundle

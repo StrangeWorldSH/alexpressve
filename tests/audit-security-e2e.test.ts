@@ -2470,14 +2470,35 @@ test('Compatibility & CI hygiene: strict stored docType, verified-merchant resub
   // Active brand logo must remain intact
   assert.equal(fs.existsSync('public/assets/aistudio/favicon_36039323.jpeg'), true);
 
-  // deploy-backend.yml must NOT use secrets in job-level if: expression (GitHub Actions parse error)
+  // deploy-backend.yml must NOT auto-deploy on push, must require protected environment + manual phrase, and fail clearly as OMITIDO when GCP_SA_KEY is absent
   const deployBackend = fs.readFileSync('.github/workflows/deploy-backend.yml', 'utf8');
   assert.equal(/if:\s*\$\{\{\s*secrets\./.test(deployBackend), false);
-  assert.equal(deployBackend.includes("if: always()"), true);
-  assert.equal(deployBackend.includes("'server/**'"), true);
+  assert.equal(/^\s*push:/m.test(deployBackend), false, 'deploy-backend.yml must NOT trigger automatically on push');
+  assert.equal(deployBackend.includes('workflow_dispatch:'), true);
+  assert.equal(deployBackend.includes('DEPLOY_BACKEND_PROD'), true);
+  assert.equal(deployBackend.includes('name: production-backend'), true);
+  assert.equal(deployBackend.includes('DESPLIEGUE OMITIDO'), true);
+  assert.equal(deployBackend.includes('exit 1'), true);
+  assert.equal(deployBackend.includes('if: always()'), true);
   assert.equal(deployBackend.includes('TURNSTILE_SECRET'), true);
   assert.equal(deployBackend.includes('IDENTITY_HMAC_SECRET'), true);
   assert.equal(deployBackend.includes('FIREBASE_SERVICE_ACCOUNT_JSON'), true);
+
+  // Zero silent `npm ci || npm install` fallbacks across all workflows and Dockerfile
+  for (const wfPath of [
+    '.github/workflows/deploy-backend.yml',
+    '.github/workflows/ci.yml',
+    '.github/workflows/deploy.yml',
+    '.github/workflows/build-apk.yml',
+    'Dockerfile',
+  ]) {
+    const content = fs.readFileSync(wfPath, 'utf8');
+    assert.equal(
+      /npm\s+ci\b[^\n]*\|\|\s*npm\s+install\b/.test(content),
+      false,
+      `${wfPath} must NOT silently fall back from npm ci to npm install`
+    );
+  }
 
   // ci.yml must execute rules lint, TypeScript, domain tests, security tests, Vite build, and dist check
   const ciYml = fs.readFileSync('.github/workflows/ci.yml', 'utf8');
@@ -2497,5 +2518,73 @@ test('Compatibility & CI hygiene: strict stored docType, verified-merchant resub
   assert.equal(submitBlock.includes('sanitizeVerificationSeniatStatus('), true);
   assert.equal(submitBlock.includes("payload.merchant.docType !== 'RIF' && payload.merchant.docType !== 'CEDULA'"), true);
   assert.equal(apiCode.includes("resolveStoredMerchantDocType("), true);
+
+  // Upgraded verify-dist-safety scanner: catches secrets without printing values, rejects forbidden/uninspected entries, avoids false positives
+  const { scanDirectoryForSecretsAndForbiddenFiles } = await import(
+    '../scripts/verify-dist-safety.mjs'
+  );
+  const tmpDist = fs.mkdtempSync(path.join(os.tmpdir(), 'alexpressve-dist-scan-'));
+  try {
+    // 1. Clean bundle + benign mention of TURNSTILE_SECRET + public AIza key + image asset => ok: true with infoWarning (value hidden)
+    const fakePublicKey = 'AIza' + 'B'.repeat(35);
+    fs.writeFileSync(
+      path.join(tmpDist, 'index.js'),
+      `console.log("Falta configurar TURNSTILE_SECRET"); const k = "${fakePublicKey}";`,
+      'utf8'
+    );
+    fs.writeFileSync(path.join(tmpDist, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]));
+    fs.writeFileSync(path.join(tmpDist, '.nojekyll'), '');
+    const cleanScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(cleanScan.ok, true);
+    assert.equal(cleanScan.violations.length, 0);
+    assert.equal(cleanScan.uninspected.length, 0);
+    assert.equal(cleanScan.infoWarnings.length, 1);
+    assert.equal(JSON.stringify(cleanScan).includes(fakePublicKey), false, 'Scanner must NEVER leak key value');
+
+    // 2. Synthetic secrets (AWS, Stripe live, hardcoded TURNSTILE_SECRET, DB URI, JWT, GOCSPX) => ok: false and values hidden
+    const fakeAws = 'AKIA' + '1234567890ABCDEF';
+    const fakeGoc = 'GOCSPX-' + 'x'.repeat(24);
+    const fakeDbUri = 'postgres://admin:supersecretpass@db.example.com:5432/app';
+    const fakeSecretAssign = 'TURNSTILE_SECRET="0x4AAAAAA_fake_secret_value_12345"';
+    fs.writeFileSync(
+      path.join(tmpDist, 'leak.js'),
+      `${fakeAws}\n${fakeGoc}\n${fakeDbUri}\n${fakeSecretAssign}\n`,
+      'utf8'
+    );
+    const leakScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(leakScan.ok, false);
+    assert.ok(leakScan.violations.length >= 4);
+    const leakSerialized = JSON.stringify(leakScan);
+    assert.equal(leakSerialized.includes(fakeAws), false);
+    assert.equal(leakSerialized.includes(fakeGoc), false);
+    assert.equal(leakSerialized.includes('supersecretpass'), false);
+    assert.equal(leakSerialized.includes('0x4AAAAAA_fake_secret_value_12345'), false);
+    fs.unlinkSync(path.join(tmpDist, 'leak.js'));
+
+    // 3. Unknown binary extension => fails closed via uninspected (NOT silently ignored)
+    fs.writeFileSync(path.join(tmpDist, 'mystery.dat'), Buffer.from([0x01, 0x02, 0x00, 0x04]));
+    const unknownBinScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(unknownBinScan.ok, false);
+    assert.equal(unknownBinScan.uninspected.length, 1);
+    fs.unlinkSync(path.join(tmpDist, 'mystery.dat'));
+
+    // 4. Symlink inside dist => fails closed
+    fs.symlinkSync(path.join(tmpDist, 'index.js'), path.join(tmpDist, 'link.js'));
+    const symlinkScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(symlinkScan.ok, false);
+    assert.ok(symlinkScan.violations.some((v: string) => v.includes('link.js')));
+    fs.unlinkSync(path.join(tmpDist, 'link.js'));
+
+    // 5. Forbidden internal directory & source map => fails closed
+    fs.mkdirSync(path.join(tmpDist, 'server'));
+    fs.writeFileSync(path.join(tmpDist, 'server', 'x.js'), 'export const x = 1;');
+    fs.writeFileSync(path.join(tmpDist, 'app.js.map'), '{}');
+    const internalScan = scanDirectoryForSecretsAndForbiddenFiles(tmpDist);
+    assert.equal(internalScan.ok, false);
+    assert.ok(internalScan.violations.some((v: string) => v.includes('server')));
+    assert.ok(internalScan.violations.some((v: string) => v.includes('app.js.map')));
+  } finally {
+    fs.rmSync(tmpDist, { recursive: true, force: true });
+  }
 });
 

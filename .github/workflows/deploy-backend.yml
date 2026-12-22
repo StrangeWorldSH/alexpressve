@@ -2,24 +2,19 @@ name: Deploy AlExpressVE Backend (Cloud Run)
 
 on:
   workflow_dispatch:
-  push:
-    branches: ['main', 'master']
-    paths:
-      - 'server.ts'
-      - 'server/**'
-      - 'scripts/run-prod.mjs'
-      - 'Dockerfile'
-      - '.dockerignore'
-      - 'package.json'
-      - 'package-lock.json'
-      - 'firebase-applet-config.json'
-      - 'src/lib/commission.ts'
-      - 'src/lib/venezuela.ts'
-      - 'src/types.ts'
+    inputs:
+      confirm_deploy:
+        description: 'Escribe exactamente DEPLOY_BACKEND_PROD para autorizar el despliegue a Cloud Run'
+        required: true
+        type: string
 
 permissions:
   contents: read
   id-token: write
+
+concurrency:
+  group: 'cloud-run-backend-prod'
+  cancel-in-progress: false
 
 env:
   GCP_PROJECT_ID: marketplaceomnicanal
@@ -27,56 +22,89 @@ env:
   CLOUD_RUN_REGION: us-east1
 
 jobs:
-  deploy-backend:
+  verify:
     runs-on: ubuntu-latest
     steps:
-      - name: Check Cloud Run credentials availability
-        id: check-creds
+      - name: Verify manual confirmation phrase
         env:
-          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          CONFIRM_DEPLOY: ${{ inputs.confirm_deploy }}
         run: |
-          if [ -z "${GCP_SA_KEY}" ]; then
-            echo "configured=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Secret GCP_SA_KEY no está configurado en GitHub Actions. Se omite el despliegue a Cloud Run."
-          else
-            echo "configured=true" >> "$GITHUB_OUTPUT"
+          if [ "${CONFIRM_DEPLOY}" != "DEPLOY_BACKEND_PROD" ]; then
+            echo "::error::DESPLIEGUE OMITIDO: confirmación manual inválida. Se requiere DEPLOY_BACKEND_PROD."
+            {
+              echo "### Despliegue Backend (Cloud Run)"
+              echo "- Estado: **OMITIDO** (no se ejecutó ningún despliegue)"
+              echo "- Motivo: la frase de confirmación manual no coincide con \`DEPLOY_BACKEND_PROD\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
 
       - name: Checkout repository
-        if: steps.check-creds.outputs.configured == 'true'
         uses: actions/checkout@v4
 
       - name: Setup Node.js
-        if: steps.check-creds.outputs.configured == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: Install dependencies and verify before deploy
-        if: steps.check-creds.outputs.configured == 'true'
+      - name: Install dependencies strictly
         run: |
           if [ -f package-lock.json ]; then
-            npm ci --legacy-peer-deps || npm install --legacy-peer-deps --no-audit --no-fund
+            npm ci --legacy-peer-deps
           else
             npm install --legacy-peer-deps --no-audit --no-fund
           fi
+
+      - name: Run rules lint, typecheck, domain & security tests
+        run: |
           npm run lint:rules
           npm run lint
           npm test
           npm run test:security
 
+  deploy-backend:
+    needs: verify
+    environment:
+      name: production-backend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Cloud Run credentials availability
+        env:
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+          CONFIRM_DEPLOY: ${{ inputs.confirm_deploy }}
+        run: |
+          if [ "${CONFIRM_DEPLOY}" != "DEPLOY_BACKEND_PROD" ]; then
+            echo "::error::DESPLIEGUE OMITIDO: confirmación manual inválida."
+            {
+              echo "### Despliegue Backend (Cloud Run)"
+              echo "- Estado: **OMITIDO** (no exitoso)"
+              echo "- Motivo: confirmación manual inválida."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [ -z "${GCP_SA_KEY}" ]; then
+            echo "::error::DESPLIEGUE OMITIDO: Secret GCP_SA_KEY no está configurado en el entorno production-backend. No se ejecutó ningún despliegue a Cloud Run."
+            {
+              echo "### Despliegue Backend (Cloud Run)"
+              echo "- Estado: **OMITIDO** (no exitoso)"
+              echo "- Motivo: el secret \`GCP_SA_KEY\` no está configurado en el GitHub Environment \`production-backend\`."
+              echo "- Acción requerida: configura \`GCP_SA_KEY\` en el entorno protegido antes de reintentar."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Authenticate to Google Cloud
-        if: steps.check-creds.outputs.configured == 'true'
         uses: google-github-actions/auth@v2
         with:
           credentials_json: ${{ secrets.GCP_SA_KEY }}
 
       - name: Setup Cloud SDK
-        if: steps.check-creds.outputs.configured == 'true'
         uses: google-github-actions/setup-gcloud@v2
 
       - name: Prepare Cloud Run env file safely
-        if: steps.check-creds.outputs.configured == 'true'
         env:
           GROQ_API_KEYS: ${{ secrets.GROQ_API_KEYS }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
@@ -128,7 +156,6 @@ jobs:
           "
 
       - name: Deploy Express + AI Backend to Cloud Run
-        if: steps.check-creds.outputs.configured == 'true'
         run: |
           gcloud run deploy "$CLOUD_RUN_SERVICE" \
             --source . \
