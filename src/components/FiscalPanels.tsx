@@ -380,6 +380,13 @@ export const AdminFiscalPanel: React.FC<{
   ) => {
     if (!selectedMerchant) return;
     setActionFeedback(null);
+    if (selectedMerchant.docType !== 'RIF') {
+      setActionFeedback({
+        kind: 'err',
+        text: 'Este flujo es exclusivo para comercios registrados con RIF. Las cuentas con Cédula se revisan en la sección de verificación de identidad.',
+      });
+      return;
+    }
     if (action === 'approve') {
       if (!manualConfirmed) {
         setActionFeedback({
@@ -695,10 +702,16 @@ export const AdminFiscalPanel: React.FC<{
               </span>
             </label>
 
+            {selectedMerchant.docType !== 'RIF' && (
+              <p className="text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                Este comercio está registrado con Cédula ({selectedMerchant.docNumber}). El flujo de revisión fiscal es exclusivo para documentos tipo RIF.
+              </p>
+            )}
+
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                disabled={actionLoading}
+                disabled={actionLoading || selectedMerchant.docType !== 'RIF'}
                 onClick={() => void runAction('approve')}
                 className="px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
               >
@@ -706,7 +719,7 @@ export const AdminFiscalPanel: React.FC<{
               </button>
               <button
                 type="button"
-                disabled={actionLoading}
+                disabled={actionLoading || selectedMerchant.docType !== 'RIF'}
                 onClick={() => void runAction('reject')}
                 className="px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
               >
@@ -714,7 +727,7 @@ export const AdminFiscalPanel: React.FC<{
               </button>
               <button
                 type="button"
-                disabled={actionLoading}
+                disabled={actionLoading || selectedMerchant.docType !== 'RIF'}
                 onClick={() => void runAction('request_correction')}
                 className="px-4 py-2 rounded-xl text-xs font-bold bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50 cursor-pointer"
               >
@@ -722,7 +735,7 @@ export const AdminFiscalPanel: React.FC<{
               </button>
               <button
                 type="button"
-                disabled={actionLoading}
+                disabled={actionLoading || selectedMerchant.docType !== 'RIF'}
                 onClick={() => void runAction('mark_manual_review')}
                 className="px-4 py-2 rounded-xl text-xs font-bold bg-sky-700 text-white hover:bg-sky-800 disabled:opacity-50 cursor-pointer"
               >

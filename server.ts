@@ -11,9 +11,15 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { FieldValue } from 'firebase-admin/firestore';
-import { getFirebaseAdmin, isAdminClaimOrBootstrap } from './server/firebaseAdmin.ts';
+import {
+  BOOTSTRAP_SUPER_ADMIN_EMAIL,
+  getFirebaseAdmin,
+  isAdminClaimOrBootstrap,
+} from './server/firebaseAdmin.ts';
 import {
   executeAdminReviewRifTransaction,
+  MANUAL_RIF_ACTION_TO_STATUS,
+  resolveVerifiedAdminFromClaims,
   SENIAT_REGULATORY_BASELINE,
   type CanonicalFiscalStatus,
   type ManualRifReviewAction,
@@ -4972,21 +4978,13 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       res.status(429).json({ ok: false, error: 'Demasiadas operaciones de revisión fiscal. Espera un minuto.' });
       return;
     }
-    const uid = req.uid || '';
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-    const role = await verifyAdminAndRole(idToken, uid);
-    if (!role.isAdmin) {
-      res.status(403).json({
-        error: 'Solo administradores autorizados pueden registrar la revisión manual de un RIF.',
-      });
-      return;
-    }
     const adminState = getFirebaseAdmin();
-    if (!adminState.configured || !adminState.db) {
+    if (!adminState.configured || !adminState.db || !adminState.auth) {
       res.status(503).json({
         ok: false,
         error:
-          'Firebase Admin SDK no está configurado en el servidor. No se puede persistir la revisión fiscal ni la auditoría en Firestore.',
+          'Firebase Admin SDK no está configurado en el servidor. No se puede verificar la autorización ni persistir la revisión fiscal en Firestore.',
       });
       return;
     }
@@ -5001,41 +4999,34 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       reference?: string;
       evidenceSummary?: string;
       notes?: string;
+      // Privileged fields sent by clients are deliberately rejected/ignored:
+      actorRole?: unknown;
+      isAdmin?: unknown;
+      admin?: unknown;
+      actorUid?: unknown;
     };
-    if (body.docType !== 'RIF' && body.docType !== 'CEDULA') {
-      res.status(400).json({ error: 'Tipo de documento inválido.' });
+    if (body.docType !== 'RIF') {
+      res.status(400).json({
+        ok: false,
+        error: 'Este endpoint es exclusivo para revisión manual de RIF (docType debe ser "RIF").',
+      });
       return;
     }
-    const allowedActions: ManualRifReviewAction[] = [
-      'approve',
-      'reject',
-      'request_correction',
-      'mark_manual_review',
-    ];
-    if (body.action && !allowedActions.includes(body.action)) {
-      res.status(400).json({ error: 'Acción administrativa inválida.' });
+    const allowedActions = Object.keys(MANUAL_RIF_ACTION_TO_STATUS) as ManualRifReviewAction[];
+    if (typeof body.action !== 'string' || !allowedActions.includes(body.action)) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Acción administrativa obligatoria e inválida. Valores permitidos: approve, reject, request_correction, mark_manual_review.',
+      });
       return;
     }
-    const allowedStatuses: CanonicalFiscalStatus[] = [
-      'pending',
-      'verified',
-      'rejected',
-      'correction_required',
-      'manual_review',
-      'unavailable',
-    ];
-    const effectiveStatus: CanonicalFiscalStatus =
-      body.action === 'approve'
-        ? 'verified'
-        : body.action === 'reject'
-          ? 'rejected'
-          : body.action === 'request_correction'
-            ? 'correction_required'
-            : body.action === 'mark_manual_review'
-              ? 'manual_review'
-              : (body.newStatus as CanonicalFiscalStatus);
-    if (!effectiveStatus || !allowedStatuses.includes(effectiveStatus)) {
-      res.status(400).json({ error: 'Estado fiscal inválido.' });
+    const expectedStatus = MANUAL_RIF_ACTION_TO_STATUS[body.action];
+    if (body.newStatus !== undefined && body.newStatus !== expectedStatus) {
+      res.status(400).json({
+        ok: false,
+        error: `La acción "${body.action}" no es compatible con el estado "${String(body.newStatus)}".`,
+      });
       return;
     }
     const allowedSources: RifVerificationAuditEntry['source'][] = [
@@ -5050,7 +5041,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       return;
     }
     const source: RifVerificationAuditEntry['source'] = body.source || 'admin_manual_review';
-    if (effectiveStatus === 'verified' && body.manualReviewConfirmed !== true) {
+    if (expectedStatus === 'verified' && body.manualReviewConfirmed !== true) {
       res.status(400).json({
         ok: false,
         error: 'Debes confirmar explícitamente que realizaste la revisión manual de la documentación.',
@@ -5059,20 +5050,56 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     }
     try {
       const db = adminState.db;
+      const adminAuth = adminState.auth;
       const result = await executeAdminReviewRifTransaction({
+        idToken,
+        authorizeAdmin: async (token) => {
+          let decoded: {
+            uid: string;
+            email?: string;
+            email_verified?: boolean;
+            admin?: unknown;
+          };
+          try {
+            // Check signature, expiry AND token revocation via Firebase Admin Auth.
+            decoded = await adminAuth.verifyIdToken(token, true);
+          } catch {
+            return {
+              ok: false,
+              httpStatus: 401,
+              reason: 'Token de Firebase inválido, expirado o revocado.',
+            };
+          }
+          let isFirestoreSuperAdmin = false;
+          if (decoded.admin === true) {
+            try {
+              const adminSnap = await db.collection('admins_alexpress').doc(decoded.uid).get();
+              isFirestoreSuperAdmin = adminSnap.exists && adminSnap.data()?.rol === 'super_admin';
+            } catch {
+              isFirestoreSuperAdmin = false;
+            }
+          }
+          return resolveVerifiedAdminFromClaims({
+            claims: {
+              uid: decoded.uid,
+              email: decoded.email,
+              emailVerified: Boolean(decoded.email_verified),
+              admin: decoded.admin,
+            },
+            bootstrapSuperAdminEmail: BOOTSTRAP_SUPER_ADMIN_EMAIL,
+            isFirestoreSuperAdmin,
+          });
+        },
         merchantUid: String(body.merchantUid || ''),
         rifNormalized: String(body.rifNormalized || ''),
-        docType: body.docType,
+        docType: 'RIF',
         action: body.action,
-        newStatus: effectiveStatus,
+        newStatus: body.newStatus,
         source,
         manualReviewConfirmed: body.manualReviewConfirmed === true,
         reference: body.reference,
         evidenceSummary: body.evidenceSummary,
         notes: body.notes,
-        actorUid: uid,
-        actorEmail: req.claims?.email || '',
-        actorRole: role.isSuperAdmin ? 'super_admin' : 'admin',
         identityHmacSecret: process.env.IDENTITY_HMAC_SECRET || '',
         auditId: crypto.randomUUID(),
         db: {

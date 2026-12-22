@@ -598,32 +598,113 @@ export const ALLOWED_MANUAL_RIF_SOURCES = [
 
 export type AllowedManualRifSource = (typeof ALLOWED_MANUAL_RIF_SOURCES)[number];
 
-const ALLOWED_MANUAL_RIF_ACTIONS: readonly ManualRifReviewAction[] = [
-  'approve',
-  'reject',
-  'request_correction',
-  'mark_manual_review',
-];
+export const MANUAL_RIF_ACTION_TO_STATUS = {
+  approve: 'verified',
+  reject: 'rejected',
+  request_correction: 'correction_required',
+  mark_manual_review: 'manual_review',
+} as const satisfies Record<ManualRifReviewAction, CanonicalFiscalStatus>;
+
+const ALLOWED_MANUAL_RIF_ACTIONS = Object.keys(
+  MANUAL_RIF_ACTION_TO_STATUS
+) as ManualRifReviewAction[];
+
+export type AdminAuthVerificationMethod =
+  | 'firebase_id_token_custom_claim'
+  | 'firebase_id_token_bootstrap_email';
+
+export type AdminAuthResult =
+  | {
+      ok: true;
+      uid: string;
+      email?: string;
+      role: 'admin' | 'super_admin';
+      verifiedBy: AdminAuthVerificationMethod;
+    }
+  | {
+      ok: false;
+      httpStatus: 401 | 403;
+      reason: string;
+    };
+
+export type AdminAuthorizer = (idToken: string) => Promise<AdminAuthResult>;
 
 /**
- * Atomically updates a merchant's fiscal status in `comercios_alexpress/{merchantUid}`
+ * Resolves verified administrator context from server-verified Firebase token claims.
+ * Never trusts client body fields such as `actorRole`, `isAdmin`, `admin`, or `actorUid`.
+ */
+export function resolveVerifiedAdminFromClaims(params: {
+  claims: {
+    uid?: string;
+    email?: string;
+    emailVerified?: boolean;
+    admin?: unknown;
+  } | null;
+  bootstrapSuperAdminEmail: string;
+  isFirestoreSuperAdmin?: boolean;
+}): AdminAuthResult {
+  const claims = params.claims;
+  const uid = String(claims?.uid || '').trim();
+  if (!claims || uid.length < 3 || uid.length > 128) {
+    return {
+      ok: false,
+      httpStatus: 401,
+      reason: 'Token de autenticación inválido o sin identificador de usuario verificable.',
+    };
+  }
+  const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
+  const isBootstrapSuperAdmin =
+    Boolean(email) &&
+    email === params.bootstrapSuperAdminEmail.trim().toLowerCase() &&
+    claims.emailVerified === true;
+  const hasAdminClaim = claims.admin === true;
+
+  if (!hasAdminClaim && !isBootstrapSuperAdmin) {
+    return {
+      ok: false,
+      httpStatus: 403,
+      reason: 'Solo administradores autorizados mediante token verificado pueden revisar el estado fiscal de un comercio.',
+    };
+  }
+
+  return {
+    ok: true,
+    uid,
+    email: email || undefined,
+    role: isBootstrapSuperAdmin || params.isFirestoreSuperAdmin ? 'super_admin' : 'admin',
+    verifiedBy: isBootstrapSuperAdmin
+      ? 'firebase_id_token_bootstrap_email'
+      : 'firebase_id_token_custom_claim',
+  };
+}
+
+/**
+ * Atomically updates a merchant's RIF fiscal status in `comercios_alexpress/{merchantUid}`
  * AND persists an immutable audit entry in `auditoria_fiscal_rif/{auditId}` using
- * server timestamps. Fails closed if Firebase Admin SDK is not configured.
+ * server timestamps.
+ *
+ * Security invariants enforced directly inside this function:
+ * - Never accepts raw caller-supplied `actorRole` or `actorUid`: always requires `idToken` + `authorizeAdmin`.
+ * - Exclusive to business RIF review (`docType === 'RIF'`).
+ * - Mandatory `action` with strict one-to-one mapping to `newStatus` (no silent default actions).
+ * - Mandatory manual-only `source` (`admin_manual_review` or `seniat_portal_manual`).
+ * - Strict boolean `manualReviewConfirmed === true` for `approve`.
+ * - Stored merchant document must exist, be registered as `RIF`, and match normalized input.
+ * - `verificacion_oficial` is ALWAYS `false`.
  */
 export async function executeAdminReviewRifTransaction(params: {
+  idToken: string;
+  authorizeAdmin: AdminAuthorizer;
   merchantUid: string;
   rifNormalized: string;
   docType: DocType;
-  action?: ManualRifReviewAction;
-  newStatus: CanonicalFiscalStatus;
+  action: ManualRifReviewAction;
+  newStatus?: CanonicalFiscalStatus;
   source: RifVerificationAuditEntry['source'];
   manualReviewConfirmed?: boolean;
   reference?: string | null;
   evidenceSummary?: string | null;
   notes?: string;
-  actorUid: string;
-  actorEmail?: string;
-  actorRole: 'admin' | 'super_admin' | 'buyer' | 'merchant';
   identityHmacSecret?: string;
   auditId: string;
   db: FiscalReviewDbAdapter;
@@ -634,15 +715,60 @@ export async function executeAdminReviewRifTransaction(params: {
   previousStatus: CanonicalFiscalStatus;
   newStatus: CanonicalFiscalStatus;
   source: RifVerificationAuditEntry['source'];
+  adminUid: string;
+  adminRole: 'admin' | 'super_admin';
   officialVerification: boolean;
 }> {
-  if (params.actorRole !== 'admin' && params.actorRole !== 'super_admin') {
-    throw new Error('Solo administradores autorizados pueden revisar el estado fiscal de un comercio.');
+  const cleanToken = typeof params.idToken === 'string' ? params.idToken.trim() : '';
+  if (!cleanToken) {
+    const err = new Error('Token de Firebase requerido para autorizar la revisión manual del RIF.') as Error & {
+      httpStatus?: number;
+    };
+    err.httpStatus = 401;
+    throw err;
   }
-  const cleanActorUid = String(params.actorUid || '').trim();
-  if (cleanActorUid.length < 3) {
-    throw new Error('Identificador de administrador inválido.');
+  if (typeof params.authorizeAdmin !== 'function') {
+    const err = new Error('Verificador de autorización administrativa no configurado en el servidor.') as Error & {
+      httpStatus?: number;
+    };
+    err.httpStatus = 500;
+    throw err;
   }
+
+  const authResult = await params.authorizeAdmin(cleanToken);
+  if (!authResult || authResult.ok !== true) {
+    const httpStatus = authResult && !authResult.ok ? authResult.httpStatus : 401;
+    const reason =
+      authResult && !authResult.ok
+        ? authResult.reason
+        : 'No se pudo verificar la identidad del administrador.';
+    const err = new Error(reason) as Error & { httpStatus?: number };
+    err.httpStatus = httpStatus;
+    throw err;
+  }
+  const verifiedUid = String(authResult.uid || '').trim();
+  if (
+    verifiedUid.length < 3 ||
+    (authResult.role !== 'admin' && authResult.role !== 'super_admin') ||
+    (authResult.verifiedBy !== 'firebase_id_token_custom_claim' &&
+      authResult.verifiedBy !== 'firebase_id_token_bootstrap_email')
+  ) {
+    const err = new Error('Contexto de autorización administrativa inválido.') as Error & {
+      httpStatus?: number;
+    };
+    err.httpStatus = 403;
+    throw err;
+  }
+
+  // Exclusive to RIF fiscal review — never mix Cédula identity/KYC review into this flow.
+  if (params.docType !== 'RIF') {
+    const err = new Error(
+      'Este flujo es exclusivo para revisión manual de RIF (docType debe ser estrictamente "RIF").'
+    ) as Error & { httpStatus?: number };
+    err.httpStatus = 400;
+    throw err;
+  }
+
   if (
     typeof params.source !== 'string' ||
     !(ALLOWED_MANUAL_RIF_SOURCES as readonly string[]).includes(params.source)
@@ -651,50 +777,28 @@ export async function executeAdminReviewRifTransaction(params: {
       'Fuente de revisión no permitida. Solo se admite revisión manual administrativa (admin_manual_review o seniat_portal_manual).'
     );
   }
+
   const cleanMerchantUid = String(params.merchantUid || '').trim();
   if (!cleanMerchantUid || !/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantUid)) {
     throw new Error('Identificador de comercio inválido.');
   }
 
-  const expectedStatusForAction: Record<ManualRifReviewAction, CanonicalFiscalStatus> = {
-    approve: 'verified',
-    reject: 'rejected',
-    request_correction: 'correction_required',
-    mark_manual_review: 'manual_review',
-  };
-
-  if (params.action !== undefined && !ALLOWED_MANUAL_RIF_ACTIONS.includes(params.action)) {
-    throw new Error('Acción de revisión fiscal inválida.');
-  }
+  // `action` is strictly mandatory — never infer a default action from `newStatus`.
   if (
-    params.action !== undefined &&
-    params.newStatus !== undefined &&
-    params.newStatus !== expectedStatusForAction[params.action]
+    typeof params.action !== 'string' ||
+    !ALLOWED_MANUAL_RIF_ACTIONS.includes(params.action)
   ) {
-    throw new Error('La acción de revisión no coincide con el estado fiscal solicitado.');
+    throw new Error(
+      'Acción administrativa obligatoria e inválida. Valores permitidos: approve, reject, request_correction, mark_manual_review.'
+    );
   }
+  const resolvedAction = params.action;
+  const targetStatus: CanonicalFiscalStatus = MANUAL_RIF_ACTION_TO_STATUS[resolvedAction];
 
-  const resolvedAction: ManualRifReviewAction =
-    params.action ||
-    (params.newStatus === 'verified'
-      ? 'approve'
-      : params.newStatus === 'rejected'
-        ? 'reject'
-        : params.newStatus === 'correction_required'
-          ? 'request_correction'
-          : 'mark_manual_review');
-
-  const validTargetStatuses: CanonicalFiscalStatus[] = [
-    'pending',
-    'verified',
-    'rejected',
-    'correction_required',
-    'manual_review',
-    'unavailable',
-  ];
-  const targetStatus = params.action ? expectedStatusForAction[params.action] : params.newStatus;
-  if (!validTargetStatuses.includes(targetStatus)) {
-    throw new Error('Estado fiscal objetivo inválido.');
+  if (params.newStatus !== undefined && params.newStatus !== targetStatus) {
+    throw new Error(
+      `La acción "${resolvedAction}" no es compatible con el estado solicitado "${String(params.newStatus)}". Estado requerido: "${targetStatus}".`
+    );
   }
 
   const cleanEvidence = String(params.evidenceSummary || params.reference || '').trim();
@@ -729,13 +833,21 @@ export async function executeAdminReviewRifTransaction(params: {
       throw notFound;
     }
     const existing = merchantSnap.data() || {};
+    const storedDocType = String(existing.tipo_documento || '').trim().toUpperCase();
+    if (storedDocType && storedDocType !== 'RIF') {
+      const err = new Error(
+        'El comercio no está registrado con documento tipo RIF. Usa el flujo de revisión de identidad correspondiente.'
+      ) as Error & { httpStatus?: number };
+      err.httpStatus = 400;
+      throw err;
+    }
     const storedDoc = String(existing.rif_cedula || '').trim().toUpperCase();
-    const normalizedInput = validateSeniatDocumentFormat(params.docType, params.rifNormalized);
+    const normalizedInput = validateSeniatDocumentFormat('RIF', params.rifNormalized);
     if (!normalizedInput.valid && targetStatus === 'verified') {
-      throw new Error('No se puede aprobar un documento con formato o dígito de control inválido.');
+      throw new Error('No se puede aprobar un RIF con formato o dígito de control inválido.');
     }
     if (targetStatus === 'verified' && !storedDoc) {
-      throw new Error('El comercio no tiene un documento fiscal registrado para aprobar.');
+      throw new Error('El comercio no tiene un RIF registrado para aprobar.');
     }
     if (storedDoc && storedDoc.replace(/[.\s-]/g, '') !== normalizedInput.normalized.replace(/[.\s-]/g, '')) {
       throw new Error('El documento enviado no coincide con el documento registrado en el comercio.');
@@ -756,14 +868,14 @@ export async function executeAdminReviewRifTransaction(params: {
 
     entry = buildRifVerificationAuditEntry({
       rifNormalized: normalizedInput.normalized,
-      docType: params.docType,
+      docType: 'RIF',
       previousStatus,
       newStatus: targetStatus,
       source: params.source,
       reference: params.reference || cleanEvidence,
       notes: cleanNotes,
-      actorUid: cleanActorUid,
-      actorRole: params.actorRole,
+      actorUid: verifiedUid,
+      actorRole: authResult.role,
     });
 
     const seniatLegacyStatus =
@@ -773,11 +885,7 @@ export async function executeAdminReviewRifTransaction(params: {
           ? 'rejected'
           : targetStatus === 'correction_required'
             ? 'correction_required'
-            : targetStatus === 'manual_review'
-              ? 'manual_review'
-              : targetStatus === 'unavailable'
-                ? 'unavailable'
-                : 'pending';
+            : 'manual_review';
 
     const publicMerchantMessage =
       targetStatus === 'verified'
@@ -792,7 +900,7 @@ export async function executeAdminReviewRifTransaction(params: {
       fiscal_referencia: entry.reference || '',
       fiscal_mensaje_comercio: publicMerchantMessage,
       fiscal_fecha_verificacion: params.db.serverTimestamp(),
-      fiscal_verificado_por_uid: params.actorUid,
+      fiscal_verificado_por_uid: verifiedUid,
       seniat_status: seniatLegacyStatus,
       updated_at: params.db.serverTimestamp(),
     });
@@ -800,10 +908,10 @@ export async function executeAdminReviewRifTransaction(params: {
     tx.create(auditRef, {
       audit_id: params.auditId,
       comercio_uid: cleanMerchantUid,
-      doc_type: params.docType,
+      doc_type: 'RIF',
       doc_masked: normalizedInput.normalized.replace(/^([A-Z]-)\d+(?=\d{3}(?:-\d)?$)/, '$1****'),
       rif_protegido: buildProtectedRifIdentifier(
-        params.docType,
+        'RIF',
         normalizedInput.normalized,
         params.identityHmacSecret
       ),
@@ -817,9 +925,10 @@ export async function executeAdminReviewRifTransaction(params: {
       notas: entry.notes,
       // Manual review by AlExpressVE admins is NEVER represented as automated official API verification.
       verificacion_oficial: false,
-      admin_uid: params.actorUid,
-      admin_email: (params.actorEmail || '').slice(0, 150),
+      admin_uid: verifiedUid,
+      admin_email: (authResult.email || '').slice(0, 150),
       admin_rol: entry.actorRole,
+      admin_verificado_por: authResult.verifiedBy,
       created_at: params.db.serverTimestamp(),
     });
   });
@@ -831,6 +940,8 @@ export async function executeAdminReviewRifTransaction(params: {
     previousStatus,
     newStatus: targetStatus,
     source: entry.source,
+    adminUid: verifiedUid,
+    adminRole: authResult.role,
     officialVerification: false,
   };
 }

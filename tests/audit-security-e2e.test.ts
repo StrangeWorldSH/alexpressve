@@ -22,14 +22,18 @@ import {
 } from '../server/registration.ts';
 import {
   ALLOWED_MANUAL_RIF_SOURCES,
+  MANUAL_RIF_ACTION_TO_STATUS,
   computeSeniatCheckDigit,
   executeAdminReviewRifTransaction,
+  resolveVerifiedAdminFromClaims,
+  type AdminAuthorizer,
 } from '../server/fiscal.ts';
 import { InMemoryTurnstileReplayCache, type TurnstileReplayStore } from '../server/turnstile.ts';
 import {
   buildBackupExportManifest,
   buildReconciliationManifest,
   computeCanonicalCollectionsSha256,
+  executeGuardedReconciliationWrite,
   planLegacyIdentityReconciliation,
   verifyReconciliationBackup,
 } from '../scripts/identity-reconcile-planner.mjs';
@@ -742,85 +746,306 @@ test('Unique identity: fail-closed 503 when IDENTITY_HMAC_SECRET or Admin SDK mi
 // 3. ATOMIC RIF REVIEW PERSISTENCE TESTS
 // =========================================================================
 
-test('RIF review persistence: atomically updates merchant + writes immutable auditoria_fiscal_rif, enforces RBAC/evidence/doc match', async () => {
+const TEST_BOOTSTRAP_ADMIN_EMAIL = 'bootstrap-admin@alexpressve.example';
+
+function makeTokenAuthorizer(
+  tokenMap: Record<
+    string,
+    {
+      uid?: string;
+      email?: string;
+      emailVerified?: boolean;
+      admin?: unknown;
+      isFirestoreSuperAdmin?: boolean;
+      actorRole?: string;
+      isAdmin?: boolean;
+    } | null
+  >
+): AdminAuthorizer {
+  return async (idToken: string) => {
+    if (!Object.prototype.hasOwnProperty.call(tokenMap, idToken) || !tokenMap[idToken]) {
+      return { ok: false, httpStatus: 401, reason: 'Token de Firebase inválido, expirado o revocado.' };
+    }
+    const claims = tokenMap[idToken]!;
+    return resolveVerifiedAdminFromClaims({
+      claims: {
+        uid: claims.uid,
+        email: claims.email,
+        emailVerified: claims.emailVerified,
+        admin: claims.admin,
+      },
+      bootstrapSuperAdminEmail: TEST_BOOTSTRAP_ADMIN_EMAIL,
+      isFirestoreSuperAdmin: Boolean(claims.isFirestoreSuperAdmin),
+    });
+  };
+}
+
+test('RIF review persistence: verifies admin via token+authorizer, rejects spoofed/invalid/unverified tokens, enforces docType=RIF, mandatory action, evidence, and writes immutable audit', async () => {
   const db = new TransactionalMemoryDb();
   const merchantUid = 'merchant_fiscal_1';
+  const cedulaMerchantUid = 'merchant_cedula_only';
   const validRif = makeValidRif('J', '40123456');
   const otherRif = makeValidRif('J', '40999999');
   db.store.set(`comercios_alexpress/${merchantUid}`, {
     uid: merchantUid,
+    tipo_documento: 'RIF',
     rif_cedula: validRif,
     fiscal_estado: 'pending',
     seniat_status: 'valid_format_seniat_unreachable',
   });
+  db.store.set(`comercios_alexpress/${cedulaMerchantUid}`, {
+    uid: cedulaMerchantUid,
+    tipo_documento: 'CEDULA',
+    rif_cedula: 'V-19123456',
+    fiscal_estado: 'pending',
+    seniat_status: 'pending',
+  });
 
-  // Non-admin blocked
+  const authorizeAdmin = makeTokenAuthorizer({
+    tok_admin_claim: { uid: 'admin_1', email: 'admin@alexpressve.example', emailVerified: true, admin: true },
+    tok_bootstrap_super: {
+      uid: 'super_1',
+      email: TEST_BOOTSTRAP_ADMIN_EMAIL,
+      emailVerified: true,
+      admin: false,
+    },
+    tok_bootstrap_unverified: {
+      uid: 'spoof_bootstrap',
+      email: TEST_BOOTSTRAP_ADMIN_EMAIL,
+      emailVerified: false,
+      admin: false,
+    },
+    tok_normal_user: {
+      uid: 'buyer_spoof_1',
+      email: 'buyer@example.com',
+      emailVerified: true,
+      admin: false,
+      // Even if extra spoofed fields appear on an untrusted object, resolveVerifiedAdminFromClaims MUST ignore them
+      actorRole: 'super_admin',
+      isAdmin: true,
+    },
+    tok_missing_uid: { uid: '', email: 'x@example.com', emailVerified: true, admin: true },
+    tok_revoked: null,
+  });
+
+  // 1. Missing/empty token -> 401
+  for (const emptyTok of ['', '   ']) {
+    await assert.rejects(
+      executeAdminReviewRifTransaction({
+        idToken: emptyTok,
+        authorizeAdmin,
+        merchantUid,
+        rifNormalized: validRif,
+        docType: 'RIF',
+        action: 'approve',
+        newStatus: 'verified',
+        source: 'seniat_portal_manual',
+        manualReviewConfirmed: true,
+        reference: 'SENIAT-MANUAL-EMPTY',
+        auditId: 'audit_fail_empty_tok',
+        db,
+      }),
+      (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 401
+    );
+  }
+
+  // 2. Invalid / revoked token -> 401
+  for (const badTok of ['tok_forged_unknown', 'tok_revoked']) {
+    await assert.rejects(
+      executeAdminReviewRifTransaction({
+        idToken: badTok,
+        authorizeAdmin,
+        merchantUid,
+        rifNormalized: validRif,
+        docType: 'RIF',
+        action: 'approve',
+        newStatus: 'verified',
+        source: 'seniat_portal_manual',
+        manualReviewConfirmed: true,
+        reference: 'SENIAT-MANUAL-BADTOK',
+        auditId: `audit_fail_${badTok}`,
+        db,
+      }),
+      (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 401
+    );
+  }
+
+  // 3. Manipulated/missing UID in verified claims -> 401
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_missing_uid',
+      authorizeAdmin,
       merchantUid,
       rifNormalized: validRif,
       docType: 'RIF',
+      action: 'approve',
       newStatus: 'verified',
       source: 'seniat_portal_manual',
-      reference: 'SENIAT-MANUAL-001',
-      actorUid: 'seller_1',
-      actorRole: 'merchant',
-      auditId: 'audit_fail_rbac',
+      manualReviewConfirmed: true,
+      reference: 'SENIAT-MANUAL-NOUID',
+      auditId: 'audit_fail_missing_uid',
       db,
-    })
+    }),
+    (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 401
   );
 
-  // Missing evidence blocked for verified
+  // 4. Normal user (admin: false) and unverified bootstrap email -> 403
+  for (const unauthTok of ['tok_normal_user', 'tok_bootstrap_unverified']) {
+    await assert.rejects(
+      executeAdminReviewRifTransaction({
+        idToken: unauthTok,
+        authorizeAdmin,
+        merchantUid,
+        rifNormalized: validRif,
+        docType: 'RIF',
+        action: 'approve',
+        newStatus: 'verified',
+        source: 'seniat_portal_manual',
+        manualReviewConfirmed: true,
+        reference: 'SENIAT-MANUAL-SPOOF',
+        auditId: `audit_fail_${unauthTok}`,
+        db,
+      }),
+      (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 403
+    );
+  }
+
+  // 5. Caller attempting to inject legacy raw actorRole/actorUid MUST have no effect on resolveVerifiedAdminFromClaims
+  const spoofAttempt = resolveVerifiedAdminFromClaims({
+    claims: {
+      uid: 'buyer_2',
+      email: 'buyer2@example.com',
+      emailVerified: true,
+      admin: 'true', // string instead of strict boolean true
+    },
+    bootstrapSuperAdminEmail: TEST_BOOTSTRAP_ADMIN_EMAIL,
+    isFirestoreSuperAdmin: true, // MUST NOT grant admin without custom claim or verified bootstrap email
+  });
+  assert.equal(spoofAttempt.ok, false);
+  assert.equal(spoofAttempt.httpStatus, 403);
+
+  // 6. docType must be strictly 'RIF' (rejects 'CEDULA', '', undefined) and stored merchant tipo_documento must not be 'CEDULA'
+  for (const badDocType of ['CEDULA', '', undefined]) {
+    await assert.rejects(
+      executeAdminReviewRifTransaction({
+        idToken: 'tok_admin_claim',
+        authorizeAdmin,
+        merchantUid,
+        rifNormalized: validRif,
+        docType: badDocType as 'RIF',
+        action: 'approve',
+        newStatus: 'verified',
+        source: 'admin_manual_review',
+        manualReviewConfirmed: true,
+        reference: 'REF-BAD-DOCTYPE',
+        auditId: `audit_fail_doctype_${String(badDocType)}`,
+        db,
+      }),
+      (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 400
+    );
+  }
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin_claim',
+      authorizeAdmin,
+      merchantUid: cedulaMerchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      action: 'mark_manual_review',
+      newStatus: 'manual_review',
+      source: 'admin_manual_review',
+      notes: 'Intento de revisar comercio de tipo CEDULA por flujo RIF.',
+      auditId: 'audit_fail_stored_cedula',
+      db,
+    }),
+    (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 400
+  );
+
+  // 7. Missing/disallowed action (NO silent default from newStatus) & incompatible action/newStatus
+  assert.deepEqual(MANUAL_RIF_ACTION_TO_STATUS, {
+    approve: 'verified',
+    reject: 'rejected',
+    request_correction: 'correction_required',
+    mark_manual_review: 'manual_review',
+  });
+  for (const badCall of [
+    { action: undefined as unknown as 'approve', newStatus: 'pending' as const },
+    { action: 'auto_approve' as unknown as 'approve', newStatus: 'verified' as const },
+    { action: 'approve' as const, newStatus: 'rejected' as const },
+    { action: 'mark_manual_review' as const, newStatus: 'pending' as const },
+  ]) {
+    await assert.rejects(
+      executeAdminReviewRifTransaction({
+        idToken: 'tok_admin_claim',
+        authorizeAdmin,
+        merchantUid,
+        rifNormalized: validRif,
+        docType: 'RIF',
+        action: badCall.action,
+        newStatus: badCall.newStatus,
+        source: 'admin_manual_review',
+        manualReviewConfirmed: true,
+        reference: 'REF-ACTION-STRICT',
+        notes: 'Validación estricta de acción.',
+        auditId: `audit_fail_action_${String(badCall.action)}`,
+        db,
+      })
+    );
+  }
+
+  // 8. Missing evidence / math_check / doc mismatch / omitted or false manualReviewConfirmed / missing reject+correction reason
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      idToken: 'tok_admin_claim',
+      authorizeAdmin,
       merchantUid,
       rifNormalized: validRif,
       docType: 'RIF',
+      action: 'approve',
       newStatus: 'verified',
       source: 'seniat_portal_manual',
+      manualReviewConfirmed: true,
       reference: '',
-      actorUid: 'admin_1',
-      actorRole: 'admin',
       auditId: 'audit_fail_ev',
       db,
     })
   );
-
-  // math_check source blocked for verified
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin_claim',
+      authorizeAdmin,
       merchantUid,
       rifNormalized: validRif,
       docType: 'RIF',
+      action: 'approve',
       newStatus: 'verified',
       source: 'math_check',
+      manualReviewConfirmed: true,
       reference: 'MATH-12345',
-      actorUid: 'admin_1',
-      actorRole: 'admin',
       auditId: 'audit_fail_math',
       db,
     })
   );
-
-  // Document mismatch blocked
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin_claim',
+      authorizeAdmin,
       merchantUid,
       rifNormalized: otherRif,
       docType: 'RIF',
+      action: 'approve',
       newStatus: 'verified',
       source: 'seniat_portal_manual',
+      manualReviewConfirmed: true,
       reference: 'SENIAT-MANUAL-002',
-      actorUid: 'admin_1',
-      actorRole: 'admin',
       auditId: 'audit_fail_mismatch',
       db,
     })
   );
-
-  // Omitted (undefined) manualReviewConfirmed MUST be blocked inside executeAdminReviewRifTransaction
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin_claim',
+      authorizeAdmin,
       merchantUid,
       rifNormalized: validRif,
       docType: 'RIF',
@@ -828,17 +1053,15 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
       newStatus: 'verified',
       source: 'admin_manual_review',
       reference: 'MANUAL-REF-OMITTED',
-      actorUid: 'admin_1',
-      actorRole: 'admin',
       identityHmacSecret: TEST_HMAC_SECRET,
       auditId: 'audit_fail_confirm_omitted',
       db,
     })
   );
-
-  // Missing manual confirmation checkbox (false) blocked for approve
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin_claim',
+      authorizeAdmin,
       merchantUid,
       rifNormalized: validRif,
       docType: 'RIF',
@@ -847,17 +1070,15 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
       source: 'admin_manual_review',
       manualReviewConfirmed: false,
       reference: 'MANUAL-REF-001',
-      actorUid: 'admin_1',
-      actorRole: 'admin',
       identityHmacSecret: TEST_HMAC_SECRET,
       auditId: 'audit_fail_confirm',
       db,
     })
   );
-
-  // Reject and request_correction require reason
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin_claim',
+      authorizeAdmin,
       merchantUid,
       rifNormalized: validRif,
       docType: 'RIF',
@@ -865,16 +1086,15 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
       newStatus: 'rejected',
       source: 'admin_manual_review',
       notes: '',
-      actorUid: 'admin_1',
-      actorRole: 'admin',
       identityHmacSecret: TEST_HMAC_SECRET,
       auditId: 'audit_fail_reject_reason',
       db,
     })
   );
-
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin_claim',
+      authorizeAdmin,
       merchantUid,
       rifNormalized: validRif,
       docType: 'RIF',
@@ -882,16 +1102,16 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
       newStatus: 'correction_required',
       source: 'admin_manual_review',
       notes: '',
-      actorUid: 'admin_1',
-      actorRole: 'admin',
       identityHmacSecret: TEST_HMAC_SECRET,
       auditId: 'audit_fail_corr_reason',
       db,
     })
   );
 
-  // Valid admin manual review persists both docs atomically with officialVerification = false
+  // 9. Valid admin manual review (custom claim) persists both docs atomically with officialVerification = false
   const ok = await executeAdminReviewRifTransaction({
+    idToken: 'tok_admin_claim',
+    authorizeAdmin,
     merchantUid,
     rifNormalized: validRif,
     docType: 'RIF',
@@ -901,9 +1121,6 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
     manualReviewConfirmed: true,
     reference: 'EXP-MANUAL-2026-0099',
     evidenceSummary: 'Constancia de RIF revisada manualmente por equipo AlExpressVE.',
-    actorUid: 'admin_1',
-    actorEmail: 'admin@alexpressve.example',
-    actorRole: 'admin',
     identityHmacSecret: TEST_HMAC_SECRET,
     auditId: 'audit_ok_1',
     db,
@@ -912,6 +1129,8 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
   assert.equal(ok.action, 'approve');
   assert.equal(ok.previousStatus, 'pending');
   assert.equal(ok.newStatus, 'verified');
+  assert.equal(ok.adminUid, 'admin_1');
+  assert.equal(ok.adminRole, 'admin');
   const merchantAfterApprove = db.store.get(`comercios_alexpress/${merchantUid}`);
   assert.equal(merchantAfterApprove?.fiscal_estado, 'verified');
   assert.equal(
@@ -922,12 +1141,17 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
   assert.ok(auditDoc, 'Audit record must be persisted');
   assert.equal(auditDoc?.verificacion_oficial, false);
   assert.equal(auditDoc?.admin_uid, 'admin_1');
+  assert.equal(auditDoc?.admin_email, 'admin@alexpressve.example');
+  assert.equal(auditDoc?.admin_rol, 'admin');
+  assert.equal(auditDoc?.admin_verificado_por, 'firebase_id_token_custom_claim');
   assert.equal(auditDoc?.estado_nuevo, 'verified');
   assert.equal(auditDoc?.accion, 'approve');
   assert.match(String(auditDoc?.rif_protegido), /^hmac:[a-f0-9]{24}$/);
 
-  // request_correction and mark_manual_review persist properly
+  // 10. request_correction, mark_manual_review, reject, and bootstrap super_admin approve
   const corr = await executeAdminReviewRifTransaction({
+    idToken: 'tok_admin_claim',
+    authorizeAdmin,
     merchantUid,
     rifNormalized: validRif,
     docType: 'RIF',
@@ -935,8 +1159,6 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
     newStatus: 'correction_required',
     source: 'admin_manual_review',
     notes: 'La imagen del documento está borrosa, por favor reenvía.',
-    actorUid: 'admin_1',
-    actorRole: 'admin',
     identityHmacSecret: TEST_HMAC_SECRET,
     auditId: 'audit_corr_1',
     db,
@@ -945,6 +1167,8 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
   assert.equal(db.store.get(`comercios_alexpress/${merchantUid}`)?.fiscal_estado, 'correction_required');
 
   const mark = await executeAdminReviewRifTransaction({
+    idToken: 'tok_admin_claim',
+    authorizeAdmin,
     merchantUid,
     rifNormalized: validRif,
     docType: 'RIF',
@@ -952,8 +1176,6 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
     newStatus: 'manual_review',
     source: 'admin_manual_review',
     notes: 'Pendiente de segunda verificación por supervisor.',
-    actorUid: 'admin_1',
-    actorRole: 'admin',
     identityHmacSecret: TEST_HMAC_SECRET,
     auditId: 'audit_mark_1',
     db,
@@ -961,9 +1183,10 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
   assert.equal(mark.newStatus, 'manual_review');
   assert.equal(db.store.get(`comercios_alexpress/${merchantUid}`)?.fiscal_estado, 'manual_review');
 
-  // Missing merchant returns 404
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin_claim',
+      authorizeAdmin,
       merchantUid: 'missing_merchant',
       rifNormalized: validRif,
       docType: 'RIF',
@@ -971,8 +1194,6 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
       newStatus: 'rejected',
       source: 'admin_manual_review',
       notes: 'Comercio no localizado.',
-      actorUid: 'admin_1',
-      actorRole: 'admin',
       identityHmacSecret: TEST_HMAC_SECRET,
       auditId: 'audit_404',
       db,
@@ -980,8 +1201,9 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
     (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 404
   );
 
-  // Explicit reject audit trail verification
   const rej = await executeAdminReviewRifTransaction({
+    idToken: 'tok_admin_claim',
+    authorizeAdmin,
     merchantUid,
     rifNormalized: validRif,
     docType: 'RIF',
@@ -989,8 +1211,6 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
     newStatus: 'rejected',
     source: 'seniat_portal_manual',
     notes: 'Documento RIF vencido o no coincide con razón social.',
-    actorUid: 'admin_1',
-    actorRole: 'admin',
     identityHmacSecret: TEST_HMAC_SECRET,
     auditId: 'audit_reject_1',
     db,
@@ -1002,8 +1222,9 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
   assert.equal(rejectAudit?.fuente, 'seniat_portal_manual');
   assert.equal(rejectAudit?.verificacion_oficial, false);
 
-  // Authorized seniat_portal_manual source succeeds with explicit true confirmation
   const portalOk = await executeAdminReviewRifTransaction({
+    idToken: 'tok_bootstrap_super',
+    authorizeAdmin,
     merchantUid,
     rifNormalized: validRif,
     docType: 'RIF',
@@ -1012,18 +1233,20 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
     source: 'seniat_portal_manual',
     manualReviewConfirmed: true,
     reference: 'PORTAL-MANUAL-2026-88',
-    actorUid: 'admin_2',
-    actorRole: 'super_admin',
     identityHmacSecret: TEST_HMAC_SECRET,
     auditId: 'audit_portal_ok_1',
     db,
   });
   assert.equal(portalOk.newStatus, 'verified');
   assert.equal(portalOk.source, 'seniat_portal_manual');
+  assert.equal(portalOk.adminUid, 'super_1');
+  assert.equal(portalOk.adminRole, 'super_admin');
   assert.equal(portalOk.officialVerification, false);
+  const portalAudit = db.store.get('auditoria_fiscal_rif/audit_portal_ok_1');
+  assert.equal(portalAudit?.admin_verificado_por, 'firebase_id_token_bootstrap_email');
 });
 
-test('RIF review internal source & confirmation enforcement: blocks automatic/unknown/empty/forged sources, wrong-type confirmation, empty actorUid, action mismatch, and empty storedDoc', async () => {
+test('RIF review internal source & confirmation enforcement: blocks automatic/unknown/empty/forged sources, wrong-type confirmation, invalid authorizer context, action mismatch, and empty storedDoc', async () => {
   assert.deepEqual([...ALLOWED_MANUAL_RIF_SOURCES], ['admin_manual_review', 'seniat_portal_manual']);
   const db = new TransactionalMemoryDb();
   const merchantUid = 'merchant_src_guard';
@@ -1032,18 +1255,23 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
 
   db.store.set(`comercios_alexpress/${merchantUid}`, {
     uid: merchantUid,
+    tipo_documento: 'RIF',
     rif_cedula: validRif,
     fiscal_estado: 'pending',
     seniat_status: 'pending',
   });
   db.store.set(`comercios_alexpress/${emptyDocMerchantUid}`, {
     uid: emptyDocMerchantUid,
+    tipo_documento: 'RIF',
     rif_cedula: '',
     fiscal_estado: 'pending',
     seniat_status: 'pending',
   });
 
-  // Blocked sources (automatic, unknown, empty, forged client strings)
+  const authorizeAdmin = makeTokenAuthorizer({
+    tok_admin: { uid: 'admin_1', email: 'admin@alexpressve.example', emailVerified: true, admin: true },
+  });
+
   const badSources = [
     'authorized_provider',
     'math_check',
@@ -1059,6 +1287,8 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
   for (const badSource of badSources) {
     await assert.rejects(
       executeAdminReviewRifTransaction({
+        idToken: 'tok_admin',
+        authorizeAdmin,
         merchantUid,
         rifNormalized: validRif,
         docType: 'RIF',
@@ -1067,8 +1297,6 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
         source: badSource as 'admin_manual_review',
         manualReviewConfirmed: true,
         reference: 'REF-SRC-TEST-01',
-        actorUid: 'admin_1',
-        actorRole: 'admin',
         identityHmacSecret: TEST_HMAC_SECRET,
         auditId: `audit_bad_src_${String(badSource)}`,
         db,
@@ -1077,10 +1305,11 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
     );
   }
 
-  // Wrong-type manualReviewConfirmed values MUST be rejected
   for (const badConfirm of [undefined, false, 'true', 1, {}, []]) {
     await assert.rejects(
       executeAdminReviewRifTransaction({
+        idToken: 'tok_admin',
+        authorizeAdmin,
         merchantUid,
         rifNormalized: validRif,
         docType: 'RIF',
@@ -1089,8 +1318,6 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
         source: 'admin_manual_review',
         manualReviewConfirmed: badConfirm as boolean,
         reference: 'REF-CONFIRM-TEST-01',
-        actorUid: 'admin_1',
-        actorRole: 'admin',
         identityHmacSecret: TEST_HMAC_SECRET,
         auditId: `audit_bad_confirm_${typeof badConfirm}`,
         db,
@@ -1099,9 +1326,17 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
     );
   }
 
-  // Empty actorUid MUST be rejected
+  // Malformed authorizer returning empty uid or unexpected verifiedBy MUST fail closed (403)
+  const brokenAuthorizer: AdminAuthorizer = async () => ({
+    ok: true,
+    uid: '   ',
+    role: 'admin',
+    verifiedBy: 'firebase_id_token_custom_claim',
+  });
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin',
+      authorizeAdmin: brokenAuthorizer,
       merchantUid,
       rifNormalized: validRif,
       docType: 'RIF',
@@ -1110,17 +1345,18 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
       source: 'admin_manual_review',
       manualReviewConfirmed: true,
       reference: 'REF-ACTOR-01',
-      actorUid: '   ',
-      actorRole: 'admin',
       identityHmacSecret: TEST_HMAC_SECRET,
       auditId: 'audit_empty_actor',
       db,
-    })
+    }),
+    (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 403
   );
 
   // Contradictory action vs newStatus MUST be rejected
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin',
+      authorizeAdmin,
       merchantUid,
       rifNormalized: validRif,
       docType: 'RIF',
@@ -1130,8 +1366,6 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
       manualReviewConfirmed: true,
       reference: 'REF-CONFLICT-01',
       notes: 'Intento de contradicción acción/estado.',
-      actorUid: 'admin_1',
-      actorRole: 'admin',
       identityHmacSecret: TEST_HMAC_SECRET,
       auditId: 'audit_action_mismatch',
       db,
@@ -1141,6 +1375,8 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
   // Empty storedDoc on merchant MUST fail closed on approve
   await assert.rejects(
     executeAdminReviewRifTransaction({
+      idToken: 'tok_admin',
+      authorizeAdmin,
       merchantUid: emptyDocMerchantUid,
       rifNormalized: validRif,
       docType: 'RIF',
@@ -1149,15 +1385,12 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
       source: 'admin_manual_review',
       manualReviewConfirmed: true,
       reference: 'REF-EMPTY-DOC-01',
-      actorUid: 'admin_1',
-      actorRole: 'admin',
       identityHmacSecret: TEST_HMAC_SECRET,
       auditId: 'audit_empty_stored_doc',
       db,
     })
   );
 
-  // Verify merchant state remained completely untouched after all rejected attempts
   assert.equal(db.store.get(`comercios_alexpress/${merchantUid}`)?.fiscal_estado, 'pending');
   assert.equal(db.store.get(`comercios_alexpress/${emptyDocMerchantUid}`)?.fiscal_estado, 'pending');
 });
@@ -1392,7 +1625,7 @@ test('Representative cédula: missing or invalid value on RIF merchant signup re
   assert.equal(db.store.size, 0, 'Zero Firestore records written');
 });
 
-test('Reconciliation backup verification & provenance: enforces mandatory checksums, duplicate ID rejection, export manifest provenance, and CLI --apply guards', () => {
+test('Reconciliation backup verification & authenticity separation: distinguishes integrity/manifest from origin authentication and hard-blocks CLI --apply', () => {
   const verify = verifyReconciliationBackup as unknown as (args: {
     backupFilePath: string;
     rawContent: string | null | undefined;
@@ -1401,7 +1634,15 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     expectedDatabaseId: string;
   }) => {
     ok: boolean;
+    integrityValid: boolean;
+    manifestConsistent: boolean;
+    originAuthenticated: boolean;
+    cryptographicOriginSignature: boolean;
+    originVerificationStatus: string;
+    applyAllowed: boolean;
+    applyBlockReason: string;
     errors: string[];
+    warnings: string[];
     fileSha256?: string;
     collectionsSha256?: string;
     byteLength?: number;
@@ -1410,12 +1651,9 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     createdAt?: string;
     exportedAt?: string;
     verifiedAt?: string;
-    exportSource?: string;
+    declaredExportSource?: string;
     backupFileName?: string;
     collectionCounts?: Record<string, number>;
-    provenanceVerified: boolean;
-    provenanceVerifiedBy: string;
-    cryptographicOriginSignature: boolean;
   };
   const sha = computeCanonicalCollectionsSha256 as unknown as (c: Record<string, unknown>) => string;
   const makeExportManifest = buildBackupExportManifest as unknown as (args: {
@@ -1437,14 +1675,12 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     backupFileSha256: string;
     collectionsSha256: string;
     collectionCounts: Record<string, number>;
-    validationResult: {
-      ok: boolean;
-      provenanceVerified: boolean;
-      provenanceVerifiedBy: string;
-      exportSource: string;
-      cryptographicOriginSignature: boolean;
-    };
-    backup: { fileSha256: string; collectionsSha256: string; collectionCounts: Record<string, number> };
+    integrityCheck: { integrityValid: boolean; backupFileSha256: string; collectionsSha256: string };
+    manifestConsistency: { manifestConsistent: boolean; declaredExportSource: string | null; declaredMetadataOnly: boolean };
+    liveStateCheck: { checked: boolean; matched: boolean | null; globalAtomicSnapshotLock: boolean };
+    originAuthentication: { originAuthenticated: boolean; cryptographicOriginSignature: boolean; status: string };
+    applyAllowed: boolean;
+    applyBlockReason: string;
     reconciliationSummary: { toCreateCount: number; conflictsUnresolved: number };
   };
 
@@ -1473,17 +1709,16 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     rawBackupContent: validRaw,
     collections: goodCollections,
   });
+  assert.equal(validManifestObj.originAuthenticated, false);
+  assert.equal(validManifestObj.cryptographicOriginSignature, false);
   const validManifestRaw = JSON.stringify(validManifestObj);
 
-  // 1. Missing/unreadable
+  // 1-9. Structural integrity failures
   assert.equal(verify({ backupFilePath: 'x.json', rawContent: undefined, rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId }).ok, false);
-  // 2. Empty & whitespace-only
   assert.equal(verify({ backupFilePath: 'empty.json', rawContent: '', rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId }).ok, false);
   assert.equal(verify({ backupFilePath: 'ws.json', rawContent: '   \n\t ', rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId }).ok, false);
-  // 3. Corrupt JSON & non-object root
   assert.equal(verify({ backupFilePath: 'bad.json', rawContent: '{corrupt', rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId }).ok, false);
   assert.equal(verify({ backupFilePath: 'arr.json', rawContent: '[]', rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId }).ok, false);
-  // 4. Wrong project
   assert.equal(
     verify({
       backupFilePath: 'proj.json',
@@ -1494,7 +1729,6 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     }).ok,
     false
   );
-  // 5. Wrong database
   assert.equal(
     verify({
       backupFilePath: 'db.json',
@@ -1505,7 +1739,6 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     }).ok,
     false
   );
-  // 6. Missing collections / malformed collections / malformed record
   assert.equal(
     verify({
       backupFilePath: 'inc.json',
@@ -1542,7 +1775,8 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     }).ok,
     false
   );
-  // 7. Duplicate document IDs inside collection MUST be rejected
+
+  // Duplicate document IDs inside collection MUST be rejected
   const dupCollections = {
     ...goodCollections,
     compradores_alexpress: [
@@ -1570,9 +1804,10 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
   );
   const dupRes = verify({ backupFilePath: 'dup.json', rawContent: dupRaw, rawManifestContent: dupManifestRaw, expectedProjectId, expectedDatabaseId });
   assert.equal(dupRes.ok, false);
+  assert.equal(dupRes.integrityValid, false);
   assert.ok(dupRes.errors.some((e) => e.includes('duplicado')));
 
-  // 8. Missing mandatory collectionsSha256 MUST be rejected
+  // Missing mandatory collectionsSha256 MUST be rejected
   const noChecksumRaw = JSON.stringify({
     projectId: expectedProjectId,
     databaseId: expectedDatabaseId,
@@ -1596,9 +1831,10 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     expectedDatabaseId,
   });
   assert.equal(noChecksumRes.ok, false);
+  assert.equal(noChecksumRes.integrityValid, false);
   assert.ok(noChecksumRes.errors.some((e) => e.includes('collectionsSha256')));
 
-  // 9. Wrong / malformed collectionsSha256 & tampered checksumSha256
+  // Tampered hash / checksum / file modified after manifest generation
   assert.equal(
     verify({
       backupFilePath: 'bad-sha.json',
@@ -1619,14 +1855,28 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     }).ok,
     false
   );
+  const modifiedAfterManifest = `${validRaw} `;
+  const modRes = verify({
+    backupFilePath: '/tmp/backup-modified.json',
+    rawContent: modifiedAfterManifest,
+    rawManifestContent: validManifestRaw,
+    expectedProjectId,
+    expectedDatabaseId,
+  });
+  assert.equal(modRes.ok, false);
+  assert.equal(modRes.integrityValid, true);
+  assert.equal(modRes.manifestConsistent, false);
 
-  // 10. Valid backup WITHOUT manifest (undemonstrable provenance) MUST be rejected
+  // 10. Missing manifest rejected
   const noManifestRes = verify({ backupFilePath: '/tmp/backup-ok.json', rawContent: validRaw, rawManifestContent: undefined, expectedProjectId, expectedDatabaseId });
   assert.equal(noManifestRes.ok, false);
-  assert.equal(noManifestRes.provenanceVerified, false);
+  assert.equal(noManifestRes.integrityValid, true);
+  assert.equal(noManifestRes.manifestConsistent, false);
+  assert.equal(noManifestRes.originAuthenticated, false);
   assert.equal(noManifestRes.cryptographicOriginSignature, false);
+  assert.equal(noManifestRes.applyAllowed, false);
 
-  // 11. Altered manifest (tampered hash / unauthorized exportSource / mismatched count / corrupt JSON)
+  // 11. Altered manifest (tampered hash / disallowed exportSource / mismatched count / corrupt JSON)
   assert.equal(
     verify({
       backupFilePath: '/tmp/backup-ok.json',
@@ -1668,12 +1918,19 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     false
   );
 
-  // 12. Valid backup + valid manifest succeeds, honestly reports cryptographicOriginSignature: false
+  // 12. Valid local synthetic backup + matching local manifest:
+  // integrityValid & manifestConsistent are true, YET originAuthenticated, cryptographicOriginSignature,
+  // and applyAllowed MUST ALL REMAIN FALSE (and legacy provenanceVerified fields MUST NOT exist).
   const ok = verify({ backupFilePath: '/tmp/backup-ok.json', rawContent: validRaw, rawManifestContent: validManifestRaw, expectedProjectId, expectedDatabaseId });
   assert.equal(ok.ok, true);
-  assert.equal(ok.provenanceVerified, true);
-  assert.equal(ok.provenanceVerifiedBy, 'export_manifest_checksum');
+  assert.equal(ok.integrityValid, true);
+  assert.equal(ok.manifestConsistent, true);
+  assert.equal(ok.originAuthenticated, false);
   assert.equal(ok.cryptographicOriginSignature, false);
+  assert.equal(ok.originVerificationStatus, 'unauthenticated_local_manifest_only');
+  assert.equal(ok.applyAllowed, false);
+  assert.equal('provenanceVerified' in (ok as unknown as Record<string, unknown>), false);
+  assert.equal('provenanceVerifiedBy' in (ok as unknown as Record<string, unknown>), false);
   assert.equal(ok.collectionsSha256, goodSha);
   assert.match(ok.fileSha256 || '', /^[a-f0-9]{64}$/);
   assert.equal(ok.collectionCounts?.compradores_alexpress, 1);
@@ -1685,7 +1942,7 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
     invalidRecordsCount: 0,
     dryRun: true,
   });
-  assert.equal(manifest.manifestVersion, 1);
+  assert.equal(manifest.manifestVersion, 2);
   assert.equal(manifest.mode, 'dry-run');
   assert.equal(manifest.dryRun, true);
   assert.equal(manifest.projectId, expectedProjectId);
@@ -1694,12 +1951,17 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
   assert.ok(manifest.verifiedAt);
   assert.equal(manifest.backupFileSha256, ok.fileSha256);
   assert.equal(manifest.collectionsSha256, goodSha);
-  assert.equal(manifest.validationResult.ok, true);
-  assert.equal(manifest.validationResult.provenanceVerified, true);
-  assert.equal(manifest.validationResult.cryptographicOriginSignature, false);
+  assert.equal(manifest.integrityCheck.integrityValid, true);
+  assert.equal(manifest.manifestConsistency.manifestConsistent, true);
+  assert.equal(manifest.manifestConsistency.declaredMetadataOnly, true);
+  assert.equal(manifest.liveStateCheck.checked, false);
+  assert.equal(manifest.liveStateCheck.globalAtomicSnapshotLock, false);
+  assert.equal(manifest.originAuthentication.originAuthenticated, false);
+  assert.equal(manifest.originAuthentication.cryptographicOriginSignature, false);
+  assert.equal(manifest.applyAllowed, false);
   assert.equal(manifest.reconciliationSummary.toCreateCount, 3);
 
-  // 13. CLI --apply guard: refuses execution when --apply-confirmed or --backup-manifest is missing
+  // 13. CLI --apply MUST stay hard-blocked even when ALL 4 flags and valid local backup+manifest are supplied
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alexpressve-reconcile-test-'));
   const tmpBackup = path.join(tmpDir, 'backup.json');
   const tmpManifest = path.join(tmpDir, 'backup.manifest.json');
@@ -1713,6 +1975,7 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
       ['--apply', '--backup-confirmed', `--backup-file=${tmpBackup}`],
       ['--apply', '--backup-confirmed', '--apply-confirmed', `--backup-file=${tmpBackup}`],
       ['--apply', '--backup-confirmed', '--apply-confirmed', `--backup-file=${tmpBackup}`, '--backup-manifest=/nonexistent/manifest.json'],
+      ['--apply', '--backup-confirmed', '--apply-confirmed', `--backup-file=${tmpBackup}`, `--backup-manifest=${tmpManifest}`],
     ];
     for (const args of cliInvocations) {
       assert.throws(() => {
@@ -1725,6 +1988,192 @@ test('Reconciliation backup verification & provenance: enforces mandatory checks
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Reconciliation TOCTOU guard: blocks unauthenticated backups, detects initial snapshot drift, and aborts per-item tx on concurrent delete/version/doc changes', async () => {
+  const runGuarded = executeGuardedReconciliationWrite as unknown as (args: {
+    backupVerification: Record<string, unknown>;
+    hmacSecret: string;
+    adapter: {
+      readCollectionsSnapshot: () => Promise<Record<string, Array<Record<string, unknown>>>>;
+      runTransaction: <T>(
+        fn: (tx: {
+          get: (col: string, id: string) => Promise<{ exists: boolean; data: () => Record<string, unknown> | undefined }>;
+          create: (col: string, id: string, data: Record<string, unknown>) => void;
+        }) => Promise<T>
+      ) => Promise<T>;
+      serverTimestamp: () => string;
+    };
+  }) => Promise<{
+    ok: boolean;
+    blockedReason: string | null;
+    globalAtomicSnapshotLock: boolean;
+    appliedCount: number;
+    skippedExistingCount: number;
+    abortedDriftCount: number;
+    abortedItems: Array<{ uid: string; collection: string; reason: string }>;
+  }>;
+
+  const sha = computeCanonicalCollectionsSha256 as unknown as (c: Record<string, unknown>) => string;
+  const makeFixtureAdapter = (
+    initial: Record<string, Array<Record<string, unknown>>>,
+    onBeforeFirstTx?: () => void
+  ) => {
+    const store = new Map<string, Record<string, unknown>>();
+    for (const b of initial.compradores_alexpress || []) {
+      store.set(`compradores_alexpress/${String(b.uid)}`, structuredClone(b));
+    }
+    for (const m of initial.comercios_alexpress || []) {
+      store.set(`comercios_alexpress/${String(m.uid)}`, structuredClone(m));
+    }
+    for (const i of initial.identidades_registradas || []) {
+      store.set(`identidades_registradas/${String(i.id)}`, structuredClone(i));
+    }
+    let txIndex = 0;
+    return {
+      store,
+      readCollectionsSnapshot: async () => structuredClone(initial),
+      serverTimestamp: () => 'TEST_TS',
+      runTransaction: async <T>(
+        fn: (tx: {
+          get: (col: string, id: string) => Promise<{ exists: boolean; data: () => Record<string, unknown> | undefined }>;
+          create: (col: string, id: string, data: Record<string, unknown>) => void;
+        }) => Promise<T>
+      ): Promise<T> => {
+        if (txIndex === 0 && onBeforeFirstTx) {
+          onBeforeFirstTx();
+        }
+        txIndex += 1;
+        const staged = new Map<string, Record<string, unknown>>();
+        const res = await fn({
+          get: async (col, id) => {
+            const val = store.get(`${col}/${id}`);
+            return val ? { exists: true, data: () => structuredClone(val) } : { exists: false, data: () => undefined };
+          },
+          create: (col, id, data) => {
+            if (store.has(`${col}/${id}`)) throw new Error(`ALREADY_EXISTS:${col}/${id}`);
+            staged.set(`${col}/${id}`, structuredClone(data));
+          },
+        });
+        for (const [k, v] of staged.entries()) {
+          store.set(k, v);
+        }
+        return res;
+      },
+    };
+  };
+
+  const validRif = makeValidRif('J', '45000111');
+  const snapshot = {
+    compradores_alexpress: [{ uid: 'b_toctou', cedula: 'V-19555001', updated_at: 'v1' }],
+    comercios_alexpress: [{ uid: 'm_toctou', tipo_documento: 'RIF', rif_cedula: validRif, updated_at: 'v1' }],
+    identidades_registradas: [],
+  };
+  const snapSha = sha(snapshot);
+
+  // 1. Even with integrityValid=true & manifestConsistent=true, unauthenticated backup MUST be blocked
+  const blockedUnauth = await runGuarded({
+    backupVerification: {
+      integrityValid: true,
+      manifestConsistent: true,
+      originAuthenticated: false,
+      cryptographicOriginSignature: false,
+      collectionsSha256: snapSha,
+    },
+    hmacSecret: TEST_HMAC_SECRET,
+    adapter: makeFixtureAdapter(snapshot),
+  });
+  assert.equal(blockedUnauth.ok, false);
+  assert.equal(blockedUnauth.blockedReason, 'origin_unauthenticated');
+  assert.equal(blockedUnauth.globalAtomicSnapshotLock, false);
+  assert.equal(blockedUnauth.appliedCount, 0);
+
+  // TEST-ONLY synthetic verification object solely to exercise TOCTOU transaction logic below.
+  // Production code in verifyReconciliationBackup() NEVER sets originAuthenticated: true.
+  const testOnlyOriginFlag = {
+    integrityValid: true,
+    manifestConsistent: true,
+    originAuthenticated: true,
+    cryptographicOriginSignature: true,
+    collectionsSha256: snapSha,
+  };
+
+  // 2. Outdated backup vs initial live snapshot -> blocked with live_snapshot_drift
+  const outdatedAdapter = makeFixtureAdapter({
+    ...snapshot,
+    compradores_alexpress: [{ uid: 'b_toctou', cedula: 'V-19555999', updated_at: 'v2' }],
+  });
+  const driftRes = await runGuarded({
+    backupVerification: testOnlyOriginFlag,
+    hmacSecret: TEST_HMAC_SECRET,
+    adapter: outdatedAdapter,
+  });
+  assert.equal(driftRes.ok, false);
+  assert.equal(driftRes.blockedReason, 'live_snapshot_drift');
+  assert.equal(driftRes.appliedCount, 0);
+
+  // 3. Concurrent deletion of buyer source doc between snapshot read and per-item tx
+  const deleteRaceAdapter = makeFixtureAdapter(snapshot, () => {
+    deleteRaceAdapter.store.delete('compradores_alexpress/b_toctou');
+  });
+  const deleteRaceRes = await runGuarded({
+    backupVerification: testOnlyOriginFlag,
+    hmacSecret: TEST_HMAC_SECRET,
+    adapter: deleteRaceAdapter,
+  });
+  assert.equal(deleteRaceRes.ok, false);
+  assert.equal(deleteRaceRes.blockedReason, 'concurrent_toctou_drift_detected');
+  assert.equal(deleteRaceRes.globalAtomicSnapshotLock, false);
+  assert.ok(deleteRaceRes.abortedItems.some((i) => i.uid === 'b_toctou' && i.reason === 'source_document_deleted_toctou'));
+
+  // 4. Concurrent version change (`updated_at`) on merchant source doc
+  const versionRaceAdapter = makeFixtureAdapter(snapshot, () => {
+    const cur = versionRaceAdapter.store.get('comercios_alexpress/m_toctou')!;
+    versionRaceAdapter.store.set('comercios_alexpress/m_toctou', { ...cur, updated_at: 'v2_concurrent' });
+  });
+  const versionRaceRes = await runGuarded({
+    backupVerification: testOnlyOriginFlag,
+    hmacSecret: TEST_HMAC_SECRET,
+    adapter: versionRaceAdapter,
+  });
+  assert.equal(versionRaceRes.ok, false);
+  assert.ok(
+    versionRaceRes.abortedItems.some(
+      (i) => i.uid === 'm_toctou' && i.reason === 'source_document_version_changed_toctou'
+    )
+  );
+
+  // 5. Concurrent mutation of buyer document number (`cedula`)
+  const docMutRaceAdapter = makeFixtureAdapter(snapshot, () => {
+    const cur = docMutRaceAdapter.store.get('compradores_alexpress/b_toctou')!;
+    docMutRaceAdapter.store.set('compradores_alexpress/b_toctou', { ...cur, cedula: 'V-19999888' });
+  });
+  const docMutRaceRes = await runGuarded({
+    backupVerification: testOnlyOriginFlag,
+    hmacSecret: TEST_HMAC_SECRET,
+    adapter: docMutRaceAdapter,
+  });
+  assert.equal(docMutRaceRes.ok, false);
+  assert.ok(
+    docMutRaceRes.abortedItems.some(
+      (i) => i.uid === 'b_toctou' && i.reason === 'source_document_changed_toctou'
+    )
+  );
+
+  // 6. Concurrent creation of identity before per-item tx -> skipped safely
+  const buyerKey = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', 'V-19555001'), TEST_HMAC_SECRET);
+  const skipRaceAdapter = makeFixtureAdapter(snapshot, () => {
+    skipRaceAdapter.store.set(`identidades_registradas/${buyerKey}`, { estado: 'activa', uid: 'b_toctou' });
+  });
+  const skipRaceRes = await runGuarded({
+    backupVerification: testOnlyOriginFlag,
+    hmacSecret: TEST_HMAC_SECRET,
+    adapter: skipRaceAdapter,
+  });
+  assert.equal(skipRaceRes.ok, true);
+  assert.equal(skipRaceRes.skippedExistingCount, 1);
+  assert.equal(skipRaceRes.appliedCount, 1);
+  assert.equal(skipRaceRes.globalAtomicSnapshotLock, false);
 });
 
 // =========================================================================
@@ -1792,4 +2241,13 @@ test('Rules & source invariants: backend-only signup, locked internal collection
   assert.equal(serverCode.includes("'/api/fiscal/merchant/resubmit-rif'"), true);
   assert.equal(serverCode.includes("'/api/fiscal/admin/history/:merchantUid'"), true);
   assert.equal(serverCode.includes('Firebase Admin SDK no está configurado'), true);
+  assert.equal(serverCode.includes("docType !== 'RIF'"), true, 'server.ts must enforce docType === RIF on /api/fiscal/admin/review-rif');
+  assert.equal(serverCode.includes('verifyIdToken(token, true)'), true, 'server.ts must verify Firebase ID token revocation on admin RIF review');
+
+  const reconcileScript = fs.readFileSync('scripts/reconcile-identities.mjs', 'utf8');
+  assert.equal(reconcileScript.includes('originAuthenticated: false'), true, 'reconcile-identities.mjs must keep originAuthenticated false and --apply hard-blocked');
+  assert.equal(reconcileScript.includes('provenanceVerified'), false, 'reconcile-identities.mjs must not use misleading provenanceVerified');
+
+  const fiscalPanels = fs.readFileSync('src/components/FiscalPanels.tsx', 'utf8');
+  assert.equal(fiscalPanels.includes("selectedMerchant.docType !== 'RIF'"), true, 'AdminFiscalPanel must guard RIF review actions for non-RIF merchants');
 });
