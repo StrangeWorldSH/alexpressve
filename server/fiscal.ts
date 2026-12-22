@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { DocType, SeniatVerificationResult } from '../src/types.ts';
 
 /**
@@ -41,8 +42,15 @@ export type CanonicalFiscalStatus =
   | 'pending'
   | 'verified'
   | 'rejected'
+  | 'correction_required'
   | 'manual_review'
   | 'unavailable';
+
+export type ManualRifReviewAction =
+  | 'approve'
+  | 'reject'
+  | 'request_correction'
+  | 'mark_manual_review';
 
 export type FiscalDocumentKind =
   | 'factura_fiscal_emitida'
@@ -251,7 +259,7 @@ export function validateSeniatDocumentFormat(
       officialVerificationAvailable: false,
       checkedAt: nowIso,
       portalUrl: SENIAT_REGULATORY_BASELINE.declaracionesUrl,
-      message: `Formato y dígito verificador de RIF ${normalized} válidos. Estado fiscal: PENDIENTE DE VERIFICACIÓN MANUAL (el SENIAT no ofrece API pública oficial abierta; validar manualmente en declaraciones.seniat.gob.ve).`,
+      message: `Formato y dígito de control de RIF ${normalized} válidos. Tu RIF está pendiente de revisión administrativa. Nuestro equipo verificará manualmente la información antes de habilitar las funciones que requieran esta validación.`,
     };
   }
 
@@ -295,7 +303,7 @@ export function validateSeniatDocumentFormat(
     officialVerificationAvailable: false,
     checkedAt: nowIso,
     portalUrl: SENIAT_REGULATORY_BASELINE.declaracionesUrl,
-    message: `Formato de Cédula ${normalized} válido (RIF derivado ${derivedRif}). Estado fiscal: PENDIENTE DE VERIFICACIÓN MANUAL.`,
+    message: `Formato de Cédula ${normalized} válido. Pendiente de revisión administrativa (no se realizan consultas automáticas externas).`,
   };
 }
 
@@ -566,6 +574,23 @@ export interface FiscalReviewDbAdapter {
   serverTimestamp(): unknown;
 }
 
+export function buildProtectedRifIdentifier(
+  docType: DocType,
+  normalized: string,
+  hmacSecret?: string
+): string {
+  const cleanSecret = (hmacSecret || '').trim();
+  const compact = normalized.toUpperCase().replace(/[.\s\-/]/g, '');
+  if (cleanSecret.length >= 16) {
+    return `hmac:${crypto
+      .createHmac('sha256', cleanSecret)
+      .update(`${docType}:${compact}`, 'utf8')
+      .digest('hex')
+      .slice(0, 24)}`;
+  }
+  return normalized.replace(/^([A-Z]-)\d+(?=\d{3}(?:-\d)?$)/, '$1****');
+}
+
 /**
  * Atomically updates a merchant's fiscal status in `comercios_alexpress/{merchantUid}`
  * AND persists an immutable audit entry in `auditoria_fiscal_rif/{auditId}` using
@@ -575,19 +600,23 @@ export async function executeAdminReviewRifTransaction(params: {
   merchantUid: string;
   rifNormalized: string;
   docType: DocType;
+  action?: ManualRifReviewAction;
   newStatus: CanonicalFiscalStatus;
   source: RifVerificationAuditEntry['source'];
+  manualReviewConfirmed?: boolean;
   reference?: string | null;
   evidenceSummary?: string | null;
   notes?: string;
   actorUid: string;
   actorEmail?: string;
   actorRole: 'admin' | 'super_admin' | 'buyer' | 'merchant';
+  identityHmacSecret?: string;
   auditId: string;
   db: FiscalReviewDbAdapter;
 }): Promise<{
   auditId: string;
   merchantUid: string;
+  action: ManualRifReviewAction;
   previousStatus: CanonicalFiscalStatus;
   newStatus: CanonicalFiscalStatus;
   source: RifVerificationAuditEntry['source'];
@@ -600,12 +629,40 @@ export async function executeAdminReviewRifTransaction(params: {
   if (!cleanMerchantUid || !/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantUid)) {
     throw new Error('Identificador de comercio inválido.');
   }
+  const resolvedAction: ManualRifReviewAction =
+    params.action ||
+    (params.newStatus === 'verified'
+      ? 'approve'
+      : params.newStatus === 'rejected'
+        ? 'reject'
+        : params.newStatus === 'correction_required'
+          ? 'request_correction'
+          : 'mark_manual_review');
+
+  const expectedStatusForAction: Record<ManualRifReviewAction, CanonicalFiscalStatus> = {
+    approve: 'verified',
+    reject: 'rejected',
+    request_correction: 'correction_required',
+    mark_manual_review: 'manual_review',
+  };
+  const targetStatus = params.action ? expectedStatusForAction[params.action] : params.newStatus;
+
   const cleanEvidence = String(params.evidenceSummary || params.reference || '').trim();
-  if (params.newStatus === 'verified' && cleanEvidence.length < 4) {
-    throw new Error('Debes proporcionar evidencia o referencia verificable antes de marcar un RIF como verificado.');
+  const cleanNotes = String(params.notes || '').trim();
+  if (targetStatus === 'verified') {
+    if (params.manualReviewConfirmed === false) {
+      throw new Error('Debes confirmar explícitamente que realizaste la revisión manual de la documentación.');
+    }
+    if (cleanEvidence.length < 4) {
+      throw new Error('Debes proporcionar evidencia o referencia verificable antes de aprobar un RIF.');
+    }
   }
-  if (params.newStatus === 'rejected' && String(params.notes || cleanEvidence).trim().length < 5) {
-    throw new Error('Debes indicar el motivo del rechazo fiscal.');
+  if ((targetStatus === 'rejected' || targetStatus === 'correction_required') && (cleanNotes || cleanEvidence).length < 5) {
+    throw new Error(
+      targetStatus === 'rejected'
+        ? 'Debes indicar el motivo del rechazo del RIF.'
+        : 'Debes indicar qué corrección requiere el comercio en su RIF.'
+    );
   }
 
   const merchantRef = params.db.doc('comercios_alexpress', cleanMerchantUid);
@@ -624,8 +681,8 @@ export async function executeAdminReviewRifTransaction(params: {
     const existing = merchantSnap.data() || {};
     const storedDoc = String(existing.rif_cedula || '').trim().toUpperCase();
     const normalizedInput = validateSeniatDocumentFormat(params.docType, params.rifNormalized);
-    if (!normalizedInput.valid && params.newStatus === 'verified') {
-      throw new Error('No se puede verificar un documento con formato o dígito verificador inválido.');
+    if (!normalizedInput.valid && targetStatus === 'verified') {
+      throw new Error('No se puede aprobar un documento con formato o dígito de control inválido.');
     }
     if (storedDoc && storedDoc.replace(/[.\s-]/g, '') !== normalizedInput.normalized.replace(/[.\s-]/g, '')) {
       throw new Error('El documento enviado no coincide con el documento registrado en el comercio.');
@@ -636,6 +693,7 @@ export async function executeAdminReviewRifTransaction(params: {
       'pending',
       'verified',
       'rejected',
+      'correction_required',
       'manual_review',
       'unavailable',
     ];
@@ -647,29 +705,39 @@ export async function executeAdminReviewRifTransaction(params: {
       rifNormalized: normalizedInput.normalized,
       docType: params.docType,
       previousStatus,
-      newStatus: params.newStatus,
+      newStatus: targetStatus,
       source: params.source,
       reference: params.reference || cleanEvidence,
-      notes: params.notes,
+      notes: cleanNotes,
       actorUid: params.actorUid,
       actorRole: params.actorRole,
     });
 
     const seniatLegacyStatus =
-      params.newStatus === 'verified'
+      targetStatus === 'verified'
         ? 'verified'
-        : params.newStatus === 'rejected'
+        : targetStatus === 'rejected'
           ? 'rejected'
-          : params.newStatus === 'manual_review'
-            ? 'manual_review'
-            : params.newStatus === 'unavailable'
-              ? 'unavailable'
-              : 'pending';
+          : targetStatus === 'correction_required'
+            ? 'correction_required'
+            : targetStatus === 'manual_review'
+              ? 'manual_review'
+              : targetStatus === 'unavailable'
+                ? 'unavailable'
+                : 'pending';
+
+    const publicMerchantMessage =
+      targetStatus === 'verified'
+        ? 'RIF revisado y aprobado por el equipo de AlExpressVE.'
+        : targetStatus === 'rejected' || targetStatus === 'correction_required'
+          ? cleanNotes.slice(0, 400)
+          : 'Tu RIF está en revisión administrativa.';
 
     tx.update(merchantRef, {
-      fiscal_estado: params.newStatus,
+      fiscal_estado: targetStatus,
       fiscal_fuente: entry.source,
       fiscal_referencia: entry.reference || '',
+      fiscal_mensaje_comercio: publicMerchantMessage,
       fiscal_fecha_verificacion: params.db.serverTimestamp(),
       fiscal_verificado_por_uid: params.actorUid,
       seniat_status: seniatLegacyStatus,
@@ -681,13 +749,21 @@ export async function executeAdminReviewRifTransaction(params: {
       comercio_uid: cleanMerchantUid,
       doc_type: params.docType,
       doc_masked: normalizedInput.normalized.replace(/^([A-Z]-)\d+(?=\d{3}(?:-\d)?$)/, '$1****'),
+      rif_protegido: buildProtectedRifIdentifier(
+        params.docType,
+        normalizedInput.normalized,
+        params.identityHmacSecret
+      ),
+      accion: resolvedAction,
       estado_anterior: previousStatus,
-      estado_nuevo: params.newStatus,
+      estado_nuevo: targetStatus,
       fuente: entry.source,
       referencia: entry.reference || '',
       evidencia: cleanEvidence.slice(0, 500),
+      motivo: cleanNotes.slice(0, 500),
       notas: entry.notes,
-      verificacion_oficial: entry.officialVerification,
+      // Manual review by AlExpressVE admins is NEVER represented as automated official API verification.
+      verificacion_oficial: false,
       admin_uid: params.actorUid,
       admin_email: (params.actorEmail || '').slice(0, 150),
       admin_rol: entry.actorRole,
@@ -698,9 +774,10 @@ export async function executeAdminReviewRifTransaction(params: {
   return {
     auditId: params.auditId,
     merchantUid: cleanMerchantUid,
+    action: resolvedAction,
     previousStatus,
-    newStatus: params.newStatus,
+    newStatus: targetStatus,
     source: entry.source,
-    officialVerification: entry.officialVerification,
+    officialVerification: false,
   };
 }

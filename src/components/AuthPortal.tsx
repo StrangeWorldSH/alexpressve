@@ -109,6 +109,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const [storeName, setStoreName] = useState('');
   const [docType, setDocType] = useState<DocType>('RIF');
   const [docNumber, setDocNumber] = useState('');
+  const [representativeCedula, setRepresentativeCedula] = useState('');
   const [seniatResult, setSeniatResult] = useState<SeniatVerificationResult | null>(null);
   const [checkingSeniat, setCheckingSeniat] = useState(false);
   const [regLogoFile, setRegLogoFile] = useState<File | null>(null);
@@ -306,7 +307,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
           currentSeniat = await verifySeniat(docType, docNumber.trim());
           setSeniatResult(currentSeniat);
         } catch (err) {
-          setRegError(err instanceof Error ? err.message : 'No se pudo consultar el SENIAT.');
+          setRegError(err instanceof Error ? err.message : 'No se pudo validar el formato del documento.');
           setCheckingSeniat(false);
           return;
         }
@@ -375,6 +376,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
       payoutBank,
       payoutPhone,
       payoutDocument,
+      representativeCedula: docType === 'RIF' ? representativeCedula.trim() : undefined,
       email: regEmail,
       password: regPassword,
       description,
@@ -391,6 +393,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setSellerName('');
     setStoreName('');
     setDocNumber('');
+    setRepresentativeCedula('');
     setSeniatResult(null);
     handleRegLogoChange(null);
     setRegWebsite('');
@@ -417,7 +420,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
     setLoginPassword('');
     setLoginError(null);
     setLoginSuccess(
-      `Tienda "${res.storeName}" registrada en Venezuela (${res.seniat.message}). Tu solicitud de creación de cuenta fue enviada a la Consola de Administración; ya puedes iniciar sesión.`
+      `Tienda "${res.storeName}" registrada en Venezuela. Tu RIF está pendiente de revisión administrativa. Nuestro equipo verificará manualmente la información antes de habilitar las funciones que requieran esta validación.`
     );
     setActiveTab('login');
   };
@@ -815,7 +818,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     Vende en toda Venezuela con pagos verificados
                   </h1>
                   <p className="text-sm text-slate-600 leading-relaxed">
-                    Verifica tu RIF o Cédula en el SENIAT, configura tus zonas de delivery y recibe el{' '}
+                    Registra tu RIF o Cédula para revisión administrativa manual, configura tus zonas de delivery y recibe el{' '}
                     <strong>80%</strong> del valor de tus productos más el <strong>100% del delivery</strong> sin comisiones sobre envío.
                   </p>
                 </div>
@@ -846,7 +849,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     <ShieldCheck className="w-5 h-5 text-amber-800" />
                   </span>
                   <div>
-                    <h2 className="text-sm font-bold text-slate-950">Validación SENIAT + Verificación</h2>
+                    <h2 className="text-sm font-bold text-slate-950">Revisión manual de RIF + Verificación</h2>
                     <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
                       Tiendas con RIF suben fotos propias; comercios con Cédula eligen referencias oficiales del catálogo.
                     </p>
@@ -1381,7 +1384,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                                   <div>
                                     <label htmlFor="reg-doctype" className="block text-xs font-bold text-slate-800">
-                                      Documento fiscal (SENIAT)
+                                      Documento fiscal
                                     </label>
                                     <select
                                       id="reg-doctype"
@@ -1422,17 +1425,36 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                         disabled={checkingSeniat || !docNumber.trim()}
                                         className="px-3 py-2 text-xs font-bold bg-amber-400 hover:bg-amber-300 text-slate-950 rounded-xl disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
                                       >
-                                        {checkingSeniat ? '...' : 'SENIAT'}
+                                        {checkingSeniat ? '...' : 'Validar formato'}
                                       </button>
                                     </div>
                                   </div>
                                 </div>
 
+                                {docType === 'RIF' && (
+                                  <div>
+                                    <label htmlFor="reg-rep-cedula" className="block text-xs font-bold text-slate-800">
+                                      Cédula del representante legal
+                                    </label>
+                                    <input
+                                      id="reg-rep-cedula"
+                                      type="text"
+                                      value={representativeCedula}
+                                      onChange={(e) => setRepresentativeCedula(e.target.value.toUpperCase())}
+                                      placeholder="V-12345678"
+                                      className="mt-1 w-full px-3 py-2 text-sm font-mono uppercase bg-white border border-slate-300 rounded-xl"
+                                    />
+                                    <p className="text-[11px] text-slate-500 mt-1">
+                                      Identificador personal único vinculado al comercio (distinto del RIF empresarial).
+                                    </p>
+                                  </div>
+                                )}
+
                                 {seniatResult && (
                                   <div
                                     className={`text-xs p-3 rounded-lg border flex items-start gap-2 ${
                                       seniatResult.valid
-                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                                        ? 'bg-amber-50 border-amber-200 text-amber-950'
                                         : 'bg-red-50 border-red-200 text-red-900'
                                     }`}
                                   >

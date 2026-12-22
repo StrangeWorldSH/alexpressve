@@ -644,11 +644,9 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     ? 22_000
     : url.startsWith('/api/auth/register-')
       ? 25_000
-      : url.startsWith('/api/seniat/verify')
-        ? 4_500
-        : url.includes('probe=1')
-          ? 10_000
-          : 8_000;
+      : url.includes('probe=1')
+        ? 10_000
+        : 8_000;
 
   let resp: Response | null = null;
   let fetchErr: unknown = null;
@@ -1621,10 +1619,29 @@ function mapFirestoreMerchant(
     docType,
     docNumber: String(data.rif_cedula || ''),
     seniatStatus:
-      (data.seniat_status as MerchantAccount['seniatStatus']) || 'valid_format_seniat_unreachable',
+      (data.seniat_status as MerchantAccount['seniatStatus']) || 'pending',
     seniatTaxpayerName:
       typeof data.seniat_razon_social === 'string' && data.seniat_razon_social
         ? data.seniat_razon_social
+        : null,
+    representativeCedula:
+      typeof data.cedula_representante === 'string' && data.cedula_representante
+        ? data.cedula_representante
+        : null,
+    fiscalStatus:
+      data.fiscal_estado === 'pending' ||
+      data.fiscal_estado === 'verified' ||
+      data.fiscal_estado === 'rejected' ||
+      data.fiscal_estado === 'correction_required' ||
+      data.fiscal_estado === 'manual_review' ||
+      data.fiscal_estado === 'unavailable'
+        ? data.fiscal_estado
+        : undefined,
+    fiscalSource: typeof data.fiscal_fuente === 'string' ? data.fiscal_fuente : null,
+    fiscalReference: typeof data.fiscal_referencia === 'string' ? data.fiscal_referencia : null,
+    fiscalMessage:
+      typeof data.fiscal_mensaje_comercio === 'string' && data.fiscal_mensaje_comercio
+        ? data.fiscal_mensaje_comercio
         : null,
     phone: String(data.telefono || ''),
     payoutBank: String(data.banco_receptor || ''),
@@ -2589,68 +2606,12 @@ export async function loadMerchantByUid(uid: string): Promise<MerchantAccount | 
 }
 
 export async function verifySeniat(docType: DocType, docNumber: string): Promise<SeniatVerificationResult> {
-  try {
-    if (isStaticNoBackendHost()) {
-      throw new Error('CLIENT_SENIAT_FALLBACK');
-    }
-    return await apiFetch<SeniatVerificationResult>('/api/seniat/verify', {
-      method: 'POST',
-      body: JSON.stringify({ docType, docNumber }),
-    });
-  } catch (err) {
-    const withSeniat = err as Error & { seniat?: SeniatVerificationResult };
-    if (withSeniat.seniat) throw err;
-
-    const cleaned = docNumber.trim().toUpperCase().replace(/[.\s-]/g, '');
-    if (docType === 'RIF') {
-      const m = cleaned.match(/^([JVEGPC])(\d{6,8})(\d)$/);
-      if (!m) {
-        return {
-          valid: false,
-          normalized: docNumber.trim().toUpperCase(),
-          docType,
-          status: 'invalid_format',
-          taxpayerName: null,
-          ivaAgent: null,
-          ivaContributor: null,
-          source: 'format_check',
-          message: 'Formato de RIF inválido. Usa por ejemplo J-12345678-9.',
-        };
-      }
-      const [, letter, rawBody, checkDigit] = m;
-      const body = rawBody.padStart(8, '0');
-      const expected = computeClientSeniatCheckDigit(letter, body);
-      const normalized = `${letter}-${body}-${checkDigit}`;
-      if (expected !== Number(checkDigit)) {
-        return {
-          valid: false,
-          normalized,
-          docType,
-          status: 'invalid_digit',
-          taxpayerName: null,
-          ivaAgent: null,
-          ivaContributor: null,
-          source: 'math_check',
-          message: `El dígito verificador de ${normalized} no coincide con SENIAT (debería terminar en ${expected}).`,
-        };
-      }
-      return {
-        valid: true,
-        normalized,
-        docType,
-        status: 'valid_format_seniat_unreachable',
-        fiscalStatus: 'pending',
-        officialVerificationAvailable: false,
-        taxpayerName: null,
-        ivaAgent: null,
-        ivaContributor: null,
-        source: 'math_check',
-        message: `Formato y dígito verificador de RIF ${normalized} válidos. Estado: pendiente de verificación manual en declaraciones.seniat.gob.ve.`,
-      };
-    }
-
-    const cm = cleaned.match(/^([VE])?(\d{5,9})$/);
-    if (!cm) {
+  // Strictly local syntactic & Modulo-11 check only.
+  // ZERO external calls to SENIAT or /api/seniat/verify.
+  const cleaned = docNumber.trim().toUpperCase().replace(/[.\s-]/g, '');
+  if (docType === 'RIF') {
+    const m = cleaned.match(/^([JVEGPC])(\d{6,8})(\d)$/);
+    if (!m) {
       return {
         valid: false,
         normalized: docNumber.trim().toUpperCase(),
@@ -2662,29 +2623,140 @@ export async function verifySeniat(docType: DocType, docNumber: string): Promise
         ivaAgent: null,
         ivaContributor: null,
         source: 'format_check',
-        message: 'Cédula inválida. Usa por ejemplo V-12345678.',
+        message: 'Formato de RIF inválido. Usa por ejemplo J-12345678-9.',
       };
     }
-    const letter = cm[1] || 'V';
-    const num = cm[2];
-    const normalized = `${letter}-${num}`;
-    const body = num.padStart(8, '0').slice(-8);
-    const derivedDigit = computeClientSeniatCheckDigit(letter, body);
+    const [, letter, rawBody, checkDigit] = m;
+    const body = rawBody.padStart(8, '0');
+    const expected = computeClientSeniatCheckDigit(letter, body);
+    const normalized = `${letter}-${body}-${checkDigit}`;
+    if (expected !== Number(checkDigit)) {
+      return {
+        valid: false,
+        normalized,
+        docType,
+        status: 'invalid_digit',
+        fiscalStatus: 'rejected',
+        officialVerificationAvailable: false,
+        taxpayerName: null,
+        ivaAgent: null,
+        ivaContributor: null,
+        source: 'math_check',
+        message: `El dígito de control de ${normalized} no coincide (debería terminar en ${expected}).`,
+      };
+    }
     return {
       valid: true,
       normalized,
-      derivedRif: `${letter}-${body}-${derivedDigit}`,
       docType,
-      status: 'valid_format_seniat_unreachable',
+      status: 'pending',
       fiscalStatus: 'pending',
       officialVerificationAvailable: false,
       taxpayerName: null,
       ivaAgent: null,
       ivaContributor: null,
       source: 'math_check',
-      message: `Formato de Cédula ${normalized} válido (pendiente de verificación manual).`,
+      message:
+        'Tu RIF está pendiente de revisión administrativa. Nuestro equipo verificará manualmente la información antes de habilitar las funciones que requieran esta validación.',
     };
   }
+
+  const cm = cleaned.match(/^([VE])?(\d{5,9})$/);
+  if (!cm) {
+    return {
+      valid: false,
+      normalized: docNumber.trim().toUpperCase(),
+      docType,
+      status: 'invalid_format',
+      fiscalStatus: 'rejected',
+      officialVerificationAvailable: false,
+      taxpayerName: null,
+      ivaAgent: null,
+      ivaContributor: null,
+      source: 'format_check',
+      message: 'Cédula inválida. Usa por ejemplo V-12345678.',
+    };
+  }
+  const letter = cm[1] || 'V';
+  const num = cm[2];
+  const normalized = `${letter}-${num}`;
+  const body = num.padStart(8, '0').slice(-8);
+  const derivedDigit = computeClientSeniatCheckDigit(letter, body);
+  return {
+    valid: true,
+    normalized,
+    derivedRif: `${letter}-${body}-${derivedDigit}`,
+    docType,
+    status: 'pending',
+    fiscalStatus: 'pending',
+    officialVerificationAvailable: false,
+    taxpayerName: null,
+    ivaAgent: null,
+    ivaContributor: null,
+    source: 'math_check',
+    message: `Formato de Cédula ${normalized} válido. Pendiente de revisión administrativa.`,
+  };
+}
+
+export interface FiscalAuditHistoryItem {
+  id: string;
+  action: string;
+  previousStatus: string;
+  newStatus: string;
+  reason: string;
+  reference: string;
+  evidence: string;
+  docMasked: string;
+  protectedRif: string;
+  adminUid: string;
+  adminRole: string;
+  createdAt: string | null;
+}
+
+export async function submitAdminRifReview(payload: {
+  merchantUid: string;
+  rifNormalized: string;
+  docType: DocType;
+  action: 'approve' | 'reject' | 'request_correction' | 'mark_manual_review';
+  manualReviewConfirmed?: boolean;
+  reference?: string;
+  evidenceSummary?: string;
+  notes?: string;
+}): Promise<{
+  ok: boolean;
+  persisted: boolean;
+  auditId: string;
+  newStatus: string;
+}> {
+  return await apiFetch('/api/fiscal/admin/review-rif', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...payload,
+      source: 'admin_manual_review',
+    }),
+  });
+}
+
+export async function fetchMerchantFiscalHistory(
+  merchantUid: string
+): Promise<{ ok: boolean; entries: FiscalAuditHistoryItem[] }> {
+  return await apiFetch(`/api/fiscal/admin/history/${encodeURIComponent(merchantUid)}`);
+}
+
+export async function resubmitMerchantRif(payload: {
+  docType: DocType;
+  docNumber: string;
+}): Promise<{
+  ok: boolean;
+  docType: DocType;
+  normalized: string;
+  fiscalStatus: 'pending';
+  auditId: string;
+}> {
+  return await apiFetch('/api/fiscal/merchant/resubmit-rif', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function validateBeforeOtp(payload: {
@@ -2745,6 +2817,7 @@ export async function registerMerchant(payload: {
   payoutBank: string;
   payoutPhone: string;
   payoutDocument: string;
+  representativeCedula?: string;
   email: string;
   password: string;
   description: string;
@@ -2832,6 +2905,9 @@ export async function registerMerchant(payload: {
         payoutBank: payload.payoutBank.trim().slice(0, 80),
         payoutPhone: normalizedPayoutPhone,
         payoutDocument: cleanPayoutDocument,
+        ...(payload.representativeCedula?.trim()
+          ? { representativeCedula: payload.representativeCedula.trim().toUpperCase().slice(0, 20) }
+          : {}),
         email: cleanEmail,
         password: payload.password,
         description: cleanDesc,

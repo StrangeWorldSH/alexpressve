@@ -1185,6 +1185,7 @@ service cloud.firestore {
         && incoming().get('es_administrador', false) == existing().get('es_administrador', false)
         && incoming().get('rif_cedula', '') == existing().get('rif_cedula', '')
         && incoming().get('tipo_documento', '') == existing().get('tipo_documento', '')
+        && incoming().get('cedula_representante', '') == existing().get('cedula_representante', '')
         && incoming().updated_at == request.time
         && (
           (
@@ -1218,14 +1219,14 @@ service cloud.firestore {
             && incoming().cuenta_suspendida is bool
             && incoming().estado_cuenta in ['activa', 'suspendida', 'eliminacion_solicitada']
             && incoming().get('estado_aprobacion', 'approved') in ['pending_review', 'approved', 'rejected']
-            && (!('fiscal_estado' in incoming()) || incoming().fiscal_estado in ['pending', 'verified', 'rejected', 'manual_review', 'unavailable'])
+            && (!('fiscal_estado' in incoming()) || incoming().fiscal_estado in ['pending', 'verified', 'rejected', 'correction_required', 'manual_review', 'unavailable'])
             && (!('strikes' in incoming()) || (incoming().strikes is int && incoming().strikes >= 0 && incoming().strikes <= 10))
             && (!('strike_motivo' in incoming()) || (incoming().strike_motivo is string && incoming().strike_motivo.size() <= 400))
             && (!('strike_historial' in incoming()) || (incoming().strike_historial is list && incoming().strike_historial.size() <= 25))
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'verificado', 'fecha_verificacion', 'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
               'estado_aprobacion', 'aprobado_admin', 'aprobacion_motivo',
-              'seniat_status', 'seniat_razon_social', 'fiscal_estado', 'fiscal_fuente', 'fiscal_referencia', 'fiscal_fecha_verificacion', 'fiscal_verificado_por_uid',
+              'seniat_status', 'seniat_razon_social', 'fiscal_estado', 'fiscal_fuente', 'fiscal_referencia', 'fiscal_mensaje_comercio', 'fiscal_fecha_verificacion', 'fiscal_verificado_por_uid',
               'cuenta_suspendida', 'estado_cuenta', 'suspension_motivo', 'suspension_hasta',
               'strikes', 'strike_motivo', 'strike_historial',
               'updated_at'

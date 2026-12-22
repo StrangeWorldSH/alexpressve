@@ -4,14 +4,20 @@ import {
   Building2,
   CheckCircle2,
   Clock,
-  ExternalLink,
   FileText,
+  History,
   Landmark,
   ReceiptText,
   ShieldAlert,
   ShieldCheck,
 } from 'lucide-react';
-import type { MerchantAccount, SubOrder } from '../types';
+import type { DocType, MerchantAccount, SubOrder } from '../types';
+import {
+  fetchMerchantFiscalHistory,
+  resubmitMerchantRif,
+  submitAdminRifReview,
+  type FiscalAuditHistoryItem,
+} from '../lib/api';
 
 function formatUsd(value: number): string {
   const safe = Number.isFinite(value) ? value : 0;
@@ -21,6 +27,10 @@ function formatUsd(value: number): string {
 export interface FiscalStatusSnapshot {
   turnstileConfigured: boolean;
   turnstileHostnamesConfigured: boolean;
+  identityHmacConfigured?: boolean;
+  firebaseAdminConfigured?: boolean;
+  automatedSeniatLookupEnabled?: boolean;
+  manualAdminRifReviewOnly?: boolean;
   seniat?: {
     portalUrl: string;
     declaracionesUrl: string;
@@ -43,7 +53,7 @@ function getCanonicalStatusMeta(rawStatus?: string | null): {
   switch (rawStatus) {
     case 'verified':
       return {
-        label: 'Verificado (revisión registrada)',
+        label: 'Verificado por administración',
         className: 'bg-emerald-50 text-emerald-800 border-emerald-200',
         icon: <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />,
       };
@@ -51,32 +61,32 @@ function getCanonicalStatusMeta(rawStatus?: string | null): {
     case 'invalid_format':
     case 'invalid_digit':
       return {
-        label: 'Rechazado / Formato inválido',
+        label: 'Rechazado',
         className: 'bg-rose-50 text-rose-800 border-rose-200',
         icon: <ShieldAlert className="w-3.5 h-3.5 shrink-0" />,
       };
+    case 'correction_required':
+      return {
+        label: 'Requiere corrección',
+        className: 'bg-orange-50 text-orange-900 border-orange-200',
+        icon: <AlertTriangle className="w-3.5 h-3.5 shrink-0" />,
+      };
     case 'manual_review':
       return {
-        label: 'En revisión manual',
+        label: 'En revisión administrativa',
         className: 'bg-sky-50 text-sky-800 border-sky-200',
         icon: <Clock className="w-3.5 h-3.5 shrink-0" />,
-      };
-    case 'unavailable':
-      return {
-        label: 'Consulta no disponible',
-        className: 'bg-slate-100 text-slate-700 border-slate-200',
-        icon: <AlertTriangle className="w-3.5 h-3.5 shrink-0" />,
       };
     case 'verified_seniat':
     case 'verified_web_records':
       return {
-        label: 'Registro previo (requiere auditoría)',
+        label: 'Pendiente de revisión',
         className: 'bg-amber-50 text-amber-800 border-amber-200',
         icon: <AlertTriangle className="w-3.5 h-3.5 shrink-0" />,
       };
     default:
       return {
-        label: 'Pendiente de verificación manual',
+        label: 'Pendiente de revisión',
         className: 'bg-amber-50 text-amber-800 border-amber-200',
         icon: <Clock className="w-3.5 h-3.5 shrink-0" />,
       };
@@ -87,7 +97,39 @@ export const MerchantFiscalPanel: React.FC<{
   merchant: MerchantAccount;
   subOrders: SubOrder[];
 }> = ({ merchant, subOrders }) => {
-  const statusMeta = getCanonicalStatusMeta(merchant.fiscalStatus || merchant.seniatStatus);
+  const effectiveStatus = merchant.fiscalStatus || merchant.seniatStatus || 'pending';
+  const statusMeta = getCanonicalStatusMeta(effectiveStatus);
+  const [newDocType, setNewDocType] = useState<DocType>(merchant.docType || 'RIF');
+  const [newDocNumber, setNewDocNumber] = useState(merchant.docNumber || '');
+  const [submitting, setSubmitting] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const canResubmit =
+    effectiveStatus === 'correction_required' ||
+    effectiveStatus === 'rejected';
+
+  const handleResubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFeedback(null);
+    setSubmitting(true);
+    try {
+      const res = await resubmitMerchantRif({
+        docType: newDocType,
+        docNumber: newDocNumber,
+      });
+      setFeedback({
+        kind: 'ok',
+        text: `Documento ${res.normalized} enviado nuevamente. Estado reiniciado a pendiente de revisión administrativa.`,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'No se pudo actualizar el documento.',
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <section className="bg-white rounded-3xl border border-slate-200 p-5 sm:p-6 space-y-5 shadow-xs">
@@ -97,9 +139,9 @@ export const MerchantFiscalPanel: React.FC<{
             <Building2 className="w-5 h-5" />
           </div>
           <div>
-            <h3 className="text-base font-extrabold text-slate-950">Datos fiscales y SENIAT</h3>
+            <h3 className="text-base font-extrabold text-slate-950">Estado de verificación del RIF</h3>
             <p className="text-xs text-slate-600 mt-0.5">
-              Estado de validación fiscal del comercio y borradores internos por subpedido.
+              La verificación del RIF es exclusivamente manual por el equipo administrativo de AlExpressVE.
             </p>
           </div>
         </div>
@@ -111,6 +153,39 @@ export const MerchantFiscalPanel: React.FC<{
         </span>
       </div>
 
+      {effectiveStatus === 'verified' && (
+        <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 flex items-center gap-2.5">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+          <p className="font-bold">RIF revisado y aprobado por el equipo de AlExpressVE.</p>
+        </div>
+      )}
+
+      {effectiveStatus === 'rejected' && (
+        <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-950 space-y-1">
+          <p className="font-bold">Revisión rechazada por administración</p>
+          <p>{merchant.fiscalMessage || 'Revisa tus datos fiscales y vuelve a enviar la información.'}</p>
+        </div>
+      )}
+
+      {effectiveStatus === 'correction_required' && (
+        <div className="p-4 rounded-2xl bg-orange-50 border border-orange-200 text-xs text-orange-950 space-y-1">
+          <p className="font-bold">Corrección solicitada por administración</p>
+          <p>{merchant.fiscalMessage || 'Actualiza tu documento fiscal y reenvíalo para revisión.'}</p>
+        </div>
+      )}
+
+      {effectiveStatus !== 'verified' &&
+        effectiveStatus !== 'rejected' &&
+        effectiveStatus !== 'correction_required' && (
+          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2.5">
+            <Clock className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <p className="leading-relaxed">
+              Tu RIF está pendiente de revisión administrativa. Nuestro equipo verificará manualmente la
+              información antes de habilitar las funciones que requieran esta validación.
+            </p>
+          </div>
+        )}
+
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
         <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
           <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
@@ -120,33 +195,25 @@ export const MerchantFiscalPanel: React.FC<{
             {merchant.docType}: {merchant.docNumber || 'Sin registrar'}
           </p>
         </div>
+        {merchant.representativeCedula && (
+          <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+            <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+              Cédula representante
+            </p>
+            <p className="font-mono font-bold text-slate-900 mt-1">{merchant.representativeCedula}</p>
+          </div>
+        )}
         <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
           <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
             Razón social
           </p>
           <p className="font-bold text-slate-900 mt-1 truncate">
-            {merchant.seniatTaxpayerName || 'Pendiente de confirmación'}
-          </p>
-        </div>
-        <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-          <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-            Tipo de contribuyente
-          </p>
-          <p className="font-bold text-slate-900 mt-1 capitalize">
-            {(merchant.fiscalTaxpayerType || 'sin_definir').replace('_', ' ')}
-          </p>
-        </div>
-        <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
-          <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-            Nombre comercial
-          </p>
-          <p className="font-bold text-slate-900 mt-1 truncate">
-            {merchant.fiscalTradeName || merchant.storeName}
+            {merchant.seniatTaxpayerName || merchant.storeName}
           </p>
         </div>
         <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200 sm:col-span-2">
           <p className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-            Domicilio fiscal
+            Domicilio declarado
           </p>
           <p className="font-bold text-slate-900 mt-1">
             {merchant.fiscalAddress || merchant.address || 'Pendiente de registro'}
@@ -154,29 +221,46 @@ export const MerchantFiscalPanel: React.FC<{
         </div>
       </div>
 
-      <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2.5">
-        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-        <div className="space-y-1">
-          <p className="font-bold">
-            Emisión fiscal digital aún no habilitada (sin imprenta digital autorizada configurada)
+      {canResubmit && (
+        <form onSubmit={handleResubmit} className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+          <p className="text-xs font-extrabold text-slate-900">
+            Corregir y reenviar documento para revisión
           </p>
-          <p className="text-amber-900/90 leading-relaxed">
-            La validación automática de formato Módulo-11 no sustituye la verificación oficial del
-            SENIAT. El comercio no puede marcar su RIF como verificado por cuenta propia. Los
-            resúmenes mostrados abajo son <strong>borradores internos</strong> (NO válidos como
-            factura fiscal ni con número de control).
+          <p className="text-[11px] text-slate-600">
+            Al guardar un cambio, el estado volverá automáticamente a <strong>Pendiente de revisión</strong>.
           </p>
-          <a
-            href="https://declaraciones.seniat.gob.ve/"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 font-bold text-amber-900 underline mt-1"
-          >
-            Consultar portal oficial SENIAT
-            <ExternalLink className="w-3 h-3" />
-          </a>
-        </div>
-      </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <select
+              value={newDocType}
+              onChange={(e) => setNewDocType(e.target.value as DocType)}
+              className="px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+            >
+              <option value="RIF">RIF</option>
+              <option value="CEDULA">Cédula</option>
+            </select>
+            <input
+              type="text"
+              required
+              value={newDocNumber}
+              onChange={(e) => setNewDocNumber(e.target.value.toUpperCase())}
+              placeholder={newDocType === 'RIF' ? 'J-12345678-9' : 'V-12345678'}
+              className="px-3 py-2 text-xs font-mono uppercase bg-white border border-slate-300 rounded-xl"
+            />
+            <button
+              type="submit"
+              disabled={submitting}
+              className="px-4 py-2 text-xs font-bold bg-slate-950 text-white rounded-xl hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+            >
+              {submitting ? 'Enviando...' : 'Reenviar para revisión'}
+            </button>
+          </div>
+          {feedback && (
+            <p className={`text-xs font-semibold ${feedback.kind === 'ok' ? 'text-emerald-700' : 'text-rose-700'}`}>
+              {feedback.text}
+            </p>
+          )}
+        </form>
+      )}
 
       <div className="space-y-2.5">
         <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
@@ -239,7 +323,15 @@ export const AdminFiscalPanel: React.FC<{
   apiBaseUrl?: string;
 }> = ({ merchants, apiBaseUrl = '' }) => {
   const [status, setStatus] = useState<FiscalStatusSnapshot | null>(null);
-  const [filter, setFilter] = useState<'all' | 'pending' | 'verified' | 'rejected'>('all');
+  const [filter, setFilter] = useState<'pending' | 'all' | 'verified' | 'rejected' | 'correction_required'>('pending');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [reference, setReference] = useState('');
+  const [notes, setNotes] = useState('');
+  const [manualConfirmed, setManualConfirmed] = useState(false);
+  const [actionLoading, setActionLoading] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [historyEntries, setHistoryEntries] = useState<FiscalAuditHistoryItem[]>([]);
+  const [historyError, setHistoryError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -249,21 +341,117 @@ export const AdminFiscalPanel: React.FC<{
         if (active && data) setStatus(data as FiscalStatusSnapshot);
       })
       .catch(() => {
-        // leave null — UI displays honestly that backend status could not be loaded
+        // leave null
       });
     return () => {
       active = false;
     };
   }, [apiBaseUrl]);
 
+  const selectedMerchant = merchants.find((m) => m.id === selectedId) || null;
+
+  useEffect(() => {
+    if (!selectedMerchant) {
+      setHistoryEntries([]);
+      setHistoryError(null);
+      return;
+    }
+    let active = true;
+    setHistoryError(null);
+    fetchMerchantFiscalHistory(selectedMerchant.id)
+      .then((res) => {
+        if (active) setHistoryEntries(res.entries || []);
+      })
+      .catch((err) => {
+        if (active) {
+          setHistoryEntries([]);
+          setHistoryError(
+            err instanceof Error ? err.message : 'Historial no disponible.'
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [selectedMerchant?.id]);
+
+  const runAction = async (
+    action: 'approve' | 'reject' | 'request_correction' | 'mark_manual_review'
+  ) => {
+    if (!selectedMerchant) return;
+    setActionFeedback(null);
+    if (action === 'approve') {
+      if (!manualConfirmed) {
+        setActionFeedback({
+          kind: 'err',
+          text: 'Debes confirmar que revisaste manualmente la documentación antes de aprobar.',
+        });
+        return;
+      }
+      if (reference.trim().length < 4) {
+        setActionFeedback({
+          kind: 'err',
+          text: 'Introduce una referencia o evidencia de la revisión (mínimo 4 caracteres).',
+        });
+        return;
+      }
+    }
+    if ((action === 'reject' || action === 'request_correction') && notes.trim().length < 5) {
+      setActionFeedback({
+        kind: 'err',
+        text: 'Introduce el motivo o instrucción para el comercio (mínimo 5 caracteres).',
+      });
+      return;
+    }
+
+    setActionLoading(true);
+    try {
+      const res = await submitAdminRifReview({
+        merchantUid: selectedMerchant.id,
+        rifNormalized: selectedMerchant.docNumber,
+        docType: selectedMerchant.docType,
+        action,
+        manualReviewConfirmed: manualConfirmed,
+        reference: reference.trim(),
+        evidenceSummary: reference.trim(),
+        notes: notes.trim(),
+      });
+      setActionFeedback({
+        kind: 'ok',
+        text: `Revisión guardada en auditoría (${res.auditId.slice(0, 8)}). Nuevo estado: ${res.newStatus}.`,
+      });
+      setReference('');
+      setNotes('');
+      setManualConfirmed(false);
+      fetchMerchantFiscalHistory(selectedMerchant.id)
+        .then((h) => setHistoryEntries(h.entries || []))
+        .catch(() => undefined);
+    } catch (err) {
+      setActionFeedback({
+        kind: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'No se pudo persistir la revisión manual en el backend.',
+      });
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const filtered = merchants.filter((m) => {
     const st = m.fiscalStatus || m.seniatStatus || 'pending';
     if (filter === 'all') return true;
     if (filter === 'verified') return st === 'verified';
-    if (filter === 'rejected') {
-      return st === 'rejected' || st === 'invalid_format' || st === 'invalid_digit';
-    }
-    return st !== 'verified' && st !== 'rejected' && st !== 'invalid_format' && st !== 'invalid_digit';
+    if (filter === 'rejected') return st === 'rejected' || st === 'invalid_format' || st === 'invalid_digit';
+    if (filter === 'correction_required') return st === 'correction_required';
+    return (
+      st !== 'verified' &&
+      st !== 'rejected' &&
+      st !== 'invalid_format' &&
+      st !== 'invalid_digit' &&
+      st !== 'correction_required'
+    );
   });
 
   const pendingCount = merchants.filter((m) => {
@@ -295,31 +483,21 @@ export const AdminFiscalPanel: React.FC<{
                 : 'Configuración incompleta'}
           </p>
           <p className="text-[11px] text-slate-600">
-            Site Key activa: <span className="font-mono">0x4AAAAAAG2iseUbkhi2g8ma</span>. Secreto y{' '}
-            <span className="font-mono">TURNSTILE_HOSTNAMES</span> se gestionan solo en Render.
+            Site Key activa: <span className="font-mono">0x4AAAAAAG2iseUbkhi2g8ma</span>.
           </p>
         </div>
 
         <div className="bg-white rounded-3xl border border-slate-200 p-4 space-y-1.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-              Consulta RIF SENIAT
+              Verificación manual de RIF
             </span>
             <Clock className="w-4 h-4 text-amber-600" />
           </div>
-          <p className="text-sm font-extrabold text-slate-950">Revisión manual oficial</p>
+          <p className="text-sm font-extrabold text-slate-950">100% manual por administración</p>
           <p className="text-[11px] text-slate-600">
-            Sin API REST pública oficial del SENIAT. Solo validación local Módulo-11 + verificación
-            manual en{' '}
-            <a
-              href="https://declaraciones.seniat.gob.ve/"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline font-semibold"
-            >
-              declaraciones.seniat.gob.ve
-            </a>
-            .
+            No existen consultas automáticas al SENIAT. Todo cambio de estado se audita en{' '}
+            <span className="font-mono">auditoria_fiscal_rif</span>.
           </p>
         </div>
 
@@ -330,10 +508,9 @@ export const AdminFiscalPanel: React.FC<{
             </span>
             <Landmark className="w-4 h-4 text-rose-600" />
           </div>
-          <p className="text-sm font-extrabold text-slate-950">Bloqueada (sin imprenta)</p>
+          <p className="text-sm font-extrabold text-slate-950">Deshabilitada (sin imprenta)</p>
           <p className="text-[11px] text-slate-600">
-            No se emiten facturas fiscales legales hasta definir RIF/razón social, impuestos y
-            contratar una imprenta digital autorizada (SNAT/2024/000102 y SNAT/2026/00093).
+            No se emiten facturas fiscales legales hasta configurar una imprenta digital autorizada.
           </p>
         </div>
       </div>
@@ -342,20 +519,20 @@ export const AdminFiscalPanel: React.FC<{
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-extrabold text-slate-950">
-              Cola fiscal de comercios ({pendingCount} pendientes)
+              Verificación manual de RIF ({pendingCount} pendientes)
             </h3>
             <p className="text-xs text-slate-600">
-              Las verificaciones de formato NO equivalen a aprobación fiscal. Los registros antiguos
-              marcados con endpoint XML legado requieren auditoría.
+              Selecciona un comercio para revisar su RIF, evidencia, historial y registrar la decisión administrativa.
             </p>
           </div>
           <div className="flex gap-1.5 flex-wrap">
             {(
               [
-                ['all', 'Todos'],
                 ['pending', 'Pendientes'],
+                ['correction_required', 'Corrección'],
                 ['verified', 'Verificados'],
                 ['rejected', 'Rechazados'],
+                ['all', 'Todos'],
               ] as const
             ).map(([id, label]) => (
               <button
@@ -378,31 +555,49 @@ export const AdminFiscalPanel: React.FC<{
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-50 text-slate-600 font-bold border-b border-slate-200">
               <tr>
-                <th className="py-2.5 px-3">Comercio</th>
-                <th className="py-2.5 px-3">Documento</th>
-                <th className="py-2.5 px-3">Razón social</th>
-                <th className="py-2.5 px-3">Estado fiscal</th>
-                <th className="py-2.5 px-3">Fuente</th>
+                <th className="py-2.5 px-3">Comercio / Titular</th>
+                <th className="py-2.5 px-3">RIF declarado</th>
+                <th className="py-2.5 px-3">UID</th>
+                <th className="py-2.5 px-3">Registro</th>
+                <th className="py-2.5 px-3">Estado</th>
+                <th className="py-2.5 px-3 text-right">Acción</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filtered.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-6 text-center text-slate-500">
+                  <td colSpan={6} className="py-6 text-center text-slate-500">
                     No hay comercios en este filtro.
                   </td>
                 </tr>
               ) : (
                 filtered.map((m) => {
                   const meta = getCanonicalStatusMeta(m.fiscalStatus || m.seniatStatus);
+                  const isSelected = selectedId === m.id;
                   return (
-                    <tr key={m.id} className="hover:bg-slate-50/70">
-                      <td className="py-2.5 px-3 font-bold text-slate-900">{m.storeName}</td>
+                    <tr
+                      key={m.id}
+                      className={isSelected ? 'bg-amber-50/60' : 'hover:bg-slate-50/70'}
+                    >
+                      <td className="py-2.5 px-3">
+                        <p className="font-bold text-slate-900">{m.storeName}</p>
+                        <p className="text-[11px] text-slate-500">
+                          {m.seniatTaxpayerName || m.sellerName}
+                        </p>
+                      </td>
                       <td className="py-2.5 px-3 font-mono text-slate-800">
                         {m.docType}: {m.docNumber}
+                        {m.representativeCedula && (
+                          <p className="text-[10px] text-slate-500">
+                            Rep: {m.representativeCedula}
+                          </p>
+                        )}
                       </td>
-                      <td className="py-2.5 px-3 text-slate-700">
-                        {m.seniatTaxpayerName || '—'}
+                      <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500">
+                        {m.id.slice(0, 12)}
+                      </td>
+                      <td className="py-2.5 px-3 text-[11px] text-slate-600">
+                        {m.createdAt ? new Date(m.createdAt).toLocaleDateString('es-VE') : '—'}
                       </td>
                       <td className="py-2.5 px-3">
                         <span
@@ -412,8 +607,18 @@ export const AdminFiscalPanel: React.FC<{
                           {meta.label}
                         </span>
                       </td>
-                      <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">
-                        {m.fiscalSource || m.seniatStatus || 'pendiente'}
+                      <td className="py-2.5 px-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedId(m.id);
+                            setActionFeedback(null);
+                            setManualConfirmed(false);
+                          }}
+                          className="px-3 py-1 rounded-lg text-[11px] font-bold bg-slate-950 text-white hover:bg-slate-800 cursor-pointer"
+                        >
+                          {isSelected ? 'Revisando' : 'Revisar'}
+                        </button>
                       </td>
                     </tr>
                   );
@@ -422,24 +627,153 @@ export const AdminFiscalPanel: React.FC<{
             </tbody>
           </table>
         </div>
-      </div>
 
-      {status?.seniat?.regulations && (
-        <div className="bg-white rounded-3xl border border-slate-200 p-5 space-y-3">
-          <h4 className="text-sm font-extrabold text-slate-950">
-            Referencia normativa SENIAT verificada
-          </h4>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            {status.seniat.regulations.map((reg) => (
-              <div key={reg.id} className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 space-y-1">
-                <p className="font-mono font-extrabold text-slate-900">{reg.id}</p>
-                <p className="text-[10px] font-bold text-slate-500">{reg.gazette}</p>
-                <p className="text-slate-700 leading-relaxed">{reg.summary}</p>
+        {selectedMerchant && (
+          <div className="p-5 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h4 className="text-sm font-extrabold text-slate-950">
+                  Revisión manual: {selectedMerchant.storeName}
+                </h4>
+                <p className="text-xs text-slate-600 font-mono">
+                  UID: {selectedMerchant.id} · {selectedMerchant.docType}: {selectedMerchant.docNumber}
+                  {selectedMerchant.representativeCedula
+                    ? ` · Rep: ${selectedMerchant.representativeCedula}`
+                    : ''}
+                </p>
+                {selectedMerchant.fiscalReference && (
+                  <p className="text-[11px] text-slate-600 mt-1">
+                    Evidencia registrada: <strong>{selectedMerchant.fiscalReference}</strong>
+                  </p>
+                )}
               </div>
-            ))}
+              <button
+                type="button"
+                onClick={() => setSelectedId(null)}
+                className="text-xs font-bold text-slate-500 hover:text-slate-900 cursor-pointer"
+              >
+                Cerrar
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-bold text-slate-800 mb-1">
+                  Referencia o evidencia de revisión (obligatoria para aprobar)
+                </label>
+                <input
+                  type="text"
+                  value={reference}
+                  onChange={(e) => setReference(e.target.value)}
+                  placeholder="Ej: ACTA-REV-2026-0042 / comprobante recibido"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-800 mb-1">
+                  Motivo / instrucción al comercio (obligatorio para rechazar o pedir corrección)
+                </label>
+                <input
+                  type="text"
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="Motivo claro visible para el comercio"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-start gap-2 text-xs text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={manualConfirmed}
+                onChange={(e) => setManualConfirmed(e.target.checked)}
+                className="mt-0.5"
+              />
+              <span>
+                Confirmo que revisé manualmente la documentación y evidencia del RIF declarado.
+              </span>
+            </label>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={actionLoading}
+                onClick={() => void runAction('approve')}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+              >
+                Aprobar RIF
+              </button>
+              <button
+                type="button"
+                disabled={actionLoading}
+                onClick={() => void runAction('reject')}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+              >
+                Rechazar RIF
+              </button>
+              <button
+                type="button"
+                disabled={actionLoading}
+                onClick={() => void runAction('request_correction')}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-orange-600 text-white hover:bg-orange-700 disabled:opacity-50 cursor-pointer"
+              >
+                Solicitar corrección
+              </button>
+              <button
+                type="button"
+                disabled={actionLoading}
+                onClick={() => void runAction('mark_manual_review')}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-sky-700 text-white hover:bg-sky-800 disabled:opacity-50 cursor-pointer"
+              >
+                Marcar para revisión posterior
+              </button>
+            </div>
+
+            {actionFeedback && (
+              <p
+                className={`text-xs font-bold ${
+                  actionFeedback.kind === 'ok' ? 'text-emerald-700' : 'text-rose-700'
+                }`}
+              >
+                {actionFeedback.text}
+              </p>
+            )}
+
+            <div className="pt-2 border-t border-slate-200 space-y-2">
+              <h5 className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                <History className="w-3.5 h-3.5" />
+                Historial de revisiones ({historyEntries.length})
+              </h5>
+              {historyError ? (
+                <p className="text-[11px] text-amber-800">{historyError}</p>
+              ) : historyEntries.length === 0 ? (
+                <p className="text-[11px] text-slate-500">Sin registros previos en auditoria_fiscal_rif.</p>
+              ) : (
+                <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                  {historyEntries.map((h) => (
+                    <div key={h.id} className="p-2.5 rounded-xl bg-white border border-slate-200 text-[11px]">
+                      <div className="flex flex-wrap justify-between gap-2 font-bold text-slate-900">
+                        <span>
+                          {h.action} · {h.previousStatus} → {h.newStatus}
+                        </span>
+                        <span className="font-mono text-slate-500">
+                          {h.createdAt ? new Date(h.createdAt).toLocaleString('es-VE') : 'fecha servidor'}
+                        </span>
+                      </div>
+                      <p className="text-slate-600 mt-0.5">
+                        Admin: {h.adminUid} · Rif prot.: <span className="font-mono">{h.protectedRif || h.docMasked}</span>
+                        {h.reference ? ` · Ref: ${h.reference}` : ''}
+                      </p>
+                      {h.reason && <p className="text-slate-700 mt-0.5">Motivo: {h.reason}</p>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 };
@@ -468,9 +802,9 @@ export const BuyerInvoicesPanel: React.FC<{
       </div>
 
       <div className="p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-[11px] text-slate-700">
-        Actualmente la emisión de facturas fiscales digitales del SENIAT está pendiente de
-        configuración tributaria e imprenta digital autorizada. Ningún documento listado aquí es una
-        factura fiscal ni posee número de control.
+        Actualmente la emisión de facturas fiscales digitales está pendiente de configuración
+        tributaria e imprenta digital autorizada. Ningún documento listado aquí es una factura
+        fiscal ni posee número de control.
       </div>
 
       {subOrders.length === 0 ? (

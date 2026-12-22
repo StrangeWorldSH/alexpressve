@@ -7,6 +7,7 @@ import {
   IDENTITY_AUDIT_COLLECTION,
   deriveIdentityHmacKey,
   executeAdminReleaseIdentityTransaction,
+  executeMerchantResubmitRifTransaction,
   executeSecureAccountRegistration,
   normalizeIdentityDocument,
   type BuyerSignupInput,
@@ -21,6 +22,7 @@ import {
   executeAdminReviewRifTransaction,
 } from '../server/fiscal.ts';
 import { InMemoryTurnstileReplayCache, type TurnstileReplayStore } from '../server/turnstile.ts';
+import { planLegacyIdentityReconciliation } from '../scripts/identity-reconcile-planner.mjs';
 
 const TEST_HMAC_SECRET = 'test_only_hmac_secret_min_32_bytes_alexpressve_2026!';
 const TEST_TURNSTILE_SECRET = 'test_only_turnstile_secret_value';
@@ -158,6 +160,11 @@ class MemoryAuth implements RegistrationAuthAdapter {
       throw new Error('auth/delete-failed');
     }
     this.users.delete(uid);
+  }
+
+  async getUser(uid: string) {
+    const u = this.users.get(uid);
+    return u ? { uid: u.uid } : null;
   }
 }
 
@@ -606,7 +613,7 @@ test('Unique identity: fail-closed 503 when IDENTITY_HMAC_SECRET or Admin SDK mi
   assert.equal(noAdmin.httpStatus, 503);
   assert.equal(noAdmin.body.code, 'firebase_admin_unconfigured');
 
-  // Seed an identity, verify non-admin cannot release, admin can release with audit entry
+  // Seed an active identity -> MUST NEVER be releasable via ordinary endpoint (409)
   const reg = await executeSecureAccountRegistration(makeBuyerInput({ docNumber: 'V-24444555' }), {
     turnstileSecret: TEST_TURNSTILE_SECRET,
     allowedHostnames: TEST_ALLOWED_HOSTS,
@@ -621,6 +628,7 @@ test('Unique identity: fail-closed 503 when IDENTITY_HMAC_SECRET or Admin SDK mi
   assert.equal(reg.httpStatus, 201);
   const key = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', 'V-24444555'), TEST_HMAC_SECRET);
 
+  // Non-admin blocked (403)
   await assert.rejects(
     executeAdminReleaseIdentityTransaction({
       identityKey: key,
@@ -628,21 +636,91 @@ test('Unique identity: fail-closed 503 when IDENTITY_HMAC_SECRET or Admin SDK mi
       actorUid: 'buyer_1',
       actorRole: 'buyer',
       db,
-    })
+      authLookup: auth,
+    }),
+    (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 403
   );
 
+  // Admin attempting to release `activa` identity -> MUST FAIL (409)
+  await assert.rejects(
+    executeAdminReleaseIdentityTransaction({
+      identityKey: key,
+      reason: 'Intento administrativo sobre identidad activa real.',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      db,
+      authLookup: auth,
+    }),
+    (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 409
+  );
+  assert.equal(db.store.get(`${IDENTITIES_COLLECTION}/${key}`)?.estado, 'activa');
+
+  // Admin attempting to release `pendiente_perfil` identity -> MUST FAIL (409)
+  const pendingKey = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', 'V-25555666'), TEST_HMAC_SECRET);
+  db.store.set(`${IDENTITIES_COLLECTION}/${pendingKey}`, {
+    estado: 'pendiente_perfil',
+    uid: 'orphan_uid_1',
+    doc_masked: 'V-****5666',
+  });
+  await assert.rejects(
+    executeAdminReleaseIdentityTransaction({
+      identityKey: pendingKey,
+      reason: 'Intento de liberar pendiente_perfil automaticamente.',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      db,
+      authLookup: auth,
+    }),
+    (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 409
+  );
+  assert.equal(db.store.get(`${IDENTITIES_COLLECTION}/${pendingKey}`)?.estado, 'pendiente_perfil');
+
+  // Admin attempting to release `reservada` row that STILL has a linked UID -> MUST FAIL (409)
+  const uidBoundKey = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', 'V-26666777'), TEST_HMAC_SECRET);
+  db.store.set(`${IDENTITIES_COLLECTION}/${uidBoundKey}`, {
+    estado: 'reservada',
+    uid: 'some_uid_linked',
+    doc_masked: 'V-****6777',
+  });
+  await assert.rejects(
+    executeAdminReleaseIdentityTransaction({
+      identityKey: uidBoundKey,
+      reason: 'Intento de liberar reservada con uid vinculado.',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      db,
+      authLookup: auth,
+    }),
+    (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 409
+  );
+  assert.equal(db.store.get(`${IDENTITIES_COLLECTION}/${uidBoundKey}`)?.estado, 'reservada');
+
+  // Abandoned `reservada` row with uid: null -> ALLOWED with full immutable audit entry
+  const abandonedKey = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', 'V-27777888'), TEST_HMAC_SECRET);
+  db.store.set(`${IDENTITIES_COLLECTION}/${abandonedKey}`, {
+    estado: 'reservada',
+    uid: null,
+    doc_masked: 'V-****7888',
+  });
   const released = await executeAdminReleaseIdentityTransaction({
-    identityKey: key,
-    reason: 'Solicitud legítima de cancelación verificada por soporte.',
+    identityKey: abandonedKey,
+    reason: 'Recuperación auditada de reserva abandonada sin usuario Auth ni perfil.',
     actorUid: 'admin_1',
     actorRole: 'admin',
     db,
+    authLookup: auth,
   });
   assert.equal(released.ok, true);
-  assert.equal(db.store.get(`${IDENTITIES_COLLECTION}/${key}`)?.estado, 'liberada_admin');
+  assert.equal(released.previousStatus, 'reservada');
+  assert.equal(db.store.get(`${IDENTITIES_COLLECTION}/${abandonedKey}`)?.estado, 'liberada_admin');
   const auditEntries = [...db.store.entries()].filter(([k]) => k.startsWith(`${IDENTITY_AUDIT_COLLECTION}/`));
   assert.equal(auditEntries.length, 1);
   assert.equal(auditEntries[0][1].actor_uid, 'admin_1');
+  assert.equal(auditEntries[0][1].doc_masked, 'V-****7888');
+  assert.equal(auditEntries[0][1].previous_status, 'reservada');
+  assert.equal(auditEntries[0][1].new_status, 'liberada_admin');
+  assert.equal(auditEntries[0][1].resultado, 'released_abandoned_reservation');
+  assert.ok(String(auditEntries[0][1].reason).includes('Recuperación auditada'));
 });
 
 // =========================================================================
@@ -725,30 +803,130 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
     })
   );
 
+  // Missing manual confirmation checkbox blocked for approve
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      action: 'approve',
+      newStatus: 'verified',
+      source: 'admin_manual_review',
+      manualReviewConfirmed: false,
+      reference: 'MANUAL-REF-001',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      identityHmacSecret: TEST_HMAC_SECRET,
+      auditId: 'audit_fail_confirm',
+      db,
+    })
+  );
+
+  // Reject and request_correction require reason
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      action: 'reject',
+      newStatus: 'rejected',
+      source: 'admin_manual_review',
+      notes: '',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      identityHmacSecret: TEST_HMAC_SECRET,
+      auditId: 'audit_fail_reject_reason',
+      db,
+    })
+  );
+
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      action: 'request_correction',
+      newStatus: 'correction_required',
+      source: 'admin_manual_review',
+      notes: '',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      identityHmacSecret: TEST_HMAC_SECRET,
+      auditId: 'audit_fail_corr_reason',
+      db,
+    })
+  );
+
   // Valid admin manual review persists both docs atomically with officialVerification = false
   const ok = await executeAdminReviewRifTransaction({
     merchantUid,
     rifNormalized: validRif,
     docType: 'RIF',
+    action: 'approve',
     newStatus: 'verified',
-    source: 'seniat_portal_manual',
-    reference: 'SENIAT-PORTAL-2026-0099',
-    evidenceSummary: 'Comprobante digital revisado manualmente en portal oficial.',
+    source: 'admin_manual_review',
+    manualReviewConfirmed: true,
+    reference: 'EXP-MANUAL-2026-0099',
+    evidenceSummary: 'Constancia de RIF revisada manualmente por equipo AlExpressVE.',
     actorUid: 'admin_1',
     actorEmail: 'admin@alexpressve.example',
     actorRole: 'admin',
+    identityHmacSecret: TEST_HMAC_SECRET,
     auditId: 'audit_ok_1',
     db,
   });
   assert.equal(ok.officialVerification, false);
+  assert.equal(ok.action, 'approve');
   assert.equal(ok.previousStatus, 'pending');
   assert.equal(ok.newStatus, 'verified');
-  assert.equal(db.store.get(`comercios_alexpress/${merchantUid}`)?.fiscal_estado, 'verified');
+  const merchantAfterApprove = db.store.get(`comercios_alexpress/${merchantUid}`);
+  assert.equal(merchantAfterApprove?.fiscal_estado, 'verified');
+  assert.equal(
+    merchantAfterApprove?.fiscal_mensaje_comercio,
+    'RIF revisado y aprobado por el equipo de AlExpressVE.'
+  );
   const auditDoc = db.store.get('auditoria_fiscal_rif/audit_ok_1');
   assert.ok(auditDoc, 'Audit record must be persisted');
   assert.equal(auditDoc?.verificacion_oficial, false);
   assert.equal(auditDoc?.admin_uid, 'admin_1');
   assert.equal(auditDoc?.estado_nuevo, 'verified');
+  assert.equal(auditDoc?.accion, 'approve');
+  assert.match(String(auditDoc?.rif_protegido), /^hmac:[a-f0-9]{24}$/);
+
+  // request_correction and mark_manual_review persist properly
+  const corr = await executeAdminReviewRifTransaction({
+    merchantUid,
+    rifNormalized: validRif,
+    docType: 'RIF',
+    action: 'request_correction',
+    newStatus: 'correction_required',
+    source: 'admin_manual_review',
+    notes: 'La imagen del documento está borrosa, por favor reenvía.',
+    actorUid: 'admin_1',
+    actorRole: 'admin',
+    identityHmacSecret: TEST_HMAC_SECRET,
+    auditId: 'audit_corr_1',
+    db,
+  });
+  assert.equal(corr.newStatus, 'correction_required');
+  assert.equal(db.store.get(`comercios_alexpress/${merchantUid}`)?.fiscal_estado, 'correction_required');
+
+  const mark = await executeAdminReviewRifTransaction({
+    merchantUid,
+    rifNormalized: validRif,
+    docType: 'RIF',
+    action: 'mark_manual_review',
+    newStatus: 'manual_review',
+    source: 'admin_manual_review',
+    notes: 'Pendiente de segunda verificación por supervisor.',
+    actorUid: 'admin_1',
+    actorRole: 'admin',
+    identityHmacSecret: TEST_HMAC_SECRET,
+    auditId: 'audit_mark_1',
+    db,
+  });
+  assert.equal(mark.newStatus, 'manual_review');
+  assert.equal(db.store.get(`comercios_alexpress/${merchantUid}`)?.fiscal_estado, 'manual_review');
 
   // Missing merchant returns 404
   await assert.rejects(
@@ -756,16 +934,200 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
       merchantUid: 'missing_merchant',
       rifNormalized: validRif,
       docType: 'RIF',
+      action: 'reject',
       newStatus: 'rejected',
       source: 'admin_manual_review',
       notes: 'Comercio no localizado.',
       actorUid: 'admin_1',
       actorRole: 'admin',
+      identityHmacSecret: TEST_HMAC_SECRET,
       auditId: 'audit_404',
       db,
     }),
     (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 404
   );
+});
+
+// =========================================================================
+// 3b. REPRESENTATIVE CEDULA UNIQUENESS & MERCHANT RESUBMISSION
+// =========================================================================
+
+test('Representative cédula: atomically reserved with business RIF, blocks reuse across roles, rolls back both on Auth failure', async () => {
+  const db = new TransactionalMemoryDb();
+  const auth = new MemoryAuth();
+  const deps = {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    adminConfigured: true,
+    db,
+    auth,
+    replayStore: new InMemoryTurnstileReplayCache(),
+  };
+
+  const rif1 = makeValidRif('J', '41000111');
+  const rif2 = makeValidRif('J', '41000222');
+  const repCedula = 'V-18123456';
+
+  // Auth failure rolls back BOTH RIF and representative cédula reservations
+  auth.failCreate = true;
+  const failed = await executeSecureAccountRegistration(
+    makeMerchantInput({ docType: 'RIF', docNumber: rif1, representativeCedula: repCedula, email: 'fail@example.com' }),
+    { ...deps, fetchFn: makeTurnstileFetch({ action: 'signup_merchant' }) }
+  );
+  assert.equal(failed.httpStatus, 502);
+  const rif1Key = deriveIdentityHmacKey(normalizeIdentityDocument('RIF', rif1), TEST_HMAC_SECRET);
+  const repKey = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', repCedula), TEST_HMAC_SECRET);
+  assert.equal(db.store.has(`${IDENTITIES_COLLECTION}/${rif1Key}`), false);
+  assert.equal(db.store.has(`${IDENTITIES_COLLECTION}/${repKey}`), false);
+
+  // Now allow Auth creation: BOTH identities are reserved & activated
+  auth.failCreate = false;
+  const created = await executeSecureAccountRegistration(
+    makeMerchantInput({ docType: 'RIF', docNumber: rif1, representativeCedula: repCedula, email: 'ok@example.com' }),
+    { ...deps, fetchFn: makeTurnstileFetch({ action: 'signup_merchant' }) }
+  );
+  assert.equal(created.httpStatus, 201);
+  assert.equal(db.store.get(`${IDENTITIES_COLLECTION}/${rif1Key}`)?.estado, 'activa');
+  assert.equal(db.store.get(`${IDENTITIES_COLLECTION}/${repKey}`)?.estado, 'activa');
+  assert.equal(db.store.get(`${IDENTITIES_COLLECTION}/${repKey}`)?.rol_identidad, 'representante_legal');
+  assert.equal(db.store.get(`comercios_alexpress/${created.body.uid}`)?.cedula_representante, 'V-18123456');
+
+  // Reusing that representative cédula as a buyer MUST fail with 409
+  const reuseBuyer = await executeSecureAccountRegistration(
+    makeBuyerInput({ docNumber: 'v.18.123.456', email: 'buyer-dup@example.com' }),
+    { ...deps, fetchFn: makeTurnstileFetch({ action: 'signup_buyer' }) }
+  );
+  assert.equal(reuseBuyer.httpStatus, 409);
+
+  // Reusing that representative cédula on a second RIF merchant MUST fail with 409 and NOT lock rif2
+  const reuseMerchant = await executeSecureAccountRegistration(
+    makeMerchantInput({ docType: 'RIF', docNumber: rif2, representativeCedula: 'V18123456', email: 'm2@example.com' }),
+    { ...deps, fetchFn: makeTurnstileFetch({ action: 'signup_merchant' }) }
+  );
+  assert.equal(reuseMerchant.httpStatus, 409);
+  const rif2Key = deriveIdentityHmacKey(normalizeIdentityDocument('RIF', rif2), TEST_HMAC_SECRET);
+  assert.equal(db.store.has(`${IDENTITIES_COLLECTION}/${rif2Key}`), false);
+});
+
+test('Merchant RIF resubmission: resets verified to pending, clears approval fields, blocks duplicate RIF, writes audit', async () => {
+  const db = new TransactionalMemoryDb();
+  const rifA = makeValidRif('J', '42000111');
+  const rifB = makeValidRif('J', '42000222');
+  const rifOther = makeValidRif('J', '42000999');
+
+  const otherKey = deriveIdentityHmacKey(normalizeIdentityDocument('RIF', rifOther), TEST_HMAC_SECRET);
+  db.store.set(`${IDENTITIES_COLLECTION}/${otherKey}`, { estado: 'activa', uid: 'other_merchant' });
+
+  db.store.set('comercios_alexpress/merchant_resub_1', {
+    uid: 'merchant_resub_1',
+    slug: 'tienda-resub',
+    tipo_documento: 'RIF',
+    rif_cedula: rifA,
+    fiscal_estado: 'verified',
+    seniat_status: 'verified',
+    fiscal_fecha_verificacion: 'SERVER_TS_OLD',
+    fiscal_verificado_por_uid: 'admin_1',
+  });
+  db.store.set('tiendas_publicas/tienda-resub', {
+    tipo_documento: 'RIF',
+    fiscal_estado: 'verified',
+    seniat_status: 'verified',
+  });
+
+  // Trying to steal another merchant's RIF fails with 409
+  await assert.rejects(
+    executeMerchantResubmitRifTransaction({
+      merchantUid: 'merchant_resub_1',
+      newDocType: 'RIF',
+      newDocNumber: rifOther,
+      identityHmacSecret: TEST_HMAC_SECRET,
+      db,
+    }),
+    (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 409
+  );
+  assert.equal(db.store.get('comercios_alexpress/merchant_resub_1')?.fiscal_estado, 'verified');
+
+  // Resubmitting valid new RIF resets state to pending & clears verification fields
+  const res = await executeMerchantResubmitRifTransaction({
+    merchantUid: 'merchant_resub_1',
+    newDocType: 'RIF',
+    newDocNumber: rifB,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    db,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.fiscalStatus, 'pending');
+  const m = db.store.get('comercios_alexpress/merchant_resub_1');
+  assert.equal(m?.rif_cedula, rifB);
+  assert.equal(m?.fiscal_estado, 'pending');
+  assert.equal(m?.seniat_status, 'pending');
+  assert.equal(m?.fiscal_fecha_verificacion, null);
+  assert.equal(m?.fiscal_verificado_por_uid, null);
+  assert.equal(db.store.get('tiendas_publicas/tienda-resub')?.fiscal_estado, 'pending');
+  const rifBKey = deriveIdentityHmacKey(normalizeIdentityDocument('RIF', rifB), TEST_HMAC_SECRET);
+  assert.equal(db.store.get(`${IDENTITIES_COLLECTION}/${rifBKey}`)?.uid, 'merchant_resub_1');
+  const audit = db.store.get(`auditoria_fiscal_rif/${res.auditId}`);
+  assert.equal(audit?.accion, 'merchant_rif_resubmitted');
+  assert.equal(audit?.estado_anterior, 'verified');
+  assert.equal(audit?.estado_nuevo, 'pending');
+  assert.equal(audit?.verificacion_oficial, false);
+});
+
+// =========================================================================
+// 3c. LEGACY IDENTITY RECONCILIATION PLANNER (DRY-RUN)
+// =========================================================================
+
+test('Legacy identity reconciliation planner: detects cross-role duplicates, rep cédula, invalid docs, preserves active records without picking winners', () => {
+  const rifValid = makeValidRif('J', '43000111');
+  const existingKey = deriveIdentityHmacKey(normalizeIdentityDocument('CEDULA', 'V-19000001'), TEST_HMAC_SECRET);
+
+  const plan = (planLegacyIdentityReconciliation as unknown as (args: {
+    hmacSecret: string;
+    buyers: Array<{ uid: string; cedula: string }>;
+    merchants: Array<{ uid: string; tipo_documento: string; rif_cedula: string; cedula_representante?: string }>;
+    existingIdentities: Array<{ id: string; estado: string; uid: string; tipo_cuenta: string }>;
+  }) => {
+    summary: {
+      buyersScanned: number;
+      merchantsScanned: number;
+      existingIdentitiesScanned: number;
+      toCreateCount: number;
+      alreadySyncedCount: number;
+      conflictsCount: number;
+      invalidRecordsCount: number;
+    };
+    conflicts: Array<{
+      identityKeyPrefix: string;
+      reason: string;
+      docMasked: string;
+      docType: string;
+      accounts: Array<{ sourceType: string; uid: string; role: string }>;
+      existingState: string | null;
+    }>;
+  })({
+    hmacSecret: TEST_HMAC_SECRET,
+    buyers: [
+      { uid: 'b1', cedula: 'V-19000001' }, // already registered in identidades_registradas
+      { uid: 'b2', cedula: 'v.19.000.002' }, // conflict with merchant m2
+      { uid: 'b3', cedula: 'BAD-DOC' }, // invalid
+    ],
+    merchants: [
+      { uid: 'm1', tipo_documento: 'RIF', rif_cedula: rifValid, cedula_representante: 'V-19000003' },
+      { uid: 'm2', tipo_documento: 'CEDULA', rif_cedula: 'V 19000002' }, // conflict with b2
+    ],
+    existingIdentities: [
+      { id: existingKey, estado: 'activa', uid: 'b1', tipo_cuenta: 'comprador' },
+    ],
+  });
+
+  assert.equal(plan.summary.conflictsCount, 1);
+  assert.equal(plan.summary.invalidRecordsCount, 1);
+  assert.equal(plan.summary.alreadySyncedCount, 1);
+  assert.equal(plan.summary.toCreateCount, 2); // m1 RIF + m1 cedula_representante
+  assert.equal(plan.conflicts[0].accounts.length, 2);
+  assert.equal('winner' in plan.conflicts[0], false, 'Planner must NEVER auto-pick a winner');
 });
 
 // =========================================================================
@@ -792,8 +1154,11 @@ test('Rules & source invariants: backend-only signup, locked internal collection
   assert.match(rules, /match \/tiendas_publicas\/\{slug\}[\s\S]*?allow create: if false;/);
   assert.match(rules, /incoming\(\)\.cedula == existing\(\)\.cedula/);
   assert.match(rules, /incoming\(\)\.get\('rif_cedula', ''\) == existing\(\)\.get\('rif_cedula', ''\)/);
+  assert.match(rules, /incoming\(\)\.get\('cedula_representante', ''\) == existing\(\)\.get\('cedula_representante', ''\)/);
+  assert.match(rules, /'correction_required'/);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  assert.equal(/['"`]\/api\/seniat\/verify['"`]/.test(apiCode), false, 'src/lib/api.ts must NOT call /api/seniat/verify');
   const regBuyerBlock = apiCode.slice(apiCode.indexOf('export async function registerBuyer'));
   const regBuyerEnd = regBuyerBlock.indexOf('export async function loginBuyer');
   assert.equal(
@@ -813,9 +1178,14 @@ test('Rules & source invariants: backend-only signup, locked internal collection
   assert.equal(regMerchantBlock.slice(0, regMerchantEnd).includes("'/api/auth/register-merchant'"), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
+  assert.equal(serverCode.includes('function verifyDocumentWithSeniat'), false, 'server.ts must NOT define verifyDocumentWithSeniat');
+  assert.equal(/app\.(get|post|put|patch|delete)\(\s*['"`]\/api\/seniat\/verify['"`]/.test(serverCode), false, 'server.ts must NOT expose /api/seniat/verify');
   assert.equal(serverCode.includes('executeAdminReviewRifTransaction'), true);
+  assert.equal(serverCode.includes('executeMerchantResubmitRifTransaction'), true);
   assert.equal(serverCode.includes("'/api/auth/register-buyer'"), true);
   assert.equal(serverCode.includes("'/api/auth/register-merchant'"), true);
   assert.equal(serverCode.includes("'/api/admin/identities/release'"), true);
+  assert.equal(serverCode.includes("'/api/fiscal/merchant/resubmit-rif'"), true);
+  assert.equal(serverCode.includes("'/api/fiscal/admin/history/:merchantUid'"), true);
   assert.equal(serverCode.includes('Firebase Admin SDK no está configurado'), true);
 });

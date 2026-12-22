@@ -15,12 +15,13 @@ import { getFirebaseAdmin, isAdminClaimOrBootstrap } from './server/firebaseAdmi
 import {
   executeAdminReviewRifTransaction,
   SENIAT_REGULATORY_BASELINE,
-  validateSeniatDocumentFormat,
   type CanonicalFiscalStatus,
+  type ManualRifReviewAction,
   type RifVerificationAuditEntry,
 } from './server/fiscal.ts';
 import {
   executeAdminReleaseIdentityTransaction,
+  executeMerchantResubmitRifTransaction,
   executeSecureAccountRegistration,
   type BuyerSignupInput,
   type MerchantSignupInput,
@@ -1590,15 +1591,9 @@ async function verifyMerchantIsAdminFromToken(idToken: string, uid: string): Pro
   }
 }
 
-// SENIAT verification uses honest deterministic Modulo-11 format validation only.
-// Plaintext HTTP and undocumented legacy XML endpoint polling have been removed
-// so the server never overstates format checks as official SENIAT approval.
-async function verifyDocumentWithSeniat(
-  docType: DocType,
-  rawNumber: string
-): Promise<SeniatVerificationResult> {
-  return validateSeniatDocumentFormat(docType, rawNumber);
-}
+// Automated SENIAT queries and /api/seniat/verify have been completely removed.
+// RIF/Cédula validation is strictly local syntactic/Modulo-11 check on the client
+// and manual administrative review persisted via /api/fiscal/admin/review-rif.
 
 function isPrivateIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -4767,6 +4762,8 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       payoutBank: String(body.payoutBank || ''),
       payoutPhone: String(body.payoutPhone || ''),
       payoutDocument: String(body.payoutDocument || ''),
+      representativeCedula:
+        typeof body.representativeCedula === 'string' ? body.representativeCedula : undefined,
       storeOriginUrl: typeof body.storeOriginUrl === 'string' ? body.storeOriginUrl : undefined,
     };
 
@@ -4798,13 +4795,13 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     const role = await verifyAdminAndRole(idToken, uid);
     if (!role.isAdmin) {
-      res.status(403).json({ error: 'Solo administradores autorizados pueden liberar una identidad.' });
+      res.status(403).json({ error: 'Solo administradores autorizados pueden recuperar una reserva de identidad.' });
       return;
     }
     const adminState = getFirebaseAdmin();
     if (!adminState.configured || !adminState.db) {
       res.status(503).json({
-        error: 'Firebase Admin SDK no está configurado en el servidor; no se pudo liberar ni auditar la identidad.',
+        error: 'Firebase Admin SDK no está configurado en el servidor; no se pudo recuperar ni auditar la identidad.',
       });
       return;
     }
@@ -4816,12 +4813,25 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
         actorUid: uid,
         actorRole: role.isSuperAdmin ? 'super_admin' : 'admin',
         db: createAdminRegistrationDbAdapter(adminState.db),
+        authLookup: adminState.auth
+          ? {
+              getUser: async (targetUid: string) => {
+                try {
+                  const u = await adminState.auth!.getUser(targetUid);
+                  return { uid: u.uid };
+                } catch {
+                  return null;
+                }
+              },
+            }
+          : null,
       });
       res.json(out);
     } catch (err) {
-      res.status(400).json({
+      const status = (err as { httpStatus?: number })?.httpStatus || 400;
+      res.status(status).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'No se pudo liberar la identidad.',
+        error: err instanceof Error ? err.message : 'No se pudo recuperar la reserva de identidad.',
       });
     }
   });
@@ -4837,22 +4847,114 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       identityHmacConfigured: hasHmac,
       firebaseAdminConfigured: adminState.configured,
       globalTurnstileReplayBacked: adminState.configured,
+      automatedSeniatLookupEnabled: false,
+      manualAdminRifReviewOnly: true,
       seniat: SENIAT_REGULATORY_BASELINE,
     });
   });
 
-  app.post('/api/seniat/verify', async (req, res) => {
-    if (!checkSimpleRateLimit('seniat', req, 15, 60_000)) {
-      res.status(429).json({ error: 'Demasiadas consultas fiscales seguidas. Espera un minuto.' });
+  app.post('/api/fiscal/merchant/resubmit-rif', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    if (!uid) {
+      res.status(401).json({ error: 'Sesión no válida.' });
       return;
     }
-    const { docType, docNumber } = req.body as { docType?: DocType; docNumber?: string };
-    if ((docType !== 'RIF' && docType !== 'CEDULA') || !docNumber || typeof docNumber !== 'string') {
-      res.status(400).json({ error: 'Selecciona RIF o Cédula e introduce el número de documento.' });
+    const adminState = getFirebaseAdmin();
+    if (!adminState.configured || !adminState.db) {
+      res.status(503).json({
+        ok: false,
+        error:
+          'Firebase Admin SDK no está configurado en el servidor. No se puede actualizar el RIF de forma segura.',
+      });
       return;
     }
-    const result = await verifyDocumentWithSeniat(docType, docNumber);
-    res.json(result);
+    const hmacSecret = (process.env.IDENTITY_HMAC_SECRET || '').trim();
+    if (hmacSecret.length < 16) {
+      res.status(503).json({
+        ok: false,
+        error: 'IDENTITY_HMAC_SECRET no está configurado en el servidor.',
+      });
+      return;
+    }
+    const body = (req.body || {}) as { docType?: DocType; docNumber?: string };
+    if (body.docType !== 'RIF' && body.docType !== 'CEDULA') {
+      res.status(400).json({ ok: false, error: 'Tipo de documento inválido.' });
+      return;
+    }
+    try {
+      const result = await executeMerchantResubmitRifTransaction({
+        merchantUid: uid,
+        newDocType: body.docType,
+        newDocNumber: String(body.docNumber || ''),
+        identityHmacSecret: hmacSecret,
+        db: createAdminRegistrationDbAdapter(adminState.db),
+      });
+      res.json(result);
+    } catch (err) {
+      const status = (err as { httpStatus?: number })?.httpStatus || 400;
+      res.status(status).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'No se pudo reenviar el documento para revisión.',
+      });
+    }
+  });
+
+  app.get('/api/fiscal/admin/history/:merchantUid', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({ error: 'Solo administradores autorizados pueden consultar el historial fiscal.' });
+      return;
+    }
+    const adminState = getFirebaseAdmin();
+    if (!adminState.configured || !adminState.db) {
+      res.status(503).json({
+        error: 'Firebase Admin SDK no está configurado en el servidor; historial no disponible.',
+      });
+      return;
+    }
+    const merchantUid = String(req.params.merchantUid || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(merchantUid)) {
+      res.status(400).json({ error: 'Identificador de comercio inválido.' });
+      return;
+    }
+    try {
+      const snap = await adminState.db
+        .collection('auditoria_fiscal_rif')
+        .where('comercio_uid', '==', merchantUid)
+        .limit(50)
+        .get();
+      const entries = snap.docs
+        .map((d) => {
+          const data = d.data() || {};
+          const rawTs = data.created_at as { toDate?: () => Date } | string | undefined;
+          const createdAt =
+            rawTs && typeof rawTs === 'object' && typeof rawTs.toDate === 'function'
+              ? rawTs.toDate().toISOString()
+              : typeof rawTs === 'string'
+                ? rawTs
+                : null;
+          return {
+            id: d.id,
+            action: String(data.accion || ''),
+            previousStatus: String(data.estado_anterior || ''),
+            newStatus: String(data.estado_nuevo || ''),
+            reason: String(data.motivo || data.notas || ''),
+            reference: String(data.referencia || ''),
+            evidence: String(data.evidencia || ''),
+            docMasked: String(data.doc_masked || ''),
+            protectedRif: String(data.rif_protegido || ''),
+            adminUid: String(data.admin_uid || ''),
+            adminRole: String(data.admin_rol || ''),
+            createdAt,
+          };
+        })
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+      res.json({ ok: true, entries });
+    } catch {
+      res.status(500).json({ error: 'No se pudo consultar el historial de auditoría fiscal.' });
+    }
   });
 
   app.post('/api/fiscal/admin/review-rif', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
@@ -4861,7 +4963,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     const role = await verifyAdminAndRole(idToken, uid);
     if (!role.isAdmin) {
       res.status(403).json({
-        error: 'Solo administradores autorizados pueden registrar la revisión fiscal de un RIF.',
+        error: 'Solo administradores autorizados pueden registrar la revisión manual de un RIF.',
       });
       return;
     }
@@ -4878,8 +4980,10 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       merchantUid?: string;
       rifNormalized?: string;
       docType?: DocType;
+      action?: ManualRifReviewAction;
       newStatus?: CanonicalFiscalStatus;
       source?: RifVerificationAuditEntry['source'];
+      manualReviewConfirmed?: boolean;
       reference?: string;
       evidenceSummary?: string;
       notes?: string;
@@ -4888,38 +4992,61 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       res.status(400).json({ error: 'Tipo de documento inválido.' });
       return;
     }
+    const allowedActions: ManualRifReviewAction[] = [
+      'approve',
+      'reject',
+      'request_correction',
+      'mark_manual_review',
+    ];
+    if (body.action && !allowedActions.includes(body.action)) {
+      res.status(400).json({ error: 'Acción administrativa inválida.' });
+      return;
+    }
     const allowedStatuses: CanonicalFiscalStatus[] = [
       'pending',
       'verified',
       'rejected',
+      'correction_required',
       'manual_review',
       'unavailable',
     ];
-    if (!body.newStatus || !allowedStatuses.includes(body.newStatus)) {
+    const effectiveStatus: CanonicalFiscalStatus =
+      body.action === 'approve'
+        ? 'verified'
+        : body.action === 'reject'
+          ? 'rejected'
+          : body.action === 'request_correction'
+            ? 'correction_required'
+            : body.action === 'mark_manual_review'
+              ? 'manual_review'
+              : (body.newStatus as CanonicalFiscalStatus);
+    if (!effectiveStatus || !allowedStatuses.includes(effectiveStatus)) {
       res.status(400).json({ error: 'Estado fiscal inválido.' });
       return;
     }
     const allowedSources: RifVerificationAuditEntry['source'][] = [
       'seniat_portal_manual',
       'admin_manual_review',
-      'authorized_provider',
     ];
     const source: RifVerificationAuditEntry['source'] =
-      body.source && allowedSources.includes(body.source) ? body.source : 'seniat_portal_manual';
+      body.source && allowedSources.includes(body.source) ? body.source : 'admin_manual_review';
     try {
       const db = adminState.db;
       const result = await executeAdminReviewRifTransaction({
         merchantUid: String(body.merchantUid || ''),
         rifNormalized: String(body.rifNormalized || ''),
         docType: body.docType,
-        newStatus: body.newStatus,
+        action: body.action,
+        newStatus: effectiveStatus,
         source,
+        manualReviewConfirmed: body.manualReviewConfirmed === true,
         reference: body.reference,
         evidenceSummary: body.evidenceSummary,
         notes: body.notes,
         actorUid: uid,
         actorEmail: req.claims?.email || '',
         actorRole: role.isSuperAdmin ? 'super_admin' : 'admin',
+        identityHmacSecret: process.env.IDENTITY_HMAC_SECRET || '',
         auditId: crypto.randomUUID(),
         db: {
           doc: (collectionPath, docId) => db.collection(collectionPath).doc(docId) as unknown as ReturnType<RegistrationDbAdapter['doc']>,

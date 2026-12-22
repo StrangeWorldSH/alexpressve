@@ -155,16 +155,19 @@ export interface MerchantAccount {
     | 'pending'
     | 'verified'
     | 'rejected'
+    | 'correction_required'
     | 'manual_review'
     | 'unavailable';
   seniatTaxpayerName?: string | null;
-  fiscalStatus?: 'pending' | 'verified' | 'rejected' | 'manual_review' | 'unavailable';
+  representativeCedula?: string | null;
+  fiscalStatus?: 'pending' | 'verified' | 'rejected' | 'correction_required' | 'manual_review' | 'unavailable';
   fiscalTaxpayerType?: 'ordinario' | 'especial' | 'formal' | 'persona_natural' | 'sin_definir';
   fiscalTradeName?: string | null;
   fiscalAddress?: string | null;
   fiscalEmail?: string | null;
   fiscalSource?: string | null;
   fiscalReference?: string | null;
+  fiscalMessage?: string | null;
   fiscalCheckedAt?: string | null;
   phone: string;
   payoutBank: string;
@@ -712,9 +715,10 @@ export interface SeniatVerificationResult {
     | 'pending'
     | 'verified'
     | 'rejected'
+    | 'correction_required'
     | 'manual_review'
     | 'unavailable';
-  fiscalStatus?: 'pending' | 'verified' | 'rejected' | 'manual_review' | 'unavailable';
+  fiscalStatus?: 'pending' | 'verified' | 'rejected' | 'correction_required' | 'manual_review' | 'unavailable';
   officialVerificationAvailable?: boolean;
   checkedAt?: string;
   portalUrl?: string;

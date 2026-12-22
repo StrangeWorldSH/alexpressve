@@ -2050,7 +2050,7 @@ test('RedTeam security hardening invariants across Firestore rules, Storage rule
     rules.includes("(!('es_administrador' in data) || data.es_administrador == false)"),
     true
   );
-  const serverAdminFn = serverCode.match(/async function verifyMerchantIsAdminFromToken[\s\S]*?async function verifyDocumentWithSeniat/)?.[0] || '';
+  const serverAdminFn = serverCode.match(/async function verifyMerchantIsAdminFromToken[\s\S]*?function isPrivateIp/)?.[0] || '';
   assert.ok(serverAdminFn.length > 0);
   assert.equal(serverAdminFn.includes('es_administrador?.booleanValue === true'), false);
 
@@ -2090,7 +2090,8 @@ test('RedTeam security hardening invariants across Firestore rules, Storage rule
   assert.equal(serverCode.includes('rawBody'), true);
   assert.equal(serverCode.includes('Math.max(1, Math.min(4,'), true);
   assert.equal(serverCode.includes("checkSimpleRateLimit('turnstile'"), true);
-  assert.equal(serverCode.includes("checkSimpleRateLimit('seniat'"), true);
+  assert.equal(serverCode.includes("checkSimpleRateLimit('register-buyer'"), true);
+  assert.equal(serverCode.includes("checkSimpleRateLimit('register-merchant'"), true);
   assert.equal(serverCode.includes("checkSimpleRateLimit('image-proxy'"), true);
   assert.equal(serverCode.includes("checkSimpleRateLimit('exchange-rate'"), true);
   assert.equal(serverCode.includes('authoritativeSubtotals'), true);

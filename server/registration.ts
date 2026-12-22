@@ -166,6 +166,7 @@ export interface RegistrationAuthAdapter {
     displayName: string;
   }): Promise<{ uid: string }>;
   deleteUser(uid: string): Promise<void>;
+  getUser?(uid: string): Promise<{ uid: string } | null>;
   setCustomUserClaims?(uid: string, claims: Record<string, unknown>): Promise<void>;
 }
 
@@ -205,6 +206,7 @@ export interface MerchantSignupInput extends BaseSignupInput {
   payoutBank: string;
   payoutPhone: string;
   payoutDocument: string;
+  representativeCedula?: string;
   storeOriginUrl?: string;
 }
 
@@ -407,9 +409,33 @@ export async function executeSecureAccountRegistration(
     };
   }
 
+  // Optional separate unique legal representative cédula when registering a company RIF.
+  let normalizedRepDoc: NormalizedIdentityDocument | null = null;
+  if (input.accountType === 'comercio' && normalizedDoc.docType === 'RIF' && String(input.representativeCedula || '').trim()) {
+    try {
+      normalizedRepDoc = normalizeIdentityDocument('CEDULA', String(input.representativeCedula || ''));
+    } catch (err) {
+      return {
+        httpStatus: 400,
+        body: {
+          ok: false,
+          code: 'invalid_representative_document',
+          error:
+            err instanceof Error
+              ? `Cédula del representante legal inválida: ${err.message}`
+              : 'Cédula del representante legal inválida.',
+        },
+      };
+    }
+  }
+
   let identityKey: string;
+  let repIdentityKey: string | null = null;
   try {
     identityKey = deriveIdentityHmacKey(normalizedDoc, deps.identityHmacSecret);
+    if (normalizedRepDoc) {
+      repIdentityKey = deriveIdentityHmacKey(normalizedRepDoc, deps.identityHmacSecret);
+    }
   } catch (err) {
     return {
       httpStatus: 503,
@@ -436,6 +462,7 @@ export async function executeSecureAccountRegistration(
   const db = deps.db;
   const auth = deps.auth;
   const identityRef = db.doc(IDENTITIES_COLLECTION, identityKey);
+  const repIdentityRef = repIdentityKey ? db.doc(IDENTITIES_COLLECTION, repIdentityKey) : null;
   const reservationToken = crypto.randomUUID();
   const seniatFormat = validateSeniatDocumentFormat(normalizedDoc.docType, normalizedDoc.normalized, nowIso);
 
@@ -451,6 +478,17 @@ export async function executeSecureAccountRegistration(
           throw dupErr;
         }
       }
+      if (repIdentityRef && normalizedRepDoc) {
+        const repSnap = await tx.get(repIdentityRef);
+        if (repSnap.exists) {
+          const repState = String(repSnap.data()?.estado || 'activa');
+          if (repState !== 'liberada_admin') {
+            const dupErr = new Error(DUPLICATE_IDENTITY_ERROR_MESSAGE) as Error & { code?: string };
+            dupErr.code = 'identity_duplicate';
+            throw dupErr;
+          }
+        }
+      }
       tx.set(identityRef, {
         estado: 'reservada' satisfies IdentityRecordStatus,
         tipo_cuenta: input.accountType,
@@ -462,6 +500,21 @@ export async function executeSecureAccountRegistration(
         created_at: db.serverTimestamp(),
         updated_at: db.serverTimestamp(),
       });
+      if (repIdentityRef && normalizedRepDoc) {
+        tx.set(repIdentityRef, {
+          estado: 'reservada' satisfies IdentityRecordStatus,
+          tipo_cuenta: 'comercio',
+          rol_identidad: 'representante_legal',
+          doc_type: normalizedRepDoc.docType,
+          doc_prefix: normalizedRepDoc.prefix,
+          doc_masked: normalizedRepDoc.masked,
+          vinculado_rif_prefix: identityKey.slice(0, 12),
+          uid: null,
+          reservation_token: reservationToken,
+          created_at: db.serverTimestamp(),
+          updated_at: db.serverTimestamp(),
+        });
+      }
     });
   } catch (err) {
     const code = (err as { code?: string })?.code;
@@ -490,10 +543,18 @@ export async function executeSecureAccountRegistration(
     try {
       await db.runTransaction(async (tx) => {
         const snap = await tx.get(identityRef);
-        if (!snap.exists) return;
-        const d = snap.data() || {};
-        if (d.estado === 'reservada' && d.reservation_token === reservationToken && d.uid === null) {
-          tx.delete(identityRef);
+        const repSnap = repIdentityRef ? await tx.get(repIdentityRef) : null;
+        if (snap.exists) {
+          const d = snap.data() || {};
+          if (d.estado === 'reservada' && d.reservation_token === reservationToken && d.uid === null) {
+            tx.delete(identityRef);
+          }
+        }
+        if (repIdentityRef && repSnap?.exists) {
+          const rd = repSnap.data() || {};
+          if (rd.estado === 'reservada' && rd.reservation_token === reservationToken && rd.uid === null) {
+            tx.delete(repIdentityRef);
+          }
         }
       });
     } catch {
@@ -541,9 +602,16 @@ export async function executeSecureAccountRegistration(
   try {
     await db.runTransaction(async (tx) => {
       const snap = await tx.get(identityRef);
+      const repSnap = repIdentityRef ? await tx.get(repIdentityRef) : null;
       const data = snap.data() || {};
       if (!snap.exists || data.estado !== 'reservada' || data.reservation_token !== reservationToken) {
         throw new Error('RESERVATION_LOST');
+      }
+      if (repIdentityRef) {
+        const repData = repSnap?.data() || {};
+        if (!repSnap?.exists || repData.estado !== 'reservada' || repData.reservation_token !== reservationToken) {
+          throw new Error('REPRESENTATIVE_RESERVATION_LOST');
+        }
       }
 
       tx.update(identityRef, {
@@ -553,6 +621,15 @@ export async function executeSecureAccountRegistration(
         activated_at: db.serverTimestamp(),
         updated_at: db.serverTimestamp(),
       });
+      if (repIdentityRef) {
+        tx.update(repIdentityRef, {
+          estado: 'activa' satisfies IdentityRecordStatus,
+          uid: createdUid,
+          reservation_token: null,
+          activated_at: db.serverTimestamp(),
+          updated_at: db.serverTimestamp(),
+        });
+      }
 
       if (input.accountType === 'comprador') {
         const cleanName = input.fullName.trim().slice(0, 100);
@@ -620,8 +697,11 @@ export async function executeSecureAccountRegistration(
           nombre_tienda: cleanStore,
           tipo_documento: normalizedDoc.docType,
           rif_cedula: normalizedDoc.normalized,
-          seniat_status: seniatFormat.status,
+          ...(normalizedRepDoc ? { cedula_representante: normalizedRepDoc.normalized } : {}),
+          seniat_status: 'pending',
           fiscal_estado: 'pending',
+          fiscal_mensaje_comercio:
+            'Tu RIF está pendiente de revisión administrativa. Nuestro equipo verificará manualmente la información antes de habilitar las funciones que requieran esta validación.',
           seniat_razon_social: '',
           telefono: normalizedPhone,
           banco_receptor: input.payoutBank.trim().slice(0, 80),
@@ -733,15 +813,28 @@ export async function executeSecureAccountRegistration(
       try {
         await db.runTransaction(async (tx) => {
           const snap = await tx.get(identityRef);
-          if (!snap.exists) return;
-          const d = snap.data() || {};
-          if (d.estado === 'reservada' && d.reservation_token === reservationToken) {
-            tx.update(identityRef, {
-              estado: 'pendiente_perfil' satisfies IdentityRecordStatus,
-              uid: createdUid,
-              reservation_token: null,
-              updated_at: db.serverTimestamp(),
-            });
+          const repSnap = repIdentityRef ? await tx.get(repIdentityRef) : null;
+          if (snap.exists) {
+            const d = snap.data() || {};
+            if (d.estado === 'reservada' && d.reservation_token === reservationToken) {
+              tx.update(identityRef, {
+                estado: 'pendiente_perfil' satisfies IdentityRecordStatus,
+                uid: createdUid,
+                reservation_token: null,
+                updated_at: db.serverTimestamp(),
+              });
+            }
+          }
+          if (repIdentityRef && repSnap?.exists) {
+            const rd = repSnap.data() || {};
+            if (rd.estado === 'reservada' && rd.reservation_token === reservationToken) {
+              tx.update(repIdentityRef, {
+                estado: 'pendiente_perfil' satisfies IdentityRecordStatus,
+                uid: createdUid,
+                reservation_token: null,
+                updated_at: db.serverTimestamp(),
+              });
+            }
           }
         });
       } catch {
@@ -775,8 +868,15 @@ export async function executeSecureAccountRegistration(
 }
 
 /**
- * Admin-only audited identity release (e.g., for legitimate cancellation or orphaned reservation recovery).
- * Clients can NEVER call this directly or delete documents in `identidades_registradas`.
+ * STRICTLY RESTRICTED admin-only recovery for unactivated/abandoned reservations.
+ *
+ * SECURITY GUARANTEES:
+ * - Identities in `activa` state can NEVER be released by the ordinary endpoint.
+ * - Identities in `pendiente_perfil` state can NEVER be released automatically.
+ * - Identities bound to ANY valid `uid` (in record, Firebase Auth, buyers, or merchants)
+ *   can NEVER be released.
+ * - Only `reservada` rows with no UID and no backing buyer/merchant profile can be freed,
+ *   and every operation writes an immutable audit record in `auditoria_identidades`.
  */
 export async function executeAdminReleaseIdentityTransaction(params: {
   identityKey: string;
@@ -784,39 +884,121 @@ export async function executeAdminReleaseIdentityTransaction(params: {
   actorUid: string;
   actorRole: 'admin' | 'super_admin' | 'buyer' | 'merchant';
   db: RegistrationDbAdapter;
+  authLookup?: { getUser(uid: string): Promise<{ uid: string } | null> } | null;
 }): Promise<{ ok: boolean; previousStatus: string }> {
   if (params.actorRole !== 'admin' && params.actorRole !== 'super_admin') {
-    throw new Error('Solo administradores autorizados pueden liberar una identidad registrada.');
+    const err = new Error('Solo administradores autorizados pueden recuperar una reserva de identidad.') as Error & {
+      httpStatus?: number;
+    };
+    err.httpStatus = 403;
+    throw err;
   }
   const cleanReason = String(params.reason || '').trim();
   if (cleanReason.length < 10) {
-    throw new Error('Debes indicar una justificación auditada (mínimo 10 caracteres).');
+    const err = new Error('Debes indicar una justificación auditada (mínimo 10 caracteres).') as Error & {
+      httpStatus?: number;
+    };
+    err.httpStatus = 400;
+    throw err;
   }
   if (!/^[a-f0-9]{64}$/.test(params.identityKey)) {
-    throw new Error('Clave de identidad inválida.');
+    const err = new Error('Clave de identidad inválida.') as Error & { httpStatus?: number };
+    err.httpStatus = 400;
+    throw err;
   }
+
   const identityRef = params.db.doc(IDENTITIES_COLLECTION, params.identityKey);
   const auditRef = params.db.doc(IDENTITY_AUDIT_COLLECTION, crypto.randomUUID());
 
   let previousStatus = 'unknown';
+  let linkedUidToCheck: string | null = null;
+  let docMasked = '';
+
   await params.db.runTransaction(async (tx) => {
     const snap = await tx.get(identityRef);
     if (!snap.exists) {
-      throw new Error('Identidad no encontrada.');
+      const notFound = new Error('Identidad no encontrada.') as Error & { httpStatus?: number };
+      notFound.httpStatus = 404;
+      throw notFound;
     }
     const existing = snap.data() || {};
     previousStatus = String(existing.estado || 'activa');
+    linkedUidToCheck = typeof existing.uid === 'string' && existing.uid.trim() ? existing.uid.trim() : null;
+    docMasked = String(existing.doc_masked || '');
+
+    // 1. Hard block: NEVER release active identities through the ordinary release endpoint.
+    if (previousStatus === 'activa') {
+      const conflict = new Error(
+        'Operación bloqueada: una identidad en estado activa nunca puede liberarse mediante el procedimiento ordinario.'
+      ) as Error & { httpStatus?: number };
+      conflict.httpStatus = 409;
+      throw conflict;
+    }
+
+    // 2. Hard block: NEVER auto-release pendiente_perfil (requires dedicated incident recovery).
+    if (previousStatus === 'pendiente_perfil') {
+      const conflict = new Error(
+        'Operación bloqueada: una identidad en estado pendiente_perfil no puede liberarse automáticamente. Requiere conciliación excepcional.'
+      ) as Error & { httpStatus?: number };
+      conflict.httpStatus = 409;
+      throw conflict;
+    }
+
+    // 3. Hard block: only abandoned `reservada` records may be recovered here.
+    if (previousStatus !== 'reservada') {
+      const conflict = new Error(
+        `Operación bloqueada: el estado "${previousStatus}" no admite liberación ordinaria.`
+      ) as Error & { httpStatus?: number };
+      conflict.httpStatus = 409;
+      throw conflict;
+    }
+
+    // 4. Hard block: any linked UID (even inside a reservada record) must be checked and blocks release.
+    if (linkedUidToCheck) {
+      const [buyerSnap, merchantSnap] = await Promise.all([
+        tx.get(params.db.doc(BUYERS_COLLECTION, linkedUidToCheck)),
+        tx.get(params.db.doc(MERCHANTS_COLLECTION, linkedUidToCheck)),
+      ]);
+      if (buyerSnap.exists || merchantSnap.exists) {
+        const conflict = new Error(
+          'Operación bloqueada: existe un perfil de comprador o comercio asociado a esta identidad.'
+        ) as Error & { httpStatus?: number };
+        conflict.httpStatus = 409;
+        throw conflict;
+      }
+      const conflict = new Error(
+        'Operación bloqueada: la identidad tiene un UID vinculado y no puede liberarse mediante el procedimiento ordinario.'
+      ) as Error & { httpStatus?: number };
+      conflict.httpStatus = 409;
+      throw conflict;
+    }
+
+    // 5. External Auth verification when lookup adapter is provided (fail-closed if UID exists).
+    if (params.authLookup && typeof existing.uid === 'string' && existing.uid.trim()) {
+      const authUser = await params.authLookup.getUser(existing.uid.trim()).catch(() => null);
+      if (authUser) {
+        const conflict = new Error(
+          'Operación bloqueada: la cuenta todavía existe en Firebase Auth.'
+        ) as Error & { httpStatus?: number };
+        conflict.httpStatus = 409;
+        throw conflict;
+      }
+    }
+
     tx.update(identityRef, {
       estado: 'liberada_admin' satisfies IdentityRecordStatus,
+      reservation_token: null,
       released_by_uid: params.actorUid,
       released_at: params.db.serverTimestamp(),
       updated_at: params.db.serverTimestamp(),
     });
     tx.create(auditRef, {
       identity_key_prefix: params.identityKey.slice(0, 12),
+      doc_masked: docMasked,
       previous_status: previousStatus,
       new_status: 'liberada_admin',
-      previous_uid: existing.uid || null,
+      previous_uid: null,
+      resultado: 'released_abandoned_reservation',
       reason: cleanReason.slice(0, 500),
       actor_uid: params.actorUid,
       actor_role: params.actorRole,
@@ -825,4 +1007,139 @@ export async function executeAdminReleaseIdentityTransaction(params: {
   });
 
   return { ok: true, previousStatus };
+}
+
+/**
+ * Controlled merchant resubmission after `correction_required` or `rejected` (or while `pending`).
+ * Always resets fiscal state to `pending`, reserves the new document atomically if changed,
+ * prevents preserving `verified`, and writes an immutable audit record.
+ */
+export async function executeMerchantResubmitRifTransaction(params: {
+  merchantUid: string;
+  newDocType: DocType;
+  newDocNumber: string;
+  identityHmacSecret: string;
+  db: RegistrationDbAdapter;
+}): Promise<{
+  ok: true;
+  docType: DocType;
+  normalized: string;
+  fiscalStatus: 'pending';
+  auditId: string;
+}> {
+  const cleanUid = String(params.merchantUid || '').trim();
+  if (!cleanUid || !/^[a-zA-Z0-9_-]{4,128}$/.test(cleanUid)) {
+    throw new Error('Identificador de comercio inválido.');
+  }
+  const normalizedDoc = normalizeIdentityDocument(params.newDocType, params.newDocNumber);
+  const newIdentityKey = deriveIdentityHmacKey(normalizedDoc, params.identityHmacSecret);
+  const merchantRef = params.db.doc(MERCHANTS_COLLECTION, cleanUid);
+  const auditId = crypto.randomUUID();
+  const auditRef = params.db.doc('auditoria_fiscal_rif', auditId);
+
+  await params.db.runTransaction(async (tx) => {
+    const merchantSnap = await tx.get(merchantRef);
+    if (!merchantSnap.exists) {
+      const notFound = new Error('Comercio no encontrado.') as Error & { httpStatus?: number };
+      notFound.httpStatus = 404;
+      throw notFound;
+    }
+    const existing = merchantSnap.data() || {};
+    const prevStatus = String(existing.fiscal_estado || existing.seniat_status || 'pending');
+    const prevDocType: DocType = existing.tipo_documento === 'RIF' ? 'RIF' : 'CEDULA';
+    const prevDocRaw = String(existing.rif_cedula || '');
+    const slug = String(existing.slug || '').trim();
+
+    let prevNormalized: NormalizedIdentityDocument | null = null;
+    try {
+      prevNormalized = prevDocRaw ? normalizeIdentityDocument(prevDocType, prevDocRaw) : null;
+    } catch {
+      prevNormalized = null;
+    }
+
+    const docChanged =
+      !prevNormalized || prevNormalized.canonicalKeyInput !== normalizedDoc.canonicalKeyInput;
+
+    if (docChanged) {
+      const newIdentityRef = params.db.doc(IDENTITIES_COLLECTION, newIdentityKey);
+      const newIdentitySnap = await tx.get(newIdentityRef);
+      if (newIdentitySnap.exists) {
+        const d = newIdentitySnap.data() || {};
+        const state = String(d.estado || 'activa');
+        if (state !== 'liberada_admin' && d.uid !== cleanUid) {
+          const dupErr = new Error(DUPLICATE_IDENTITY_ERROR_MESSAGE) as Error & { httpStatus?: number };
+          dupErr.httpStatus = 409;
+          throw dupErr;
+        }
+      }
+      tx.set(newIdentityRef, {
+        estado: 'activa' satisfies IdentityRecordStatus,
+        tipo_cuenta: 'comercio',
+        doc_type: normalizedDoc.docType,
+        doc_prefix: normalizedDoc.prefix,
+        doc_masked: normalizedDoc.masked,
+        uid: cleanUid,
+        reservation_token: null,
+        activated_at: params.db.serverTimestamp(),
+        updated_at: params.db.serverTimestamp(),
+      });
+    }
+
+    // NEVER preserve verified when a merchant updates or resubmits their RIF.
+    tx.update(merchantRef, {
+      tipo_documento: normalizedDoc.docType,
+      rif_cedula: normalizedDoc.normalized,
+      seniat_status: 'pending',
+      fiscal_estado: 'pending',
+      fiscal_fuente: 'merchant_resubmission',
+      fiscal_referencia: '',
+      fiscal_mensaje_comercio:
+        'Tu RIF está pendiente de revisión administrativa. Nuestro equipo verificará manualmente la información antes de habilitar las funciones que requieran esta validación.',
+      fiscal_fecha_verificacion: null,
+      fiscal_verificado_por_uid: null,
+      updated_at: params.db.serverTimestamp(),
+    });
+
+    if (slug) {
+      const publicStoreRef = params.db.doc(PUBLIC_STORES_COLLECTION, slug);
+      const publicSnap = await tx.get(publicStoreRef);
+      if (publicSnap.exists) {
+        tx.update(publicStoreRef, {
+          tipo_documento: normalizedDoc.docType,
+          seniat_status: 'pending',
+          fiscal_estado: 'pending',
+          updated_at: params.db.serverTimestamp(),
+        });
+      }
+    }
+
+    tx.create(auditRef, {
+      audit_id: auditId,
+      comercio_uid: cleanUid,
+      doc_type: normalizedDoc.docType,
+      doc_masked: normalizedDoc.masked,
+      rif_protegido: `hmac:${newIdentityKey.slice(0, 24)}`,
+      accion: 'merchant_rif_resubmitted',
+      estado_anterior: prevStatus,
+      estado_nuevo: 'pending',
+      fuente: 'merchant_resubmission',
+      referencia: '',
+      evidencia: docChanged ? 'Comercio actualizó y reenvió documento para revisión.' : 'Comercio reenvió documento para revisión.',
+      motivo: 'Reenvío controlado por el comercio; se reinicia a estado pendiente.',
+      notas: '',
+      verificacion_oficial: false,
+      admin_uid: cleanUid,
+      admin_email: '',
+      admin_rol: 'merchant',
+      created_at: params.db.serverTimestamp(),
+    });
+  });
+
+  return {
+    ok: true,
+    docType: normalizedDoc.docType,
+    normalized: normalizedDoc.normalized,
+    fiscalStatus: 'pending',
+    auditId,
+  };
 }
