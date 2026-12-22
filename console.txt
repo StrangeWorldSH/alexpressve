@@ -1195,6 +1195,8 @@ service cloud.firestore {
             && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
             && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
             && incoming().get('verificacion_estado', existing().get('verificacion_estado', 'unverified')) in ['unverified', 'pending_review', existing().get('verificacion_estado', 'unverified')]
+            && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
+            && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'telefono', 'descripcion', 'pagina_web', 'direccion',
               'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
@@ -1205,7 +1207,7 @@ service cloud.firestore {
               'foto_perfil', 'cuenta_suspendida', 'estado_cuenta', 'email',
               'secret_key_hash', 'secret_key_version', 'solicitud_eliminacion',
               'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
-              'seniat_status', 'seniat_razon_social', 'tipo_comercio',
+              'seniat_razon_social', 'tipo_comercio',
               'fiscal_tipo_contribuyente', 'fiscal_nombre_comercial', 'fiscal_domicilio', 'fiscal_correo',
               'ultimo_ip', 'updated_at'
             ])
@@ -1292,13 +1294,15 @@ service cloud.firestore {
               existing().get('cuenta_suspendida', false) == false
               || incoming().cuenta_suspendida == existing().cuenta_suspendida
             )
+            && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
+            && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'whatsapp_publico', 'descripcion', 'pagina_web', 'direccion',
               'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
               'delivery_habilitado', 'delivery_modo', 'delivery_tarifa_fija_usd',
               'delivery_gratis_desde_usd', 'delivery_condiciones', 'delivery_zonas',
               'horarios_resumen', 'horarios_semana', 'foto_perfil',
-              'cuenta_suspendida', 'seniat_status', 'updated_at'
+              'cuenta_suspendida', 'updated_at'
             ])
           ) || (
             isAdmin()

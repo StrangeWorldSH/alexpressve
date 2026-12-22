@@ -1,53 +1,94 @@
 # AlExpressVE — Walkthrough de Seguridad (Fase 2 Hardening)
 
-Este documento resume las protecciones aplicadas en la rama `security/phase-2-hardening` sin desplegar cambios ni reglas a producción.
+Este documento resume las protecciones aplicadas localmente. No se han ejecutado despliegues, push, merge ni publicación de reglas a producción.
 
 # Security Summary
 
-## Cambios críticos y mejoras aplicadas
-1. **Transacciones Firestore estrictas (lecturas antes de escrituras) en `server/securityRoutes.ts`**:
-   - `/api/admin/orders/review-payment`: lee `compras_generales` y `subpedidos_alexpress` **antes** de escribir; exige estado `submitted`, confirmación bancaria manual consciente (`confirmBankVerified: true`) y evidencia válida; registra `revisado_por_email`, `nota_verificacion_admin`, `verificacion_bancaria_automatica: false` y `audit_logs`.
-   - `/api/orders/:subOrderId/cancel`: elimina lectura/escritura intercalada en el bucle de productos, agrega cantidades por `productId`, lee todos los productos/reembolso/comprador antes de escribir, añade guard **`stock_restaurado: true`** contra doble reposición y crea `reembolsos_alexpress/reembolso_{subOrderId}` atómicamente si el pedido ya estaba pagado.
-   - `/api/orders/fiado/create` y `/api/orders/create`: leen idempotencia, comprador, todas las tiendas y todos los productos únicos antes de ejecutar cualquier escritura; corrigen `foto_url || imagen_url` en subpedidos; preservan **20% comisión / 80% tienda / 0% delivery**.
-   - `/api/admin/delivery-proofs/:proofId/approve`: valida `revisada_admin !== true`, `sub.estado === 'Entregado'` y `sub.estado_pago === 'approved'` antes de liberar saldo.
-   - `/api/admin/orders/:subOrderId/resolve-cancellation`: nuevo endpoint admin atómico que reemplaza las escrituras directas del cliente.
-2. **Eliminación completa del sistema de rifas y sorteos (`server/securityRoutes.ts`, `src/`, `firestore.rules`, `console.txt`, `firebase-blueprint.json`, `tests/`)**:
-   - Retirados los 4 endpoints backend (`/api/raffles/:raffleId/{participate,commit,draw}` y `/entries/:entryId/review`), helpers criptográficos, tipos (`RaffleRecord`, `RaffleEntryRecord`, `rifa_resultado`), funciones de `src/lib/api.ts`, pestañas/modales/accesos en `MerchantDashboard.tsx`, `BuyerMarketplace.tsx`, `AdminConsole.tsx`, y respuestas de ayuda local en `src/lib/localAiEngine.ts`.
-   - Eliminados los bloques `match /rifas_alexpress` y `match /sorteo_compromisos` de `firestore.rules` y sincronizado `console.txt` byte a byte. **No se borró ninguna colección ni documento histórico en Firestore**: quedan protegidos e inaccesibles desde cliente por *default deny*.
-   - Conservadas las dependencias `qrcode`, `@types/qrcode` y `html5-qrcode` porque siguen siendo usadas por el póster promocional QR y el escáner con cámara.
-3. **Detección de claims administrativos obsoletos (`scripts/sync-admin-claims.mjs`, `scripts/admin-claims-planner.mjs`)**:
-   - Pagina `auth.listUsers(1000, pageToken)` para detectar cuentas huérfanas que conservan `admin: true` o `role`.
-   - Preserva el correo bootstrap verificado (`carlosescalonash@gmail.com`).
-   - Aborta sin escribir si falla alguna lectura (`fail-safe`). Mantiene `--dry-run` por defecto y exige `--apply` / `--revoke-stale`.
-4. **Validación de credenciales Admin SDK (`server/firebaseAdmin.ts`)**:
-   - Deja de asumir permisos IAM por presencia de `K_SERVICE` o `GOOGLE_CLOUD_PROJECT`. Valida estructura JSON de cuenta de servicio sin exponer secretos e informa `iamVerified: false`.
-   - `render.yaml` declara `GOOGLE_APPLICATION_CREDENTIALS` con `sync: false` sin secretos embebidos.
-5. **Alineación cliente con reglas endurecidas (`src/lib/api.ts`, `AdminConsole.tsx`)**:
-   - Rechazo por tienda (`updateSubOrderFulfillment`) y resolución de cancelación (`adminResolveCancellationRequest`) migrados a endpoints backend.
-   - Eliminadas mutaciones cliente de `ventas_totales` en transacciones POS/Fiado (`createDespensaSale`, `confirmBuyerFiadoRequest`, `confirmSellerFiadoAndDeductStock`, `verifyDespensaSalePayment`).
-   - Casilla obligatoria de verificación bancaria manual en `AdminConsole.tsx` con aviso explícito de ausencia de integración bancaria automática.
-6. **Electron (`electron/main.cjs`)**:
-   - `isTrustedFileUrl()` usa `fs.realpathSync` cuando los archivos existen para evitar bypass mediante enlaces simbólicos fuera de `dist/`.
-7. **Póster promocional QR descargable y escáner en Compradores (`src/lib/storePoster.ts`, `MerchantDashboard.tsx`, `PublicStorefront.tsx`, `BuyerMarketplace.tsx`)**:
-   - Botón **«Descargar póster promocional»** en el inicio de cada tienda (`MerchantDashboard.tsx`) y en la ficha pública (`PublicStorefront.tsx`) que exporta un **PNG 1080×1520** con nombre de tienda, insignia de verificación cuando corresponde, **hasta 4 fotos reales aisladas estrictamente al `merchantId` de la tienda** (`fotoUrl → imageUrl → imagenUrl`, bloqueo de esquemas inseguros/SVG), fallback CORS + `/api/image-proxy` (incluido Cloudinary) con tarjeta placeholder coherente si falla, y código QR hacia `?tienda=<slug>` sin datos privados.
-   - Escáner con cámara de `BuyerMarketplace.tsx` (`Html5Qrcode`) detecta QR de tienda (`openStoreDetail(slug)`) y códigos de barras como EAN-13 (`setSearchQuery(code)`).
-8. **Identidades únicas, bloqueo de liberación de identidades activas y cédula del representante legal (`server/registration.ts`, `firestore.rules`, `console.txt`, `scripts/reconcile-identities.mjs`)**:
-   - `executeAdminReleaseIdentityTransaction()` rechaza con `409` cualquier intento de liberar identidades `activa`, `pendiente_perfil` o `reservada` con UID vinculado; solo permite recuperar reservas `reservada` abandonadas sin UID ni perfil asociado, dejando registro inmutable en `auditoria_identidades`.
-   - Para comercios registrados con `RIF`, la cédula del representante legal (`cedula_representante`) se valida, normaliza y reserva atómicamente con HMAC-SHA256 junto al RIF, se revierte si falla Auth/perfil y permanece inmutable desde cliente en `firestore.rules` / `console.txt`.
-   - Planificador de conciliación de identidades legadas (`scripts/identity-reconcile-planner.mjs` y `scripts/reconcile-identities.mjs`) en modo `--dry-run` por defecto: detecta duplicados entre roles y documentos inválidos sin elegir ganadores automáticamente ni tocar Firebase Auth; `--apply` exige `--backup-confirmed` y `--backup-file=<ruta>`.
-9. **Eliminación total de consultas automáticas al SENIAT y flujo manual de revisión de RIF (`server.ts`, `server/fiscal.ts`, `src/lib/api.ts`, `src/components/AuthPortal.tsx`, `src/components/FiscalPanels.tsx`)**:
-   - Retirados `verifyDocumentWithSeniat()` y `POST /api/seniat/verify` del backend, y eliminadas las llamadas de red desde `src/lib/api.ts`. Solo queda validación local de formato y dígito de control Módulo-11.
-   - Los comercios nacen en estado `pending` y ven **`Estado de verificación del RIF`** con 4 estados (`Pendiente de revisión`, `Verificado por administración`, `Rechazado`, `Requiere corrección`), texto de aprobación honesto (`"RIF revisado y aprobado por el equipo de AlExpressVE."`), motivo de rechazo/corrección y formulario controlado de reenvío (`POST /api/fiscal/merchant/resubmit-rif`) que siempre reinicia a `pending`.
-   - El panel **`Verificación manual de RIF`** exige confirmación manual explícita y evidencia para aprobar, motivo para rechazar o solicitar corrección, persiste atómicamente en `comercios_alexpress` y `auditoria_fiscal_rif` (con `rif_protegido` HMAC y `verificacion_oficial: false`), y expone el historial auditado vía `GET /api/fiscal/admin/history/:merchantUid`.
+**Reviewed Files**: 11 (`server/fiscal.ts`, `server/registration.ts`, `server.ts`, `scripts/identity-reconcile-planner.mjs`, `scripts/reconcile-identities.mjs`, `firestore.rules`, `console.txt`, `src/lib/api.ts`, `src/components/AuthPortal.tsx`, `src/components/FiscalPanels.tsx`, `tests/audit-security-e2e.test.ts`)
+**Issues Resolved**: 5
+
+### Issues Resolved
+| Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
+|---|---|---|---|---|---|---|
+| Cédula del representante legal opcional | `server/registration.ts` | 414 | Un comercio con `RIF` podía omitir `representativeCedula` y se validaba después de Turnstile. | High | Fixed | Ahora `representativeCedula` es obligatoria y se valida como cédula venezolana antes de Turnstile, Auth y reserva atómica; también se marcó obligatoria en `AuthPortal.tsx`. |
+| Confirmación manual de RIF débil | `server/fiscal.ts` | 653 | `executeAdminReviewRifTransaction` solo bloqueaba `manualReviewConfirmed === false`, permitiendo que una llamada interna con valor omitido aprobara el RIF. | High | Fixed | Se endureció a `manualReviewConfirmed !== true` tanto en `server/fiscal.ts` como en `server.ts`, y se rechazan fuentes distintas de revisión manual. |
+| Orden de lectura/escritura en transacción de reenvío RIF | `server/registration.ts` | 1076 | En `executeMerchantResubmitRifTransaction`, `tx.get` de representante legal y tienda pública se ejecutaban después de `tx.set` / `tx.update`. | High | Fixed | Todas las lecturas (`tx.get`) se ejecutan ahora antes de cualquier escritura (`tx.set` / `tx.update` / `tx.create`). |
+| Verificación insuficiente de respaldos en conciliación | `scripts/reconcile-identities.mjs` | 56 | `--apply` solo verificaba `fs.existsSync(backupFilePath)` sin validar contenido, integridad, proyecto ni base de datos. | High | Fixed | Se implementó `verifyReconciliationBackup()` y `buildReconciliationManifest()` en `scripts/identity-reconcile-planner.mjs` con verificación de tamaño, JSON, `projectId`, `databaseId`, `createdAt`, colecciones obligatorias, estructura de registros y sumas SHA-256. |
+| Actualización directa cliente de campos fiscales/identidad | `src/lib/api.ts`, `firestore.rules` | 3380, 1208 | `upgradeMerchantToRif` intentaba actualizar `rif_cedula`, `tipo_documento` y `seniat_status` mediante `writeBatch` desde cliente, y las reglas permitían `seniat_status` en la lista del propietario. | Medium | Fixed | `upgradeMerchantToRif` se redirigió al endpoint atómico `POST /api/fiscal/merchant/resubmit-rif` y se retiró `seniat_status` de las listas de edición del propietario en `comercios_alexpress` y `tiendas_publicas`, manteniendo `console.txt` idéntico. |
+
+### Safeguards Verified
+| Area | File | How It's Protected |
+|---|---|---|
+| Identidad única global | `server/registration.ts` | Documentos normalizados con clave HMAC-SHA256 reservada atómicamente antes de crear usuarios en Auth; bloquea duplicados por formato, correo o carreras concurrentes sin filtrar datos privados. |
+| Liberación de identidades | `server/registration.ts` | `executeAdminReleaseIdentityTransaction` bloquea con `409` cualquier identidad `activa`, `pendiente_perfil` o `reservada` con UID vinculado; solo permite recuperar reservas abandonadas sin UID ni perfil y registra auditoría inmutable. |
+| Sin consultas automáticas al SENIAT | `server.ts`, `src/lib/api.ts` | No existe `verifyDocumentWithSeniat` ni ruta `/api/seniat/verify`. Solo se aplica validación local de formato y dígito Módulo-11. |
+| Aislamiento de reglas Firestore | `firestore.rules`, `console.txt` | `identidades_registradas` y `turnstile_tokens_usados` bloquean lectura y escritura cliente; `auditoria_fiscal_rif` y `auditoria_identidades` son solo lectura administrativa; sincronización byte a byte comprobada por SHA-256. |
+| Dependencias transitivas | `bun.lock` | `bun audit` reportó 1 aviso alto y 2 bajos en dependencias transitivas (`@grpc/grpc-js` vía `firebase`/`firebase-admin` y `minimatch` vía `eslint`), pendientes de actualización coordinada fuera de este cambio. |
 
 ## PoC Verification
-- Pruebas unitarias y transaccionales ejecutadas:
-  - `npm test` (`tests/domain.test.ts`), `tests/security-transactions.test.ts`, `tests/turnstile-seniat-fiscal.test.ts` y `tests/audit-security-e2e.test.ts` (bloqueo de liberación de identidades activas/pendientes/con UID, reserva dual RIF + cédula de representante, cero rutas/funciones de consulta automática al SENIAT, revisión manual de RIF con confirmación y auditoría, reenvío de RIF reiniciando a `pending`, planificador de conciliación en seco y sincronización byte a byte de `firestore.rules` con `console.txt`).
-  - Simulación `--dry-run` del planificador de conciliación verificada con datos sintéticos (no con Firestore real por falta de credenciales en este contenedor).
-- Compilación y verificación de tipos: `compile_applet` y `lint_applet` (`tsc --noEmit`).
-- No ejecutado por límites del entorno actual:
-  - Repositorio Git ausente en este contenedor (no existe `.git`), por lo que no se confirmó rama/commit local.
-  - Firebase Emulator Suite (`tests/firebase-emulator/firestore.rules.test.ts`, `storage.rules.test.ts`): **BLOQUEADA POR ENTORNO** (`java` no está instalado).
-  - Pruebas extremo a extremo contra Render, Cloudflare Turnstile y Firestore en producción (faltan `TURNSTILE_SECRET`, `TURNSTILE_HOSTNAMES`, `IDENTITY_HMAC_SECRET`, `GOOGLE_APPLICATION_CREDENTIALS`).
-  - Prueba física de cámara y verificación visual de PNG descargado en navegador real.
-- Despliegue a producción, publicación de reglas, push remoto, merge a `main` y ejecución de `reconcile-identities.mjs --apply`: **NO ejecutados**.
+
+### Bypass de cédula del representante legal en comercio con RIF
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Missing Required Server-Side Validation |
+| Impact | High |
+| Affected File | `server/registration.ts:384` |
+| Test Scenario | Envío de registro de comercio con `docType: 'RIF'` y `representativeCedula` ausente, vacía o inválida (`'J-12345678-9'`, `'123'`). |
+
+#### How It Was Fixed
+Se movió la validación de `representativeCedula` al paso 2 de `executeSecureAccountRegistration` (antes de Turnstile, Auth y reserva en Firestore), exigiendo una cédula venezolana válida para todo registro de comercio con `RIF`.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Solicitud `POST /api/auth/register-merchant` con `docType: 'RIF'` y `representativeCedula: ''` | Entra en `executeSecureAccountRegistration` |
+| 2 | Validación obligatoria en `server/registration.ts:387` | Devuelve `400 representative_document_required` |
+| 3 | Verificación de contadores en prueba automatizada | `turnstileCalls === 0`, `auth.createCalls === 0`, `db.store.size === 0` (**Handled Safely**) |
+
+#### Conclusion
+**Fix Verified** - Ningún comercio con RIF puede avanzar ni crear usuario o reserva sin una cédula de representante legal válida.
+
+### Aprobación de RIF sin confirmación manual explícita
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Weak Approval Guard |
+| Impact | High |
+| Affected File | `server/fiscal.ts:653` |
+| Test Scenario | Llamada directa a `executeAdminReviewRifTransaction` con `action: 'approve'` y `manualReviewConfirmed: undefined` o `false`. |
+
+#### How It Was Fixed
+Se reemplazó la comprobación permisiva `manualReviewConfirmed === false` por `manualReviewConfirmed !== true` dentro de la función transaccional y en el endpoint `POST /api/fiscal/admin/review-rif`.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Llamada con `manualReviewConfirmed` omitido o `false` | Entra en `executeAdminReviewRifTransaction` |
+| 2 | Guarda estricta en `server/fiscal.ts:653` | Lanza error y aborta antes de abrir la transacción |
+| 3 | Estado en `comercios_alexpress` y `auditoria_fiscal_rif` | Sin cambios (**Handled Safely**) |
+
+#### Conclusion
+**Fix Verified** - La aprobación manual de un RIF requiere confirmación explícita `true` en todos los llamadores.
+
+### Respaldo inválido o alterado en conciliación `--apply`
+#### Summary
+| Field | Value |
+|---|---|
+| Issue Type | Insufficient Backup Integrity Validation |
+| Impact | High |
+| Affected File | `scripts/identity-reconcile-planner.mjs:259` |
+| Test Scenario | Archivos inexistentes, vacíos, JSON corrupto, `projectId` o `databaseId` incorrecto, colecciones incompletas, registros sin `id`/`uid` y `collectionsSha256` alterado. |
+
+#### How It Was Fixed
+`scripts/reconcile-identities.mjs` ejecuta `verifyReconciliationBackup()` antes de permitir `--apply` y genera un manifiesto con sumas SHA-256 mediante `buildReconciliationManifest()`.
+
+#### Step-by-Step Trace
+| Step | What Happens in the Code | Outcome |
+|---|---|---|
+| 1 | Invocación con respaldo vacío, corrupto, incompleto o de otro proyecto/DB | Pasa a `verifyReconciliationBackup` |
+| 2 | Validaciones de tamaño, JSON, proyecto, base de datos, fecha ISO, colecciones y checksum | Devuelve `{ ok: false, errors: [...] }` |
+| 3 | Ejecución de `scripts/reconcile-identities.mjs` | Aborta con código de salida `1` sin tocar Firestore (**Handled Safely**) |
+
+#### Conclusion
+**Fix Verified** - El modo `--apply` permanece bloqueado ante cualquier respaldo incompleto, erróneo o manipulado.

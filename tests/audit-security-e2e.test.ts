@@ -22,7 +22,12 @@ import {
   executeAdminReviewRifTransaction,
 } from '../server/fiscal.ts';
 import { InMemoryTurnstileReplayCache, type TurnstileReplayStore } from '../server/turnstile.ts';
-import { planLegacyIdentityReconciliation } from '../scripts/identity-reconcile-planner.mjs';
+import {
+  buildReconciliationManifest,
+  computeCanonicalCollectionsSha256,
+  planLegacyIdentityReconciliation,
+  verifyReconciliationBackup,
+} from '../scripts/identity-reconcile-planner.mjs';
 
 const TEST_HMAC_SECRET = 'test_only_hmac_secret_min_32_bytes_alexpressve_2026!';
 const TEST_TURNSTILE_SECRET = 'test_only_turnstile_secret_value';
@@ -450,10 +455,15 @@ test('Unique identity: blocks duplicate buyer (different email/phone/format) and
   assert.equal(dupMerchant.httpStatus, 409);
   assert.equal(dupMerchant.body.error, DUPLICATE_IDENTITY_ERROR_MESSAGE);
 
-  // Merchant with distinct RIF J-... succeeds (no false collision across doc types)
+  // Merchant with distinct RIF J-... AND valid mandatory representative cédula succeeds (no false collision across doc types)
   const distinctRif = makeValidRif('J', '15222333');
   const okMerchant = await executeSecureAccountRegistration(
-    makeMerchantInput({ docType: 'RIF', docNumber: distinctRif, email: 'corp@example.com' }),
+    makeMerchantInput({
+      docType: 'RIF',
+      docNumber: distinctRif,
+      representativeCedula: 'V-19888777',
+      email: 'corp@example.com',
+    }),
     { ...deps, fetchFn: makeTurnstileFetch({ action: 'signup_merchant' }) }
   );
   assert.equal(okMerchant.httpStatus, 201);
@@ -803,7 +813,25 @@ test('RIF review persistence: atomically updates merchant + writes immutable aud
     })
   );
 
-  // Missing manual confirmation checkbox blocked for approve
+  // Omitted (undefined) manualReviewConfirmed MUST be blocked inside executeAdminReviewRifTransaction
+  await assert.rejects(
+    executeAdminReviewRifTransaction({
+      merchantUid,
+      rifNormalized: validRif,
+      docType: 'RIF',
+      action: 'approve',
+      newStatus: 'verified',
+      source: 'admin_manual_review',
+      reference: 'MANUAL-REF-OMITTED',
+      actorUid: 'admin_1',
+      actorRole: 'admin',
+      identityHmacSecret: TEST_HMAC_SECRET,
+      auditId: 'audit_fail_confirm_omitted',
+      db,
+    })
+  );
+
+  // Missing manual confirmation checkbox (false) blocked for approve
   await assert.rejects(
     executeAdminReviewRifTransaction({
       merchantUid,
@@ -1130,6 +1158,188 @@ test('Legacy identity reconciliation planner: detects cross-role duplicates, rep
   assert.equal('winner' in plan.conflicts[0], false, 'Planner must NEVER auto-pick a winner');
 });
 
+test('Representative cédula: missing or invalid value on RIF merchant signup rejected BEFORE Turnstile, Auth, and reservation', async () => {
+  const db = new TransactionalMemoryDb();
+  const auth = new MemoryAuth();
+  let turnstileCalls = 0;
+  const spyFetch = (async () => {
+    turnstileCalls += 1;
+    return new Response(
+      JSON.stringify({ success: true, action: 'signup_merchant', hostname: 'strangeworldsh.github.io' }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  const rif = makeValidRif('J', '44000111');
+  const deps = {
+    turnstileSecret: TEST_TURNSTILE_SECRET,
+    allowedHostnames: TEST_ALLOWED_HOSTS,
+    isProduction: true,
+    identityHmacSecret: TEST_HMAC_SECRET,
+    adminConfigured: true,
+    db,
+    auth,
+    fetchFn: spyFetch,
+    replayStore: new InMemoryTurnstileReplayCache(),
+  };
+
+  for (const badRep of [undefined, '', '   ']) {
+    const res = await executeSecureAccountRegistration(
+      makeMerchantInput({ docType: 'RIF', docNumber: rif, representativeCedula: badRep }),
+      deps
+    );
+    assert.equal(res.httpStatus, 400);
+    assert.equal(res.body.code, 'representative_document_required');
+  }
+
+  for (const badFmt of ['123', 'J-12345678-9', 'ABCDE', 'V-12']) {
+    const res = await executeSecureAccountRegistration(
+      makeMerchantInput({ docType: 'RIF', docNumber: rif, representativeCedula: badFmt }),
+      deps
+    );
+    assert.equal(res.httpStatus, 400);
+    assert.equal(res.body.code, 'invalid_representative_document');
+  }
+
+  assert.equal(turnstileCalls, 0, 'Validation must fail BEFORE calling Cloudflare Turnstile');
+  assert.equal(auth.createCalls, 0, 'Zero Auth users created');
+  assert.equal(db.store.size, 0, 'Zero Firestore records written');
+});
+
+test('Reconciliation backup verification: rejects missing/empty/corrupt/wrong-project/wrong-db/incomplete/checksum-mismatch and validates good backup with manifest', () => {
+  const verify = verifyReconciliationBackup as unknown as (args: {
+    backupFilePath: string;
+    rawContent: string | null | undefined;
+    expectedProjectId: string;
+    expectedDatabaseId: string;
+  }) => {
+    ok: boolean;
+    errors: string[];
+    fileSha256?: string;
+    collectionsSha256?: string;
+    byteLength?: number;
+    projectId?: string;
+    databaseId?: string;
+    createdAt?: string;
+    backupFileName?: string;
+    collectionCounts?: Record<string, number>;
+  };
+  const sha = computeCanonicalCollectionsSha256 as unknown as (c: Record<string, unknown>) => string;
+  const buildManifest = buildReconciliationManifest as unknown as (args: Record<string, unknown>) => {
+    manifestVersion: number;
+    mode: string;
+    dryRun: boolean;
+    projectId: string;
+    databaseId: string;
+    backup: { fileSha256: string; collectionsSha256: string; collectionCounts: Record<string, number> };
+    reconciliationSummary: { toCreateCount: number; conflictsUnresolved: number };
+  };
+
+  const expectedProjectId = 'marketplaceomnicanal';
+  const expectedDatabaseId = 'ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702';
+  const goodCollections = {
+    compradores_alexpress: [{ uid: 'b1', cedula: 'V-19000001' }],
+    comercios_alexpress: [{ uid: 'm1', tipo_documento: 'RIF', rif_cedula: makeValidRif('J', '43000222'), cedula_representante: 'V-19000002' }],
+    identidades_registradas: [],
+  };
+  const goodSha = sha(goodCollections);
+
+  // 1. Missing/unreadable
+  assert.equal(verify({ backupFilePath: 'x.json', rawContent: undefined, expectedProjectId, expectedDatabaseId }).ok, false);
+  // 2. Empty & whitespace-only
+  assert.equal(verify({ backupFilePath: 'empty.json', rawContent: '', expectedProjectId, expectedDatabaseId }).ok, false);
+  assert.equal(verify({ backupFilePath: 'ws.json', rawContent: '   \n\t ', expectedProjectId, expectedDatabaseId }).ok, false);
+  // 3. Corrupt JSON & non-object root
+  assert.equal(verify({ backupFilePath: 'bad.json', rawContent: '{corrupt', expectedProjectId, expectedDatabaseId }).ok, false);
+  assert.equal(verify({ backupFilePath: 'arr.json', rawContent: '[]', expectedProjectId, expectedDatabaseId }).ok, false);
+  // 4. Wrong project
+  assert.equal(
+    verify({
+      backupFilePath: 'proj.json',
+      rawContent: JSON.stringify({ projectId: 'other-project', databaseId: expectedDatabaseId, createdAt: '2026-12-22T00:00:00Z', collections: goodCollections }),
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+  // 5. Wrong database
+  assert.equal(
+    verify({
+      backupFilePath: 'db.json',
+      rawContent: JSON.stringify({ projectId: expectedProjectId, databaseId: '(default)', createdAt: '2026-12-22T00:00:00Z', collections: goodCollections }),
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+  // 6. Incomplete collections / malformed entry
+  assert.equal(
+    verify({
+      backupFilePath: 'inc.json',
+      rawContent: JSON.stringify({ projectId: expectedProjectId, databaseId: expectedDatabaseId, createdAt: '2026-12-22T00:00:00Z', collections: { compradores_alexpress: [] } }),
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+  assert.equal(
+    verify({
+      backupFilePath: 'badrec.json',
+      rawContent: JSON.stringify({
+        projectId: expectedProjectId,
+        databaseId: expectedDatabaseId,
+        createdAt: '2026-12-22T00:00:00Z',
+        collections: { ...goodCollections, compradores_alexpress: [{ cedula: 'V-19000001' }] },
+      }),
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+  // 7. Declared checksum mismatch
+  assert.equal(
+    verify({
+      backupFilePath: 'tampered.json',
+      rawContent: JSON.stringify({
+        projectId: expectedProjectId,
+        databaseId: expectedDatabaseId,
+        createdAt: '2026-12-22T00:00:00Z',
+        collectionsSha256: '0'.repeat(64),
+        collections: goodCollections,
+      }),
+      expectedProjectId,
+      expectedDatabaseId,
+    }).ok,
+    false
+  );
+  // 8. Valid backup + manifest creation
+  const validRaw = JSON.stringify({
+    projectId: expectedProjectId,
+    databaseId: expectedDatabaseId,
+    createdAt: '2026-12-22T00:00:00Z',
+    collectionsSha256: goodSha,
+    collections: goodCollections,
+  });
+  const ok = verify({ backupFilePath: '/tmp/backup-ok.json', rawContent: validRaw, expectedProjectId, expectedDatabaseId });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.collectionsSha256, goodSha);
+  assert.match(ok.fileSha256 || '', /^[a-f0-9]{64}$/);
+  assert.equal(ok.collectionCounts?.compradores_alexpress, 1);
+
+  const manifest = buildManifest({
+    backupVerification: ok,
+    planSummary: { buyersScanned: 1, merchantsScanned: 1, existingIdentitiesScanned: 0, toCreateCount: 3, alreadySyncedCount: 0, conflictsCount: 0, invalidRecordsCount: 0 },
+    conflictsCount: 0,
+    invalidRecordsCount: 0,
+    dryRun: true,
+  });
+  assert.equal(manifest.manifestVersion, 1);
+  assert.equal(manifest.mode, 'dry-run');
+  assert.equal(manifest.dryRun, true);
+  assert.equal(manifest.backup.collectionsSha256, goodSha);
+  assert.equal(manifest.reconciliationSummary.toCreateCount, 3);
+});
+
 // =========================================================================
 // 4. FIRESTORE RULES & CODEBASE INVARIANTS
 // =========================================================================
@@ -1155,10 +1365,17 @@ test('Rules & source invariants: backend-only signup, locked internal collection
   assert.match(rules, /incoming\(\)\.cedula == existing\(\)\.cedula/);
   assert.match(rules, /incoming\(\)\.get\('rif_cedula', ''\) == existing\(\)\.get\('rif_cedula', ''\)/);
   assert.match(rules, /incoming\(\)\.get\('cedula_representante', ''\) == existing\(\)\.get\('cedula_representante', ''\)/);
+  assert.match(rules, /incoming\(\)\.get\('seniat_status', ''\) == existing\(\)\.get\('seniat_status', ''\)/);
+  assert.match(rules, /incoming\(\)\.get\('fiscal_estado', ''\) == existing\(\)\.get\('fiscal_estado', ''\)/);
   assert.match(rules, /'correction_required'/);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(/['"`]\/api\/seniat\/verify['"`]/.test(apiCode), false, 'src/lib/api.ts must NOT call /api/seniat/verify');
+  const upgradeStart = apiCode.indexOf('export async function upgradeMerchantToRif');
+  const upgradeEnd = apiCode.indexOf('} catch (err)', upgradeStart);
+  const upgradeBlock = apiCode.slice(upgradeStart, upgradeEnd);
+  assert.equal(upgradeBlock.includes('resubmitMerchantRif('), true, 'upgradeMerchantToRif must route via backend resubmitMerchantRif');
+  assert.equal(upgradeBlock.includes('writeBatch('), false, 'upgradeMerchantToRif must NOT mutate rif_cedula/seniat_status directly from client');
   const regBuyerBlock = apiCode.slice(apiCode.indexOf('export async function registerBuyer'));
   const regBuyerEnd = regBuyerBlock.indexOf('export async function loginBuyer');
   assert.equal(

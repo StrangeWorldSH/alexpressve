@@ -3377,50 +3377,43 @@ export async function upgradeMerchantToRif(
   const seniat = await verifySeniat('RIF', rawRif);
   if (!seniat.valid) throw new Error(seniat.message);
 
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
-    tipo_documento: 'RIF',
-    rif_cedula: seniat.normalized,
-    seniat_status: seniat.status,
-    seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
-    tipo_comercio: 'SUPERMERCADO_GRANDE',
-    verificacion_estado: 'pending_review',
-    verificacion_resumen: `Actualización a RIF (${seniat.normalized}) enviada a la Consola de Administración.`,
-    verificacion_motivo_rechazo: '',
-    updated_at: serverTimestamp(),
+  // Route the RIF change & identity reservation through the atomic backend endpoint
+  // (never mutates rif_cedula, tipo_documento, or seniat_status directly from client).
+  await resubmitMerchantRif({
+    docType: 'RIF',
+    docNumber: seniat.normalized,
   });
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, merchant.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, {
-      tipo_documento: 'RIF',
-      seniat_status: seniat.status,
+
+  let verificationDocId = user.uid;
+  try {
+    await updateDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid), {
+      tipo_comercio: 'SUPERMERCADO_GRANDE',
+      verificacion_estado: 'pending_review',
+      verificacion_resumen: `Actualización a RIF (${seniat.normalized}) enviada a la Consola de Administración.`,
+      verificacion_motivo_rechazo: '',
       updated_at: serverTimestamp(),
     });
-  }
-  const verificationDocRef = doc(collection(db, COLLECTIONS.MERCHANT_VERIFICATIONS));
-  batch.set(verificationDocRef, {
-    vendedor_uid: user.uid,
-    nombre_vendedor: merchant.sellerName.slice(0, 120),
-    nombre_tienda: merchant.storeName.slice(0, 120),
-    slug: merchant.slug.slice(0, 80),
-    tipo_solicitud: 'actualizacion_a_rif',
-    tipo_documento: 'RIF',
-    rif_cedula: seniat.normalized.slice(0, 30),
-    seniat_status: seniat.status,
-    seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
-    estado: 'pending_review',
-    proveedor: 'seniat_upgrade_admin_review',
-    ai_precheck_aprobado: seniat.valid,
-    precheck_resumen: `Solicitud de verificación por cambio a RIF (${seniat.normalized}). ${seniat.message}`.slice(0, 300),
-    rif_imagen_url: rifImageDataUrl ? rifImageDataUrl.slice(0, 160000) : '',
-    rostros_frames: [],
-    instrucciones: [],
-    created_at: serverTimestamp(),
-    updated_at: serverTimestamp(),
-  });
-  try {
-    await batch.commit();
+    const verificationDocRef = await addDoc(collection(db, COLLECTIONS.MERCHANT_VERIFICATIONS), {
+      vendedor_uid: user.uid,
+      nombre_vendedor: merchant.sellerName.slice(0, 120),
+      nombre_tienda: merchant.storeName.slice(0, 120),
+      slug: merchant.slug.slice(0, 80),
+      tipo_solicitud: 'actualizacion_a_rif',
+      tipo_documento: 'RIF',
+      rif_cedula: seniat.normalized.slice(0, 30),
+      seniat_status: 'pending',
+      seniat_razon_social: (seniat.taxpayerName || '').slice(0, 200),
+      estado: 'pending_review',
+      proveedor: 'manual_admin_review',
+      ai_precheck_aprobado: false,
+      precheck_resumen: `Solicitud de verificación por cambio a RIF (${seniat.normalized}). ${seniat.message}`.slice(0, 300),
+      rif_imagen_url: rifImageDataUrl ? rifImageDataUrl.slice(0, 160000) : '',
+      rostros_frames: [],
+      instrucciones: [],
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+    verificationDocId = verificationDocRef.id;
   } catch (err) {
     if (isPermissionDenied(err)) {
       handleFirestoreError(err, OperationType.WRITE, COLLECTIONS.MERCHANT_VERIFICATIONS);
@@ -3433,7 +3426,7 @@ export async function upgradeMerchantToRif(
     actorRole: 'vendedor',
     action: 'MERCHANT_RIF_UPGRADE_SUBMITTED',
     targetType: 'verificacion_rif',
-    targetId: verificationDocRef.id,
+    targetId: verificationDocId,
     details: `${merchant.storeName} actualizó documento a RIF ${seniat.normalized} para revisión administrativa.`,
   });
 

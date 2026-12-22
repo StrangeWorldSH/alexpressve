@@ -4741,7 +4741,11 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     }
     const body = (req.body || {}) as Record<string, unknown>;
     const adminState = getFirebaseAdmin();
-    const docType: DocType = body.docType === 'RIF' ? 'RIF' : 'CEDULA';
+    if (body.docType !== 'RIF' && body.docType !== 'CEDULA') {
+      res.status(400).json({ ok: false, code: 'invalid_doc_type', error: 'Tipo de documento inválido. Usa RIF o CEDULA.' });
+      return;
+    }
+    const docType: DocType = body.docType;
     const input: MerchantSignupInput = {
       accountType: 'comercio',
       turnstileToken: body['cf-turnstile-response'] ?? body.turnstileToken ?? body.token,
@@ -4854,6 +4858,10 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
   });
 
   app.post('/api/fiscal/merchant/resubmit-rif', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    if (!checkSimpleRateLimit('fiscal-resubmit', req, 6, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Demasiados reenvíos de documento. Espera un minuto.' });
+      return;
+    }
     const uid = req.uid || '';
     if (!uid) {
       res.status(401).json({ error: 'Sesión no válida.' });
@@ -4876,7 +4884,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       });
       return;
     }
-    const body = (req.body || {}) as { docType?: DocType; docNumber?: string };
+    const body = (req.body || {}) as { docType?: DocType; docNumber?: string; representativeCedula?: string };
     if (body.docType !== 'RIF' && body.docType !== 'CEDULA') {
       res.status(400).json({ ok: false, error: 'Tipo de documento inválido.' });
       return;
@@ -4886,6 +4894,8 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
         merchantUid: uid,
         newDocType: body.docType,
         newDocNumber: String(body.docNumber || ''),
+        representativeCedula:
+          typeof body.representativeCedula === 'string' ? body.representativeCedula : undefined,
         identityHmacSecret: hmacSecret,
         db: createAdminRegistrationDbAdapter(adminState.db),
       });
@@ -4958,6 +4968,10 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
   });
 
   app.post('/api/fiscal/admin/review-rif', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    if (!checkSimpleRateLimit('fiscal-review', req, 30, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Demasiadas operaciones de revisión fiscal. Espera un minuto.' });
+      return;
+    }
     const uid = req.uid || '';
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     const role = await verifyAdminAndRole(idToken, uid);
@@ -5028,8 +5042,21 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       'seniat_portal_manual',
       'admin_manual_review',
     ];
-    const source: RifVerificationAuditEntry['source'] =
-      body.source && allowedSources.includes(body.source) ? body.source : 'admin_manual_review';
+    if (body.source !== undefined && !allowedSources.includes(body.source)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Fuente de revisión no permitida. Solo se admite revisión manual administrativa.',
+      });
+      return;
+    }
+    const source: RifVerificationAuditEntry['source'] = body.source || 'admin_manual_review';
+    if (effectiveStatus === 'verified' && body.manualReviewConfirmed !== true) {
+      res.status(400).json({
+        ok: false,
+        error: 'Debes confirmar explícitamente que realizaste la revisión manual de la documentación.',
+      });
+      return;
+    }
     try {
       const db = adminState.db;
       const result = await executeAdminReviewRifTransaction({

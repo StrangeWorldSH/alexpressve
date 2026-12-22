@@ -650,7 +650,7 @@ export async function executeAdminReviewRifTransaction(params: {
   const cleanEvidence = String(params.evidenceSummary || params.reference || '').trim();
   const cleanNotes = String(params.notes || '').trim();
   if (targetStatus === 'verified') {
-    if (params.manualReviewConfirmed === false) {
+    if (params.manualReviewConfirmed !== true) {
       throw new Error('Debes confirmar explícitamente que realizaste la revisión manual de la documentación.');
     }
     if (cleanEvidence.length < 4) {

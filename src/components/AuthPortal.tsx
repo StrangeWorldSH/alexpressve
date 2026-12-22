@@ -317,6 +317,17 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         setRegError(currentSeniat.message);
         return;
       }
+      if (docType === 'RIF') {
+        const repCompact = representativeCedula.trim().toUpperCase().replace(/[.\s\-/]/g, '');
+        if (!repCompact) {
+          setRegError('La cédula del representante legal es obligatoria para comercios con RIF.');
+          return;
+        }
+        if (!/^([VE])?\d{6,9}$/.test(repCompact)) {
+          setRegError('Formato inválido de cédula del representante legal. Usa V-12345678 o E-12345678.');
+          return;
+        }
+      }
       setRegStep(2);
       return;
     }
@@ -366,6 +377,12 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
   const finalizeEmailRegistration = async (verifiedSeniat?: SeniatVerificationResult | null) => {
     if (!regCaptchaToken.trim()) {
       throw new Error('Completa la verificación CAPTCHA de Cloudflare antes de finalizar el registro.');
+    }
+    if (docType === 'RIF') {
+      const repCompact = representativeCedula.trim().toUpperCase().replace(/[.\s\-/]/g, '');
+      if (!repCompact || !/^([VE])?\d{6,9}$/.test(repCompact)) {
+        throw new Error('La cédula válida del representante legal es obligatoria para comercios registrados con RIF.');
+      }
     }
     const res = await registerMerchant({
       sellerName,
@@ -1434,18 +1451,20 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                                 {docType === 'RIF' && (
                                   <div>
                                     <label htmlFor="reg-rep-cedula" className="block text-xs font-bold text-slate-800">
-                                      Cédula del representante legal
+                                      Cédula del representante legal *
                                     </label>
                                     <input
                                       id="reg-rep-cedula"
                                       type="text"
+                                      required
+                                      aria-required="true"
                                       value={representativeCedula}
                                       onChange={(e) => setRepresentativeCedula(e.target.value.toUpperCase())}
                                       placeholder="V-12345678"
                                       className="mt-1 w-full px-3 py-2 text-sm font-mono uppercase bg-white border border-slate-300 rounded-xl"
                                     />
                                     <p className="text-[11px] text-slate-500 mt-1">
-                                      Identificador personal único vinculado al comercio (distinto del RIF empresarial).
+                                      Obligatoria. Identificador personal único vinculado al comercio (distinto del RIF empresarial).
                                     </p>
                                   </div>
                                 )}

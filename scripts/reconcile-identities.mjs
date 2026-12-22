@@ -20,12 +20,18 @@ import { applicationDefault, getApps, initializeApp } from 'firebase-admin/app';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import fs from 'node:fs';
 import path from 'node:path';
-import { planLegacyIdentityReconciliation } from './identity-reconcile-planner.mjs';
+import {
+  buildReconciliationManifest,
+  planLegacyIdentityReconciliation,
+  verifyReconciliationBackup,
+} from './identity-reconcile-planner.mjs';
 
 const APPLY = process.argv.includes('--apply');
 const BACKUP_CONFIRMED = process.argv.includes('--backup-confirmed');
 const backupArg = process.argv.find((a) => a.startsWith('--backup-file='));
 const backupFilePath = backupArg ? backupArg.slice('--backup-file='.length).trim() : '';
+const manifestOutArg = process.argv.find((a) => a.startsWith('--manifest-out='));
+const manifestOutPath = manifestOutArg ? manifestOutArg.slice('--manifest-out='.length).trim() : '';
 
 const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
 if (!fs.existsSync(configPath)) {
@@ -34,7 +40,7 @@ if (!fs.existsSync(configPath)) {
 }
 const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
 const projectId = String(cfg.projectId || '').trim();
-const databaseId = String(cfg.firestoreDatabaseId || '').trim();
+const databaseId = String(cfg.firestoreDatabaseId || '').trim() || '(default)';
 const hmacSecret = String(process.env.IDENTITY_HMAC_SECRET || '').trim();
 
 if (!projectId) {
@@ -52,13 +58,38 @@ if (!process.env.GOOGLE_APPLICATION_CREDENTIALS || !fs.existsSync(process.env.GO
   process.exit(1);
 }
 
+let verifiedBackup = null;
 if (APPLY) {
-  if (!BACKUP_CONFIRMED || !backupFilePath || !fs.existsSync(backupFilePath)) {
-    console.error(
-      'Modo --apply bloqueado: debes confirmar copia de seguridad con --backup-confirmed y --backup-file=<ruta_existente>.'
-    );
+  if (!BACKUP_CONFIRMED) {
+    console.error('Modo --apply bloqueado: falta la confirmación explícita --backup-confirmed.');
     process.exit(1);
   }
+  if (!backupFilePath || !fs.existsSync(backupFilePath)) {
+    console.error('Modo --apply bloqueado: falta --backup-file=<ruta_existente>.');
+    process.exit(1);
+  }
+  const stat = fs.statSync(backupFilePath);
+  if (!stat.isFile() || stat.size === 0) {
+    console.error('Modo --apply bloqueado: el archivo de respaldo no es válido o está vacío.');
+    process.exit(1);
+  }
+  const rawBackup = fs.readFileSync(backupFilePath, 'utf8');
+  verifiedBackup = verifyReconciliationBackup({
+    backupFilePath,
+    rawContent: rawBackup,
+    expectedProjectId: projectId,
+    expectedDatabaseId: databaseId,
+  });
+  if (!verifiedBackup.ok) {
+    console.error('Modo --apply bloqueado: el respaldo no superó las comprobaciones de integridad:');
+    for (const msg of verifiedBackup.errors) {
+      console.error(`  - ${msg}`);
+    }
+    process.exit(1);
+  }
+  console.log(
+    `Respaldo verificado (SHA-256 archivo: ${verifiedBackup.fileSha256.slice(0, 16)}... | colecciones: ${verifiedBackup.collectionsSha256.slice(0, 16)}...).`
+  );
 }
 
 const app = getApps().length
@@ -71,7 +102,7 @@ const db = databaseId && databaseId !== '(default)' ? getFirestore(app, database
 
 async function main() {
   console.log(`Modo: ${APPLY ? 'APPLY (solo reservas sin conflicto)' : 'DRY-RUN (solo lectura / simulación)'}`);
-  console.log(`Proyecto: ${projectId} | Base de datos: ${databaseId || '(default)'}`);
+  console.log(`Proyecto: ${projectId} | Base de datos: ${databaseId}`);
 
   const [buyersSnap, merchantsSnap, identitiesSnap] = await Promise.all([
     db.collection('compradores_alexpress').get(),
@@ -111,6 +142,11 @@ async function main() {
     return;
   }
 
+  if (!verifiedBackup || !verifiedBackup.ok) {
+    console.error('Abortando: respaldo no verificado antes de escribir.');
+    process.exit(1);
+  }
+
   let created = 0;
   let skippedExisting = 0;
 
@@ -131,8 +167,21 @@ async function main() {
     });
   }
 
+  const manifest = buildReconciliationManifest({
+    backupVerification: verifiedBackup,
+    planSummary: plan.summary,
+    conflictsCount: plan.conflicts.length,
+    invalidRecordsCount: plan.invalidRecords.length,
+    dryRun: false,
+    appliedCount: created,
+    skippedExistingCount: skippedExisting,
+  });
+  const targetManifestPath = manifestOutPath || `${backupFilePath}.reconcile-manifest.json`;
+  fs.writeFileSync(targetManifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+
   console.log(`Conciliación aplicada: ${created} reservas creadas, ${skippedExisting} omitidas por existir.`);
   console.log(`Conflictos sin tocar (revisión manual obligatoria): ${plan.conflicts.length}`);
+  console.log(`Manifiesto de verificación escrito en: ${targetManifestPath}`);
 }
 
 main().catch((err) => {

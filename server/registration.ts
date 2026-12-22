@@ -381,6 +381,38 @@ export async function executeSecureAccountRegistration(
     }
   }
 
+  // Mandatory separate unique legal representative cédula when registering a company RIF.
+  // Validated BEFORE Turnstile, Auth user creation, and identity reservation.
+  let normalizedRepDoc: NormalizedIdentityDocument | null = null;
+  if (input.accountType === 'comercio' && normalizedDoc.docType === 'RIF') {
+    const rawRep = typeof input.representativeCedula === 'string' ? input.representativeCedula.trim() : '';
+    if (!rawRep) {
+      return {
+        httpStatus: 400,
+        body: {
+          ok: false,
+          code: 'representative_document_required',
+          error: 'La cédula del representante legal es obligatoria para comercios registrados con RIF.',
+        },
+      };
+    }
+    try {
+      normalizedRepDoc = normalizeIdentityDocument('CEDULA', rawRep);
+    } catch (err) {
+      return {
+        httpStatus: 400,
+        body: {
+          ok: false,
+          code: 'invalid_representative_document',
+          error:
+            err instanceof Error
+              ? `Cédula del representante legal inválida: ${err.message}`
+              : 'Cédula del representante legal inválida.',
+        },
+      };
+    }
+  }
+
   // 3. Fail-closed check for Turnstile + HMAC + Firebase Admin SDK BEFORE mutating anything.
   const turnstileOutcome = await verifyTurnstileSiteverifyToken(
     {
@@ -407,26 +439,6 @@ export async function executeSecureAccountRegistration(
           'Verificación de seguridad Cloudflare Turnstile requerida para crear la cuenta.',
       },
     };
-  }
-
-  // Optional separate unique legal representative cédula when registering a company RIF.
-  let normalizedRepDoc: NormalizedIdentityDocument | null = null;
-  if (input.accountType === 'comercio' && normalizedDoc.docType === 'RIF' && String(input.representativeCedula || '').trim()) {
-    try {
-      normalizedRepDoc = normalizeIdentityDocument('CEDULA', String(input.representativeCedula || ''));
-    } catch (err) {
-      return {
-        httpStatus: 400,
-        body: {
-          ok: false,
-          code: 'invalid_representative_document',
-          error:
-            err instanceof Error
-              ? `Cédula del representante legal inválida: ${err.message}`
-              : 'Cédula del representante legal inválida.',
-        },
-      };
-    }
   }
 
   let identityKey: string;
@@ -1018,6 +1030,7 @@ export async function executeMerchantResubmitRifTransaction(params: {
   merchantUid: string;
   newDocType: DocType;
   newDocNumber: string;
+  representativeCedula?: string;
   identityHmacSecret: string;
   db: RegistrationDbAdapter;
 }): Promise<{
@@ -1060,18 +1073,58 @@ export async function executeMerchantResubmitRifTransaction(params: {
     const docChanged =
       !prevNormalized || prevNormalized.canonicalKeyInput !== normalizedDoc.canonicalKeyInput;
 
-    if (docChanged) {
-      const newIdentityRef = params.db.doc(IDENTITIES_COLLECTION, newIdentityKey);
-      const newIdentitySnap = await tx.get(newIdentityRef);
-      if (newIdentitySnap.exists) {
-        const d = newIdentitySnap.data() || {};
-        const state = String(d.estado || 'activa');
-        if (state !== 'liberada_admin' && d.uid !== cleanUid) {
-          const dupErr = new Error(DUPLICATE_IDENTITY_ERROR_MESSAGE) as Error & { httpStatus?: number };
-          dupErr.httpStatus = 409;
-          throw dupErr;
-        }
+    const newIdentityRef = docChanged ? params.db.doc(IDENTITIES_COLLECTION, newIdentityKey) : null;
+    const existingRepCedula = String(existing.cedula_representante || '').trim();
+    const shouldCheckNewRep =
+      normalizedDoc.docType === 'RIF' &&
+      !existingRepCedula &&
+      Boolean(params.representativeCedula && params.representativeCedula.trim());
+    const repNorm = shouldCheckNewRep
+      ? normalizeIdentityDocument('CEDULA', params.representativeCedula!.trim())
+      : null;
+    const repRef = repNorm
+      ? params.db.doc(IDENTITIES_COLLECTION, deriveIdentityHmacKey(repNorm, params.identityHmacSecret))
+      : null;
+    const publicStoreRef = slug ? params.db.doc(PUBLIC_STORES_COLLECTION, slug) : null;
+
+    // ALL READS BEFORE ALL WRITES (strict Firestore transaction requirement)
+    const [newIdentitySnap, repSnap, publicSnap] = await Promise.all([
+      newIdentityRef ? tx.get(newIdentityRef) : Promise.resolve(null),
+      repRef ? tx.get(repRef) : Promise.resolve(null),
+      publicStoreRef ? tx.get(publicStoreRef) : Promise.resolve(null),
+    ]);
+
+    if (newIdentitySnap?.exists) {
+      const d = newIdentitySnap.data() || {};
+      const state = String(d.estado || 'activa');
+      if (state !== 'liberada_admin' && d.uid !== cleanUid) {
+        const dupErr = new Error(DUPLICATE_IDENTITY_ERROR_MESSAGE) as Error & { httpStatus?: number };
+        dupErr.httpStatus = 409;
+        throw dupErr;
       }
+    }
+    if (repSnap?.exists) {
+      const rd = repSnap.data() || {};
+      if (String(rd.estado || 'activa') !== 'liberada_admin' && rd.uid !== cleanUid) {
+        const dupErr = new Error(DUPLICATE_IDENTITY_ERROR_MESSAGE) as Error & { httpStatus?: number };
+        dupErr.httpStatus = 409;
+        throw dupErr;
+      }
+    }
+
+    // If switching from CEDULA -> RIF, preserve the owner's personal cédula as cedula_representante
+    // (or bind the newly validated & reserved representativeCedula) so uniqueness is never dropped.
+    let nextRepCedula = existingRepCedula;
+    if (normalizedDoc.docType === 'RIF' && !nextRepCedula) {
+      if (repNorm) {
+        nextRepCedula = repNorm.normalized;
+      } else if (prevDocType === 'CEDULA' && prevNormalized) {
+        nextRepCedula = prevNormalized.normalized;
+      }
+    }
+
+    // ALL WRITES BELOW
+    if (newIdentityRef) {
       tx.set(newIdentityRef, {
         estado: 'activa' satisfies IdentityRecordStatus,
         tipo_cuenta: 'comercio',
@@ -1085,10 +1138,29 @@ export async function executeMerchantResubmitRifTransaction(params: {
       });
     }
 
+    if (repRef && repNorm) {
+      tx.set(repRef, {
+        estado: 'activa' satisfies IdentityRecordStatus,
+        tipo_cuenta: 'comercio',
+        rol_identidad: 'representante_legal',
+        doc_type: repNorm.docType,
+        doc_prefix: repNorm.prefix,
+        doc_masked: repNorm.masked,
+        vinculado_rif_prefix: newIdentityKey.slice(0, 12),
+        uid: cleanUid,
+        reservation_token: null,
+        activated_at: params.db.serverTimestamp(),
+        updated_at: params.db.serverTimestamp(),
+      });
+    }
+
     // NEVER preserve verified when a merchant updates or resubmits their RIF.
     tx.update(merchantRef, {
       tipo_documento: normalizedDoc.docType,
       rif_cedula: normalizedDoc.normalized,
+      ...(normalizedDoc.docType === 'RIF' && nextRepCedula
+        ? { cedula_representante: nextRepCedula }
+        : {}),
       seniat_status: 'pending',
       fiscal_estado: 'pending',
       fiscal_fuente: 'merchant_resubmission',
@@ -1100,17 +1172,13 @@ export async function executeMerchantResubmitRifTransaction(params: {
       updated_at: params.db.serverTimestamp(),
     });
 
-    if (slug) {
-      const publicStoreRef = params.db.doc(PUBLIC_STORES_COLLECTION, slug);
-      const publicSnap = await tx.get(publicStoreRef);
-      if (publicSnap.exists) {
-        tx.update(publicStoreRef, {
-          tipo_documento: normalizedDoc.docType,
-          seniat_status: 'pending',
-          fiscal_estado: 'pending',
-          updated_at: params.db.serverTimestamp(),
-        });
-      }
+    if (publicStoreRef && publicSnap?.exists) {
+      tx.update(publicStoreRef, {
+        tipo_documento: normalizedDoc.docType,
+        seniat_status: 'pending',
+        fiscal_estado: 'pending',
+        updated_at: params.db.serverTimestamp(),
+      });
     }
 
     tx.create(auditRef, {
