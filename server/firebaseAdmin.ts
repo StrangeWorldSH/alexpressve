@@ -1,17 +1,30 @@
-import { getApp, getApps, initializeApp, applicationDefault, cert, type App } from 'firebase-admin/app';
+import { getApp, getApps, initializeApp, cert, type App, type ServiceAccount } from 'firebase-admin/app';
 import { getAuth, type Auth } from 'firebase-admin/auth';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import fs from 'fs';
 import path from 'path';
 
 export const BOOTSTRAP_SUPER_ADMIN_EMAIL = 'carlosescalonash@gmail.com';
+export const DEFAULT_RENDER_SECRET_FILE = '/etc/secrets/firebase-service-account.json';
 
 export type AdminCredentialSource =
   | 'none'
   | 'service_account_file'
+  | 'render_secret_file'
   | 'service_account_inline_env'
   | 'emulator'
   | 'adc_unverified';
+
+export type AdminConfigErrorCode =
+  | 'missing_credentials'
+  | 'invalid_json'
+  | 'invalid_service_account'
+  | 'project_mismatch'
+  | 'file_not_found'
+  | 'file_unreadable'
+  | 'missing_project_config'
+  | 'init_error'
+  | null;
 
 interface FirebaseAppletConfig {
   projectId?: string;
@@ -29,117 +42,284 @@ function loadFirebaseAppletConfig(): FirebaseAppletConfig {
 }
 
 export const FIREBASE_APPLET_CONFIG = loadFirebaseAppletConfig();
-export const ADMIN_PROJECT_ID =
-  (process.env.FIREBASE_PROJECT_ID || FIREBASE_APPLET_CONFIG.projectId || '').trim();
-export const ADMIN_DATABASE_ID =
-  (process.env.FIRESTORE_DATABASE_ID || FIREBASE_APPLET_CONFIG.firestoreDatabaseId || '').trim();
+
+export function resolveAdminProjectId(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.FIREBASE_PROJECT_ID || FIREBASE_APPLET_CONFIG.projectId || '').trim();
+}
+
+export function resolveAdminDatabaseId(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.FIRESTORE_DATABASE_ID || FIREBASE_APPLET_CONFIG.firestoreDatabaseId || '').trim();
+}
+
+// Legacy constants kept for backwards compatibility; runtime init uses resolveAdmin* lazily
+// so values loaded by dotenv.config() after module import are always respected.
+export const ADMIN_PROJECT_ID = resolveAdminProjectId();
+export const ADMIN_DATABASE_ID = resolveAdminDatabaseId();
 
 let cachedApp: App | null = null;
 let cachedDb: Firestore | null = null;
 let cachedAuth: Auth | null = null;
 let cachedInitError: string | null = null;
+let cachedPublicError: string | null = null;
+let cachedErrorCode: AdminConfigErrorCode = null;
 let cachedCredentialSource: AdminCredentialSource = 'none';
+let cachedProjectId = '';
+let cachedDatabaseId = '';
 let hasAttemptedInit = false;
 
 export interface ServiceAccountValidationResult {
   ok: boolean;
   error?: string;
+  errorCode?: Exclude<AdminConfigErrorCode, null>;
   projectId?: string;
+  normalized?: ServiceAccount & {
+    type?: string;
+    project_id: string;
+    client_email: string;
+    private_key: string;
+  };
 }
 
 /**
- * Validates that a parsed JSON object looks like a real GCP service account key
- * without ever returning or logging sensitive key material.
+ * Validates that a parsed JSON object is a structurally valid GCP service account key,
+ * normalizes escaped newlines in `private_key`, and (when `expectedProjectId` is provided)
+ * enforces an exact match with the expected Firebase project ID.
+ * Never returns or logs sensitive private key material inside error messages.
  */
-export function validateServiceAccountJson(raw: unknown): ServiceAccountValidationResult {
-  if (!raw || typeof raw !== 'object') {
-    return { ok: false, error: 'El archivo/variable de cuenta de servicio no es un objeto JSON válido.' };
+export function validateServiceAccountJson(
+  raw: unknown,
+  expectedProjectId?: string
+): ServiceAccountValidationResult {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ok: false,
+      errorCode: 'invalid_service_account',
+      error: 'El archivo o variable de cuenta de servicio no es un objeto JSON válido.',
+    };
   }
   const obj = raw as Record<string, unknown>;
-  if (obj.type && obj.type !== 'service_account') {
-    return { ok: false, error: 'El JSON proporcionado no es de tipo "service_account".' };
+  if (obj.type !== undefined && obj.type !== 'service_account') {
+    return {
+      ok: false,
+      errorCode: 'invalid_service_account',
+      error: 'El JSON proporcionado no es de tipo "service_account".',
+    };
   }
   const projectId = typeof obj.project_id === 'string' ? obj.project_id.trim() : '';
   const clientEmail = typeof obj.client_email === 'string' ? obj.client_email.trim() : '';
-  const privateKey = typeof obj.private_key === 'string' ? obj.private_key.trim() : '';
-  if (!projectId || !clientEmail || !clientEmail.includes('@') || !privateKey.includes('BEGIN PRIVATE KEY')) {
+  const rawPrivateKey = typeof obj.private_key === 'string' ? obj.private_key.trim() : '';
+  const privateKey = rawPrivateKey.includes('\\n')
+    ? rawPrivateKey.replace(/\\n/g, '\n')
+    : rawPrivateKey;
+
+  if (
+    !projectId ||
+    !clientEmail ||
+    !clientEmail.includes('@') ||
+    !privateKey.includes('BEGIN PRIVATE KEY') ||
+    !privateKey.includes('END PRIVATE KEY')
+  ) {
     return {
       ok: false,
+      errorCode: 'invalid_service_account',
       error: 'La cuenta de servicio carece de project_id, client_email o private_key válidos.',
     };
   }
-  return { ok: true, projectId };
+
+  const expected = (expectedProjectId || '').trim();
+  if (expected && projectId !== expected) {
+    return {
+      ok: false,
+      errorCode: 'project_mismatch',
+      error: 'La cuenta de servicio no pertenece al proyecto Firebase esperado.',
+    };
+  }
+
+  return {
+    ok: true,
+    projectId,
+    normalized: {
+      ...(obj.type ? { type: String(obj.type) } : {}),
+      project_id: projectId,
+      client_email: clientEmail,
+      private_key: privateKey,
+      projectId,
+      clientEmail,
+      privateKey,
+    },
+  };
 }
 
-function detectCredentialCandidate(): {
+function parseServiceAccountFile(
+  filePath: string,
+  expectedProjectId: string
+): {
+  ok: true;
+  parsed: NonNullable<ServiceAccountValidationResult['normalized']>;
+} | {
+  ok: false;
+  errorCode: Exclude<AdminConfigErrorCode, null>;
+  error: string;
+} {
+  let rawText: string;
+  try {
+    rawText = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return {
+      ok: false,
+      errorCode: 'file_unreadable',
+      error: 'No se pudo leer el archivo de cuenta de servicio configurado.',
+    };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return {
+      ok: false,
+      errorCode: 'invalid_json',
+      error: 'El archivo de cuenta de servicio no contiene JSON válido.',
+    };
+  }
+  const check = validateServiceAccountJson(parsed, expectedProjectId);
+  if (!check.ok || !check.normalized) {
+    return {
+      ok: false,
+      errorCode: check.errorCode || 'invalid_service_account',
+      error: check.error || 'Cuenta de servicio inválida.',
+    };
+  }
+  return { ok: true, parsed: check.normalized };
+}
+
+function mapPublicErrorForCode(code: AdminConfigErrorCode): string | null {
+  switch (code) {
+    case null:
+      return null;
+    case 'missing_credentials':
+      return 'Credenciales de Firebase Admin no configuradas en el servidor.';
+    case 'invalid_json':
+      return 'Las credenciales de Firebase Admin no contienen JSON válido.';
+    case 'invalid_service_account':
+      return 'Las credenciales de Firebase Admin no corresponden a una cuenta de servicio válida.';
+    case 'project_mismatch':
+      return 'Las credenciales de Firebase Admin no coinciden con el proyecto Firebase esperado.';
+    case 'file_not_found':
+      return 'El archivo de credenciales de Firebase Admin no existe en el servidor.';
+    case 'file_unreadable':
+      return 'El archivo de credenciales de Firebase Admin no es legible por el servidor.';
+    case 'missing_project_config':
+      return 'Configuración de proyecto Firebase ausente en el servidor.';
+    case 'init_error':
+    default:
+      return 'No se pudo inicializar Firebase Admin SDK en el servidor.';
+  }
+}
+
+export function detectCredentialCandidate(
+  env: NodeJS.ProcessEnv = process.env,
+  expectedProjectId = resolveAdminProjectId(env),
+  renderSecretFilePath = DEFAULT_RENDER_SECRET_FILE
+): {
   source: AdminCredentialSource;
-  inlineParsed?: Record<string, unknown>;
-  gacPath?: string;
+  inlineParsed?: NonNullable<ServiceAccountValidationResult['normalized']>;
+  errorCode?: Exclude<AdminConfigErrorCode, null>;
   error?: string;
 } {
-  const inlineJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  // 1) Inline JSON via FIREBASE_SERVICE_ACCOUNT_JSON (never logged or returned)
+  const inlineJson = (env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
   if (inlineJson) {
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(inlineJson) as Record<string, unknown>;
-      const check = validateServiceAccountJson(parsed);
-      if (!check.ok) {
-        return { source: 'none', error: check.error };
-      }
-      return { source: 'service_account_inline_env', inlineParsed: parsed };
+      parsed = JSON.parse(inlineJson);
     } catch {
       return {
         source: 'none',
+        errorCode: 'invalid_json',
         error: 'FIREBASE_SERVICE_ACCOUNT_JSON no contiene JSON válido.',
       };
     }
+    const check = validateServiceAccountJson(parsed, expectedProjectId);
+    if (!check.ok || !check.normalized) {
+      return {
+        source: 'none',
+        errorCode: check.errorCode || 'invalid_service_account',
+        error: check.error || 'FIREBASE_SERVICE_ACCOUNT_JSON inválido.',
+      };
+    }
+    return { source: 'service_account_inline_env', inlineParsed: check.normalized };
   }
 
-  const gacPath = (process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim();
+  // 2) Explicit file path via GOOGLE_APPLICATION_CREDENTIALS (e.g. Render Secret File)
+  const gacPath = (env.GOOGLE_APPLICATION_CREDENTIALS || '').trim();
   if (gacPath) {
     if (!fs.existsSync(gacPath)) {
       return {
         source: 'none',
+        errorCode: 'file_not_found',
         error: 'GOOGLE_APPLICATION_CREDENTIALS apunta a un archivo inexistente o no accesible.',
       };
     }
-    try {
-      const parsed = JSON.parse(fs.readFileSync(gacPath, 'utf8')) as Record<string, unknown>;
-      const check = validateServiceAccountJson(parsed);
-      if (!check.ok) {
-        return { source: 'none', error: check.error };
-      }
-      return { source: 'service_account_file', gacPath };
-    } catch {
+    const loaded = parseServiceAccountFile(gacPath, expectedProjectId);
+    if (!loaded.ok) {
       return {
         source: 'none',
-        error: 'El archivo en GOOGLE_APPLICATION_CREDENTIALS no se pudo leer como JSON de cuenta de servicio.',
+        errorCode: loaded.errorCode,
+        error: loaded.error,
       };
     }
+    return { source: 'service_account_file', inlineParsed: loaded.parsed };
   }
 
-  if ((process.env.FIRESTORE_EMULATOR_HOST || '').trim() || (process.env.FIREBASE_AUTH_EMULATOR_HOST || '').trim()) {
+  // 3) Standard Render Secret File auto-discovery (/etc/secrets/firebase-service-account.json)
+  if (renderSecretFilePath && fs.existsSync(renderSecretFilePath)) {
+    const loaded = parseServiceAccountFile(renderSecretFilePath, expectedProjectId);
+    if (!loaded.ok) {
+      return {
+        source: 'none',
+        errorCode: loaded.errorCode,
+        error: loaded.error,
+      };
+    }
+    return { source: 'render_secret_file', inlineParsed: loaded.parsed };
+  }
+
+  // 4) Local Firebase Emulator Suite
+  if ((env.FIRESTORE_EMULATOR_HOST || '').trim() || (env.FIREBASE_AUTH_EMULATOR_HOST || '').trim()) {
     return { source: 'emulator' };
   }
 
-  // Note: env vars like K_SERVICE or GOOGLE_CLOUD_PROJECT do NOT prove IAM permissions
-  // to access the target Firebase project. We fail closed unless explicit credentials are mounted
-  // or the operator explicitly opts into ADC via FIREBASE_ADMIN_USE_ADC=true.
-  if (process.env.FIREBASE_ADMIN_USE_ADC === 'true') {
+  // 5) Explicit opt-in ADC (never inferred silently from K_SERVICE or GOOGLE_CLOUD_PROJECT)
+  if (env.FIREBASE_ADMIN_USE_ADC === 'true') {
     return { source: 'adc_unverified' };
   }
 
   return {
     source: 'none',
+    errorCode: 'missing_credentials',
     error:
-      'Firebase Admin SDK sin credenciales IAM verificables. Configura GOOGLE_APPLICATION_CREDENTIALS como Secret File en Render (no se asume permiso por K_SERVICE o GOOGLE_CLOUD_PROJECT).',
+      'Firebase Admin SDK sin credenciales verificables. Configura GOOGLE_APPLICATION_CREDENTIALS apuntando a un Secret File en Render (o monta /etc/secrets/firebase-service-account.json, o define FIREBASE_SERVICE_ACCOUNT_JSON).',
   };
+}
+
+export function resetFirebaseAdminForTests(): void {
+  cachedApp = null;
+  cachedDb = null;
+  cachedAuth = null;
+  cachedInitError = null;
+  cachedPublicError = null;
+  cachedErrorCode = null;
+  cachedCredentialSource = 'none';
+  cachedProjectId = '';
+  cachedDatabaseId = '';
+  hasAttemptedInit = false;
 }
 
 /**
  * Lazily initializes the Firebase Admin SDK singleton.
- * Fails closed (returns null + descriptive error) when explicit credentials are not configured,
- * without ever falling back to insecure client-side writes or hardcoded credentials.
- * NOTE: Passing structural validation does NOT verify live IAM roles remotely.
+ * Fails closed (returns null + descriptive non-secret errorCode) when explicit credentials
+ * are missing, malformed, or belong to a different Firebase project.
+ * Never falls back to insecure client-side writes or hardcoded credentials.
  */
 export function getFirebaseAdmin(): {
   app: App | null;
@@ -147,58 +327,85 @@ export function getFirebaseAdmin(): {
   auth: Auth | null;
   configured: boolean;
   credentialSource: AdminCredentialSource;
+  projectId: string;
+  databaseId: string;
+  projectMatched: boolean;
+  databaseConfigured: boolean;
   iamVerified: boolean;
+  errorCode: AdminConfigErrorCode;
   error: string | null;
+  publicError: string | null;
 } {
   if (!hasAttemptedInit) {
     hasAttemptedInit = true;
-    if (!ADMIN_PROJECT_ID || ADMIN_PROJECT_ID === 'remixed-project-id') {
-      cachedInitError = 'Proyecto Firebase no configurado en firebase-applet-config.json.';
+    const targetProjectId = resolveAdminProjectId(process.env);
+    const targetDatabaseId = resolveAdminDatabaseId(process.env);
+    cachedProjectId = targetProjectId;
+    cachedDatabaseId = targetDatabaseId;
+
+    if (!targetProjectId || targetProjectId === 'remixed-project-id') {
+      cachedErrorCode = 'missing_project_config';
+      cachedInitError = 'Proyecto Firebase no configurado en FIREBASE_PROJECT_ID ni firebase-applet-config.json.';
+      cachedPublicError = mapPublicErrorForCode(cachedErrorCode);
     } else {
-      const candidate = detectCredentialCandidate();
+      const candidate = detectCredentialCandidate(process.env, targetProjectId);
       cachedCredentialSource = candidate.source;
       if (candidate.source === 'none') {
+        cachedErrorCode = candidate.errorCode || 'missing_credentials';
         cachedInitError =
           candidate.error ||
-          'Firebase Admin SDK sin credenciales IAM configuradas (GOOGLE_APPLICATION_CREDENTIALS).';
+          'Firebase Admin SDK sin credenciales configuradas.';
+        cachedPublicError = mapPublicErrorForCode(cachedErrorCode);
       } else {
         try {
           if (getApps().length > 0) {
-            cachedApp = getApp();
-          } else if (candidate.source === 'service_account_inline_env' && candidate.inlineParsed) {
+            const existing = getApp();
+            const existingProjectId = (existing.options.projectId || '').trim();
+            if (existingProjectId && existingProjectId !== targetProjectId) {
+              cachedErrorCode = 'project_mismatch';
+              cachedInitError = 'La instancia previa de Firebase Admin pertenece a otro proyecto.';
+              cachedPublicError = mapPublicErrorForCode(cachedErrorCode);
+              cachedCredentialSource = 'none';
+            } else {
+              cachedApp = existing;
+            }
+          } else if (
+            (candidate.source === 'service_account_inline_env' ||
+              candidate.source === 'service_account_file' ||
+              candidate.source === 'render_secret_file') &&
+            candidate.inlineParsed
+          ) {
             cachedApp = initializeApp({
               credential: cert(candidate.inlineParsed),
-              projectId: ADMIN_PROJECT_ID,
-              ...(FIREBASE_APPLET_CONFIG.storageBucket
-                ? { storageBucket: FIREBASE_APPLET_CONFIG.storageBucket }
-                : {}),
-            });
-          } else if (candidate.source === 'service_account_file') {
-            cachedApp = initializeApp({
-              credential: applicationDefault(),
-              projectId: ADMIN_PROJECT_ID,
+              projectId: targetProjectId,
               ...(FIREBASE_APPLET_CONFIG.storageBucket
                 ? { storageBucket: FIREBASE_APPLET_CONFIG.storageBucket }
                 : {}),
             });
           } else {
             cachedApp = initializeApp({
-              projectId: ADMIN_PROJECT_ID,
+              projectId: targetProjectId,
               ...(FIREBASE_APPLET_CONFIG.storageBucket
                 ? { storageBucket: FIREBASE_APPLET_CONFIG.storageBucket }
                 : {}),
             });
           }
-          cachedDb =
-            ADMIN_DATABASE_ID && ADMIN_DATABASE_ID !== '(default)'
-              ? getFirestore(cachedApp, ADMIN_DATABASE_ID)
-              : getFirestore(cachedApp);
-          cachedAuth = getAuth(cachedApp);
-        } catch (err) {
-          cachedInitError =
-            err instanceof Error
-              ? `No se pudo inicializar Firebase Admin SDK: ${err.message}`
-              : 'No se pudo inicializar Firebase Admin SDK.';
+
+          if (cachedApp) {
+            cachedDb =
+              targetDatabaseId && targetDatabaseId !== '(default)'
+                ? getFirestore(cachedApp, targetDatabaseId)
+                : getFirestore(cachedApp);
+            cachedAuth = getAuth(cachedApp);
+            cachedErrorCode = null;
+            cachedInitError = null;
+            cachedPublicError = null;
+          }
+        } catch {
+          // Never include raw SDK error messages that might echo credentials or private paths.
+          cachedErrorCode = 'init_error';
+          cachedInitError = 'No se pudo inicializar Firebase Admin SDK con las credenciales proporcionadas.';
+          cachedPublicError = mapPublicErrorForCode(cachedErrorCode);
           cachedApp = null;
           cachedDb = null;
           cachedAuth = null;
@@ -208,14 +415,27 @@ export function getFirebaseAdmin(): {
     }
   }
 
+  const configured = Boolean(cachedDb && cachedAuth);
+  const expectedProject = (FIREBASE_APPLET_CONFIG.projectId || '').trim();
+  const projectMatched = Boolean(
+    configured && cachedProjectId && (!expectedProject || cachedProjectId === expectedProject)
+  );
+  const databaseConfigured = Boolean(cachedDatabaseId && cachedDatabaseId !== '(default)');
+
   return {
     app: cachedApp,
     db: cachedDb,
     auth: cachedAuth,
-    configured: Boolean(cachedDb && cachedAuth),
+    configured,
     credentialSource: cachedCredentialSource,
-    iamVerified: false, // Always false until an authenticated probe/operation succeeds in runtime.
+    projectId: cachedProjectId,
+    databaseId: cachedDatabaseId,
+    projectMatched,
+    databaseConfigured,
+    iamVerified: false, // Always false until a live authenticated operation succeeds at runtime.
+    errorCode: cachedErrorCode,
     error: cachedInitError,
+    publicError: cachedPublicError,
   };
 }
 

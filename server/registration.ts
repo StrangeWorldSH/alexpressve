@@ -413,34 +413,7 @@ export async function executeSecureAccountRegistration(
     }
   }
 
-  // 3. Fail-closed check for Turnstile + HMAC + Firebase Admin SDK BEFORE mutating anything.
-  const turnstileOutcome = await verifyTurnstileSiteverifyToken(
-    {
-      token: input.turnstileToken,
-      expectedAction: serverAction,
-      remoteIp: input.remoteIp,
-    },
-    {
-      secret: deps.turnstileSecret,
-      allowedHostnames: deps.allowedHostnames,
-      isProduction: deps.isProduction,
-      fetchFn: deps.fetchFn,
-      replayCache: deps.replayStore || new InMemoryTurnstileReplayCache(),
-    }
-  );
-  if (turnstileOutcome.httpStatus !== 200 || turnstileOutcome.body.ok !== true) {
-    return {
-      httpStatus: turnstileOutcome.httpStatus,
-      body: {
-        ok: false,
-        code: 'turnstile_failed',
-        error:
-          turnstileOutcome.body.error ||
-          'Verificación de seguridad Cloudflare Turnstile requerida para crear la cuenta.',
-      },
-    };
-  }
-
+  // 3. Fail-closed check for HMAC + Firebase Admin SDK BEFORE consuming single-use Turnstile token.
   let identityKey: string;
   let repIdentityKey: string | null = null;
   try {
@@ -466,7 +439,35 @@ export async function executeSecureAccountRegistration(
         ok: false,
         code: 'firebase_admin_unconfigured',
         error:
-          'El registro seguro requiere Firebase Admin SDK configurado en el servidor (GOOGLE_APPLICATION_CREDENTIALS).',
+          'El registro seguro requiere Firebase Admin SDK configurado en el servidor (GOOGLE_APPLICATION_CREDENTIALS, Secret File /etc/secrets/firebase-service-account.json o FIREBASE_SERVICE_ACCOUNT_JSON).',
+      },
+    };
+  }
+
+  // 4. Verify Cloudflare Turnstile FIRST before ANY Auth user creation or Firestore mutation.
+  const turnstileOutcome = await verifyTurnstileSiteverifyToken(
+    {
+      token: input.turnstileToken,
+      expectedAction: serverAction,
+      remoteIp: input.remoteIp,
+    },
+    {
+      secret: deps.turnstileSecret,
+      allowedHostnames: deps.allowedHostnames,
+      isProduction: deps.isProduction,
+      fetchFn: deps.fetchFn,
+      replayCache: deps.replayStore || new InMemoryTurnstileReplayCache(),
+    }
+  );
+  if (turnstileOutcome.httpStatus !== 200 || turnstileOutcome.body.ok !== true) {
+    return {
+      httpStatus: turnstileOutcome.httpStatus,
+      body: {
+        ok: false,
+        code: 'turnstile_failed',
+        error:
+          turnstileOutcome.body.error ||
+          'Verificación de seguridad Cloudflare Turnstile requerida para crear la cuenta.',
       },
     };
   }

@@ -1,9 +1,21 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
+import {
+  detectCredentialCandidate,
+  getFirebaseAdmin,
+  resetFirebaseAdminForTests,
+  resolveAdminDatabaseId,
+  resolveAdminProjectId,
+  validateServiceAccountJson,
+} from '../server/firebaseAdmin.ts';
 import {
   assertFiscalEmissionAllowed,
   buildPlatformCommissionReceipt,
+  buildProtectedRifIdentifier,
   buildRifVerificationAuditEntry,
   buildSubOrderFiscalDraft,
   canModifyFiscalDocument,
@@ -12,6 +24,11 @@ import {
   SENIAT_REGULATORY_BASELINE,
   validateSeniatDocumentFormat,
 } from '../server/fiscal.ts';
+import {
+  deriveIdentityHmacKey,
+  executeSecureAccountRegistration,
+  normalizeIdentityDocument,
+} from '../server/registration.ts';
 import {
   InMemoryTurnstileReplayCache,
   parseAllowedHostnames,
@@ -623,4 +640,164 @@ test('Turnstile widget, OTP renewal, diagnostic endpoint, and Render/Bun/Capacit
   assert.ok(lockTxt.includes('"minimatch": "11.0.21"'));
   assert.ok(lockTxt.includes('"websocket-driver": "0.8.3"'));
 });
+
+test('Firebase Admin config: validates project_id, Render Secret File, inline JSON, duplicate init guard, and zero secret leakage', () => {
+  assert.equal(resolveAdminProjectId({}), 'marketplaceomnicanal');
+  assert.equal(
+    resolveAdminDatabaseId({}),
+    'ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702'
+  );
+
+  // Generate an ephemeral RSA key in memory strictly for unit testing (never hardcoded!)
+  const { privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+  const escapedKey = privateKey.replace(/\n/g, '\\n');
+
+  const validSa = {
+    type: 'service_account',
+    project_id: 'marketplaceomnicanal',
+    client_email: 'dummy-test@marketplaceomnicanal.iam.gserviceaccount.com',
+    private_key: escapedKey,
+  };
+
+  // Strict project_id match
+  const validCheck = validateServiceAccountJson(validSa, 'marketplaceomnicanal');
+  assert.equal(validCheck.ok, true);
+  assert.ok(validCheck.normalized?.private_key.includes('\n'));
+  const wrongProj = validateServiceAccountJson(
+    { ...validSa, project_id: 'otro-proyecto-invalido' },
+    'marketplaceomnicanal'
+  );
+  assert.equal(wrongProj.ok, false);
+  assert.equal(wrongProj.errorCode, 'project_mismatch');
+  assert.ok(!wrongProj.error?.includes('PRIVATE KEY'));
+
+  // Missing credentials -> fail-closed
+  const missing = detectCredentialCandidate({}, 'marketplaceomnicanal', '/nonexistent/render-secret.json');
+  assert.equal(missing.source, 'none');
+  assert.equal(missing.errorCode, 'missing_credentials');
+
+  // Malformed inline JSON -> invalid_json without leaking input
+  const badInline = detectCredentialCandidate(
+    { FIREBASE_SERVICE_ACCOUNT_JSON: '{not-valid-secret-json' },
+    'marketplaceomnicanal',
+    '/nonexistent/render-secret.json'
+  );
+  assert.equal(badInline.source, 'none');
+  assert.equal(badInline.errorCode, 'invalid_json');
+  assert.ok(!badInline.error?.includes('not-valid-secret-json'));
+
+  // Valid inline JSON -> service_account_inline_env
+  const okInline = detectCredentialCandidate(
+    { FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify(validSa) },
+    'marketplaceomnicanal',
+    '/nonexistent/render-secret.json'
+  );
+  assert.equal(okInline.source, 'service_account_inline_env');
+  assert.equal(okInline.inlineParsed?.project_id, 'marketplaceomnicanal');
+
+  // Missing GOOGLE_APPLICATION_CREDENTIALS file -> file_not_found
+  const missingFile = detectCredentialCandidate(
+    { GOOGLE_APPLICATION_CREDENTIALS: '/tmp/does-not-exist-alexpressve-sa.json' },
+    'marketplaceomnicanal',
+    '/nonexistent/render-secret.json'
+  );
+  assert.equal(missingFile.source, 'none');
+  assert.equal(missingFile.errorCode, 'file_not_found');
+
+  // Render Secret File auto-discovery + explicit GOOGLE_APPLICATION_CREDENTIALS file
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'alx-sa-test-'));
+  const saFile = path.join(tmpDir, 'firebase-service-account.json');
+  try {
+    fs.writeFileSync(saFile, JSON.stringify(validSa), { mode: 0o600 });
+    const viaGac = detectCredentialCandidate(
+      { GOOGLE_APPLICATION_CREDENTIALS: saFile },
+      'marketplaceomnicanal',
+      '/nonexistent/render-secret.json'
+    );
+    assert.equal(viaGac.source, 'service_account_file');
+    const viaRenderSecret = detectCredentialCandidate({}, 'marketplaceomnicanal', saFile);
+    assert.equal(viaRenderSecret.source, 'render_secret_file');
+
+    // Full singleton init test with synthetic key
+    const origInline = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    const origGac = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    process.env.GOOGLE_APPLICATION_CREDENTIALS = saFile;
+    resetFirebaseAdminForTests();
+    const state1 = getFirebaseAdmin();
+    assert.equal(state1.configured, true);
+    assert.equal(state1.projectMatched, true);
+    assert.equal(state1.databaseConfigured, true);
+    assert.equal(state1.projectId, 'marketplaceomnicanal');
+    assert.equal(state1.databaseId, 'ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702');
+    assert.equal(state1.errorCode, null);
+
+    // Second call reuses singleton cleanly (no duplicate-app crash)
+    resetFirebaseAdminForTests();
+    const state2 = getFirebaseAdmin();
+    assert.equal(state2.configured, true);
+    assert.equal(state2.projectMatched, true);
+
+    if (origInline === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = origInline;
+    if (origGac === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    else process.env.GOOGLE_APPLICATION_CREDENTIALS = origGac;
+    resetFirebaseAdminForTests();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Canonical HMAC alignment & fail-closed before consuming Turnstile token', async () => {
+  const testSecret = 'test_hmac_secret_min_16_chars_xyz';
+  const normRif = normalizeIdentityDocument('RIF', makeValidRif('J', '31234567'));
+  const regKey = deriveIdentityHmacKey(normRif, testSecret);
+  const fiscalProtected = buildProtectedRifIdentifier('RIF', normRif.normalized, testSecret);
+  assert.equal(fiscalProtected, `hmac:${regKey.slice(0, 24)}`);
+
+  let siteverifyCalls = 0;
+  const resMissingHmac = await executeSecureAccountRegistration(
+    {
+      accountType: 'comprador',
+      turnstileToken: 'tok_dummy_1234567890_unused',
+      email: 'test-no-hmac@example.com',
+      password: 'Password123!',
+      docType: 'CEDULA',
+      docNumber: 'V-19876543',
+      phone: '04121234567',
+      address: 'Av. Bolívar, Caracas, Venezuela',
+      location: { lat: 10.48, lng: -66.9, source: 'gps' },
+      fullName: 'Usuario Prueba',
+      birthDate: '1992-05-10',
+      biometricConsentAccepted: true,
+      refundPagoMovil: {
+        bankName: 'Banesco',
+        phone: '04121234567',
+        documentId: 'V-19876543',
+        holderName: 'Usuario Prueba',
+      },
+    },
+    {
+      turnstileSecret: 'dummy_turnstile_secret',
+      allowedHostnames: ['strangeworldsh.github.io'],
+      isProduction: true,
+      identityHmacSecret: '',
+      adminConfigured: false,
+      db: null,
+      auth: null,
+      fetchFn: async () => {
+        siteverifyCalls += 1;
+        return new Response(JSON.stringify({ success: true }), { status: 200 });
+      },
+    }
+  );
+  assert.equal(resMissingHmac.httpStatus, 503);
+  assert.equal(resMissingHmac.body.code, 'identity_hmac_missing');
+  assert.equal(siteverifyCalls, 0, 'Must NOT burn single-use Turnstile token when HMAC is missing');
+});
+
 

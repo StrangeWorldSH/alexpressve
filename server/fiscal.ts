@@ -581,10 +581,22 @@ export function buildProtectedRifIdentifier(
 ): string {
   const cleanSecret = (hmacSecret || '').trim();
   const compact = normalized.toUpperCase().replace(/[.\s\-/]/g, '');
+  let canonicalInput = `${docType}:${compact}`;
+  if (docType === 'RIF') {
+    const rifMatch = compact.match(/^([JVEGPC])(\d{6,8})(\d)$/);
+    if (rifMatch) {
+      canonicalInput = `RIF:${rifMatch[1]}:${rifMatch[2].padStart(8, '0')}${rifMatch[3]}`;
+    }
+  } else {
+    const cedMatch = compact.match(/^([VE])?(\d{6,9})$/);
+    if (cedMatch) {
+      canonicalInput = `CEDULA:${cedMatch[1] || 'V'}:${cedMatch[2].replace(/^0+/, '')}`;
+    }
+  }
   if (cleanSecret.length >= 16) {
     return `hmac:${crypto
       .createHmac('sha256', cleanSecret)
-      .update(`${docType}:${compact}`, 'utf8')
+      .update(canonicalInput, 'utf8')
       .digest('hex')
       .slice(0, 24)}`;
   }

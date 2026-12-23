@@ -1222,15 +1222,29 @@ export function registerPhase2SecurityRoutes(deps: {
     });
   };
 
-  // Health/status diagnostic (no secrets exposed)
+  // Health/status diagnostic (no secrets or private paths exposed)
   app.get('/api/security/admin-sdk-status', (_req, res) => {
-    const { configured, credentialSource, iamVerified, error } = getFirebaseAdmin();
+    res.setHeader('Cache-Control', 'no-store');
+    const {
+      configured,
+      credentialSource,
+      projectMatched,
+      databaseConfigured,
+      iamVerified,
+      errorCode,
+      publicError,
+    } = getFirebaseAdmin();
     res.json({
       configured,
       credentialSource,
+      projectMatched,
+      databaseConfigured,
       iamVerified,
-      mode: configured ? 'firebase_admin_sdk' : 'unavailable_fail_closed',
-      ...(configured ? {} : { reason: error || 'Sin credenciales IAM configuradas.' }),
+      errorCode,
+      mode: configured && projectMatched && databaseConfigured ? 'firebase_admin_sdk' : 'unavailable_fail_closed',
+      ...(configured && projectMatched && databaseConfigured
+        ? {}
+        : { reason: publicError || 'Sin credenciales IAM configuradas.' }),
     });
   });
 

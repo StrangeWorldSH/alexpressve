@@ -4871,14 +4871,16 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     const adminState = getFirebaseAdmin();
     const turnstileHostnamesConfigured = configuredHostnames.length > 0;
     const turnstileReady = hasSecret && (!isProd || turnstileHostnamesConfigured);
+    const firebaseReady =
+      adminState.configured && adminState.projectMatched && adminState.databaseConfigured;
     const backendConfigComplete =
-      hasSecret && turnstileHostnamesConfigured && hasHmac && adminState.configured;
-    const registrationReady = turnstileReady && hasHmac && adminState.configured;
+      hasSecret && turnstileHostnamesConfigured && hasHmac && firebaseReady;
+    const registrationReady = turnstileReady && hasHmac && firebaseReady;
     const missingComponents: string[] = [];
     if (!hasSecret) missingComponents.push('turnstile_secret');
     if (!turnstileHostnamesConfigured) missingComponents.push('turnstile_hostnames');
     if (!hasHmac) missingComponents.push('identity_hmac_secret');
-    if (!adminState.configured) missingComponents.push('firebase_admin_credentials');
+    if (!firebaseReady) missingComponents.push('firebase_admin_credentials');
 
     res.json({
       environment: isProd ? 'production' : 'development',
@@ -4889,11 +4891,15 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       turnstileReady,
       identityHmacConfigured: hasHmac,
       firebaseAdminConfigured: adminState.configured,
-      globalTurnstileReplayBacked: adminState.configured,
+      firebaseAdminCredentialSource: adminState.credentialSource,
+      firebaseAdminErrorCode: adminState.errorCode,
+      firebaseProjectMatched: adminState.projectMatched,
+      firestoreDatabaseConfigured: adminState.databaseConfigured,
+      globalTurnstileReplayBacked: firebaseReady,
       registrationReady,
       backendConfigComplete,
       fiscalIntegrationAvailable: false,
-      fiscalManualReviewAvailable: adminState.configured && hasHmac,
+      fiscalManualReviewAvailable: firebaseReady && hasHmac,
       missingComponents,
       automatedSeniatLookupEnabled: false,
       manualAdminRifReviewOnly: true,
@@ -8185,16 +8191,23 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`AlExpressVE server listening on http://localhost:${PORT} (env=${isProd ? 'production' : 'development'})`);
     const missing: string[] = [];
+    const adminState = getFirebaseAdmin();
     if (!(process.env.TURNSTILE_SECRET || '').trim()) missing.push('TURNSTILE_SECRET');
     if (parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES).length === 0) missing.push('TURNSTILE_HOSTNAMES');
     if ((process.env.IDENTITY_HMAC_SECRET || '').trim().length < 16) missing.push('IDENTITY_HMAC_SECRET');
-    if (!getFirebaseAdmin().configured) missing.push('FIREBASE_ADMIN_CREDENTIALS');
+    if (!adminState.configured || !adminState.projectMatched || !adminState.databaseConfigured) {
+      missing.push(
+        `Firebase Admin (GOOGLE_APPLICATION_CREDENTIALS, Secret File /etc/secrets/firebase-service-account.json o FIREBASE_SERVICE_ACCOUNT_JSON; motivo=${adminState.errorCode || 'project_or_db_mismatch'})`
+      );
+    }
     if (missing.length > 0) {
       console.warn(
         `[startup] Configuración incompleta (valores ocultos): faltan ${missing.join(', ')}. Las rutas protegidas de registro y revisión fiscal permanecerán en modo fail-closed.`
       );
     } else {
-      console.log('[startup] Configuración crítica de Turnstile, HMAC y Firebase Admin detectada.');
+      console.log(
+        `[startup] Configuración crítica detectada (source=${adminState.credentialSource}, projectMatched=${adminState.projectMatched}, databaseConfigured=${adminState.databaseConfigured}).`
+      );
     }
   });
 }

@@ -33,6 +33,10 @@ export interface FiscalStatusSnapshot {
   turnstileReady?: boolean;
   identityHmacConfigured?: boolean;
   firebaseAdminConfigured?: boolean;
+  firebaseAdminCredentialSource?: string;
+  firebaseAdminErrorCode?: string | null;
+  firebaseProjectMatched?: boolean;
+  firestoreDatabaseConfigured?: boolean;
   globalTurnstileReplayBacked?: boolean;
   registrationReady?: boolean;
   backendConfigComplete?: boolean;
