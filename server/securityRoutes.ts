@@ -7,7 +7,7 @@ import {
 } from '../src/lib/commission.ts';
 import { isInsideVenezuela } from '../src/lib/venezuela.ts';
 import type { DeliveryConfig, DeliveryZoneTariff, StoreLocation } from '../src/types.ts';
-import { getFirebaseAdmin, isAdminClaimOrBootstrap } from './firebaseAdmin.ts';
+import { getFirebaseAdmin, isAdminClaimOrBootstrap, isFirebaseAdminReady } from './firebaseAdmin.ts';
 
 export interface VerifiedTokenClaims {
   uid: string;
@@ -124,17 +124,17 @@ function aggregateProductQuantities(rawItems: unknown): Map<string, number> {
 }
 
 function ensureAdminSdk(res: Response): Firestore | null {
-  const { db, configured, error } = getFirebaseAdmin();
-  if (!configured || !db) {
+  const adminState = getFirebaseAdmin();
+  if (!isFirebaseAdminReady(adminState) || !adminState.db) {
     res.status(503).json({
       error:
-        error ||
-        'Operación transaccional no disponible: Firebase Admin SDK requiere credenciales IAM configuradas en el servidor.',
+        adminState.publicError ||
+        'Operación transaccional no disponible: Firebase Admin SDK no está completamente configurado (proyecto, base de datos y credenciales verificadas).',
       code: 'ADMIN_SDK_NOT_CONFIGURED',
     });
     return null;
   }
-  return db;
+  return adminState.db;
 }
 
 /* ============================================================================
@@ -1225,26 +1225,24 @@ export function registerPhase2SecurityRoutes(deps: {
   // Health/status diagnostic (no secrets or private paths exposed)
   app.get('/api/security/admin-sdk-status', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    const {
-      configured,
-      credentialSource,
-      projectMatched,
-      databaseConfigured,
-      iamVerified,
-      errorCode,
-      publicError,
-    } = getFirebaseAdmin();
+    const adminState = getFirebaseAdmin();
+    const ready = isFirebaseAdminReady(adminState);
     res.json({
-      configured,
-      credentialSource,
-      projectMatched,
-      databaseConfigured,
-      iamVerified,
-      errorCode,
-      mode: configured && projectMatched && databaseConfigured ? 'firebase_admin_sdk' : 'unavailable_fail_closed',
-      ...(configured && projectMatched && databaseConfigured
+      configured: adminState.configured,
+      ready,
+      credentialSource: adminState.credentialSource,
+      projectMatched: adminState.projectMatched,
+      databaseConfigured: adminState.databaseConfigured,
+      iamVerified: adminState.iamVerified,
+      errorCode: adminState.errorCode,
+      mode: ready ? 'firebase_admin_sdk' : 'unavailable_fail_closed',
+      ...(ready
         ? {}
-        : { reason: publicError || 'Sin credenciales IAM configuradas.' }),
+        : {
+            reason:
+              adminState.publicError ||
+              'Firebase Admin SDK no cumple todas las condiciones requeridas (proyecto, base de datos, Firestore y Auth).',
+          }),
     });
   });
 

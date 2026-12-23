@@ -15,6 +15,7 @@ import {
   BOOTSTRAP_SUPER_ADMIN_EMAIL,
   getFirebaseAdmin,
   isAdminClaimOrBootstrap,
+  isFirebaseAdminReady,
 } from './server/firebaseAdmin.ts';
 import {
   executeAdminReviewRifTransaction,
@@ -4646,7 +4647,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
 
   function buildFirestoreTurnstileReplayStore(fallback: TurnstileReplayStore): TurnstileReplayStore {
     const adminState = getFirebaseAdmin();
-    if (!adminState.configured || !adminState.db) {
+    if (!isFirebaseAdminReady(adminState) || !adminState.db) {
       return fallback;
     }
     const db = adminState.db;
@@ -4709,6 +4710,29 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     };
   }
 
+  function buildSecureRegistrationAdminDeps(adminState: ReturnType<typeof getFirebaseAdmin>) {
+    const ready = isFirebaseAdminReady(adminState);
+    return {
+      adminConfigured: ready,
+      adminProjectMatched: adminState.projectMatched,
+      adminDatabaseConfigured: adminState.databaseConfigured,
+      db: ready && adminState.db ? createAdminRegistrationDbAdapter(adminState.db) : null,
+      auth:
+        ready && adminState.auth
+          ? {
+              createUser: async (p: { email: string; password: string; displayName: string }) => {
+                const u = await adminState.auth!.createUser(p);
+                return { uid: u.uid };
+              },
+              deleteUser: async (u: string) => {
+                await adminState.auth!.deleteUser(u);
+              },
+            }
+          : null,
+      replayStore: buildFirestoreTurnstileReplayStore(turnstileReplayCache),
+    };
+  }
+
   app.post('/api/auth/register-buyer', async (req, res) => {
     if (!checkSimpleRateLimit('register-buyer', req, 8, 60_000)) {
       res.status(429).json({ ok: false, error: 'Demasiados intentos de registro. Espera un minuto.' });
@@ -4738,20 +4762,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       allowedHostnames: parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES),
       isProduction: process.env.NODE_ENV === 'production',
       identityHmacSecret: process.env.IDENTITY_HMAC_SECRET || '',
-      adminConfigured: Boolean(adminState.configured && adminState.db && adminState.auth),
-      db: adminState.db ? createAdminRegistrationDbAdapter(adminState.db) : null,
-      auth: adminState.auth
-        ? {
-            createUser: async (p) => {
-              const u = await adminState.auth!.createUser(p);
-              return { uid: u.uid };
-            },
-            deleteUser: async (u) => {
-              await adminState.auth!.deleteUser(u);
-            },
-          }
-        : null,
-      replayStore: buildFirestoreTurnstileReplayStore(turnstileReplayCache),
+      ...buildSecureRegistrationAdminDeps(adminState),
     });
     res.status(result.httpStatus).json(result.body);
   });
@@ -4798,20 +4809,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       allowedHostnames: parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES),
       isProduction: process.env.NODE_ENV === 'production',
       identityHmacSecret: process.env.IDENTITY_HMAC_SECRET || '',
-      adminConfigured: Boolean(adminState.configured && adminState.db && adminState.auth),
-      db: adminState.db ? createAdminRegistrationDbAdapter(adminState.db) : null,
-      auth: adminState.auth
-        ? {
-            createUser: async (p) => {
-              const u = await adminState.auth!.createUser(p);
-              return { uid: u.uid };
-            },
-            deleteUser: async (u) => {
-              await adminState.auth!.deleteUser(u);
-            },
-          }
-        : null,
-      replayStore: buildFirestoreTurnstileReplayStore(turnstileReplayCache),
+      ...buildSecureRegistrationAdminDeps(adminState),
     });
     res.status(result.httpStatus).json(result.body);
   });
@@ -4825,9 +4823,11 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       return;
     }
     const adminState = getFirebaseAdmin();
-    if (!adminState.configured || !adminState.db) {
+    if (!isFirebaseAdminReady(adminState) || !adminState.db) {
       res.status(503).json({
-        error: 'Firebase Admin SDK no está configurado en el servidor; no se pudo recuperar ni auditar la identidad.',
+        error:
+          adminState.publicError ||
+          'Firebase Admin SDK no está configurado correctamente en el servidor; no se pudo recuperar ni auditar la identidad.',
       });
       return;
     }
@@ -4871,8 +4871,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     const adminState = getFirebaseAdmin();
     const turnstileHostnamesConfigured = configuredHostnames.length > 0;
     const turnstileReady = hasSecret && (!isProd || turnstileHostnamesConfigured);
-    const firebaseReady =
-      adminState.configured && adminState.projectMatched && adminState.databaseConfigured;
+    const firebaseReady = isFirebaseAdminReady(adminState);
     const backendConfigComplete =
       hasSecret && turnstileHostnamesConfigured && hasHmac && firebaseReady;
     const registrationReady = turnstileReady && hasHmac && firebaseReady;
@@ -4918,11 +4917,12 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       return;
     }
     const adminState = getFirebaseAdmin();
-    if (!adminState.configured || !adminState.db) {
+    if (!isFirebaseAdminReady(adminState) || !adminState.db) {
       res.status(503).json({
         ok: false,
         error:
-          'Firebase Admin SDK no está configurado en el servidor. No se puede actualizar el RIF de forma segura.',
+          adminState.publicError ||
+          'Firebase Admin SDK no está configurado correctamente en el servidor. No se puede actualizar el RIF de forma segura.',
       });
       return;
     }
@@ -4968,9 +4968,11 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       return;
     }
     const adminState = getFirebaseAdmin();
-    if (!adminState.configured || !adminState.db) {
+    if (!isFirebaseAdminReady(adminState) || !adminState.db) {
       res.status(503).json({
-        error: 'Firebase Admin SDK no está configurado en el servidor; historial no disponible.',
+        error:
+          adminState.publicError ||
+          'Firebase Admin SDK no está configurado correctamente en el servidor; historial no disponible.',
       });
       return;
     }
@@ -5024,11 +5026,12 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     }
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     const adminState = getFirebaseAdmin();
-    if (!adminState.configured || !adminState.db || !adminState.auth) {
+    if (!isFirebaseAdminReady(adminState) || !adminState.db || !adminState.auth) {
       res.status(503).json({
         ok: false,
         error:
-          'Firebase Admin SDK no está configurado en el servidor. No se puede verificar la autorización ni persistir la revisión fiscal en Firestore.',
+          adminState.publicError ||
+          'Firebase Admin SDK no está configurado correctamente en el servidor. No se puede verificar la autorización ni persistir la revisión fiscal en Firestore.',
       });
       return;
     }
@@ -8195,7 +8198,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     if (!(process.env.TURNSTILE_SECRET || '').trim()) missing.push('TURNSTILE_SECRET');
     if (parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES).length === 0) missing.push('TURNSTILE_HOSTNAMES');
     if ((process.env.IDENTITY_HMAC_SECRET || '').trim().length < 16) missing.push('IDENTITY_HMAC_SECRET');
-    if (!adminState.configured || !adminState.projectMatched || !adminState.databaseConfigured) {
+    if (!isFirebaseAdminReady(adminState)) {
       missing.push(
         `Firebase Admin (GOOGLE_APPLICATION_CREDENTIALS, Secret File /etc/secrets/firebase-service-account.json o FIREBASE_SERVICE_ACCOUNT_JSON; motivo=${adminState.errorCode || 'project_or_db_mismatch'})`
       );

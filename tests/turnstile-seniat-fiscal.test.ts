@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import {
   detectCredentialCandidate,
   getFirebaseAdmin,
+  isFirebaseAdminReady,
   resetFirebaseAdminForTests,
   resolveAdminDatabaseId,
   resolveAdminProjectId,
@@ -28,6 +29,10 @@ import {
   deriveIdentityHmacKey,
   executeSecureAccountRegistration,
   normalizeIdentityDocument,
+  type BuyerSignupInput,
+  type MerchantSignupInput,
+  type RegistrationAuthAdapter,
+  type RegistrationDbAdapter,
 } from '../server/registration.ts';
 import {
   InMemoryTurnstileReplayCache,
@@ -663,9 +668,42 @@ test('Firebase Admin config: validates project_id, Render Secret File, inline JS
     private_key: escapedKey,
   };
 
+  // Strict type === 'service_account' required (missing or wrong type rejected)
+  const missingType = { ...validSa } as Record<string, unknown>;
+  delete missingType.type;
+  const noTypeRes = validateServiceAccountJson(missingType, 'marketplaceomnicanal');
+  assert.equal(noTypeRes.ok, false);
+  assert.equal(noTypeRes.errorCode, 'invalid_service_account');
+
+  for (const badType of ['authorized_user', '', null, 123, 'external_account']) {
+    const badTypeRes = validateServiceAccountJson(
+      { ...validSa, type: badType },
+      'marketplaceomnicanal'
+    );
+    assert.equal(badTypeRes.ok, false);
+    assert.equal(badTypeRes.errorCode, 'invalid_service_account');
+  }
+
+  // Invalid private_key cases rejected without leaking key material
+  for (const badKey of [
+    '',
+    'not-a-pem-key',
+    '-----BEGIN PRIVATE KEY-----\n   \n-----END PRIVATE KEY-----\n',
+    '-----END PRIVATE KEY-----\nABC\n-----BEGIN PRIVATE KEY-----\n',
+  ]) {
+    const badKeyRes = validateServiceAccountJson(
+      { ...validSa, private_key: badKey },
+      'marketplaceomnicanal'
+    );
+    assert.equal(badKeyRes.ok, false);
+    assert.equal(badKeyRes.errorCode, 'invalid_service_account');
+    assert.ok(!badKeyRes.error?.includes('ABC'));
+  }
+
   // Strict project_id match
   const validCheck = validateServiceAccountJson(validSa, 'marketplaceomnicanal');
   assert.equal(validCheck.ok, true);
+  assert.equal(validCheck.normalized?.type, 'service_account');
   assert.ok(validCheck.normalized?.private_key.includes('\n'));
   const wrongProj = validateServiceAccountJson(
     { ...validSa, project_id: 'otro-proyecto-invalido' },
@@ -730,8 +768,10 @@ test('Firebase Admin config: validates project_id, Render Secret File, inline JS
     resetFirebaseAdminForTests();
     const state1 = getFirebaseAdmin();
     assert.equal(state1.configured, true);
+    assert.equal(state1.ready, true);
     assert.equal(state1.projectMatched, true);
     assert.equal(state1.databaseConfigured, true);
+    assert.equal(state1.iamVerified, false, 'Unit tests must never claim live IAM is verified');
     assert.equal(state1.projectId, 'marketplaceomnicanal');
     assert.equal(state1.databaseId, 'ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702');
     assert.equal(state1.errorCode, null);
@@ -740,7 +780,9 @@ test('Firebase Admin config: validates project_id, Render Secret File, inline JS
     resetFirebaseAdminForTests();
     const state2 = getFirebaseAdmin();
     assert.equal(state2.configured, true);
+    assert.equal(state2.ready, true);
     assert.equal(state2.projectMatched, true);
+    assert.equal(state2.iamVerified, false);
 
     if (origInline === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
     else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = origInline;
@@ -800,4 +842,234 @@ test('Canonical HMAC alignment & fail-closed before consuming Turnstile token', 
   assert.equal(siteverifyCalls, 0, 'Must NOT burn single-use Turnstile token when HMAC is missing');
 });
 
+test('Unified Firebase Admin readiness gate: buyer & merchant registration fail closed identically before Turnstile', async () => {
+  const dummyDb = {} as Parameters<typeof isFirebaseAdminReady>[0]['db'];
+  const dummyAuth = {} as Parameters<typeof isFirebaseAdminReady>[0]['auth'];
 
+  assert.equal(
+    isFirebaseAdminReady({
+      configured: true,
+      projectMatched: false,
+      databaseConfigured: true,
+      db: dummyDb,
+      auth: dummyAuth,
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      configured: true,
+      projectMatched: true,
+      databaseConfigured: false,
+      db: dummyDb,
+      auth: dummyAuth,
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      configured: true,
+      projectMatched: true,
+      databaseConfigured: true,
+      db: null,
+      auth: dummyAuth,
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      configured: true,
+      projectMatched: true,
+      databaseConfigured: true,
+      db: dummyDb,
+      auth: null,
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      configured: true,
+      projectMatched: true,
+      databaseConfigured: true,
+      db: dummyDb,
+      auth: dummyAuth,
+    }),
+    true
+  );
+
+  const stubDb: RegistrationDbAdapter = {
+    doc: (collectionPath, docId) => ({ id: docId, path: `${collectionPath}/${docId}` }),
+    runTransaction: async () => {
+      throw new Error('Should not execute Firestore transaction during failed gate or rejected Turnstile');
+    },
+    serverTimestamp: () => 'SERVER_TS',
+  };
+  const stubAuth: RegistrationAuthAdapter = {
+    createUser: async () => {
+      throw new Error('Should not create Auth user during failed gate or rejected Turnstile');
+    },
+    deleteUser: async () => {},
+  };
+
+  const buyerInput: BuyerSignupInput = {
+    accountType: 'comprador',
+    turnstileToken: 'tok_dummy_unified_gate_buyer_123',
+    email: 'buyer-gate@example.com',
+    password: 'Password123!',
+    docType: 'CEDULA',
+    docNumber: 'V-19876543',
+    phone: '04121234567',
+    address: 'Av. Bolívar, Caracas, Venezuela',
+    location: { lat: 10.48, lng: -66.9, source: 'gps' },
+    fullName: 'Comprador Prueba',
+    birthDate: '1992-05-10',
+    biometricConsentAccepted: true,
+    refundPagoMovil: {
+      bankName: 'Banesco',
+      phone: '04121234567',
+      documentId: 'V-19876543',
+      holderName: 'Comprador Prueba',
+    },
+  };
+
+  const merchantInput: MerchantSignupInput = {
+    accountType: 'comercio',
+    turnstileToken: 'tok_dummy_unified_gate_merchant_123',
+    email: 'merchant-gate@example.com',
+    password: 'Password123!',
+    docType: 'RIF',
+    docNumber: makeValidRif('J', '31234567'),
+    representativeCedula: 'V-19876543',
+    phone: '04121234567',
+    address: 'Av. Bolívar, Caracas, Venezuela',
+    location: { lat: 10.48, lng: -66.9, source: 'gps' },
+    sellerName: 'Representante Legal',
+    storeName: 'Tienda Gate Test',
+    description: 'Tienda de prueba para verificación fail-closed.',
+    deliveryEnabled: false,
+    logoUrl: 'https://example.com/logo.png',
+    payoutBank: 'Banesco',
+    payoutPhone: '04121234567',
+    payoutDocument: makeValidRif('J', '31234567'),
+  };
+
+  const testSecret = 'test_hmac_secret_min_16_chars_xyz';
+  const cases = [
+    {
+      name: 'projectMatched=false',
+      deps: {
+        identityHmacSecret: testSecret,
+        adminConfigured: true,
+        adminProjectMatched: false,
+        adminDatabaseConfigured: true,
+        db: stubDb,
+        auth: stubAuth,
+      },
+      expectedStatus: 503,
+      expectedCode: 'firebase_admin_project_mismatch',
+      expectedSiteverifyCalls: 0,
+    },
+    {
+      name: 'databaseConfigured=false',
+      deps: {
+        identityHmacSecret: testSecret,
+        adminConfigured: true,
+        adminProjectMatched: true,
+        adminDatabaseConfigured: false,
+        db: stubDb,
+        auth: stubAuth,
+      },
+      expectedStatus: 503,
+      expectedCode: 'firebase_admin_database_unconfigured',
+      expectedSiteverifyCalls: 0,
+    },
+    {
+      name: 'missing HMAC',
+      deps: {
+        identityHmacSecret: '',
+        adminConfigured: true,
+        adminProjectMatched: true,
+        adminDatabaseConfigured: true,
+        db: stubDb,
+        auth: stubAuth,
+      },
+      expectedStatus: 503,
+      expectedCode: 'identity_hmac_missing',
+      expectedSiteverifyCalls: 0,
+    },
+    {
+      name: 'adminConfigured=false',
+      deps: {
+        identityHmacSecret: testSecret,
+        adminConfigured: false,
+        adminProjectMatched: true,
+        adminDatabaseConfigured: true,
+        db: null,
+        auth: null,
+      },
+      expectedStatus: 503,
+      expectedCode: 'firebase_admin_unconfigured',
+      expectedSiteverifyCalls: 0,
+    },
+    {
+      name: 'all checks valid -> proceeds to Turnstile',
+      deps: {
+        identityHmacSecret: testSecret,
+        adminConfigured: true,
+        adminProjectMatched: true,
+        adminDatabaseConfigured: true,
+        db: stubDb,
+        auth: stubAuth,
+      },
+      expectedStatus: 403,
+      expectedCode: 'turnstile_failed',
+      expectedSiteverifyCalls: 1,
+    },
+  ];
+
+  for (const input of [buyerInput, merchantInput]) {
+    for (const tc of cases) {
+      let siteverifyCalls = 0;
+      const res = await executeSecureAccountRegistration(input, {
+        turnstileSecret: 'dummy_turnstile_secret',
+        allowedHostnames: ['strangeworldsh.github.io'],
+        isProduction: true,
+        ...tc.deps,
+        fetchFn: async () => {
+          siteverifyCalls += 1;
+          return new Response(
+            JSON.stringify({ success: false, 'error-codes': ['invalid-input-response'] }),
+            { status: 200 }
+          );
+        },
+      });
+      assert.equal(
+        res.httpStatus,
+        tc.expectedStatus,
+        `${input.accountType} / ${tc.name} HTTP status mismatch`
+      );
+      assert.equal(
+        res.body.code,
+        tc.expectedCode,
+        `${input.accountType} / ${tc.name} error code mismatch`
+      );
+      assert.equal(
+        siteverifyCalls,
+        tc.expectedSiteverifyCalls,
+        `${input.accountType} / ${tc.name} Turnstile call count mismatch`
+      );
+    }
+  }
+
+  // Static audit: no permissive Firebase Admin checks remain in server.ts or server/securityRoutes.ts
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.ok(!serverSrc.includes('adminState.configured && adminState.db'));
+  assert.ok(!serverSrc.includes('!adminState.configured || !adminState.db'));
+  assert.ok(serverSrc.includes('function buildSecureRegistrationAdminDeps('));
+  assert.equal((serverSrc.match(/\.\.\.buildSecureRegistrationAdminDeps\(adminState\)/g) || []).length, 2);
+  assert.ok((serverSrc.match(/isFirebaseAdminReady\(adminState\)/g) || []).length >= 7);
+
+  const secRoutesSrc = fs.readFileSync('server/securityRoutes.ts', 'utf8');
+  assert.ok(secRoutesSrc.includes('isFirebaseAdminReady(adminState)'));
+  assert.ok(!secRoutesSrc.includes('if (!configured || !db)'));
+});

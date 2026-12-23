@@ -216,6 +216,8 @@ export interface SecureRegistrationDeps {
   isProduction: boolean;
   identityHmacSecret: string;
   adminConfigured: boolean;
+  adminProjectMatched?: boolean;
+  adminDatabaseConfigured?: boolean;
   db: RegistrationDbAdapter | null;
   auth: RegistrationAuthAdapter | null;
   fetchFn?: typeof fetch;
@@ -428,6 +430,30 @@ export async function executeSecureAccountRegistration(
         ok: false,
         code: 'identity_hmac_missing',
         error: err instanceof Error ? err.message : 'Configuración de identidad no disponible.',
+      },
+    };
+  }
+
+  if (deps.adminProjectMatched === false) {
+    return {
+      httpStatus: 503,
+      body: {
+        ok: false,
+        code: 'firebase_admin_project_mismatch',
+        error:
+          'Firebase Admin SDK no coincide con el proyecto Firebase esperado. El registro permanece deshabilitado hasta corregir la configuración.',
+      },
+    };
+  }
+
+  if (deps.adminDatabaseConfigured === false) {
+    return {
+      httpStatus: 503,
+      body: {
+        ok: false,
+        code: 'firebase_admin_database_unconfigured',
+        error:
+          'La base de datos de Firestore no está configurada correctamente en el servidor. El registro permanece deshabilitado.',
       },
     };
   }

@@ -98,11 +98,11 @@ export function validateServiceAccountJson(
     };
   }
   const obj = raw as Record<string, unknown>;
-  if (obj.type !== undefined && obj.type !== 'service_account') {
+  if (obj.type !== 'service_account') {
     return {
       ok: false,
       errorCode: 'invalid_service_account',
-      error: 'El JSON proporcionado no es de tipo "service_account".',
+      error: 'El JSON proporcionado debe incluir explícitamente type: "service_account".',
     };
   }
   const projectId = typeof obj.project_id === 'string' ? obj.project_id.trim() : '';
@@ -112,12 +112,20 @@ export function validateServiceAccountJson(
     ? rawPrivateKey.replace(/\\n/g, '\n')
     : rawPrivateKey;
 
+  const beginMarker = '-----BEGIN PRIVATE KEY-----';
+  const endMarker = '-----END PRIVATE KEY-----';
+  const beginIdx = privateKey.indexOf(beginMarker);
+  const endIdx = privateKey.indexOf(endMarker);
+  const keyBody =
+    beginIdx >= 0 && endIdx > beginIdx + beginMarker.length
+      ? privateKey.slice(beginIdx + beginMarker.length, endIdx).trim()
+      : '';
+
   if (
     !projectId ||
     !clientEmail ||
     !clientEmail.includes('@') ||
-    !privateKey.includes('BEGIN PRIVATE KEY') ||
-    !privateKey.includes('END PRIVATE KEY')
+    !keyBody
   ) {
     return {
       ok: false,
@@ -139,7 +147,7 @@ export function validateServiceAccountJson(
     ok: true,
     projectId,
     normalized: {
-      ...(obj.type ? { type: String(obj.type) } : {}),
+      type: 'service_account',
       project_id: projectId,
       client_email: clientEmail,
       private_key: privateKey,
@@ -315,6 +323,28 @@ export function resetFirebaseAdminForTests(): void {
   hasAttemptedInit = false;
 }
 
+export interface FirebaseAdminReadinessState {
+  configured: boolean;
+  projectMatched: boolean;
+  databaseConfigured: boolean;
+  db: Firestore | null;
+  auth: Auth | null;
+}
+
+/**
+ * Single authoritative readiness gate shared by status diagnostics and ALL protected
+ * backend routes that rely on Firebase Admin SDK (Firestore + Auth).
+ */
+export function isFirebaseAdminReady(state: FirebaseAdminReadinessState): boolean {
+  return Boolean(
+    state.configured &&
+      state.projectMatched &&
+      state.databaseConfigured &&
+      state.db &&
+      state.auth
+  );
+}
+
 /**
  * Lazily initializes the Firebase Admin SDK singleton.
  * Fails closed (returns null + descriptive non-secret errorCode) when explicit credentials
@@ -326,6 +356,7 @@ export function getFirebaseAdmin(): {
   db: Firestore | null;
   auth: Auth | null;
   configured: boolean;
+  ready: boolean;
   credentialSource: AdminCredentialSource;
   projectId: string;
   databaseId: string;
@@ -417,16 +448,28 @@ export function getFirebaseAdmin(): {
 
   const configured = Boolean(cachedDb && cachedAuth);
   const expectedProject = (FIREBASE_APPLET_CONFIG.projectId || '').trim();
+  const appProjectId = (cachedApp?.options.projectId || '').trim();
   const projectMatched = Boolean(
-    configured && cachedProjectId && (!expectedProject || cachedProjectId === expectedProject)
+    configured &&
+      cachedProjectId &&
+      (!expectedProject || cachedProjectId === expectedProject) &&
+      (!appProjectId || appProjectId === cachedProjectId)
   );
   const databaseConfigured = Boolean(cachedDatabaseId && cachedDatabaseId !== '(default)');
+  const ready = isFirebaseAdminReady({
+    configured,
+    projectMatched,
+    databaseConfigured,
+    db: cachedDb,
+    auth: cachedAuth,
+  });
 
   return {
     app: cachedApp,
     db: cachedDb,
     auth: cachedAuth,
     configured,
+    ready,
     credentialSource: cachedCredentialSource,
     projectId: cachedProjectId,
     databaseId: cachedDatabaseId,
