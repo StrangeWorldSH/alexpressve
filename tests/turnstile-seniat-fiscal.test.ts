@@ -36,7 +36,9 @@ import {
 import {
   deriveIdentityHmacKey,
   executeSecureAccountRegistration,
+  isValidIdentityHmacSecret,
   normalizeIdentityDocument,
+  validateIdentityHmacSecret,
   type BuyerSignupInput,
   type MerchantSignupInput,
   type RegistrationAuthAdapter,
@@ -853,9 +855,19 @@ test('Canonical HMAC alignment & fail-closed before consuming Turnstile token', 
 test('Unified Firebase Admin readiness gate: buyer & merchant registration fail closed identically before Turnstile', async () => {
   const dummyDb = {} as Parameters<typeof isFirebaseAdminReady>[0]['db'];
   const dummyAuth = {} as Parameters<typeof isFirebaseAdminReady>[0]['auth'];
+  const matchingApp = { options: { projectId: 'marketplaceomnicanal' } } as NonNullable<
+    Parameters<typeof isFirebaseAdminReady>[0]['app']
+  >;
+  const wrongApp = { options: { projectId: 'otro-proyecto' } } as NonNullable<
+    Parameters<typeof isFirebaseAdminReady>[0]['app']
+  >;
+  const emptyProjApp = { options: {} } as NonNullable<
+    Parameters<typeof isFirebaseAdminReady>[0]['app']
+  >;
 
   assert.equal(
     isFirebaseAdminReady({
+      app: matchingApp,
       configured: true,
       projectMatched: false,
       databaseConfigured: true,
@@ -866,6 +878,7 @@ test('Unified Firebase Admin readiness gate: buyer & merchant registration fail 
   );
   assert.equal(
     isFirebaseAdminReady({
+      app: matchingApp,
       configured: true,
       projectMatched: true,
       databaseConfigured: false,
@@ -876,6 +889,7 @@ test('Unified Firebase Admin readiness gate: buyer & merchant registration fail 
   );
   assert.equal(
     isFirebaseAdminReady({
+      app: matchingApp,
       configured: true,
       projectMatched: true,
       databaseConfigured: true,
@@ -886,6 +900,7 @@ test('Unified Firebase Admin readiness gate: buyer & merchant registration fail 
   );
   assert.equal(
     isFirebaseAdminReady({
+      app: matchingApp,
       configured: true,
       projectMatched: true,
       databaseConfigured: true,
@@ -896,6 +911,40 @@ test('Unified Firebase Admin readiness gate: buyer & merchant registration fail 
   );
   assert.equal(
     isFirebaseAdminReady({
+      app: null,
+      configured: true,
+      projectMatched: true,
+      databaseConfigured: true,
+      db: dummyDb,
+      auth: dummyAuth,
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      app: wrongApp,
+      configured: true,
+      projectMatched: true,
+      databaseConfigured: true,
+      db: dummyDb,
+      auth: dummyAuth,
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      app: emptyProjApp,
+      configured: true,
+      projectMatched: true,
+      databaseConfigured: true,
+      db: dummyDb,
+      auth: dummyAuth,
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      app: matchingApp,
       configured: true,
       projectMatched: true,
       databaseConfigured: true,
@@ -1125,28 +1174,47 @@ test('Firebase Admin: rejects pre-existing default app without projectId', async
   }
 });
 
-test('IDENTITY_HMAC_SECRET: rejects short, low-entropy, and placeholder secrets', () => {
+test('IDENTITY_HMAC_SECRET: enforces >=32 bytes, Shannon entropy, and rejects weak/example secrets', () => {
   const doc = normalizeIdentityDocument('CEDULA', 'V-19876543');
+  const docVariant = normalizeIdentityDocument('CEDULA', 'v.19 876 543');
+  assert.equal(doc.canonicalKeyInput, docVariant.canonicalKeyInput);
+
   const weakSecrets = [
     '',
+    '   ',
     'short_secret',
-    'aaaaaaaaaaaaaaaaaaaaaaaa',
-    '1234567890123456',
-    '0123456789abcdef',
-    'abcdefghijklmnop',
-    'changeme_production_key_01',
-    'your-secret-value-here-123',
-    'replace-me-with-real-secret',
-    'placeholder_secret_123456',
+    '16_bytes_only_ab',
+    'xK9!mP2$qR7#vN4@zL8%tW1&bF6*cD3', // 31 bytes (just below 32!)
+    'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    'abababababababababababababababababab',
+    '123456789012345678901234567890123456',
+    '0123456789abcdef0123456789abcdef',
+    'abcdefghijklmnopabcdefghijklmnop',
+    'changeme_production_key_0123456789abcd',
+    'your-secret-value-here-1234567890abcd',
+    'replace-me-with-real-secret-key-98765',
+    'placeholder_secret_1234567890abcdefgh',
+    'example_hmac_key_that_is_very_long_99',
+    'default_secret_value_for_server_hmac!',
+    'my_super_secret_key_for_hmac_hashing!',
   ];
   for (const weak of weakSecrets) {
+    assert.equal(isValidIdentityHmacSecret(weak), false, `Expected weak secret "${weak}" invalid`);
+    assert.equal(validateIdentityHmacSecret(weak).ok, false);
     assert.throws(
       () => deriveIdentityHmacKey(doc, weak),
       `Expected weak secret "${weak}" to be rejected`
     );
   }
-  const strongKey = deriveIdentityHmacKey(doc, crypto.randomBytes(24).toString('base64url'));
-  assert.match(strongKey, /^[a-f0-9]{64}$/);
+
+  const randomB64 = crypto.randomBytes(32).toString('base64url');
+  const randomHex = crypto.randomBytes(32).toString('hex');
+  assert.equal(isValidIdentityHmacSecret(randomB64), true);
+  assert.equal(isValidIdentityHmacSecret(randomHex), true);
+  const k1 = deriveIdentityHmacKey(doc, randomB64);
+  const k2 = deriveIdentityHmacKey(docVariant, randomB64);
+  assert.equal(k1, k2);
+  assert.match(k1, /^[a-f0-9]{64}$/);
 });
 
 test('Turnstile: validates challenge_ts freshness (accepts valid, rejects expired, future skew, malformed)', async () => {
@@ -1195,24 +1263,43 @@ test('Turnstile: validates challenge_ts freshness (accepts valid, rejects expire
   assert.deepEqual(malformed.body.codes, ['invalid-challenge-ts']);
 });
 
-test('Proof URL sanitization: blocks dangerous schemes and SVG/HTML data URLs', () => {
+test('Proof URL sanitization: enforces trusted HTTPS storage hosts, magic bytes, and size limits', () => {
+  // Valid trusted HTTPS storage providers
   assert.equal(isSafeProofUrl('https://storage.googleapis.com/bucket/proof.jpg'), true);
-  assert.equal(isSafeProofUrl('http://localhost:3000/comprobante.png'), true);
-  assert.equal(isSafeProofUrl('data:image/png;base64,iVBORw0KGgo='), true);
-  assert.equal(isSafeProofUrl('data:image/jpeg;base64,/9j/4AAQSkZJRg=='), true);
-  assert.equal(isSafeProofUrl('data:application/pdf;base64,JVBERi0xLjQ='), true);
+  assert.equal(isSafeProofUrl('https://firebasestorage.googleapis.com/v0/b/proj/o/proof.png?alt=media'), true);
+  assert.equal(isSafeProofUrl('https://res.cloudinary.com/demo/image/upload/v1/comprobante.jpg'), true);
+  assert.equal(isSafeProofUrl('https://marketplaceomnicanal.firebasestorage.app/o/proof.pdf'), true);
+
+  // Valid raster/PDF data URLs with authentic magic bytes
+  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]).toString('base64');
+  const validJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64');
+  const validPdf = Buffer.from('%PDF-1.4\n%test', 'ascii').toString('base64');
+  assert.equal(isSafeProofUrl(`data:image/png;base64,${validPng}`), true);
+  assert.equal(isSafeProofUrl(`data:image/jpeg;base64,${validJpg}`), true);
+  assert.equal(isSafeProofUrl(`data:application/pdf;base64,${validPdf}`), true);
 
   for (const unsafe of [
     '',
     'javascript:alert(1)',
     'vbscript:msgbox(1)',
+    'http://res.cloudinary.com/demo/image/upload/v1/proof.jpg',
+    'http://localhost:3000/comprobante.png',
+    'https://evil.example.com/proof.jpg',
+    'https://127.0.0.1/proof.jpg',
+    'https://169.254.169.254/latest/meta-data/',
+    'https://user:pass@res.cloudinary.com/demo/image/upload/proof.jpg',
+    'https://res.cloudinary.com:8443/demo/image/upload/proof.jpg',
+    'https://evil-firebasestorage.app/proof.jpg',
     'data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==',
     'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+',
+    `data:image/png;base64,${Buffer.from('<script>alert(1)</script>').toString('base64')}`,
+    `data:application/pdf;base64,${validPng}`,
+    `data:image/png;base64,${Buffer.alloc(380_000, 0x89).toString('base64')}`,
     'ftp://example.com/proof.png',
     'file:///etc/passwd',
     'not a url at all',
   ]) {
-    assert.equal(isSafeProofUrl(unsafe), false, `Expected unsafe URL "${unsafe}" to be rejected`);
+    assert.equal(isSafeProofUrl(unsafe), false, `Expected unsafe URL "${unsafe.slice(0, 60)}" to be rejected`);
   }
 });
 
@@ -1429,7 +1516,7 @@ test('Identity reservation uses atomic tx.create() for new documents', async () 
       turnstileSecret: 'dummy_turnstile_secret',
       allowedHostnames: ['strangeworldsh.github.io'],
       isProduction: true,
-      identityHmacSecret: crypto.randomBytes(24).toString('base64url'),
+      identityHmacSecret: crypto.randomBytes(32).toString('base64url'),
       adminConfigured: true,
       adminProjectMatched: true,
       adminDatabaseConfigured: true,
@@ -1454,4 +1541,124 @@ test('Identity reservation uses atomic tx.create() for new documents', async () 
     !setPaths.some((p) => p.startsWith('identidades_registradas/')),
     'First-time identity reservation must NOT call tx.set()'
   );
+});
+
+test('Concurrent duplicate identity registration: strictly one succeeds (201) and one gets 409', async () => {
+  const store = new Map<string, Record<string, unknown>>();
+  let authUsersCreated = 0;
+
+  const atomicDb: RegistrationDbAdapter = {
+    doc: (col, id) => ({ id, path: `${col}/${id}` }),
+    serverTimestamp: () => 'SERVER_TS',
+    runTransaction: async (fn) => {
+      // Simulate real serialized transaction commit with optimistic conflict retry check
+      const staged = new Map<string, { op: 'create' | 'set' | 'update' | 'delete'; data?: Record<string, unknown> }>();
+      const out = await fn({
+        get: async (ref) => {
+          await Promise.resolve();
+          const data = store.get(ref.path);
+          return { exists: Boolean(data), data: () => (data ? structuredClone(data) : undefined) };
+        },
+        create: (ref, data) => {
+          if (store.has(ref.path) || staged.has(ref.path)) {
+            throw Object.assign(new Error('ALREADY_EXISTS'), { code: 'ALREADY_EXISTS' });
+          }
+          staged.set(ref.path, { op: 'create', data: structuredClone(data) });
+        },
+        set: (ref, data) => {
+          staged.set(ref.path, { op: 'set', data: structuredClone(data) });
+        },
+        update: (ref, data) => {
+          const cur = store.get(ref.path) || {};
+          staged.set(ref.path, { op: 'update', data: { ...structuredClone(cur), ...structuredClone(data) } });
+        },
+        delete: (ref) => {
+          staged.set(ref.path, { op: 'delete' });
+        },
+      });
+      for (const [k, v] of staged.entries()) {
+        if (v.op === 'create' && store.has(k)) {
+          const dupErr = new Error('ALREADY_EXISTS') as Error & { code?: string };
+          dupErr.code = 'identity_duplicate';
+          throw dupErr;
+        }
+      }
+      for (const [k, v] of staged.entries()) {
+        if (v.op === 'delete') store.delete(k);
+        else store.set(k, v.data || {});
+      }
+      return out;
+    },
+  };
+
+  const sharedSecret = crypto.randomBytes(32).toString('base64url');
+  const makeBuyerReq = (email: string, tok: string) =>
+    executeSecureAccountRegistration(
+      {
+        accountType: 'comprador',
+        turnstileToken: tok,
+        email,
+        password: 'Password123!',
+        docType: 'CEDULA',
+        docNumber: 'V-19123456',
+        phone: '04121234567',
+        address: 'Av. Bolívar, Caracas, Venezuela',
+        location: { lat: 10.48, lng: -66.9, source: 'gps' },
+        fullName: 'Comprador Concurrente',
+        birthDate: '1993-07-20',
+        biometricConsentAccepted: true,
+        refundPagoMovil: {
+          bankName: 'Banesco',
+          phone: '04121234567',
+          documentId: 'V-19123456',
+          holderName: 'Comprador Concurrente',
+        },
+      },
+      {
+        turnstileSecret: 'dummy_turnstile_secret',
+        allowedHostnames: ['strangeworldsh.github.io'],
+        isProduction: true,
+        identityHmacSecret: sharedSecret,
+        adminConfigured: true,
+        adminProjectMatched: true,
+        adminDatabaseConfigured: true,
+        db: atomicDb,
+        auth: {
+          createUser: async () => {
+            authUsersCreated += 1;
+            return { uid: `uid_race_${authUsersCreated}` };
+          },
+          deleteUser: async () => {},
+        },
+        fetchFn: makeMockFetch(200, {
+          success: true,
+          action: 'signup_buyer',
+          hostname: 'strangeworldsh.github.io',
+          challenge_ts: new Date().toISOString(),
+        }),
+      }
+    );
+
+  const [r1, r2] = await Promise.all([
+    makeBuyerReq('race-1@example.com', 'tok_race_unique_buyer_1_123456'),
+    makeBuyerReq('race-2@example.com', 'tok_race_unique_buyer_2_123456'),
+  ]);
+
+  const statuses = [r1.httpStatus, r2.httpStatus].sort();
+  assert.deepEqual(statuses, [201, 409]);
+  assert.equal(authUsersCreated, 1, 'Only the winning reservation may create a Firebase Auth user');
+});
+
+test('Exchange rate fail-closed: orders & Fiado never fall back to rate = 1', () => {
+  const secSrc = fs.readFileSync('server/securityRoutes.ts', 'utf8');
+  assert.ok(!secSrc.includes('rateInfo.rate > 0 ? rateInfo.rate : 1'));
+  assert.ok(
+    (secSrc.match(/code: 'EXCHANGE_RATE_UNAVAILABLE'/g) || []).length >= 2,
+    'Both /api/orders/create and /api/orders/fiado/create must fail closed with 503 EXCHANGE_RATE_UNAVAILABLE'
+  );
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.ok(!serverSrc.includes("(process.env.IDENTITY_HMAC_SECRET || '').trim().length < 16"));
+  assert.ok(!serverSrc.includes("(process.env.IDENTITY_HMAC_SECRET || '').trim().length >= 16"));
+  assert.ok(serverSrc.includes('isValidIdentityHmacSecret(process.env.IDENTITY_HMAC_SECRET'));
+  assert.ok(serverSrc.includes('validateIdentityHmacSecret(process.env.IDENTITY_HMAC_SECRET'));
 });

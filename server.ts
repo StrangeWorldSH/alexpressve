@@ -30,6 +30,8 @@ import {
   executeAdminReleaseIdentityTransaction,
   executeMerchantResubmitRifTransaction,
   executeSecureAccountRegistration,
+  isValidIdentityHmacSecret,
+  validateIdentityHmacSecret,
   type BuyerSignupInput,
   type MerchantSignupInput,
   type RegistrationDbAdapter,
@@ -4867,7 +4869,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
     const isProd = process.env.NODE_ENV === 'production';
     const hasSecret = Boolean((process.env.TURNSTILE_SECRET || '').trim());
     const configuredHostnames = parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES);
-    const hasHmac = (process.env.IDENTITY_HMAC_SECRET || '').trim().length >= 16;
+    const hasHmac = isValidIdentityHmacSecret(process.env.IDENTITY_HMAC_SECRET || '');
     const adminState = getFirebaseAdmin();
     const turnstileHostnamesConfigured = configuredHostnames.length > 0;
     const turnstileReady = hasSecret && (!isProd || turnstileHostnamesConfigured);
@@ -4926,14 +4928,16 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       });
       return;
     }
-    const hmacSecret = (process.env.IDENTITY_HMAC_SECRET || '').trim();
-    if (hmacSecret.length < 16) {
+    const hmacCheck = validateIdentityHmacSecret(process.env.IDENTITY_HMAC_SECRET || '');
+    if (!hmacCheck.ok) {
       res.status(503).json({
         ok: false,
-        error: 'IDENTITY_HMAC_SECRET no está configurado en el servidor.',
+        code: 'identity_hmac_missing',
+        error: hmacCheck.error,
       });
       return;
     }
+    const hmacSecret = hmacCheck.secret;
     const body = (req.body || {}) as { docType?: DocType; docNumber?: string; representativeCedula?: string };
     if (body.docType !== 'RIF' && body.docType !== 'CEDULA') {
       res.status(400).json({ ok: false, error: 'Tipo de documento inválido.' });
@@ -8187,7 +8191,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     const adminState = getFirebaseAdmin();
     if (!(process.env.TURNSTILE_SECRET || '').trim()) missing.push('TURNSTILE_SECRET');
     if (parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES).length === 0) missing.push('TURNSTILE_HOSTNAMES');
-    if ((process.env.IDENTITY_HMAC_SECRET || '').trim().length < 16) missing.push('IDENTITY_HMAC_SECRET');
+    if (!isValidIdentityHmacSecret(process.env.IDENTITY_HMAC_SECRET || '')) missing.push('IDENTITY_HMAC_SECRET');
     if (!isFirebaseAdminReady(adminState)) {
       missing.push(
         `Firebase Admin (GOOGLE_APPLICATION_CREDENTIALS, Secret File /etc/secrets/firebase-service-account.json o FIREBASE_SERVICE_ACCOUNT_JSON; motivo=${adminState.errorCode || 'project_or_db_mismatch'})`

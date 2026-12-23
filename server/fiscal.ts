@@ -593,7 +593,7 @@ export function buildProtectedRifIdentifier(
       canonicalInput = `CEDULA:${cedMatch[1] || 'V'}:${cedMatch[2].replace(/^0+/, '')}`;
     }
   }
-  if (cleanSecret.length >= 16) {
+  if (Buffer.byteLength(cleanSecret, 'utf8') >= 32) {
     return `hmac:${crypto
       .createHmac('sha256', cleanSecret)
       .update(canonicalInput, 'utf8')

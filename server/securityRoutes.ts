@@ -82,19 +82,105 @@ function normalizeIdempotencyKey(raw: unknown): string {
   return clean;
 }
 
+const TRUSTED_PROOF_HOSTS = new Set([
+  'res.cloudinary.com',
+  'firebasestorage.googleapis.com',
+  'storage.googleapis.com',
+]);
+const MAX_PROOF_DATA_URL_LENGTH = 500_000;
+const MAX_PROOF_DECODED_BYTES = 375_000;
+
+function isPrivateOrDisallowedHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h === '::1' || h === '0.0.0.0') return true;
+  if (h.endsWith('.local') || h.endsWith('.internal')) return true;
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+  }
+  return false;
+}
+
+function isTrustedProofStorageHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  if (isPrivateOrDisallowedHost(h)) return false;
+  if (TRUSTED_PROOF_HOSTS.has(h)) return true;
+  return /^[a-z0-9-]+\.firebasestorage\.app$/.test(h);
+}
+
+function matchesExpectedMagicBytes(mime: string, bytes: Uint8Array): boolean {
+  if (bytes.length < 4) return false;
+  if (mime === 'image/jpeg' || mime === 'image/jpg') {
+    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (mime === 'image/png') {
+    return (
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47 &&
+      bytes[4] === 0x0d &&
+      bytes[5] === 0x0a &&
+      bytes[6] === 0x1a &&
+      bytes[7] === 0x0a
+    );
+  }
+  if (mime === 'image/gif') {
+    if (bytes.length < 6) return false;
+    const head = Buffer.from(bytes.subarray(0, 6)).toString('ascii');
+    return head === 'GIF87a' || head === 'GIF89a';
+  }
+  if (mime === 'image/webp') {
+    if (bytes.length < 12) return false;
+    const riff = Buffer.from(bytes.subarray(0, 4)).toString('ascii');
+    const webp = Buffer.from(bytes.subarray(8, 12)).toString('ascii');
+    return riff === 'RIFF' && webp === 'WEBP';
+  }
+  if (mime === 'image/avif') {
+    if (bytes.length < 12) return false;
+    const box = Buffer.from(bytes.subarray(4, 12)).toString('ascii');
+    return box === 'ftypavif' || box === 'ftypavis' || box === 'ftypmif1';
+  }
+  if (mime === 'application/pdf') {
+    if (bytes.length < 5) return false;
+    return Buffer.from(bytes.subarray(0, 5)).toString('ascii') === '%PDF-';
+  }
+  return false;
+}
+
 export function isSafeProofUrl(raw: unknown): boolean {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
-  if (trimmed.length < 5 || trimmed.length > 500000) return false;
+  if (trimmed.length < 5 || trimmed.length > MAX_PROOF_DATA_URL_LENGTH) return false;
   const lower = trimmed.toLowerCase();
   if (lower.startsWith('data:')) {
-    return /^data:(image\/(jpeg|jpg|png|webp|gif|avif)|application\/pdf);base64,[a-z0-9+/=\s]+$/i.test(
-      trimmed
+    const m = trimmed.match(
+      /^data:(image\/(?:jpeg|jpg|png|webp|gif|avif)|application\/pdf);base64,([a-z0-9+/=\s]+)$/i
     );
+    if (!m) return false;
+    const mime = m[1].toLowerCase();
+    const b64 = m[2].replace(/\s+/g, '');
+    if (!b64) return false;
+    const estimatedBytes = Math.floor((b64.length * 3) / 4);
+    if (estimatedBytes < 4 || estimatedBytes > MAX_PROOF_DECODED_BYTES) return false;
+    try {
+      const sampleBytes = Buffer.from(b64.slice(0, 32), 'base64');
+      return matchesExpectedMagicBytes(mime, sampleBytes);
+    } catch {
+      return false;
+    }
   }
   try {
     const parsed = new URL(trimmed);
-    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port && parsed.port !== '443') return false;
+    return isTrustedProofStorageHost(parsed.hostname);
   } catch {
     return false;
   }
@@ -1321,7 +1407,8 @@ export function registerPhase2SecurityRoutes(deps: {
     const cleanProofUrl = String(body.proofUrl || '').trim().slice(0, 500000);
     if (cleanRef.length < 4 || !isSafeProofUrl(cleanProofUrl)) {
       res.status(400).json({
-        error: 'Debes adjuntar referencia y un comprobante de pago válido (URL HTTPS/HTTP, imagen raster o PDF).',
+        error:
+          'Debes adjuntar referencia y un comprobante válido (alojado en Firebase Storage/Cloudinary por HTTPS, imagen raster válida o PDF).',
       });
       return;
     }
@@ -1331,7 +1418,14 @@ export function registerPhase2SecurityRoutes(deps: {
     }
 
     const rateInfo = await fetchExchangeRate(false);
-    const rate = rateInfo.rate > 0 ? rateInfo.rate : 1;
+    if (!Number.isFinite(rateInfo.rate) || rateInfo.rate <= 0) {
+      res.status(503).json({
+        error: 'Tasa de cambio no disponible temporalmente. Intenta nuevamente en unos momentos.',
+        code: 'EXCHANGE_RATE_UNAVAILABLE',
+      });
+      return;
+    }
+    const rate = rateInfo.rate;
     const rateSource = rateInfo.source || 'bcv_auto';
 
     try {
@@ -1390,7 +1484,14 @@ export function registerPhase2SecurityRoutes(deps: {
     }
 
     const rateInfo = await fetchExchangeRate(false);
-    const rate = rateInfo.rate > 0 ? rateInfo.rate : 1;
+    if (!Number.isFinite(rateInfo.rate) || rateInfo.rate <= 0) {
+      res.status(503).json({
+        error: 'Tasa de cambio no disponible temporalmente. Intenta nuevamente en unos momentos.',
+        code: 'EXCHANGE_RATE_UNAVAILABLE',
+      });
+      return;
+    }
+    const rate = rateInfo.rate;
 
     try {
       const result = await executeCreateFiadoTransaction(db, {

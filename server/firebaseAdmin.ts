@@ -324,11 +324,13 @@ export function resetFirebaseAdminForTests(): void {
 }
 
 export interface FirebaseAdminReadinessState {
+  app?: App | null;
   configured: boolean;
   projectMatched: boolean;
   databaseConfigured: boolean;
   db: Firestore | null;
   auth: Auth | null;
+  expectedProjectId?: string;
 }
 
 /**
@@ -336,12 +338,21 @@ export interface FirebaseAdminReadinessState {
  * backend routes that rely on Firebase Admin SDK (Firestore + Auth).
  */
 export function isFirebaseAdminReady(state: FirebaseAdminReadinessState): boolean {
+  const expectedProject = (
+    state.expectedProjectId ??
+    FIREBASE_APPLET_CONFIG.projectId ??
+    ''
+  ).trim();
+  const appProjectId = (state.app?.options?.projectId || '').trim();
   return Boolean(
     state.configured &&
       state.projectMatched &&
       state.databaseConfigured &&
       state.db &&
-      state.auth
+      state.auth &&
+      state.app &&
+      expectedProject &&
+      appProjectId === expectedProject
   );
 }
 
@@ -459,11 +470,13 @@ export function getFirebaseAdmin(): {
   );
   const databaseConfigured = Boolean(cachedDatabaseId && cachedDatabaseId !== '(default)');
   const ready = isFirebaseAdminReady({
+    app: cachedApp,
     configured,
     projectMatched,
     databaseConfigured,
     db: cachedDb,
     auth: cachedAuth,
+    expectedProjectId: expectedProject,
   });
 
   return {

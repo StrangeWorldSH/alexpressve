@@ -517,3 +517,105 @@ test('merchant cannot self-approve products via moderado_por_ia gemini or reacti
     })
   );
 });
+
+test('backend-only collections reject all client writes and enforce strict read isolation', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'identidades_registradas', 'hmac_doc_1'), { estado: 'activa' });
+    await setDoc(doc(db, 'turnstile_tokens_usados', 'tok_hash_1'), { used: true });
+    await setDoc(doc(db, 'auditoria_identidades', 'aud_id_1'), { resultado: 'released_abandoned_reservation' });
+    await setDoc(doc(db, 'auditoria_fiscal_rif', 'aud_rif_1'), { estado_nuevo: 'verified' });
+    await setDoc(doc(db, 'documentos_fiscales', 'doc_fisc_1'), {
+      comprador_uid: 'buyer_a',
+      emisor_tipo: 'comercio',
+      emisor_uid: 'merchant_a',
+      estado: 'borrador',
+    });
+    await setDoc(doc(db, 'idempotencias_checkout', 'idem_1'), { buyer_uid: 'buyer_a' });
+    await setDoc(doc(db, 'pagos_privados', 'pp_1'), { amount: 10 });
+  });
+
+  const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
+  const buyerB = testEnv.authenticatedContext('buyer_b').firestore();
+  const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+  const unauth = testEnv.unauthenticatedContext().firestore();
+
+  // Strictly unreadable AND unwritable from any client (including admin claim)
+  for (const col of ['identidades_registradas', 'turnstile_tokens_usados', 'idempotencias_checkout', 'pagos_privados']) {
+    for (const ctx of [unauth, buyerA, merchantA, admin]) {
+      await assertFails(getDoc(doc(ctx, col, col === 'identidades_registradas' ? 'hmac_doc_1' : col === 'turnstile_tokens_usados' ? 'tok_hash_1' : col === 'idempotencias_checkout' ? 'idem_1' : 'pp_1')));
+      await assertFails(setDoc(doc(ctx, col, 'client_write'), { forged: true }));
+    }
+  }
+
+  // Append-only audit collections: admin read-only, ZERO client writes
+  for (const [col, id] of [
+    ['auditoria_identidades', 'aud_id_1'],
+    ['auditoria_fiscal_rif', 'aud_rif_1'],
+  ] as const) {
+    await assertSucceeds(getDoc(doc(admin, col, id)));
+    await assertFails(getDoc(doc(buyerA, col, id)));
+    await assertFails(getDoc(doc(merchantA, col, id)));
+    await assertFails(getDoc(doc(unauth, col, id)));
+    await assertFails(setDoc(doc(admin, col, 'forged_audit'), { forged: true }));
+    await assertFails(deleteDoc(doc(admin, col, id)));
+  }
+
+  // Fiscal drafts: isolated reads (buyer_a, merchant_a, admin); ZERO client writes
+  await assertSucceeds(getDoc(doc(buyerA, 'documentos_fiscales', 'doc_fisc_1')));
+  await assertSucceeds(getDoc(doc(merchantA, 'documentos_fiscales', 'doc_fisc_1')));
+  await assertSucceeds(getDoc(doc(admin, 'documentos_fiscales', 'doc_fisc_1')));
+  await assertFails(getDoc(doc(buyerB, 'documentos_fiscales', 'doc_fisc_1')));
+  await assertFails(getDoc(doc(unauth, 'documentos_fiscales', 'doc_fisc_1')));
+  await assertFails(setDoc(doc(admin, 'documentos_fiscales', 'doc_fisc_forged'), { estado: 'emitida' }));
+  await assertFails(updateDoc(doc(admin, 'documentos_fiscales', 'doc_fisc_1'), { estado: 'emitida' }));
+});
+
+test('audit_logs prevents role/uid spoofing, client reads, updates, and deletes', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+
+  // Positive: self-attributed non-admin log create works
+  await assertSucceeds(
+    setDoc(doc(buyerA, 'audit_logs', 'log_ok'), {
+      actor_uid: 'buyer_a',
+      actor_nombre: 'Comprador A',
+      actor_rol: 'comprador',
+      accion: 'PERFIL_ACTUALIZADO',
+      detalles: 'Actualizó teléfono.',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // Negative: cannot spoof admin role or another actor_uid
+  await assertFails(
+    setDoc(doc(buyerA, 'audit_logs', 'log_spoof_role'), {
+      actor_uid: 'buyer_a',
+      actor_nombre: 'Comprador A',
+      actor_rol: 'admin',
+      accion: 'PAGO_APROBADO',
+      detalles: 'Falso',
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(buyerA, 'audit_logs', 'log_spoof_uid'), {
+      actor_uid: 'buyer_b',
+      actor_nombre: 'Comprador B',
+      actor_rol: 'comprador',
+      accion: 'OTRO',
+      detalles: 'Falso',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // Read restricted to admin; update/delete blocked for everyone
+  await assertFails(getDoc(doc(buyerA, 'audit_logs', 'log_ok')));
+  await assertSucceeds(getDoc(doc(admin, 'audit_logs', 'log_ok')));
+  await assertFails(updateDoc(doc(admin, 'audit_logs', 'log_ok'), { detalles: 'alterado' }));
+  await assertFails(deleteDoc(doc(admin, 'audit_logs', 'log_ok')));
+});
+

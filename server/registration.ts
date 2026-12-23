@@ -95,6 +95,79 @@ export function normalizeIdentityDocument(
   };
 }
 
+const WEAK_HMAC_SUBSTRINGS = [
+  'changeme',
+  'change-me',
+  'change_me',
+  'your-secret',
+  'your_secret',
+  'replace-me',
+  'placeholder',
+  'example',
+  'default_secret',
+  'default-secret',
+  'secret_key',
+  'secret-key',
+  '1234567890',
+  '0123456789',
+  '0123456789abcdef',
+  'abcdefghijklmnop',
+  'qwerty',
+  'password',
+] as const;
+
+export function measureShannonEntropyBitsPerChar(value: string): number {
+  if (!value) return 0;
+  const counts = new Map<string, number>();
+  for (const ch of value) {
+    counts.set(ch, (counts.get(ch) || 0) + 1);
+  }
+  const len = value.length;
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / len;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+export function validateIdentityHmacSecret(
+  hmacSecret: string
+): { ok: true; secret: string } | { ok: false; error: string } {
+  const secret = (hmacSecret || '').trim();
+  if (!secret) {
+    return {
+      ok: false,
+      error: 'IDENTITY_HMAC_SECRET no está configurado en el servidor.',
+    };
+  }
+  if (Buffer.byteLength(secret, 'utf8') < 32) {
+    return {
+      ok: false,
+      error:
+        'IDENTITY_HMAC_SECRET es demasiado corto (mínimo 32 bytes criptográficamente aleatorios).',
+    };
+  }
+  const lower = secret.toLowerCase();
+  const uniqueChars = new Set(secret).size;
+  const bitsPerChar = measureShannonEntropyBitsPerChar(secret);
+  const totalEstimatedBits = bitsPerChar * secret.length;
+  const isWeakPattern = WEAK_HMAC_SUBSTRINGS.some((p) => lower.includes(p));
+
+  if (isWeakPattern || uniqueChars < 10 || bitsPerChar < 3.2 || totalEstimatedBits < 120) {
+    return {
+      ok: false,
+      error:
+        'IDENTITY_HMAC_SECRET es demasiado débil, repetitivo o predecible. Usa un valor aleatorio criptográfico de al menos 32 bytes (ej. openssl rand -base64 32).',
+    };
+  }
+  return { ok: true, secret };
+}
+
+export function isValidIdentityHmacSecret(hmacSecret: string): boolean {
+  return validateIdentityHmacSecret(hmacSecret).ok;
+}
+
 /**
  * Derives a keyed HMAC-SHA256 identity key using a server-only secret (`IDENTITY_HMAC_SECRET`).
  * Never falls back to an unkeyed hash (SHA-256 of a small Venezuelan ID space is trivially reversible).
@@ -103,33 +176,12 @@ export function deriveIdentityHmacKey(
   doc: NormalizedIdentityDocument,
   hmacSecret: string
 ): string {
-  const secret = (hmacSecret || '').trim();
-  if (secret.length < 16) {
-    throw new Error(
-      'IDENTITY_HMAC_SECRET no está configurado o es demasiado corto (mínimo 16 caracteres) en el servidor.'
-    );
-  }
-  const uniqueChars = new Set(secret).size;
-  const lower = secret.toLowerCase();
-  const weakPatterns = [
-    'changeme',
-    'change-me',
-    'change_me',
-    'your-secret',
-    'your_secret',
-    'replace-me',
-    'placeholder',
-    '1234567890123456',
-    '0123456789abcdef',
-    'abcdefghijklmnop',
-  ];
-  if (uniqueChars < 6 || weakPatterns.some((p) => lower.includes(p))) {
-    throw new Error(
-      'IDENTITY_HMAC_SECRET es demasiado débil o predecible. Usa un valor aleatorio criptográfico (mínimo 32 bytes).'
-    );
+  const check = validateIdentityHmacSecret(hmacSecret);
+  if (!check.ok) {
+    throw new Error(check.error);
   }
   return crypto
-    .createHmac('sha256', secret)
+    .createHmac('sha256', check.secret)
     .update(doc.canonicalKeyInput, 'utf8')
     .digest('hex');
 }
