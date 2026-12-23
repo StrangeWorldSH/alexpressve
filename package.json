@@ -15,7 +15,7 @@
     "lint": "tsc --noEmit",
     "lint:rules": "eslint --no-ignore firestore.rules",
     "test": "tsx --test tests/domain.test.ts",
-    "test:security": "tsx --test tests/security-transactions.test.ts tests/turnstile-seniat-fiscal.test.ts tests/audit-security-e2e.test.ts",
+    "test:security": "tsx --test tests/security-transactions.test.ts tests/turnstile-seniat-fiscal.test.ts tests/audit-security-e2e.test.ts tests/geo-ssrf-hardening.test.ts",
     "test:emulator": "tsx --test tests/firebase-emulator/firestore.rules.test.ts tests/firebase-emulator/storage.rules.test.ts",
     "verify:dist": "node scripts/verify-dist-safety.mjs",
     "cap:sync": "bun run build && bunx cap sync android",

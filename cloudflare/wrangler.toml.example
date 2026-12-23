@@ -1,0 +1,22 @@
+# Plantilla de configuración Cloudflare Wrangler — SIN SECRETOS
+# Copiar a cloudflare/wrangler.toml y completar con tu dominio real antes de desplegar manualmente.
+name = "alexpressve-geo-block"
+main = "geo-block-worker.mjs"
+compatibility_date = "2026-12-01"
+
+[vars]
+BACKEND_ORIGIN = "https://alexpressve-backend.onrender.com"
+FRONTEND_ORIGIN = "https://strangeworldsh.github.io/alexpressve"
+# Configurar OFFICIAL_LOGO_DATA_URL con el data URL base64 del archivo oficial
+# public/assets/aistudio/favicon_36039323.jpeg (o usar secret/variable en el dashboard de Cloudflare).
+
+# Secret obligatorio (NO guardar en este archivo):
+#   wrangler secret put ORIGIN_EDGE_SECRET
+# Generar con: openssl rand -hex 32
+# El MISMO valor debe configurarse en Render como GEO_EDGE_SECRET.
+
+# Rutas sugeridas cuando tu dominio propio esté en Cloudflare DNS (proxied / naranja):
+# routes = [
+#   { pattern = "alexpressve.com/*", zone_name = "alexpressve.com" },
+#   { pattern = "api.alexpressve.com/*", zone_name = "alexpressve.com" }
+# ]

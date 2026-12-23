@@ -27,6 +27,11 @@ import {
   type RifVerificationAuditEntry,
 } from './server/fiscal.ts';
 import {
+  createGeoBlockMiddleware,
+  evaluateGeoAccess,
+  GEO_BLOCK_MESSAGE,
+} from './server/geoBlock.ts';
+import {
   executeAdminReleaseIdentityTransaction,
   executeMerchantResubmitRifTransaction,
   executeSecureAccountRegistration,
@@ -1811,7 +1816,11 @@ async function safeFetchExternal(
       if (!location || hop === maxRedirects) {
         throw new Error('Demasiadas redirecciones o destino inválido');
       }
-      currentUrl = new URL(location, target.url.toString()).toString();
+      const nextUrl = new URL(location, target.url.toString());
+      if (target.url.protocol === 'https:' && nextUrl.protocol !== 'https:') {
+        throw new Error('Degradación de protocolo en redirección bloqueada');
+      }
+      currentUrl = nextUrl.toString();
       continue;
     }
     return { resp, finalUrl: target.url.toString() };
@@ -2782,6 +2791,20 @@ async function createApp() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // Load lightweight official AlExpressVE logo once so HTTP 404 geo-block pages require zero extra asset fetches.
+  let geoLogoDataUrl = '';
+  for (const logoCandidate of [
+    path.resolve(__dirname, 'public', 'favicon-192x192.png'),
+    path.resolve(__dirname, 'dist', 'favicon-192x192.png'),
+  ]) {
+    if (fs.existsSync(logoCandidate)) {
+      geoLogoDataUrl = `data:image/png;base64,${fs.readFileSync(logoCandidate).toString('base64')}`;
+      break;
+    }
+  }
+  app.use(createGeoBlockMiddleware({ logoDataUrl: geoLogoDataUrl }));
+
   app.use((req, res, next) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -4060,14 +4083,7 @@ async function createApp() {
   });
 
   app.get('/api/geo/check-venezuela', (req, res) => {
-    const countryHeader = String(
-      req.headers['cf-ipcountry'] ||
-        req.headers['x-vercel-ip-country'] ||
-        req.headers['x-appengine-country'] ||
-        ''
-    )
-      .trim()
-      .toUpperCase();
+    const decision = evaluateGeoAccess({ path: req.path, headers: req.headers });
 
     const latRaw = req.query.lat;
     const lngRaw = req.query.lng;
@@ -4079,33 +4095,40 @@ async function createApp() {
       inVenezuelaByCoords = isInsideVenezuela(lat, lng);
     }
 
+    if (!decision.allowed) {
+      res.status(404).json({
+        allowed: false,
+        countryCode: decision.countryCode,
+        inVenezuelaByCoords,
+        geoVerified: decision.geoVerified,
+        edgeEnforcementActive: decision.edgeEnforcementActive,
+        message: GEO_BLOCK_MESSAGE,
+      });
+      return;
+    }
+
     if (inVenezuelaByCoords === false) {
       res.status(403).json({
         allowed: false,
-        countryCode: countryHeader || null,
+        countryCode: decision.countryCode,
         inVenezuelaByCoords: false,
+        geoVerified: decision.geoVerified,
+        edgeEnforcementActive: decision.edgeEnforcementActive,
         message:
           'Las coordenadas seleccionadas están fuera de Venezuela. AlExpressVE funciona exclusivamente en territorio venezolano.',
       });
       return;
     }
 
-    if (countryHeader && countryHeader !== 'ZZ' && countryHeader !== 'VE') {
-      res.json({
-        allowed: true,
-        countryCode: countryHeader,
-        inVenezuelaByCoords,
-        message:
-          'Acceso externo detectado: el registro y las tiendas operan exclusivamente para comercios dentro de Venezuela (teléfono +58, RIF/Cédula SENIAT, moneda VES/BCV y mapa en Venezuela).',
-      });
-      return;
-    }
-
     res.json({
       allowed: true,
-      countryCode: countryHeader || 'VE',
+      countryCode: decision.countryCode,
       inVenezuelaByCoords,
-      message: 'Servicio exclusivo para Venezuela habilitado.',
+      geoVerified: decision.geoVerified,
+      edgeEnforcementActive: decision.edgeEnforcementActive,
+      message: decision.geoVerified
+        ? 'Servicio exclusivo para Venezuela habilitado.'
+        : 'Validación geográfica de borde no activa en este entorno; las coordenadas GPS dentro de Venezuela se validan al operar.',
     });
   });
 

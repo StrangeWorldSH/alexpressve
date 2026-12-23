@@ -1880,20 +1880,21 @@ export async function writeAuditLog(payload: {
   details: string;
 }): Promise<void> {
   const user = auth.currentUser;
-  if (!user) return;
+  if (!user || isStaticNoBackendHost()) return;
   try {
-    await addDoc(collection(db, COLLECTIONS.AUDIT_LOGS), {
-      actor_uid: user.uid,
-      actor_nombre: payload.actorName.slice(0, 100),
-      actor_rol: payload.actorRole,
-      accion: payload.action.slice(0, 120),
-      objetivo_tipo: payload.targetType.slice(0, 60),
-      objetivo_id: payload.targetId.slice(0, 128),
-      detalles: payload.details.slice(0, 500),
-      created_at: serverTimestamp(),
+    await apiFetch('/api/audit/log', {
+      method: 'POST',
+      body: JSON.stringify({
+        actorName: payload.actorName.slice(0, 100),
+        actorRole: payload.actorRole,
+        action: payload.action.slice(0, 120),
+        targetType: payload.targetType.slice(0, 60),
+        targetId: payload.targetId.slice(0, 128),
+        details: payload.details.slice(0, 500),
+      }),
     });
   } catch {
-    // Non-blocking audit log
+    // Non-blocking audit log (backend-only collection; direct client writes are forbidden)
   }
 }
 
@@ -4369,6 +4370,9 @@ export async function updateProduct(payload: {
   const profitPct = typeof payload.profitMarginPercent === 'number' ? round2(Math.max(0, payload.profitMarginPercent)) : payload.product.profitMarginPercent ?? 0;
   const commPct = typeof payload.storeCommissionPercent === 'number' ? payload.storeCommissionPercent : payload.product.storeCommissionPercent ?? 20;
 
+  const stockChanged = cleanStock !== payload.product.stock;
+  const availableChanged = nextAvailable !== (payload.product.available !== false);
+
   const updates: Record<string, unknown> = {
     nombre: cleanName,
     descripcion: cleanDescription,
@@ -4386,13 +4390,12 @@ export async function updateProduct(payload: {
     comision_tienda_pct: commPct,
     en_oferta: offerActive,
     precio_oferta_usd: offerActive && payload.offerPriceUsd ? round2(payload.offerPriceUsd) : 0,
-    disponible: nextAvailable,
+    ...(nextApprovalStatus === 'pending_review' ? { disponible: false } : {}),
     estado_aprobacion: nextApprovalStatus,
     aprobado_admin: nextAdminApproved,
     moderado_por_ia: 'human_admin',
     moderacion_resumen: (moderation.reason || '').slice(0, 260),
     tasa_usd_ves: rate,
-    stock: cleanStock,
     alerta_stock_minimo: cleanMinStock,
     combo_resumen: cleanCombo,
     descuento_cantidad_min: cleanBulkMin,
@@ -4407,6 +4410,22 @@ export async function updateProduct(payload: {
       handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.PRODUCTS}/${payload.product.id}`);
     }
     throw err;
+  }
+
+  // Stock and availability mutations are strictly backend Admin SDK exclusive.
+  if (stockChanged || (nextApprovalStatus !== 'pending_review' && availableChanged)) {
+    if (isStaticNoBackendHost()) {
+      throw new Error(
+        'Por seguridad, el stock y la disponibilidad se actualizan exclusivamente a través del backend seguro con Firebase Admin SDK.'
+      );
+    }
+    await apiFetch(`/api/merchant/products/${encodeURIComponent(payload.product.id)}/stock`, {
+      method: 'POST',
+      body: JSON.stringify({
+        stock: cleanStock,
+        disponible: nextApprovalStatus === 'pending_review' ? false : nextAvailable,
+      }),
+    });
   }
 
   if (nextApprovalStatus === 'pending_review') {
@@ -8514,52 +8533,24 @@ export async function createDespensaSale(payload: {
   };
 
   if (deductStockNow) {
-    try {
-      await runTransaction(db, async (tx) => {
-        const prodSnapshots = await Promise.all(
-          normalizedItems.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId)))
-        );
-
-        for (let i = 0; i < normalizedItems.length; i++) {
-          const item = normalizedItems[i];
-          const snap = prodSnapshots[i];
-          if (!snap.exists()) {
-            throw new Error(`El producto "${item.name}" ya no existe en el catálogo.`);
-          }
-          const pData = snap.data() as Record<string, unknown>;
-          if (String(pData.vendedor_uid || '') !== user.uid) {
-            throw new Error(`No tienes permiso para descontar inventario de "${item.name}".`);
-          }
-          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-          if (currentStock < item.quantity) {
-            throw new Error(
-              `Stock insuficiente para "${item.name}". Disponible: ${currentStock}, solicitado: ${item.quantity}.`
-            );
-          }
-        }
-
-        tx.set(saleRef, baseSaleDoc);
-
-        for (let i = 0; i < normalizedItems.length; i++) {
-          const item = normalizedItems[i];
-          const snap = prodSnapshots[i];
-          const pData = snap.data() as Record<string, unknown>;
-          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-          const nextStock = Math.max(0, currentStock - item.quantity);
-          // Phase 2 security rules restrict client POS updates to stock/disponible/updated_at (no ventas_totales tampering)
-          tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
-            stock: nextStock,
-            disponible: nextStock > 0 ? pData.disponible !== false : false,
-            updated_at: serverTimestamp(),
-          });
-        }
-      });
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.CREATE, `${COLLECTIONS.DESPENSA_SALES}/${saleRef.id}`);
-      }
-      throw err;
+    if (isStaticNoBackendHost()) {
+      throw new Error(
+        'Por seguridad, el descuento automático de inventario en ventas POS requiere el backend seguro con Firebase Admin SDK.'
+      );
     }
+    const { created_at: _c, updated_at: _u, vendedor_confirmado_at: _vc, verificado_at: _va, ...serializableDoc } = baseSaleDoc;
+    await apiFetch('/api/despensa/sales', {
+      method: 'POST',
+      body: JSON.stringify({
+        saleId: saleRef.id,
+        saleDoc: serializableDoc,
+        items: normalizedItems.map((it) => ({
+          productId: it.productId,
+          quantity: it.quantity,
+          name: it.name,
+        })),
+      }),
+    });
   } else {
     try {
       await setDoc(saleRef, baseSaleDoc);
@@ -8701,72 +8692,15 @@ export async function confirmBuyerFiadoRequest(
     throw new Error('Debes iniciar sesión como el comprador titular de esta solicitud.');
   }
 
-  const saleRef = doc(db, COLLECTIONS.DESPENSA_SALES, sale.id);
-  try {
-    await runTransaction(db, async (tx) => {
-      const saleSnap = await tx.get(saleRef);
-      if (!saleSnap.exists()) throw new Error('La solicitud de fiado ya no existe.');
-      const saleData = saleSnap.data() as Record<string, unknown>;
-      if (Boolean(saleData.comprador_confirmado)) return;
-
-      const mapped = mapDespensaSaleDoc(saleSnap.id, saleData);
-      const alreadyDeducted = Boolean(saleData.stock_descontado);
-      const prodSnapshots = alreadyDeducted
-        ? []
-        : await Promise.all(mapped.items.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId))));
-
-      const updates: Array<{
-        ref: ReturnType<typeof doc>;
-        nextStock: number;
-        nextSales: number;
-        nextAvailable: boolean;
-      }> = [];
-
-      if (!alreadyDeducted) {
-        for (let i = 0; i < mapped.items.length; i++) {
-          const item = mapped.items[i];
-          const snap = prodSnapshots[i];
-          if (!snap.exists()) {
-            throw new Error(`El producto "${item.name}" ya no existe en el catálogo.`);
-          }
-          const pData = snap.data() as Record<string, unknown>;
-          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-          if (currentStock < item.quantity) {
-            throw new Error(`Stock insuficiente para "${item.name}" (${currentStock} disponible).`);
-          }
-          const nextStock = currentStock - item.quantity;
-          const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
-          updates.push({
-            ref: doc(db, COLLECTIONS.PRODUCTS, item.productId),
-            nextStock,
-            nextSales: currentSales + item.quantity,
-            nextAvailable: nextStock > 0 ? pData.disponible !== false : false,
-          });
-        }
-      }
-
-      tx.update(saleRef, {
-        comprador_confirmado: true,
-        comprador_confirmado_at: serverTimestamp(),
-        stock_descontado: true,
-        estado: 'fiado_pendiente',
-        updated_at: serverTimestamp(),
-      });
-
-      for (const u of updates) {
-        tx.update(u.ref, {
-          stock: u.nextStock,
-          disponible: u.nextAvailable,
-          updated_at: serverTimestamp(),
-        });
-      }
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DESPENSA_SALES}/${sale.id}`);
-    }
-    throw err;
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad, la confirmación de fiado y el descuento de inventario se procesan exclusivamente a través del backend seguro con Firebase Admin SDK.'
+    );
   }
+  await apiFetch(`/api/despensa/sales/${encodeURIComponent(sale.id)}/confirm-and-deduct`, {
+    method: 'POST',
+    body: JSON.stringify({ actorKind: 'comprador' }),
+  });
 
   await sendNotification({
     targetUid: sale.merchantId,
@@ -8785,63 +8719,15 @@ export async function confirmSellerFiadoAndDeductStock(sale: DespensaSaleRecord)
     throw new Error('Debes iniciar sesión como dueño del comercio para confirmar este fiado.');
   }
 
-  const saleRef = doc(db, COLLECTIONS.DESPENSA_SALES, sale.id);
-  try {
-    await runTransaction(db, async (tx) => {
-      const saleSnap = await tx.get(saleRef);
-      if (!saleSnap.exists()) throw new Error('El registro de fiado no existe.');
-      const saleData = saleSnap.data() as Record<string, unknown>;
-      if (Boolean(saleData.stock_descontado)) return;
-
-      const mapped = mapDespensaSaleDoc(saleSnap.id, saleData);
-      const prodSnapshots = await Promise.all(
-        mapped.items.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId)))
-      );
-
-      for (let i = 0; i < mapped.items.length; i++) {
-        const item = mapped.items[i];
-        const snap = prodSnapshots[i];
-        if (!snap.exists()) {
-          throw new Error(`El producto "${item.name}" ya no existe en el catálogo.`);
-        }
-        const pData = snap.data() as Record<string, unknown>;
-        if (String(pData.vendedor_uid || '') !== user.uid) continue;
-        const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-        if (currentStock < item.quantity) {
-          throw new Error(`Stock insuficiente para "${item.name}" (${currentStock} disponible).`);
-        }
-      }
-
-      tx.update(saleRef, {
-        vendedor_confirmado: true,
-        vendedor_confirmado_at: serverTimestamp(),
-        stock_descontado: true,
-        estado: 'fiado_pendiente',
-        updated_at: serverTimestamp(),
-      });
-
-      for (let i = 0; i < mapped.items.length; i++) {
-        const item = mapped.items[i];
-        const snap = prodSnapshots[i];
-        if (!snap.exists()) continue;
-        const pData = snap.data() as Record<string, unknown>;
-        if (String(pData.vendedor_uid || '') !== user.uid) continue;
-        const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-        const nextStock = Math.max(0, currentStock - item.quantity);
-        // Phase 2 security rules forbid client ventas_totales mutation
-        tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
-          stock: nextStock,
-          disponible: nextStock > 0 ? pData.disponible !== false : false,
-          updated_at: serverTimestamp(),
-        });
-      }
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DESPENSA_SALES}/${sale.id}`);
-    }
-    throw err;
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad, la confirmación de fiado y el descuento de inventario se procesan exclusivamente a través del backend seguro con Firebase Admin SDK.'
+    );
   }
+  await apiFetch(`/api/despensa/sales/${encodeURIComponent(sale.id)}/confirm-and-deduct`, {
+    method: 'POST',
+    body: JSON.stringify({ actorKind: 'vendedor' }),
+  });
 
   for (const item of sale.items) {
     try {

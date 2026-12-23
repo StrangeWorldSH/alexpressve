@@ -31,6 +31,7 @@ import {
 const PROJECT_ID = 'marketplaceomnicanal-rules-test';
 const EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || '';
 const HAS_EMULATOR = Boolean(EMULATOR_HOST);
+const REQUIRE_EMULATOR = process.env.REQUIRE_EMULATOR === 'true';
 
 let testEnv: RulesTestEnvironment;
 
@@ -228,7 +229,11 @@ beforeEach(async () => {
 
 function skipIfNoEmulator(t: { skip: (reason: string) => void }): boolean {
   if (!HAS_EMULATOR) {
-    t.skip('FIRESTORE_EMULATOR_HOST no está definido (Java/Emulator no disponible en este contenedor).');
+    const msg = 'FIRESTORE_EMULATOR_HOST no está definido (Java/Emulator no disponible en este entorno).';
+    if (REQUIRE_EMULATOR) {
+      throw new Error(`REQUIRE_EMULATOR=true: ${msg}`);
+    }
+    t.skip(msg);
     return true;
   }
   return false;
@@ -272,6 +277,31 @@ test('merchant_b cannot modify merchant_a product; merchant_a cannot manipulate 
   await assertFails(
     updateDoc(doc(dbA, 'productos_alexpress', 'prod_a'), {
       ventas_totales: 500,
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // Direct client inventory/availability edits by owner MUST fail (backend Admin SDK exclusive)
+  await assertFails(
+    updateDoc(doc(dbA, 'productos_alexpress', 'prod_a'), {
+      stock: 50,
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(dbA, 'productos_alexpress', 'prod_a'), {
+      disponible: false,
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // Legitimate commercial field updates without changing stock or disponible MUST succeed
+  await assertSucceeds(
+    updateDoc(doc(dbA, 'productos_alexpress', 'prod_a'), {
+      precio: 3,
+      precio_usd: 3,
+      precio_ves: 150,
+      tasa_usd_ves: 50,
       updated_at: serverTimestamp(),
     })
   );
@@ -573,49 +603,57 @@ test('backend-only collections reject all client writes and enforce strict read 
   await assertFails(updateDoc(doc(admin, 'documentos_fiscales', 'doc_fisc_1'), { estado: 'emitida' }));
 });
 
-test('audit_logs prevents role/uid spoofing, client reads, updates, and deletes', async (t) => {
+test('audit_logs blocks ALL client creates (buyer, merchant, admin), updates, deletes, and restricts reads to admin', async (t) => {
   if (skipIfNoEmulator(t)) return;
-  const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
-
-  // Positive: self-attributed non-admin log create works
-  await assertSucceeds(
-    setDoc(doc(buyerA, 'audit_logs', 'log_ok'), {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), 'audit_logs', 'log_server'), {
       actor_uid: 'buyer_a',
       actor_nombre: 'Comprador A',
       actor_rol: 'comprador',
       accion: 'PERFIL_ACTUALIZADO',
-      detalles: 'Actualizó teléfono.',
-      created_at: serverTimestamp(),
+      detalles: 'Escrito por backend Admin SDK.',
+      created_at: Timestamp.now(),
+    });
+  });
+
+  const unauth = testEnv.unauthenticatedContext().firestore();
+  const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
+  const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+
+  const samplePayload = {
+    actor_uid: 'buyer_a',
+    actor_nombre: 'Comprador A',
+    actor_rol: 'comprador',
+    accion: 'INTENTO_CLIENTE',
+    detalles: 'Debe rechazarse.',
+    created_at: serverTimestamp(),
+  };
+
+  // ALL client creates MUST fail — including buyer, merchant, and admin
+  await assertFails(setDoc(doc(unauth, 'audit_logs', 'log_unauth'), samplePayload));
+  await assertFails(setDoc(doc(buyerA, 'audit_logs', 'log_buyer'), samplePayload));
+  await assertFails(
+    setDoc(doc(merchantA, 'audit_logs', 'log_merchant'), {
+      ...samplePayload,
+      actor_uid: 'merchant_a',
+      actor_rol: 'vendedor',
     })
   );
-
-  // Negative: cannot spoof admin role or another actor_uid
   await assertFails(
-    setDoc(doc(buyerA, 'audit_logs', 'log_spoof_role'), {
-      actor_uid: 'buyer_a',
-      actor_nombre: 'Comprador A',
+    setDoc(doc(admin, 'audit_logs', 'log_admin'), {
+      ...samplePayload,
+      actor_uid: 'admin_1',
       actor_rol: 'admin',
-      accion: 'PAGO_APROBADO',
-      detalles: 'Falso',
-      created_at: serverTimestamp(),
-    })
-  );
-  await assertFails(
-    setDoc(doc(buyerA, 'audit_logs', 'log_spoof_uid'), {
-      actor_uid: 'buyer_b',
-      actor_nombre: 'Comprador B',
-      actor_rol: 'comprador',
-      accion: 'OTRO',
-      detalles: 'Falso',
-      created_at: serverTimestamp(),
     })
   );
 
-  // Read restricted to admin; update/delete blocked for everyone
-  await assertFails(getDoc(doc(buyerA, 'audit_logs', 'log_ok')));
-  await assertSucceeds(getDoc(doc(admin, 'audit_logs', 'log_ok')));
-  await assertFails(updateDoc(doc(admin, 'audit_logs', 'log_ok'), { detalles: 'alterado' }));
-  await assertFails(deleteDoc(doc(admin, 'audit_logs', 'log_ok')));
+  // Read restricted strictly to admin; update/delete blocked for everyone
+  await assertFails(getDoc(doc(unauth, 'audit_logs', 'log_server')));
+  await assertFails(getDoc(doc(buyerA, 'audit_logs', 'log_server')));
+  await assertFails(getDoc(doc(merchantA, 'audit_logs', 'log_server')));
+  await assertSucceeds(getDoc(doc(admin, 'audit_logs', 'log_server')));
+  await assertFails(updateDoc(doc(admin, 'audit_logs', 'log_server'), { detalles: 'alterado' }));
+  await assertFails(deleteDoc(doc(admin, 'audit_logs', 'log_server')));
 });
 

@@ -1,3 +1,7 @@
+import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import { FieldValue, type DocumentReference, type Firestore, type Transaction } from 'firebase-admin/firestore';
 import type { Express, NextFunction, Request, Response } from 'express';
 import {
@@ -90,18 +94,51 @@ const TRUSTED_PROOF_HOSTS = new Set([
 const MAX_PROOF_DATA_URL_LENGTH = 500_000;
 const MAX_PROOF_DECODED_BYTES = 375_000;
 
+export function isPrivateOrReservedIp(ipRaw: string): boolean {
+  const ip = ipRaw.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!ip) return true;
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b, c] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
+    if (a === 169 && b === 254) return true; // Link-local & cloud metadata 169.254.169.254
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 192 && b === 168) return true; // RFC1918
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 198 && b === 51 && c === 100) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    if (ip === '::' || ip === '::1') return true;
+    if (ip.startsWith('::ffff:')) return isPrivateOrReservedIp(ip.slice(7));
+    if (
+      ip.startsWith('fc') ||
+      ip.startsWith('fd') ||
+      ip.startsWith('fe8') ||
+      ip.startsWith('fe9') ||
+      ip.startsWith('fea') ||
+      ip.startsWith('feb') ||
+      ip.startsWith('ff') ||
+      ip.startsWith('2001:db8:') ||
+      ip.startsWith('64:ff9b:')
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 function isPrivateOrDisallowedHost(hostname: string): boolean {
   const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (!h || h === 'localhost' || h === '::1' || h === '0.0.0.0') return true;
-  if (h.endsWith('.local') || h.endsWith('.internal')) return true;
-  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (ipv4) {
-    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-  }
+  if (h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.localhost')) return true;
+  if (net.isIP(h)) return isPrivateOrReservedIp(h);
   return false;
 }
 
@@ -112,44 +149,69 @@ function isTrustedProofStorageHost(hostname: string): boolean {
   return /^[a-z0-9-]+\.firebasestorage\.app$/.test(h);
 }
 
-function matchesExpectedMagicBytes(mime: string, bytes: Uint8Array): boolean {
-  if (bytes.length < 4) return false;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_IEND_TRAILER = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+const ACTIVE_PDF_TOKEN_RE = /\/(?:JavaScript|JS|Launch|OpenAction|EmbeddedFile)\b/i;
+const IMAGE_POLYGLOT_RE = /<\s*(?:script|!doctype\s+html|html|svg)\b/i;
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+function hasExpectedFullStructure(mime: string, bytes: Buffer): boolean {
+  if (bytes.length < 4 || bytes.length > MAX_PROOF_DECODED_BYTES) return false;
+
   if (mime === 'image/jpeg' || mime === 'image/jpg') {
-    return bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  }
-  if (mime === 'image/png') {
-    return (
-      bytes.length >= 8 &&
-      bytes[0] === 0x89 &&
-      bytes[1] === 0x50 &&
-      bytes[2] === 0x4e &&
-      bytes[3] === 0x47 &&
-      bytes[4] === 0x0d &&
-      bytes[5] === 0x0a &&
-      bytes[6] === 0x1a &&
-      bytes[7] === 0x0a
-    );
-  }
-  if (mime === 'image/gif') {
     if (bytes.length < 6) return false;
-    const head = Buffer.from(bytes.subarray(0, 6)).toString('ascii');
-    return head === 'GIF87a' || head === 'GIF89a';
+    if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) return false;
+    if (bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) return false;
+    return !IMAGE_POLYGLOT_RE.test(bytes.toString('latin1'));
   }
+
+  if (mime === 'image/png') {
+    if (bytes.length < 33) return false;
+    if (!bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return false;
+    const ihdrLen = bytes.readUInt32BE(8);
+    const ihdrType = bytes.subarray(12, 16).toString('ascii');
+    if (ihdrLen !== 13 || ihdrType !== 'IHDR') return false;
+    if (!bytes.subarray(bytes.length - 12).equals(PNG_IEND_TRAILER)) return false;
+    return !IMAGE_POLYGLOT_RE.test(bytes.toString('latin1'));
+  }
+
+  if (mime === 'image/gif') {
+    if (bytes.length < 14) return false;
+    const head = bytes.subarray(0, 6).toString('ascii');
+    if (head !== 'GIF87a' && head !== 'GIF89a') return false;
+    if (bytes[bytes.length - 1] !== 0x3b) return false;
+    return !IMAGE_POLYGLOT_RE.test(bytes.toString('latin1'));
+  }
+
   if (mime === 'image/webp') {
-    if (bytes.length < 12) return false;
-    const riff = Buffer.from(bytes.subarray(0, 4)).toString('ascii');
-    const webp = Buffer.from(bytes.subarray(8, 12)).toString('ascii');
-    return riff === 'RIFF' && webp === 'WEBP';
+    if (bytes.length < 16) return false;
+    const riff = bytes.subarray(0, 4).toString('ascii');
+    const declaredSize = bytes.readUInt32LE(4);
+    const webp = bytes.subarray(8, 12).toString('ascii');
+    if (riff !== 'RIFF' || webp !== 'WEBP') return false;
+    if (declaredSize + 8 !== bytes.length) return false;
+    return !IMAGE_POLYGLOT_RE.test(bytes.toString('latin1'));
   }
+
   if (mime === 'image/avif') {
-    if (bytes.length < 12) return false;
-    const box = Buffer.from(bytes.subarray(4, 12)).toString('ascii');
-    return box === 'ftypavif' || box === 'ftypavis' || box === 'ftypmif1';
+    if (bytes.length < 16) return false;
+    const boxSize = bytes.readUInt32BE(0);
+    const box = bytes.subarray(4, 12).toString('ascii');
+    if (boxSize < 16 || boxSize > bytes.length) return false;
+    if (box !== 'ftypavif' && box !== 'ftypavis' && box !== 'ftypmif1') return false;
+    return !IMAGE_POLYGLOT_RE.test(bytes.toString('latin1'));
   }
+
   if (mime === 'application/pdf') {
-    if (bytes.length < 5) return false;
-    return Buffer.from(bytes.subarray(0, 5)).toString('ascii') === '%PDF-';
+    if (bytes.length < 12) return false;
+    if (bytes.subarray(0, 5).toString('ascii') !== '%PDF-') return false;
+    const tail = bytes.subarray(Math.max(0, bytes.length - 1024)).toString('latin1');
+    if (!tail.includes('%%EOF')) return false;
+    const fullLatin1 = bytes.toString('latin1');
+    if (ACTIVE_PDF_TOKEN_RE.test(fullLatin1)) return false;
+    return true;
   }
+
   return false;
 }
 
@@ -160,17 +222,16 @@ export function isSafeProofUrl(raw: unknown): boolean {
   const lower = trimmed.toLowerCase();
   if (lower.startsWith('data:')) {
     const m = trimmed.match(
-      /^data:(image\/(?:jpeg|jpg|png|webp|gif|avif)|application\/pdf);base64,([a-z0-9+/=\s]+)$/i
+      /^data:(image\/(?:jpeg|jpg|png|webp|gif|avif)|application\/pdf);base64,([A-Za-z0-9+/=\s]+)$/i
     );
     if (!m) return false;
     const mime = m[1].toLowerCase();
     const b64 = m[2].replace(/\s+/g, '');
-    if (!b64) return false;
-    const estimatedBytes = Math.floor((b64.length * 3) / 4);
-    if (estimatedBytes < 4 || estimatedBytes > MAX_PROOF_DECODED_BYTES) return false;
+    if (!b64 || !STRICT_BASE64_RE.test(b64)) return false;
     try {
-      const sampleBytes = Buffer.from(b64.slice(0, 32), 'base64');
-      return matchesExpectedMagicBytes(mime, sampleBytes);
+      const fullBytes = Buffer.from(b64, 'base64');
+      if (fullBytes.length < 4 || fullBytes.length > MAX_PROOF_DECODED_BYTES) return false;
+      return hasExpectedFullStructure(mime, fullBytes);
     } catch {
       return false;
     }
@@ -184,6 +245,167 @@ export function isSafeProofUrl(raw: unknown): boolean {
   } catch {
     return false;
   }
+}
+
+export interface SsrfValidationOptions {
+  requireHttps?: boolean;
+  allowedHostCheck?: (hostname: string) => boolean;
+  lookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+}
+
+export interface ValidatedRemoteTarget {
+  url: URL;
+  pinnedIp: string;
+  ipFamily: 4 | 6;
+}
+
+export async function validateRemoteUrlForFetch(
+  rawUrl: string,
+  options: SsrfValidationOptions = {}
+): Promise<ValidatedRemoteTarget> {
+  const parsed = new URL(rawUrl);
+  const requireHttps = options.requireHttps !== false;
+  if (requireHttps && parsed.protocol !== 'https:') {
+    throw new Error('Solo se permiten destinos HTTPS.');
+  }
+  if (!requireHttps && parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Protocolo no permitido.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Credenciales incrustadas en URL no permitidas.');
+  }
+  if (parsed.port && parsed.port !== '443' && !(parsed.protocol === 'http:' && parsed.port === '80')) {
+    throw new Error('Puerto no permitido.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (isPrivateOrDisallowedHost(host)) {
+    throw new Error('Host privado o no permitido bloqueado.');
+  }
+  if (options.allowedHostCheck && !options.allowedHostCheck(host)) {
+    throw new Error('Dominio fuera de la lista permitida.');
+  }
+
+  const rawHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  const ipKind = net.isIP(rawHost);
+  if (ipKind) {
+    if (isPrivateOrReservedIp(rawHost)) {
+      throw new Error('IP privada o reservada bloqueada.');
+    }
+    return { url: parsed, pinnedIp: rawHost, ipFamily: ipKind === 6 ? 6 : 4 };
+  }
+
+  const lookup =
+    options.lookupFn ||
+    ((h: string) => dns.lookup(h, { all: true, verbatim: true }));
+  const resolved = await lookup(rawHost);
+  if (!resolved.length || resolved.some((r) => isPrivateOrReservedIp(r.address))) {
+    throw new Error('La resolución DNS devolvió una IP privada, reservada o vacía.');
+  }
+  const first = resolved[0];
+  return {
+    url: parsed,
+    pinnedIp: first.address,
+    ipFamily: first.family === 6 ? 6 : 4,
+  };
+}
+
+export async function safeFetchWithRedirectValidation(
+  rawUrl: string,
+  options: SsrfValidationOptions & {
+    maxRedirects?: number;
+    maxBytes?: number;
+    timeoutMs?: number;
+    headers?: Record<string, string>;
+    requestFn?: (
+      target: ValidatedRemoteTarget,
+      headers: Record<string, string>,
+      timeoutMs: number,
+      maxBytes: number
+    ) => Promise<{ status: number; headers: Headers; body: Buffer }>;
+  } = {}
+): Promise<{ status: number; headers: Headers; body: Buffer; finalUrl: string }> {
+  const maxRedirects = options.maxRedirects ?? 3;
+  const maxBytes = options.maxBytes ?? MAX_PROOF_DECODED_BYTES;
+  const timeoutMs = options.timeoutMs ?? 4500;
+  let currentUrl = rawUrl;
+  let previousProtocol: string | null = null;
+
+  const defaultRequest = (
+    target: ValidatedRemoteTarget,
+    headers: Record<string, string>,
+    tMs: number,
+    mBytes: number
+  ) =>
+    new Promise<{ status: number; headers: Headers; body: Buffer }>((resolve, reject) => {
+      const isHttps = target.url.protocol === 'https:';
+      const mod = isHttps ? https : http;
+      const rawHost = target.url.hostname.replace(/^\[|\]$/g, '');
+      const req = mod.request(
+        {
+          protocol: target.url.protocol,
+          hostname: rawHost,
+          port: target.url.port ? Number(target.url.port) : isHttps ? 443 : 80,
+          path: `${target.url.pathname}${target.url.search}`,
+          method: 'GET',
+          headers: { Host: target.url.host, ...headers },
+          timeout: tMs,
+          lookup: (_h, _o, cb) => cb(null, target.pinnedIp, target.ipFamily),
+          ...(isHttps && !net.isIP(rawHost) ? { servername: rawHost } : {}),
+        },
+        (res) => {
+          const outHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (typeof v === 'string') outHeaders.set(k, v);
+            else if (Array.isArray(v)) outHeaders.set(k, v.join(', '));
+          }
+          const status = res.statusCode || 502;
+          if (status >= 300 && status < 400) {
+            res.resume();
+            resolve({ status, headers: outHeaders, body: Buffer.alloc(0) });
+            return;
+          }
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on('data', (chunk: Buffer) => {
+            total += chunk.length;
+            if (total > mBytes) {
+              res.destroy();
+              req.destroy();
+              reject(new Error('Respuesta remota excede el límite permitido.'));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('end', () => resolve({ status, headers: outHeaders, body: Buffer.concat(chunks) }));
+          res.on('error', reject);
+        }
+      );
+      req.on('timeout', () => req.destroy(new Error('Tiempo de espera agotado.')));
+      req.on('error', reject);
+      req.end();
+    });
+
+  const execRequest = options.requestFn || defaultRequest;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const target = await validateRemoteUrlForFetch(currentUrl, options);
+    if (previousProtocol === 'https:' && target.url.protocol !== 'https:') {
+      throw new Error('Degradación de protocolo en redirección bloqueada.');
+    }
+    previousProtocol = target.url.protocol;
+
+    const resp = await execRequest(target, options.headers || {}, timeoutMs, maxBytes);
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get('location');
+      if (!location || hop === maxRedirects) {
+        throw new Error('Demasiadas redirecciones o cabecera Location inválida.');
+      }
+      currentUrl = new URL(location, target.url.toString()).toString();
+      continue;
+    }
+    return { ...resp, finalUrl: target.url.toString() };
+  }
+  throw new Error('Redirección no permitida.');
 }
 
 function writeServerAudit(
@@ -1324,6 +1546,217 @@ export async function executeUpdateProductStockTransaction(
   });
 }
 
+export async function executeCreateDespensaSaleTransaction(
+  db: Firestore,
+  params: {
+    merchantUid: string;
+    actorEmail: string;
+    saleId?: string;
+    saleDoc: Record<string, unknown>;
+    items: Array<{ productId: string; quantity: number; name?: string }>;
+  }
+) {
+  if (!params.merchantUid) throw httpError('Sesión de comercio requerida.', 401);
+  if (!Array.isArray(params.items) || params.items.length === 0 || params.items.length > 40) {
+    throw httpError('Cantidad de productos inválida para venta de despensa (1–40).', 400);
+  }
+
+  const aggregated = new Map<string, { quantity: number; name: string }>();
+  for (const it of params.items) {
+    const pid = String(it?.productId || '').trim();
+    const qty = Math.floor(Number(it?.quantity));
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(pid) || !Number.isInteger(qty) || qty < 1 || qty > 100000) {
+      throw httpError('Producto o cantidad inválida en la venta de despensa.', 400);
+    }
+    const prev = aggregated.get(pid);
+    aggregated.set(pid, {
+      quantity: (prev?.quantity || 0) + qty,
+      name: String(it?.name || prev?.name || 'Producto').slice(0, 120),
+    });
+  }
+
+  const entries = Array.from(aggregated.entries());
+  const cleanSaleId = params.saleId && /^[a-zA-Z0-9_-]{4,128}$/.test(params.saleId) ? params.saleId : undefined;
+
+  return db.runTransaction(async (tx) => {
+    // Phase 1: reads
+    const prodSnaps = await Promise.all(
+      entries.map(([pid]) => tx.get(db.collection('productos_alexpress').doc(pid)))
+    );
+
+    const updates: Array<{ ref: DocumentReference; nextStock: number; nextDisponible: boolean }> = [];
+    for (let i = 0; i < entries.length; i++) {
+      const [pid, meta] = entries[i];
+      const snap = prodSnaps[i];
+      if (!snap.exists) {
+        throw httpError(`El producto "${meta.name}" ya no existe en el catálogo.`, 404);
+      }
+      const pd = snap.data() || {};
+      if (String(pd.vendedor_uid || '') !== params.merchantUid) {
+        throw httpError(`No tienes permiso para descontar inventario de "${meta.name}".`, 403);
+      }
+      const rawStock = Number(pd.stock);
+      if (!Number.isFinite(rawStock) || rawStock < meta.quantity) {
+        throw httpError(
+          `Stock insuficiente para "${meta.name}". Disponible: ${Number.isFinite(rawStock) ? Math.max(0, Math.floor(rawStock)) : 0}, solicitado: ${meta.quantity}.`,
+          409
+        );
+      }
+      const nextStock = Math.max(0, Math.floor(rawStock) - meta.quantity);
+      const isBlocked = pd.bloqueado_admin === true;
+      const approvalStatus = String(pd.estado_aprobacion || 'approved');
+      const isAllowedAvail = !isBlocked && approvalStatus === 'approved' && pd.aprobado_admin !== false;
+      updates.push({
+        ref: db.collection('productos_alexpress').doc(pid),
+        nextStock,
+        nextDisponible: nextStock > 0 && isAllowedAvail ? pd.disponible !== false : false,
+      });
+    }
+
+    // Phase 2: writes
+    const saleRef = cleanSaleId
+      ? db.collection('ventas_despensa').doc(cleanSaleId)
+      : db.collection('ventas_despensa').doc();
+    const safeSaleDoc: Record<string, unknown> = {
+      ...params.saleDoc,
+      vendedor_uid: params.merchantUid,
+      stock_descontado: true,
+      created_at: FieldValue.serverTimestamp(),
+      updated_at: FieldValue.serverTimestamp(),
+    };
+    tx.set(saleRef, safeSaleDoc);
+
+    for (const u of updates) {
+      tx.update(u.ref, {
+        stock: u.nextStock,
+        disponible: u.nextDisponible,
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    writeServerAudit(tx, db, {
+      actorUid: params.merchantUid,
+      actorName: params.actorEmail || 'Comercio',
+      actorRole: 'vendedor',
+      action: 'DESPENSA_VENTA_STOCK_SERVIDOR',
+      targetType: 'venta_despensa',
+      targetId: saleRef.id,
+      details: `Venta POS registrada y stock descontado para ${entries.length} producto(s).`,
+    });
+
+    return { ok: true, saleId: saleRef.id };
+  });
+}
+
+export async function executeConfirmDespensaStockTransaction(
+  db: Firestore,
+  params: {
+    saleId: string;
+    actorUid: string;
+    actorEmail: string;
+    actorKind: 'comprador' | 'vendedor';
+  }
+) {
+  const cleanSaleId = String(params.saleId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanSaleId)) {
+    throw httpError('Identificador de registro inválido.', 400);
+  }
+
+  return db.runTransaction(async (tx) => {
+    const saleRef = db.collection('ventas_despensa').doc(cleanSaleId);
+    const saleSnap = await tx.get(saleRef);
+    if (!saleSnap.exists) throw httpError('El registro de despensa/fiado no existe.', 404);
+    const sale = saleSnap.data() || {};
+
+    if (params.actorKind === 'comprador' && String(sale.comprador_uid || '') !== params.actorUid) {
+      throw httpError('No eres el comprador titular de esta solicitud.', 403);
+    }
+    if (params.actorKind === 'vendedor' && String(sale.vendedor_uid || '') !== params.actorUid) {
+      throw httpError('No eres el comercio propietario de este registro.', 403);
+    }
+
+    const alreadyDeducted = sale.stock_descontado === true;
+    const rawItems = Array.isArray(sale.items) ? (sale.items as Array<Record<string, unknown>>) : [];
+    const sellerUid = String(sale.vendedor_uid || '');
+    const aggregated = new Map<string, { quantity: number; name: string }>();
+
+    if (!alreadyDeducted) {
+      for (const it of rawItems) {
+        const pid = String(it.productId || it.producto_id || '').trim();
+        const qty = Math.floor(Number(it.quantity ?? it.cantidad ?? 0));
+        if (!/^[a-zA-Z0-9_-]{4,128}$/.test(pid) || !Number.isInteger(qty) || qty < 1) continue;
+        const prev = aggregated.get(pid);
+        aggregated.set(pid, {
+          quantity: (prev?.quantity || 0) + qty,
+          name: String(it.name || it.nombre || prev?.name || 'Producto').slice(0, 120),
+        });
+      }
+    }
+
+    const entries = Array.from(aggregated.entries());
+    const prodSnaps = alreadyDeducted
+      ? []
+      : await Promise.all(entries.map(([pid]) => tx.get(db.collection('productos_alexpress').doc(pid))));
+
+    const updates: Array<{ ref: DocumentReference; nextStock: number; nextDisponible: boolean }> = [];
+    for (let i = 0; i < entries.length; i++) {
+      const [pid, meta] = entries[i];
+      const snap = prodSnaps[i];
+      if (!snap.exists) {
+        throw httpError(`El producto "${meta.name}" ya no existe en el catálogo.`, 404);
+      }
+      const pd = snap.data() || {};
+      if (params.actorKind === 'vendedor' && String(pd.vendedor_uid || '') !== sellerUid) continue;
+      const rawStock = Number(pd.stock);
+      if (!Number.isFinite(rawStock) || rawStock < meta.quantity) {
+        throw httpError(`Stock insuficiente para "${meta.name}".`, 409);
+      }
+      const nextStock = Math.max(0, Math.floor(rawStock) - meta.quantity);
+      const isBlocked = pd.bloqueado_admin === true;
+      const approvalStatus = String(pd.estado_aprobacion || 'approved');
+      const isAllowedAvail = !isBlocked && approvalStatus === 'approved' && pd.aprobado_admin !== false;
+      updates.push({
+        ref: db.collection('productos_alexpress').doc(pid),
+        nextStock,
+        nextDisponible: nextStock > 0 && isAllowedAvail ? pd.disponible !== false : false,
+      });
+    }
+
+    // Phase 2: writes
+    const salePatch: Record<string, unknown> = {
+      stock_descontado: true,
+      estado: 'fiado_pendiente',
+      updated_at: FieldValue.serverTimestamp(),
+      ...(params.actorKind === 'comprador'
+        ? { comprador_confirmado: true, comprador_confirmado_at: FieldValue.serverTimestamp() }
+        : { vendedor_confirmado: true, vendedor_confirmado_at: FieldValue.serverTimestamp() }),
+    };
+    tx.update(saleRef, salePatch);
+
+    for (const u of updates) {
+      tx.update(u.ref, {
+        stock: u.nextStock,
+        disponible: u.nextDisponible,
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: params.actorEmail || params.actorKind,
+      actorRole: params.actorKind,
+      action: alreadyDeducted ? 'FIADO_CONFIRMADO_IDEMPOTENTE' : 'FIADO_CONFIRMADO_STOCK_SERVIDOR',
+      targetType: 'venta_despensa',
+      targetId: cleanSaleId,
+      details: alreadyDeducted
+        ? 'Confirmación repetida sin volver a descontar stock.'
+        : `Confirmación de fiado con descuento atómico para ${updates.length} producto(s).`,
+    });
+
+    return { ok: true, saleId: cleanSaleId, alreadyDeducted, updatedProducts: updates.length };
+  });
+}
+
 export function registerPhase2SecurityRoutes(deps: {
   app: Express;
   requireFirebaseAuth: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void>;
@@ -1661,6 +2094,102 @@ export function registerPhase2SecurityRoutes(deps: {
     } catch (err) {
       const e = err as HttpStatusError;
       res.status(e.status || 500).json({ error: e.message || 'No se pudo actualizar stock.' });
+    }
+  });
+
+  // 7) Backend-exclusive audit log ingestion (clients can never write directly to audit_logs)
+  app.post('/api/audit/log', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+
+    const action = String(req.body?.action || '').trim().slice(0, 120);
+    const targetType = String(req.body?.targetType || 'general').trim().slice(0, 60);
+    const targetId = String(req.body?.targetId || '').trim().slice(0, 128);
+    const details = String(req.body?.details || '').trim().slice(0, 900);
+    const actorName = String(req.body?.actorName || req.claims?.email || 'Usuario').trim().slice(0, 100);
+    const requestedRole = String(req.body?.actorRole || '').trim();
+
+    if (action.length < 2) {
+      res.status(400).json({ error: 'Acción de auditoría inválida.' });
+      return;
+    }
+
+    const claims = req.claims || { uid: req.uid! };
+    const isAdmin = isAdminClaimOrBootstrap(claims);
+    let verifiedRole: 'comprador' | 'vendedor' | 'admin' | 'super_admin' = 'comprador';
+    if (isAdmin) {
+      verifiedRole = claims.role === 'super_admin' ? 'super_admin' : 'admin';
+    } else if (requestedRole === 'vendedor') {
+      try {
+        const merchantSnap = await db.collection('comercios_alexpress').doc(req.uid!).get();
+        if (merchantSnap.exists) verifiedRole = 'vendedor';
+      } catch {
+        verifiedRole = 'comprador';
+      }
+    }
+
+    try {
+      const ref = db.collection('audit_logs').doc();
+      await ref.set({
+        actor_uid: req.uid!,
+        actor_nombre: actorName || 'Usuario',
+        actor_rol: verifiedRole,
+        accion: action,
+        objetivo_tipo: targetType,
+        objetivo_id: targetId,
+        detalles: details,
+        created_at: FieldValue.serverTimestamp(),
+      });
+      res.status(201).json({ ok: true, id: ref.id });
+    } catch {
+      res.status(500).json({ error: 'No se pudo registrar el evento de auditoría.' });
+    }
+  });
+
+  // 8) Atomic POS despensa sale creation with backend-only stock deduction
+  app.post('/api/despensa/sales', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const body = (req.body || {}) as {
+      saleId?: string;
+      saleDoc?: Record<string, unknown>;
+      items?: Array<{ productId: string; quantity: number; name?: string }>;
+    };
+    try {
+      const rawDoc = body.saleDoc && typeof body.saleDoc === 'object' ? body.saleDoc : {};
+      // Strip untrusted timestamp/owner keys; server enforces vendedor_uid, stock_descontado, and timestamps.
+      const { created_at: _c, updated_at: _u, vendedor_uid: _v, stock_descontado: _s, ...sanitized } = rawDoc;
+      const outcome = await executeCreateDespensaSaleTransaction(db, {
+        merchantUid: req.uid!,
+        actorEmail: req.claims?.email || 'Comercio',
+        saleId: body.saleId,
+        saleDoc: sanitized,
+        items: Array.isArray(body.items) ? body.items : [],
+      });
+      res.status(201).json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo registrar la venta de despensa.' });
+    }
+  });
+
+  // 9) Atomic Fiado confirmation with backend-only stock deduction (buyer or seller)
+  app.post('/api/despensa/sales/:saleId/confirm-and-deduct', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const saleId = String(req.params.saleId || '').trim();
+    const actorKind = req.body?.actorKind === 'vendedor' ? 'vendedor' : 'comprador';
+    try {
+      const outcome = await executeConfirmDespensaStockTransaction(db, {
+        saleId,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || actorKind,
+        actorKind,
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo confirmar el fiado.' });
     }
   });
 }

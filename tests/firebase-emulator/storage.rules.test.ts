@@ -27,6 +27,7 @@ import { ref, uploadBytes, getBytes, deleteObject } from 'firebase/storage';
 const PROJECT_ID = 'marketplaceomnicanal-storage-test';
 const EMULATOR_HOST = process.env.FIREBASE_STORAGE_EMULATOR_HOST || '';
 const HAS_EMULATOR = Boolean(EMULATOR_HOST);
+const REQUIRE_EMULATOR = process.env.REQUIRE_EMULATOR === 'true';
 
 let testEnv: RulesTestEnvironment;
 
@@ -56,7 +57,11 @@ after(async () => {
 
 function skipIfNoEmulator(t: { skip: (reason: string) => void }): boolean {
   if (!HAS_EMULATOR) {
-    t.skip('FIREBASE_STORAGE_EMULATOR_HOST no está definido (Java/Emulator no disponible en este contenedor).');
+    const msg = 'FIREBASE_STORAGE_EMULATOR_HOST no está definido (Java/Emulator no disponible en este entorno).';
+    if (REQUIRE_EMULATOR) {
+      throw new Error(`REQUIRE_EMULATOR=true: ${msg}`);
+    }
+    t.skip(msg);
     return true;
   }
   return false;

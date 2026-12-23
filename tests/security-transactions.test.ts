@@ -842,7 +842,8 @@ test('Scenario 12: Firestore rules & console.txt completely remove client gemini
   assert.equal(rules.includes("incoming().get('moderado_por_ia', '') == 'gemini'"), false);
   assert.equal(rules.includes("incoming().get('revisado_por_nombre', '') == ''"), true);
   assert.equal(rules.includes("incoming().get('disponible', false) == false"), true);
-  assert.equal(rules.includes("existing().get('estado_aprobacion', 'approved') != 'rejected'"), true);
+  assert.equal(rules.includes("incoming().get('stock', 0) == existing().get('stock', 0)"), true);
+  assert.equal(rules.includes("incoming().get('disponible', false) == existing().get('disponible', false)"), true);
   assert.equal(apiCode.includes("revisado_por_uid: 'gemini-ia'"), false);
   assert.equal(apiCode.includes('PRODUCT_APPROVED_BY_GEMINI_AI'), false);
 });

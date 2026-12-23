@@ -1412,26 +1412,14 @@ service cloud.firestore {
         && incoming().updated_at == request.time
         && (
           (
-            // Stock-only update by non-suspended owner (never reactivates blocked/rejected/pending or zero-stock items)
-            existing().vendedor_uid == request.auth.uid
-            && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
-            && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
-            && existing().get('bloqueado_admin', false) != true
-            && existing().get('estado_aprobacion', 'approved') != 'rejected'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'disponible', 'updated_at'])
-            && incoming().stock is int && incoming().stock >= 0 && incoming().stock <= 1000000
-            && (!('disponible' in incoming().diff(existing()).affectedKeys()) || incoming().disponible is bool)
-            && (
-              (existing().get('estado_aprobacion', 'approved') == 'approved' && existing().get('aprobado_admin', true) == true && incoming().stock > 0)
-              || incoming().get('disponible', false) == false
-            )
-          ) || (
-            // Full merchant edit: locked admin/sales/rating fields; substantive changes ALWAYS require pending_review
+            // Full merchant edit: locked admin/sales/rating/inventory fields; stock and availability changes run exclusively via backend Admin SDK.
+            // Substantive edits ALWAYS require pending_review and force disponible=false.
             existing().vendedor_uid == request.auth.uid
             && existing().get('bloqueado_admin', false) != true
             && isValidProduct(incoming())
             && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
             && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
+            && incoming().get('stock', 0) == existing().get('stock', 0)
             && incoming().get('ventas_totales', 0) == existing().get('ventas_totales', 0)
             && incoming().get('bloqueado_admin', false) == existing().get('bloqueado_admin', false)
             && incoming().get('revisado_por_uid', '') == existing().get('revisado_por_uid', '')
@@ -1453,14 +1441,11 @@ service cloud.firestore {
               || (
                 !incoming().diff(existing()).affectedKeys().hasAny([
                   'nombre', 'descripcion', 'codigo_barras', 'categoria',
-                  'subcategoria', 'foto_url', 'imagen_url'
+                  'subcategoria', 'foto_url', 'imagen_url', 'stock', 'disponible'
                 ])
                 && incoming().get('estado_aprobacion', 'approved') == existing().get('estado_aprobacion', 'approved')
                 && incoming().get('aprobado_admin', false) == existing().get('aprobado_admin', false)
-                && (
-                  (existing().get('estado_aprobacion', 'approved') == 'approved' && existing().get('aprobado_admin', true) == true && incoming().stock > 0)
-                  || incoming().get('disponible', false) == false
-                )
+                && incoming().get('disponible', false) == existing().get('disponible', false)
               )
             )
           ) || (
@@ -1716,21 +1701,10 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(notifId) && (existing().target_uid == request.auth.uid || isAdmin());
     }
 
-    // 12. Immutable Audit Logs (non-admins cannot spoof admin/super_admin actor_rol)
+    // 12. Immutable Audit Logs (backend Admin SDK exclusive writes; admin read-only)
     match /audit_logs/{logId} {
       allow get, list: if isAdmin();
-      allow create: if isSignedIn()
-        && isValidId(logId)
-        && incoming().keys().hasAll(['actor_uid', 'actor_nombre', 'actor_rol', 'accion', 'detalles', 'created_at'])
-        && incoming().actor_uid == request.auth.uid
-        && (
-          isAdmin()
-          || !(incoming().actor_rol in ['admin', 'super_admin', 'sistema_admin'])
-        )
-        && incoming().accion is string && incoming().accion.size() >= 2 && incoming().accion.size() <= 120
-        && incoming().detalles is string && incoming().detalles.size() <= 1000
-        && incoming().created_at == request.time;
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     // 13. Support Live Chats (Buyers & Merchants + Admins)

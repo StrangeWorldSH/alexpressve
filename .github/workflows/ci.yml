@@ -52,7 +52,38 @@ jobs:
       - name: Verify public dist artifact safety
         run: bun run verify:dist
 
-      - name: Emulator test note
+  emulator-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun (single package manager)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - name: Setup Java 17 (Temurin) for Firebase Emulator Suite
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Verify bun.lock and install strictly
         run: |
-          echo "Nota: Las pruebas dinámicas con Firebase Emulator Suite no se ejecutan en este job."
-          echo "Para ejecutarlas localmente o en CI con Java 17+: npx firebase emulators:exec --only firestore,storage \"bun run test:emulator\""
+          if [ ! -f bun.lock ]; then
+            echo "::error::Falta bun.lock en la raíz del repositorio. La instalación reproducible está bloqueada."
+            exit 1
+          fi
+          bun install --frozen-lockfile
+
+      - name: Run Firestore & Storage Rules tests on Firebase Emulator Suite
+        env:
+          REQUIRE_EMULATOR: 'true'
+        run: |
+          npx --yes firebase-tools@13.35.1 emulators:exec --project marketplaceomnicanal-rules-test --only firestore,storage "REQUIRE_EMULATOR=true bun run test:emulator"

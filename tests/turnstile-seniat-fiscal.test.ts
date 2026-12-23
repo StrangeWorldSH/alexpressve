@@ -1270,13 +1270,40 @@ test('Proof URL sanitization: enforces trusted HTTPS storage hosts, magic bytes,
   assert.equal(isSafeProofUrl('https://res.cloudinary.com/demo/image/upload/v1/comprobante.jpg'), true);
   assert.equal(isSafeProofUrl('https://marketplaceomnicanal.firebasestorage.app/o/proof.pdf'), true);
 
-  // Valid raster/PDF data URLs with authentic magic bytes
-  const validPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]).toString('base64');
-  const validJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64');
-  const validPdf = Buffer.from('%PDF-1.4\n%test', 'ascii').toString('base64');
+  // Valid complete minimal raster/PDF data URLs with authentic headers, structures, and trailers
+  const ihdrData = Buffer.alloc(13);
+  ihdrData.writeUInt32BE(1, 0);
+  ihdrData.writeUInt32BE(1, 4);
+  ihdrData[8] = 8; // bit depth
+  ihdrData[9] = 2; // RGB
+  const ihdrChunk = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x0d]),
+    Buffer.from('IHDR', 'ascii'),
+    ihdrData,
+    Buffer.from([0x90, 0x77, 0x53, 0xde]),
+  ]);
+  const iendChunk = Buffer.from([0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+  const validPng = Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    ihdrChunk,
+    iendChunk,
+  ]).toString('base64');
+  const validJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0xff, 0xd9]).toString('base64');
+  const validPdf = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n', 'ascii').toString('base64');
   assert.equal(isSafeProofUrl(`data:image/png;base64,${validPng}`), true);
   assert.equal(isSafeProofUrl(`data:image/jpeg;base64,${validJpg}`), true);
   assert.equal(isSafeProofUrl(`data:application/pdf;base64,${validPdf}`), true);
+
+  // Truncated header-only or polyglot/scripted payloads MUST be rejected
+  const truncatedPng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]).toString('base64');
+  const truncatedJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]).toString('base64');
+  const truncatedPdf = Buffer.from('%PDF-1.4\n%missing-eof', 'ascii').toString('base64');
+  const scriptedPdf = Buffer.from('%PDF-1.4\n/OpenAction << /S /JavaScript /JS (app.alert(1)) >>\n%%EOF', 'ascii').toString('base64');
+  const polyglotJpg = Buffer.concat([
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+    Buffer.from('<script>alert(1)</script>', 'ascii'),
+    Buffer.from([0xff, 0xd9]),
+  ]).toString('base64');
 
   for (const unsafe of [
     '',
@@ -1293,6 +1320,11 @@ test('Proof URL sanitization: enforces trusted HTTPS storage hosts, magic bytes,
     'data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==',
     'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+',
     `data:image/png;base64,${Buffer.from('<script>alert(1)</script>').toString('base64')}`,
+    `data:image/png;base64,${truncatedPng}`,
+    `data:image/jpeg;base64,${truncatedJpg}`,
+    `data:image/jpeg;base64,${polyglotJpg}`,
+    `data:application/pdf;base64,${truncatedPdf}`,
+    `data:application/pdf;base64,${scriptedPdf}`,
     `data:application/pdf;base64,${validPng}`,
     `data:image/png;base64,${Buffer.alloc(380_000, 0x89).toString('base64')}`,
     'ftp://example.com/proof.png',
