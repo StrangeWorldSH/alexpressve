@@ -28,12 +28,10 @@ if (fs.existsSync(tsxCli)) {
     env,
   });
 } else {
-  const npxBin = isWin ? 'npx.cmd' : 'npx';
-  child = spawn(npxBin, ['--yes', 'tsx', 'server.ts'], {
-    stdio: 'inherit',
-    shell: isWin,
-    env,
-  });
+  console.error(
+    '[run-prod] No se encontró tsx en node_modules. Ejecuta "bun install --frozen-lockfile" antes de iniciar el servidor.'
+  );
+  process.exit(1);
 }
 
 child.on('error', (err) => {

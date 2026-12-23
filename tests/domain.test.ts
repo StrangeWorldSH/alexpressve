@@ -197,7 +197,7 @@ test('PowerShell & Android APK build scripts use cross-platform commands and con
 
   const psScript = fs.readFileSync('scripts/build-android-apk.ps1', 'utf8');
   for (const requiredToken of [
-    'npx cap sync android',
+    'bunx cap sync android',
     'android.permission.CAMERA',
     'android.permission.ACCESS_FINE_LOCATION',
     'android.permission.INTERNET',

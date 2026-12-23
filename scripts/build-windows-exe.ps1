@@ -22,20 +22,30 @@ $ErrorActionPreference = 'Stop'
 Write-Host "== AlExpressVE Windows .EXE Builder (Modulo: $Modulo) ==" -ForegroundColor Yellow
 
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  throw "Node.js no esta instalado o no esta en el PATH."
+  throw "Node.js (>=22) no esta instalado o no esta en el PATH (requerido por Vite y Electron Builder)."
 }
-if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
-  throw "npm no esta disponible en el PATH."
+if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
+  throw "Bun 1.4.5 no esta instalado o no esta en el PATH. Instala Bun 1.4.5 antes de continuar."
 }
-
-if (-not (Test-Path "node_modules")) {
-  Write-Host "Instalando dependencias npm base..." -ForegroundColor Cyan
-  npm install
+if (-not (Test-Path "bun.lock")) {
+  throw "Falta bun.lock en la raiz del repositorio. La instalacion reproducible esta bloqueada."
 }
 
-if (-not (Test-Path "node_modules/electron") -or -not (Test-Path "node_modules/electron-builder")) {
-  Write-Host "Instalando Electron y Electron Builder..." -ForegroundColor Cyan
-  npm install -D electron electron-builder
+$bunVersion = (bun --version).Trim()
+if ($bunVersion -ne "1.4.5") {
+  Write-Warning "Se recomienda Bun 1.4.5 para coincidir con bun.lock/CI/Render (version detectada: $bunVersion)."
+}
+
+Write-Host "Instalando dependencias de forma reproducible (bun install --frozen-lockfile)..." -ForegroundColor Cyan
+bun install --frozen-lockfile
+if ($LASTEXITCODE -ne 0) {
+  throw "bun install --frozen-lockfile fallo (codigo $LASTEXITCODE). Revisa que bun.lock coincida con package.json."
+}
+
+$hasLocalElectron = (Test-Path "node_modules/electron") -and (Test-Path "node_modules/electron-builder")
+$hasGlobalBuilder = $null -ne (Get-Command electron-builder -ErrorAction SilentlyContinue)
+if (-not $hasLocalElectron -and -not $hasGlobalBuilder) {
+  throw "Electron y electron-builder no estan instalados. Para evitar instalaciones improvisadas que alteren bun.lock, instalalos de forma fijada con 'bun add -d -E electron@<version> electron-builder@<version>' (y versiona bun.lock) o ten electron-builder disponible globalmente."
 }
 
 $logoJpeg = "public/assets/aistudio/favicon_36039323.jpeg"
@@ -70,10 +80,26 @@ $env:VITE_API_BASE_URL = $ApiBaseUrl
 $env:VITE_PUBLIC_WEB_URL = $ApiBaseUrl
 
 Write-Host "Compilando bundle Vite produccion para modulo '$Modulo'..." -ForegroundColor Cyan
-npm run build
+bun run build
+if ($LASTEXITCODE -ne 0) {
+  throw "bun run build fallo (codigo $LASTEXITCODE)."
+}
+
+Write-Host "Verificando seguridad del artefacto publico dist/..." -ForegroundColor Cyan
+bun run verify:dist
+if ($LASTEXITCODE -ne 0) {
+  throw "bun run verify:dist detecto problemas en dist/ (codigo $LASTEXITCODE)."
+}
 
 $targets = if ($Target -eq 'both') { @('nsis', 'portable') } else { @($Target) }
 Write-Host "Empaquetando instalador Windows (.exe)..." -ForegroundColor Cyan
-npx electron-builder --win $targets
+if ($hasLocalElectron) {
+  bunx electron-builder --win $targets
+} else {
+  electron-builder --win $targets
+}
+if ($LASTEXITCODE -ne 0) {
+  throw "electron-builder fallo (codigo $LASTEXITCODE)."
+}
 
 Write-Host "Compilacion .exe finalizada. Revisa la carpeta ./release-exe/" -ForegroundColor Green

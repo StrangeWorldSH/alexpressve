@@ -2,20 +2,21 @@ import React, { useEffect, useRef, useState } from 'react';
 import { RefreshCw, ShieldCheck } from 'lucide-react';
 
 export const TURNSTILE_SITE_KEY = '0x4AAAAAAG2iseUbkhi2g8ma';
+const TURNSTILE_SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+
+interface TurnstileRenderOptions {
+  sitekey: string;
+  action?: string;
+  theme?: 'light' | 'dark' | 'auto';
+  size?: 'normal' | 'compact' | 'flexible';
+  callback?: (token: string) => void;
+  'expired-callback'?: () => void;
+  'timeout-callback'?: () => void;
+  'error-callback'?: (errorCode?: string | number) => boolean | void;
+}
 
 interface TurnstileApi {
-  render: (
-    container: HTMLElement,
-    options: {
-      sitekey: string;
-      action?: string;
-      theme?: 'light' | 'dark' | 'auto';
-      size?: 'normal' | 'compact' | 'flexible';
-      callback?: (token: string) => void;
-      'expired-callback'?: () => void;
-      'error-callback'?: () => void;
-    }
-  ) => string;
+  render: (container: HTMLElement, options: TurnstileRenderOptions) => string;
   reset: (widgetId?: string) => void;
   remove: (widgetId?: string) => void;
 }
@@ -26,6 +27,28 @@ declare global {
   }
 }
 
+let turnstileScriptPromise: Promise<TurnstileApi> | null = null;
+
+function describeTurnstileClientError(errorCode?: string | number): string {
+  const code = String(errorCode ?? '').trim();
+  if (!code) {
+    return 'La verificación CAPTCHA falló. Presiona "Recargar" e intenta de nuevo.';
+  }
+  if (code === '110200') {
+    return 'Este dominio no está autorizado en el widget de Cloudflare Turnstile (código 110200). Contacta al administrador.';
+  }
+  if (code === '110100' || code === '110110') {
+    return `La clave pública del widget Turnstile es inválida o no está activa (código ${code}).`;
+  }
+  if (code === '200100') {
+    return 'La hora de tu dispositivo está desfasada (código 200100). Ajústala y recarga el desafío.';
+  }
+  if (code === '400020' || code === '400070') {
+    return `El desafío Turnstile no está habilitado para este sitio (código ${code}).`;
+  }
+  return `La verificación CAPTCHA falló (código ${code}). Presiona "Recargar" e intenta de nuevo.`;
+}
+
 function ensureTurnstileScriptLoaded(): Promise<TurnstileApi> {
   if (typeof window === 'undefined') {
     return Promise.reject(new Error('Window no disponible'));
@@ -33,44 +56,85 @@ function ensureTurnstileScriptLoaded(): Promise<TurnstileApi> {
   if (window.turnstile) {
     return Promise.resolve(window.turnstile);
   }
+  if (turnstileScriptPromise) {
+    return turnstileScriptPromise;
+  }
 
-  return new Promise((resolve, reject) => {
-    const existing = document.querySelector<HTMLScriptElement>(
-      'script[src*="challenges.cloudflare.com/turnstile/v0/api.js"]'
-    );
+  turnstileScriptPromise = new Promise<TurnstileApi>((resolve, reject) => {
     let settled = false;
-    const timeoutId = window.setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        reject(new Error('Tiempo de espera agotado al cargar Cloudflare Turnstile.'));
+    let pollId: number | null = null;
+    let timeoutId: number | null = null;
+    let scriptEl: HTMLScriptElement | null = null;
+
+    const cleanup = () => {
+      if (pollId !== null) {
+        window.clearInterval(pollId);
+        pollId = null;
       }
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      if (scriptEl) {
+        scriptEl.removeEventListener('load', onLoad);
+        scriptEl.removeEventListener('error', onError);
+      }
+    };
+
+    const fail = (message: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      // Reset cached promise so user can retry loading after transient network issues.
+      turnstileScriptPromise = null;
+      reject(new Error(message));
+    };
+
+    const succeed = () => {
+      if (settled || !window.turnstile) return;
+      settled = true;
+      cleanup();
+      resolve(window.turnstile);
+    };
+
+    const onLoad = () => {
+      if (window.turnstile) {
+        succeed();
+      }
+    };
+
+    const onError = () => {
+      fail('No se pudo cargar el script de verificación Cloudflare Turnstile.');
+    };
+
+    timeoutId = window.setTimeout(() => {
+      fail('Tiempo de espera agotado al cargar Cloudflare Turnstile.');
     }, 10000);
 
-    const pollInterval = window.setInterval(() => {
-      if (window.turnstile && !settled) {
-        settled = true;
-        window.clearTimeout(timeoutId);
-        window.clearInterval(pollInterval);
-        resolve(window.turnstile);
-      }
-    }, 120);
-
-    if (!existing) {
-      const script = document.createElement('script');
-      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-      script.async = true;
-      script.defer = true;
-      script.onerror = () => {
-        if (!settled) {
-          settled = true;
-          window.clearTimeout(timeoutId);
-          window.clearInterval(pollInterval);
-          reject(new Error('No se pudo cargar el script de verificación Cloudflare Turnstile.'));
-        }
-      };
-      document.head.appendChild(script);
+    scriptEl = document.querySelector<HTMLScriptElement>(
+      'script[src*="challenges.cloudflare.com/turnstile/v0/api.js"]'
+    );
+    if (!scriptEl) {
+      scriptEl = document.createElement('script');
+      scriptEl.src = TURNSTILE_SCRIPT_SRC;
+      scriptEl.async = true;
+      scriptEl.defer = true;
+      scriptEl.addEventListener('load', onLoad);
+      scriptEl.addEventListener('error', onError);
+      document.head.appendChild(scriptEl);
+    } else {
+      scriptEl.addEventListener('load', onLoad);
+      scriptEl.addEventListener('error', onError);
     }
+
+    pollId = window.setInterval(() => {
+      if (window.turnstile) {
+        succeed();
+      }
+    }, 150);
   });
+
+  return turnstileScriptPromise;
 }
 
 interface TurnstileCaptchaProps {
@@ -96,6 +160,7 @@ export const TurnstileCaptcha: React.FC<TurnstileCaptchaProps> = ({
   label = 'Verificación humana obligatoria (Cloudflare)',
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const hostNodeRef = useRef<HTMLDivElement | null>(null);
   const widgetIdRef = useRef<string | null>(null);
   const callbackRef = useRef(onTokenChange);
   callbackRef.current = onTokenChange;
@@ -107,19 +172,33 @@ export const TurnstileCaptcha: React.FC<TurnstileCaptchaProps> = ({
     let active = true;
     setLoadError(null);
 
+    const mountContainer = containerRef.current;
+    if (!mountContainer) return;
+
     ensureTurnstileScriptLoaded()
       .then((api) => {
         if (!active || !containerRef.current) return;
+
+        // Safely tear down any previous widget via Turnstile API before detaching its dedicated host node.
         if (widgetIdRef.current) {
           try {
             api.remove(widgetIdRef.current);
           } catch {
-            // ignore cleanup errors
+            // ignore cleanup errors from already detached iframe
           }
           widgetIdRef.current = null;
         }
-        containerRef.current.innerHTML = '';
-        widgetIdRef.current = api.render(containerRef.current, {
+        if (hostNodeRef.current && hostNodeRef.current.parentNode === containerRef.current) {
+          containerRef.current.removeChild(hostNodeRef.current);
+          hostNodeRef.current = null;
+        }
+
+        const hostNode = document.createElement('div');
+        hostNode.className = 'w-full flex justify-center';
+        containerRef.current.appendChild(hostNode);
+        hostNodeRef.current = hostNode;
+
+        widgetIdRef.current = api.render(hostNode, {
           sitekey: TURNSTILE_SITE_KEY,
           action,
           theme: 'light',
@@ -132,11 +211,18 @@ export const TurnstileCaptcha: React.FC<TurnstileCaptchaProps> = ({
           'expired-callback': () => {
             if (!active) return;
             callbackRef.current('');
+            setLoadError('El desafío CAPTCHA expiró. Completa la verificación nuevamente.');
           },
-          'error-callback': () => {
+          'timeout-callback': () => {
             if (!active) return;
             callbackRef.current('');
-            setLoadError('La verificación CAPTCHA falló. Presiona "Recargar" e intenta de nuevo.');
+            setLoadError('El desafío CAPTCHA tardó demasiado. Presiona "Recargar" e intenta de nuevo.');
+          },
+          'error-callback': (errorCode?: string | number) => {
+            if (!active) return true;
+            callbackRef.current('');
+            setLoadError(describeTurnstileClientError(errorCode));
+            return true;
           },
         });
       })
@@ -151,18 +237,25 @@ export const TurnstileCaptcha: React.FC<TurnstileCaptchaProps> = ({
 
     return () => {
       active = false;
-      if (widgetIdRef.current && window.turnstile) {
+      const widgetId = widgetIdRef.current;
+      const hostNode = hostNodeRef.current;
+      widgetIdRef.current = null;
+      hostNodeRef.current = null;
+
+      if (widgetId && window.turnstile) {
         try {
-          window.turnstile.remove(widgetIdRef.current);
+          window.turnstile.remove(widgetId);
         } catch {
-          // ignore remove error
+          // ignore remove error when Cloudflare iframe was still initializing
         }
-        widgetIdRef.current = null;
+      }
+      if (hostNode && hostNode.parentNode) {
+        hostNode.parentNode.removeChild(hostNode);
       }
     };
   }, [action, reloadTick]);
 
-  // Reset single-use token whenever parent increments resetNonce after a form submit attempt
+  // Reset single-use token whenever parent increments resetNonce after a form submit attempt.
   useEffect(() => {
     if (resetNonce <= 0) return;
     callbackRef.current('');
@@ -197,7 +290,10 @@ export const TurnstileCaptcha: React.FC<TurnstileCaptchaProps> = ({
         </button>
       </div>
 
-      <div ref={containerRef} className="min-h-[65px] flex items-center justify-center" />
+      <div
+        ref={containerRef}
+        className="w-full min-w-[260px] min-h-[65px] flex items-center justify-center"
+      />
 
       {loadError && (
         <p className="text-[11px] font-semibold text-rose-700">{loadError}</p>

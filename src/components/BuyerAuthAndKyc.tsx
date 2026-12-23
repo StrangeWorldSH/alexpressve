@@ -1455,9 +1455,19 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                         />
                       </div>
 
+                      {!regCaptchaToken && (
+                        <TurnstileCaptcha
+                          action="signup_buyer"
+                          token={regCaptchaToken}
+                          onTokenChange={setRegCaptchaToken}
+                          resetNonce={regCaptchaReset}
+                          label="Renueva la verificación Cloudflare antes de finalizar"
+                        />
+                      )}
+
                       <button
                         type="submit"
-                        disabled={busy}
+                        disabled={busy || !regCaptchaToken}
                         className="w-full py-3 rounded-xl aev-btn-dark text-sm inline-flex items-center justify-center gap-2 disabled:opacity-50 cursor-pointer"
                       >
                         {busy ? (

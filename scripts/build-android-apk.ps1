@@ -21,20 +21,54 @@ $ErrorActionPreference = 'Stop'
 Write-Host "== AlExpressVE APK Builder (Modulo: $Modulo) ==" -ForegroundColor Yellow
 
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  throw "Node.js no esta instalado o no esta en el PATH."
+  throw "Node.js (>=22) no esta instalado o no esta en el PATH (requerido por Vite y Capacitor CLI)."
 }
-if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
-  throw "npm no esta disponible en el PATH."
+if (-not (Get-Command bun -ErrorAction SilentlyContinue)) {
+  throw "Bun 1.4.5 no esta instalado o no esta en el PATH. Instala Bun 1.4.5 antes de continuar."
 }
-
-if (-not (Test-Path "node_modules")) {
-  Write-Host "Instalando dependencias npm base..." -ForegroundColor Cyan
-  npm install
+if (-not (Test-Path "bun.lock")) {
+  throw "Falta bun.lock en la raiz del repositorio. La instalacion reproducible esta bloqueada."
 }
 
-if (-not (Test-Path "node_modules/@capacitor/android") -or -not (Test-Path "node_modules/@capacitor/geolocation") -or -not (Test-Path "node_modules/@capacitor/camera") -or -not (Test-Path "node_modules/@capacitor/app") -or -not (Test-Path "node_modules/@capacitor/push-notifications")) {
-  Write-Host "Instalando Capacitor Core, CLI, Android y plugins nativos (incluyendo PushNotifications)..." -ForegroundColor Cyan
-  npm install @capacitor/core @capacitor/cli @capacitor/android @capacitor/geolocation @capacitor/camera @capacitor/app @capacitor/push-notifications
+$bunVersion = (bun --version).Trim()
+if ($bunVersion -ne "1.4.5") {
+  Write-Warning "Se recomienda Bun 1.4.5 para coincidir con bun.lock/CI/Render (version detectada: $bunVersion)."
+}
+
+Write-Host "Instalando dependencias de forma reproducible (bun install --frozen-lockfile)..." -ForegroundColor Cyan
+bun install --frozen-lockfile
+if ($LASTEXITCODE -ne 0) {
+  throw "bun install --frozen-lockfile fallo (codigo $LASTEXITCODE). Revisa que bun.lock coincida con package.json."
+}
+
+$requiredCapacitor = @(
+  "@capacitor/core",
+  "@capacitor/cli",
+  "@capacitor/android",
+  "@capacitor/geolocation",
+  "@capacitor/camera",
+  "@capacitor/app",
+  "@capacitor/push-notifications"
+)
+$pkgJson = Get-Content "package.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+$lockText = Get-Content "bun.lock" -Raw -Encoding UTF8
+foreach ($capPkg in $requiredCapacitor) {
+  $depVer = $null
+  if ($pkgJson.dependencies -and $pkgJson.dependencies.PSObject.Properties[$capPkg]) {
+    $depVer = [string]$pkgJson.dependencies.$capPkg
+  } elseif ($pkgJson.devDependencies -and $pkgJson.devDependencies.PSObject.Properties[$capPkg]) {
+    $depVer = [string]$pkgJson.devDependencies.$capPkg
+  }
+  if (-not $depVer -or ($depVer -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')) {
+    throw "El paquete $capPkg debe estar declarado con version semver exacta en package.json (actual: $depVer)."
+  }
+  if ($lockText -notmatch ('"' + [regex]::Escape($capPkg) + '"')) {
+    throw "El paquete $capPkg no esta registrado en bun.lock."
+  }
+  $pkgPath = Join-Path "node_modules" ($capPkg -replace '/', [IO.Path]::DirectorySeparatorChar)
+  if (-not (Test-Path $pkgPath)) {
+    throw "El paquete $capPkg no esta instalado en node_modules despues de bun install --frozen-lockfile."
+  }
 }
 
 $env:VITE_DEFAULT_MODULE = $Modulo
@@ -42,11 +76,23 @@ $env:VITE_API_BASE_URL = $ApiBaseUrl
 $env:VITE_PUBLIC_WEB_URL = $ApiBaseUrl
 
 Write-Host "Compilando bundle Vite produccion para modulo '$Modulo'..." -ForegroundColor Cyan
-npm run build
+bun run build
+if ($LASTEXITCODE -ne 0) {
+  throw "bun run build fallo (codigo $LASTEXITCODE)."
+}
+
+Write-Host "Verificando seguridad del artefacto publico dist/..." -ForegroundColor Cyan
+bun run verify:dist
+if ($LASTEXITCODE -ne 0) {
+  throw "bun run verify:dist detecto problemas en dist/ (codigo $LASTEXITCODE)."
+}
 
 if (-not (Test-Path "android")) {
   Write-Host "Creando proyecto nativo android/ con Capacitor..." -ForegroundColor Cyan
-  npx cap add android
+  bunx cap add android
+  if ($LASTEXITCODE -ne 0) {
+    throw "bunx cap add android fallo (codigo $LASTEXITCODE)."
+  }
 }
 
 if ((Test-Path "google-services.json") -and (Test-Path "android/app")) {
@@ -54,7 +100,10 @@ if ((Test-Path "google-services.json") -and (Test-Path "android/app")) {
   Write-Host "Archivo google-services.json copiado en android/app/google-services.json." -ForegroundColor Green
 }
 
-npx cap sync android
+bunx cap sync android
+if ($LASTEXITCODE -ne 0) {
+  throw "bunx cap sync android fallo (codigo $LASTEXITCODE)."
+}
 
 $manifestPath = "android/app/src/main/AndroidManifest.xml"
 if (Test-Path $manifestPath) {

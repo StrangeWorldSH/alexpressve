@@ -2894,6 +2894,13 @@ async function createApp() {
       return;
     }
     const requestedAction = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
+    if (!requestedAction) {
+      res.status(400).json({
+        ok: false,
+        error: 'Se requiere especificar la acción de verificación CAPTCHA.',
+      });
+      return;
+    }
     if (requestedAction === 'signup_buyer' || requestedAction === 'signup_merchant') {
       res.status(400).json({
         ok: false,
@@ -4653,10 +4660,19 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
       },
       async markUsed(tokenHash: string, nowMs = Date.now()): Promise<void> {
         await fallback.markUsed(tokenHash, nowMs);
-        await db.collection('turnstile_tokens_usados').doc(tokenHash).set({
-          expires_at_ms: nowMs + 5 * 60 * 1000,
-          created_at: FieldValue.serverTimestamp(),
-        });
+        try {
+          await db.collection('turnstile_tokens_usados').doc(tokenHash).create({
+            expires_at_ms: nowMs + 5 * 60 * 1000,
+            created_at: FieldValue.serverTimestamp(),
+          });
+        } catch (err) {
+          const code = (err as { code?: number | string })?.code;
+          const msg = err instanceof Error ? err.message : '';
+          if (code === 6 || code === 'already-exists' || msg.includes('ALREADY_EXISTS')) {
+            return;
+          }
+          throw err;
+        }
       },
     };
   }
@@ -4847,16 +4863,38 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
   });
 
   app.get('/api/fiscal/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const isProd = process.env.NODE_ENV === 'production';
     const hasSecret = Boolean((process.env.TURNSTILE_SECRET || '').trim());
     const configuredHostnames = parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES);
     const hasHmac = (process.env.IDENTITY_HMAC_SECRET || '').trim().length >= 16;
     const adminState = getFirebaseAdmin();
+    const turnstileHostnamesConfigured = configuredHostnames.length > 0;
+    const turnstileReady = hasSecret && (!isProd || turnstileHostnamesConfigured);
+    const backendConfigComplete =
+      hasSecret && turnstileHostnamesConfigured && hasHmac && adminState.configured;
+    const registrationReady = turnstileReady && hasHmac && adminState.configured;
+    const missingComponents: string[] = [];
+    if (!hasSecret) missingComponents.push('turnstile_secret');
+    if (!turnstileHostnamesConfigured) missingComponents.push('turnstile_hostnames');
+    if (!hasHmac) missingComponents.push('identity_hmac_secret');
+    if (!adminState.configured) missingComponents.push('firebase_admin_credentials');
+
     res.json({
+      environment: isProd ? 'production' : 'development',
       turnstileConfigured: hasSecret,
-      turnstileHostnamesConfigured: configuredHostnames.length > 0,
+      turnstileHostnamesConfigured,
+      turnstileHostnamesCount: configuredHostnames.length,
+      turnstileHostnamesSeparator: ',',
+      turnstileReady,
       identityHmacConfigured: hasHmac,
       firebaseAdminConfigured: adminState.configured,
       globalTurnstileReplayBacked: adminState.configured,
+      registrationReady,
+      backendConfigComplete,
+      fiscalIntegrationAvailable: false,
+      fiscalManualReviewAvailable: adminState.configured && hasHmac,
+      missingComponents,
       automatedSeniatLookupEnabled: false,
       manualAdminRifReviewOnly: true,
       seniat: SENIAT_REGULATORY_BASELINE,
@@ -8145,7 +8183,19 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AlExpressVE server listening on http://localhost:${PORT}`);
+    console.log(`AlExpressVE server listening on http://localhost:${PORT} (env=${isProd ? 'production' : 'development'})`);
+    const missing: string[] = [];
+    if (!(process.env.TURNSTILE_SECRET || '').trim()) missing.push('TURNSTILE_SECRET');
+    if (parseAllowedHostnames(process.env.TURNSTILE_HOSTNAMES).length === 0) missing.push('TURNSTILE_HOSTNAMES');
+    if ((process.env.IDENTITY_HMAC_SECRET || '').trim().length < 16) missing.push('IDENTITY_HMAC_SECRET');
+    if (!getFirebaseAdmin().configured) missing.push('FIREBASE_ADMIN_CREDENTIALS');
+    if (missing.length > 0) {
+      console.warn(
+        `[startup] Configuración incompleta (valores ocultos): faltan ${missing.join(', ')}. Las rutas protegidas de registro y revisión fiscal permanecerán en modo fail-closed.`
+      );
+    } else {
+      console.log('[startup] Configuración crítica de Turnstile, HMAC y Firebase Admin detectada.');
+    }
   });
 }
 

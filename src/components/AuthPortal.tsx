@@ -1251,9 +1251,19 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                             />
                           </div>
 
+                          {!regCaptchaToken && (
+                            <TurnstileCaptcha
+                              action="signup_merchant"
+                              token={regCaptchaToken}
+                              onTokenChange={setRegCaptchaToken}
+                              resetNonce={regCaptchaReset}
+                              label="Renueva la verificación Cloudflare antes de finalizar"
+                            />
+                          )}
+
                           <button
                             type="submit"
-                            disabled={regLoading}
+                            disabled={regLoading || !regCaptchaToken}
                             className="w-full py-3 aev-btn-primary text-sm flex items-center justify-center gap-2 disabled:opacity-60"
                           >
                             {regLoading && <Loader2 className="w-4 h-4 animate-spin" />}

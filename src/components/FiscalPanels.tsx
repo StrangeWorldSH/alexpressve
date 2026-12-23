@@ -25,10 +25,20 @@ function formatUsd(value: number): string {
 }
 
 export interface FiscalStatusSnapshot {
+  environment?: 'production' | 'development';
   turnstileConfigured: boolean;
   turnstileHostnamesConfigured: boolean;
+  turnstileHostnamesCount?: number;
+  turnstileHostnamesSeparator?: string;
+  turnstileReady?: boolean;
   identityHmacConfigured?: boolean;
   firebaseAdminConfigured?: boolean;
+  globalTurnstileReplayBacked?: boolean;
+  registrationReady?: boolean;
+  backendConfigComplete?: boolean;
+  fiscalIntegrationAvailable?: boolean;
+  fiscalManualReviewAvailable?: boolean;
+  missingComponents?: string[];
   automatedSeniatLookupEnabled?: boolean;
   manualAdminRifReviewOnly?: boolean;
   seniat?: {
@@ -496,6 +506,12 @@ export const AdminFiscalPanel: React.FC<{
           </p>
           <p className="text-[11px] text-slate-600">
             Site Key activa: <span className="font-mono">0x4AAAAAAG2iseUbkhi2g8ma</span>.
+            {typeof status?.turnstileHostnamesCount === 'number'
+              ? ` Hostnames autorizados: ${status.turnstileHostnamesCount}.`
+              : ''}
+            {status?.missingComponents && status.missingComponents.length > 0
+              ? ` Pendiente: ${status.missingComponents.join(', ')}.`
+              : ''}
           </p>
         </div>
 

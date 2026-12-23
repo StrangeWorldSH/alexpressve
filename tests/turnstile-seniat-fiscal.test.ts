@@ -516,3 +516,111 @@ test('Security hygiene: no legacy HTTP SENIAT XML polling, no Turnstile offline 
   assert.ok(rules.includes('match /documentos_fiscales/{docId}'));
   assert.ok(rules.includes('match /auditoria_fiscal_rif/{auditId}'));
 });
+
+test('Turnstile hostnames: parses all 7 configured production/preview domains via comma separator', () => {
+  const raw = [
+    'ais-dev-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app',
+    'ais-pre-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app',
+    'alexpressve-backend.onrender.com',
+    'localhost',
+    'marketplaceomnicanal.firebaseapp.com',
+    'marketplaceomnicanal.web.app',
+    'strangeworldsh.github.io',
+  ].join(', ');
+
+  const parsed = parseAllowedHostnames(raw);
+  assert.deepEqual(parsed, [
+    'ais-dev-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app',
+    'ais-pre-myc6no4m3f2fdl7kgh2yne-95490061090.us-west2.run.app',
+    'alexpressve-backend.onrender.com',
+    'localhost',
+    'marketplaceomnicanal.firebaseapp.com',
+    'marketplaceomnicanal.web.app',
+    'strangeworldsh.github.io',
+  ]);
+
+  // Wildcards and semicolon-joined strings must not broaden allowlist
+  assert.deepEqual(parseAllowedHostnames('*.github.io, strangeworldsh.github.io'), [
+    'strangeworldsh.github.io',
+  ]);
+  assert.deepEqual(parseAllowedHostnames('localhost;strangeworldsh.github.io'), []);
+});
+
+test('Turnstile widget, OTP renewal, diagnostic endpoint, and Render/Bun/Capacitor config hygiene', () => {
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  assert.ok(serverSrc.includes("turnstileHostnamesSeparator: ','"));
+  assert.ok(serverSrc.includes('turnstileReady,'));
+  assert.ok(serverSrc.includes('backendConfigComplete,'));
+  assert.ok(serverSrc.includes('registrationReady,'));
+  assert.ok(serverSrc.includes('fiscalIntegrationAvailable: false'));
+  assert.ok(serverSrc.includes('missingComponents,'));
+  assert.ok(serverSrc.includes("res.setHeader('Cache-Control', 'no-store')"));
+  assert.ok(serverSrc.includes('Se requiere especificar la acción de verificación CAPTCHA.'));
+  assert.ok(serverSrc.includes("db.collection('turnstile_tokens_usados').doc(tokenHash).create("));
+  assert.ok(serverSrc.includes('app.listen(PORT, \'0.0.0.0\''));
+  // Ensure /api/fiscal/status never returns secret values
+  const statusStart = serverSrc.indexOf("app.get('/api/fiscal/status'");
+  const statusEnd = serverSrc.indexOf('app.post(\'/api/fiscal/merchant/resubmit-rif\'');
+  const statusBlock = serverSrc.slice(statusStart, statusEnd);
+  assert.ok(!/res\.json\(\{[^}]*TURNSTILE_SECRET[^}]*\}\)/s.test(statusBlock));
+  assert.ok(!statusBlock.includes('configuredHostnames,'));
+  assert.ok(!statusBlock.includes('IDENTITY_HMAC_SECRET,'));
+
+  const widgetSrc = fs.readFileSync('src/components/TurnstileCaptcha.tsx', 'utf8');
+  assert.ok(widgetSrc.includes('turnstileScriptPromise'));
+  assert.ok(widgetSrc.includes("'timeout-callback'"));
+  assert.ok(widgetSrc.includes('110200'));
+  assert.ok(!widgetSrc.includes("innerHTML = ''"));
+
+  const buyerAuthSrc = fs.readFileSync('src/components/BuyerAuthAndKyc.tsx', 'utf8');
+  assert.ok(buyerAuthSrc.includes('!regCaptchaToken && ('));
+  assert.ok(buyerAuthSrc.includes('disabled={busy || !regCaptchaToken}'));
+
+  const merchantAuthSrc = fs.readFileSync('src/components/AuthPortal.tsx', 'utf8');
+  assert.ok(merchantAuthSrc.includes('!regCaptchaToken && ('));
+  assert.ok(merchantAuthSrc.includes('disabled={regLoading || !regCaptchaToken}'));
+
+  const runProdSrc = fs.readFileSync('scripts/run-prod.mjs', 'utf8');
+  assert.ok(!runProdSrc.includes('--yes'));
+  assert.ok(runProdSrc.includes('bun install --frozen-lockfile'));
+
+  assert.equal(fs.readFileSync('.bun-version', 'utf8').trim(), '1.4.5');
+  const renderYaml = fs.readFileSync('render.yaml', 'utf8');
+  assert.ok(renderYaml.includes('BUN_VERSION'));
+  assert.ok(renderYaml.includes('bun install --frozen-lockfile'));
+  assert.ok(renderYaml.includes('FIREBASE_SERVICE_ACCOUNT_JSON'));
+
+  const apkPs1 = fs.readFileSync('scripts/build-android-apk.ps1', 'utf8');
+  assert.ok(!/\bnpm\s+install\b/i.test(apkPs1));
+  assert.ok(apkPs1.includes('bun install --frozen-lockfile'));
+  assert.ok(apkPs1.includes('bun run verify:dist'));
+  assert.ok(apkPs1.includes('bunx cap sync android'));
+
+  const exePs1 = fs.readFileSync('scripts/build-windows-exe.ps1', 'utf8');
+  assert.ok(!/\bnpm\s+install\b/i.test(exePs1));
+  assert.ok(exePs1.includes('bun install --frozen-lockfile'));
+  assert.ok(exePs1.includes('bun run verify:dist'));
+  assert.ok(exePs1.includes('electron-builder'));
+
+  // Exact semver pinning for all 7 Capacitor packages in package.json & bun.lock
+  const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+  const allDeps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+  const lockTxt = fs.readFileSync('bun.lock', 'utf8');
+  const exactSemver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+  for (const name of [
+    '@capacitor/core',
+    '@capacitor/cli',
+    '@capacitor/android',
+    '@capacitor/geolocation',
+    '@capacitor/camera',
+    '@capacitor/app',
+    '@capacitor/push-notifications',
+  ]) {
+    assert.ok(exactSemver.test(String(allDeps[name] || '')), `${name} must have exact semver`);
+    assert.ok(lockTxt.includes(`"${name}"`), `${name} must be present in bun.lock`);
+  }
+  assert.ok(lockTxt.includes('"name": "alexpressve"'), 'bun.lock workspace name must match package.json');
+  assert.ok(lockTxt.includes('"minimatch": "11.0.21"'));
+  assert.ok(lockTxt.includes('"websocket-driver": "0.8.3"'));
+});
+
