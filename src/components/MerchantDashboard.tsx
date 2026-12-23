@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MotionConfig } from 'motion/react';
 import {
   AlertCircle,
@@ -74,15 +74,37 @@ import type {
   SupportTicketMessage,
 } from '../types';
 import { AlExpressLogoMark } from './AlExpressLogoMark';
-import { DeliveryProofModal } from './DeliveryProofModal';
-import { DespensaPanel } from './DespensaPanel';
-import { MerchantFiscalPanel } from './FiscalPanels';
-import { IdentityVerificationPanel } from './IdentityVerificationPanel';
-import { MerchantMessagingPanel } from './MerchantMessagingPanel';
-import { ProductStudio } from './ProductStudio';
-import { SettingsView, type SettingsTab } from './SettingsView';
-import { VenezuelaMapPicker } from './VenezuelaMapPicker';
+import type { SettingsTab } from './SettingsView';
 import { VerificationBadge } from './VerificationBadge';
+
+const DeliveryProofModal = lazy(() =>
+  import('./DeliveryProofModal').then((m) => ({ default: m.DeliveryProofModal }))
+);
+const DespensaPanel = lazy(() =>
+  import('./DespensaPanel').then((m) => ({ default: m.DespensaPanel }))
+);
+const MerchantFiscalPanel = lazy(() =>
+  import('./FiscalPanels').then((m) => ({ default: m.MerchantFiscalPanel }))
+);
+const IdentityVerificationPanel = lazy(() =>
+  import('./IdentityVerificationPanel').then((m) => ({ default: m.IdentityVerificationPanel }))
+);
+const MerchantMessagingPanel = lazy(() =>
+  import('./MerchantMessagingPanel').then((m) => ({ default: m.MerchantMessagingPanel }))
+);
+const ProductStudio = lazy(() =>
+  import('./ProductStudio').then((m) => ({ default: m.ProductStudio }))
+);
+const SettingsView = lazy(() =>
+  import('./SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const VenezuelaMapPicker = lazy(() =>
+  import('./VenezuelaMapPicker').then((m) => ({ default: m.VenezuelaMapPicker }))
+);
+
+const panelFallback = (
+  <div className="aev-card p-6 text-xs text-slate-500">Cargando panel...</div>
+);
 
 type DashboardView =
   | 'inicio'
@@ -1229,30 +1251,36 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
             {/* VERIFICACION */}
             {view === 'verificacion' && !merchant.verified && (
-              <IdentityVerificationPanel merchant={merchant} onMerchantUpdated={onMerchantUpdated} />
+              <Suspense fallback={panelFallback}>
+                <IdentityVerificationPanel merchant={merchant} onMerchantUpdated={onMerchantUpdated} />
+              </Suspense>
             )}
 
             {/* PRODUCTOS */}
             {view === 'productos' && (
-              <ProductStudio
-                merchant={merchant}
-                exchangeRate={exchangeRate}
-                products={products}
-                onProductsChanged={loadProducts}
-              />
+              <Suspense fallback={panelFallback}>
+                <ProductStudio
+                  merchant={merchant}
+                  exchangeRate={exchangeRate}
+                  products={products}
+                  onProductsChanged={loadProducts}
+                />
+              </Suspense>
             )}
 
             {/* DESPENSA */}
             {view === 'despensa' && (
-              <DespensaPanel
-                merchant={merchant}
-                products={products}
-                sales={despensaSales}
-                subOrders={subOrders}
-                exchangeRate={exchangeRate}
-                loadingSales={loadingDespensa}
-                onInventoryUpdated={loadProducts}
-              />
+              <Suspense fallback={panelFallback}>
+                <DespensaPanel
+                  merchant={merchant}
+                  products={products}
+                  sales={despensaSales}
+                  subOrders={subOrders}
+                  exchangeRate={exchangeRate}
+                  loadingSales={loadingDespensa}
+                  onInventoryUpdated={loadProducts}
+                />
+              </Suspense>
             )}
 
 
@@ -1545,11 +1573,13 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
             {/* MENSAJERIA */}
             {view === 'mensajeria' && (
-              <MerchantMessagingPanel
-                merchant={merchant}
-                threads={storeChats}
-                loadingThreads={loadingStoreChats}
-              />
+              <Suspense fallback={panelFallback}>
+                <MerchantMessagingPanel
+                  merchant={merchant}
+                  threads={storeChats}
+                  loadingThreads={loadingStoreChats}
+                />
+              </Suspense>
             )}
 
             {/* FINANZAS & LIQUIDACIONES */}
@@ -1662,7 +1692,9 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                   )}
                 </div>
 
-                <MerchantFiscalPanel merchant={merchant} subOrders={subOrders} />
+                <Suspense fallback={panelFallback}>
+                  <MerchantFiscalPanel merchant={merchant} subOrders={subOrders} />
+                </Suspense>
               </div>
             )}
 
@@ -1706,12 +1738,14 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
                       />
                     </div>
 
-                    <VenezuelaMapPicker
-                      value={storeLocation}
-                      onChange={setStoreLocation}
-                      onAddressAnalyzed={(analysis) => setAddress(analysis.streetAddress)}
-                      title="Pin de tu tienda en Google Maps (Venezuela)"
-                    />
+                    <Suspense fallback={panelFallback}>
+                      <VenezuelaMapPicker
+                        value={storeLocation}
+                        onChange={setStoreLocation}
+                        onAddressAnalyzed={(analysis) => setAddress(analysis.streetAddress)}
+                        title="Pin de tu tienda en Google Maps (Venezuela)"
+                      />
+                    </Suspense>
 
                     {storeLocation && (
                       <p className="text-[11px] font-mono text-slate-500 tabular-nums">
@@ -1802,11 +1836,13 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
 
             {/* CONFIGURACION */}
             {view === 'configuracion' && (
-              <SettingsView
-                merchant={merchant}
-                initialTab={settingsTab}
-                onMerchantUpdated={onMerchantUpdated}
-              />
+              <Suspense fallback={panelFallback}>
+                <SettingsView
+                  merchant={merchant}
+                  initialTab={settingsTab}
+                  onMerchantUpdated={onMerchantUpdated}
+                />
+              </Suspense>
             )}
           </main>
         </div>
@@ -1888,24 +1924,28 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
           </div>
         )}
 
-        <DeliveryProofModal
-          open={Boolean(deliveryProofTarget)}
-          merchantUid={merchant.id}
-          orderLabel={deliveryProofTarget ? `Subpedido #${deliveryProofTarget.id.slice(0, 8)}` : ''}
-          customerName={deliveryProofTarget?.buyerName || ''}
-          deliveryAddress={
-            deliveryProofTarget?.deliveryAddress || deliveryProofTarget?.deliveryZoneLabel || 'Entrega coordinada'
-          }
-          onClose={() => setDeliveryProofTarget(null)}
-          onConfirm={async (proof: DeliveryProofPayload) => {
-            if (!deliveryProofTarget) return;
-            await updateSubOrderFulfillment(deliveryProofTarget, 'Entregado', undefined, proof);
-            setOrderFeedback({
-              type: 'success',
-              text: `Subpedido #${deliveryProofTarget.id.slice(0, 6)} entregado y evidencia enviada a Administración.`,
-            });
-          }}
-        />
+        {deliveryProofTarget && (
+          <Suspense fallback={null}>
+            <DeliveryProofModal
+              open={Boolean(deliveryProofTarget)}
+              merchantUid={merchant.id}
+              orderLabel={`Subpedido #${deliveryProofTarget.id.slice(0, 8)}`}
+              customerName={deliveryProofTarget.buyerName || ''}
+              deliveryAddress={
+                deliveryProofTarget.deliveryAddress || deliveryProofTarget.deliveryZoneLabel || 'Entrega coordinada'
+              }
+              onClose={() => setDeliveryProofTarget(null)}
+              onConfirm={async (proof: DeliveryProofPayload) => {
+                if (!deliveryProofTarget) return;
+                await updateSubOrderFulfillment(deliveryProofTarget, 'Entregado', undefined, proof);
+                setOrderFeedback({
+                  type: 'success',
+                  text: `Subpedido #${deliveryProofTarget.id.slice(0, 6)} entregado y evidencia enviada a Administración.`,
+                });
+              }}
+            />
+          </Suspense>
+        )}
       </div>
     </MotionConfig>
   );

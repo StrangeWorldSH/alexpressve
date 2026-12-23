@@ -7388,40 +7388,33 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       res.status(400).json({ error: 'El carrito no contiene tiendas válidas.' });
       return;
     }
+    const seenMerchants = new Set<string>();
     for (const g of body.groups) {
-      const sub = Number(g?.productsSubtotalUsd);
-      const del = Number(g?.deliveryCostUsd ?? 0);
-      if (
-        typeof g?.merchantId !== 'string' ||
-        !g.merchantId.trim() ||
-        g.merchantId.length > 128 ||
-        !Number.isFinite(sub) ||
-        sub <= 0 ||
-        sub > 100000 ||
-        !Number.isFinite(del) ||
-        del < 0 ||
-        del > 5000
-      ) {
-        res.status(400).json({ error: 'Montos o identificadores de tienda inválidos en el checkout.' });
+      const merchantId = typeof g?.merchantId === 'string' ? g.merchantId.trim() : '';
+      if (!merchantId || merchantId.length > 128) {
+        res.status(400).json({ error: 'Identificador de tienda inválido en el checkout.' });
         return;
       }
-      if (g.items !== undefined) {
-        if (!Array.isArray(g.items) || g.items.length === 0 || g.items.length > 100) {
-          res.status(400).json({ error: 'Lista de productos inválida en el checkout.' });
+      if (seenMerchants.has(merchantId)) {
+        res.status(400).json({ error: 'No se permite duplicar una misma tienda en el checkout.' });
+        return;
+      }
+      seenMerchants.add(merchantId);
+      if (!Array.isArray(g.items) || g.items.length === 0 || g.items.length > 100) {
+        res.status(400).json({ error: 'Lista de productos obligatoria en el checkout (no se aceptan subtotales sin ítems).' });
+        return;
+      }
+      for (const it of g.items) {
+        const qty = Number(it?.quantity);
+        if (
+          typeof it?.productId !== 'string' ||
+          !/^[a-zA-Z0-9_-]{4,128}$/.test(it.productId.trim()) ||
+          !Number.isInteger(qty) ||
+          qty < 1 ||
+          qty > 9999
+        ) {
+          res.status(400).json({ error: 'Producto o cantidad inválida en el checkout.' });
           return;
-        }
-        for (const it of g.items) {
-          const qty = Number(it?.quantity);
-          if (
-            typeof it?.productId !== 'string' ||
-            !/^[a-zA-Z0-9_-]{4,128}$/.test(it.productId.trim()) ||
-            !Number.isInteger(qty) ||
-            qty < 1 ||
-            qty > 9999
-          ) {
-            res.status(400).json({ error: 'Producto o cantidad inválida en el checkout.' });
-            return;
-          }
         }
       }
     }
@@ -7524,54 +7517,55 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           return;
         }
 
-        let storeSubtotal = Number(g.productsSubtotalUsd);
-        if (Array.isArray(g.items) && g.items.length > 0) {
-          let recalculatedSubtotal = 0;
-          for (const it of g.items) {
-            const productId = String(it.productId || '').trim();
-            const qty = Math.floor(Number(it.quantity));
-            const prodResp = await fetch(`${baseUrl}/productos_alexpress/${encodeURIComponent(productId)}`, {
-              headers: fsHeaders,
-              signal: AbortSignal.timeout(3500),
-            });
-            if (!prodResp.ok) {
-              res.status(400).json({ error: 'Uno de los productos del carrito ya no está disponible.' });
-              return;
-            }
-            const prodDoc = (await prodResp.json()) as { fields?: Record<string, any> };
-            const pf = prodDoc.fields;
-            if (!pf || pf.vendedor_uid?.stringValue !== merchantId) {
-              res.status(400).json({ error: 'Uno de los productos no pertenece a la tienda indicada.' });
-              return;
-            }
-            const approval = pf.estado_aprobacion?.stringValue || 'approved';
-            if (pf.bloqueado_admin?.booleanValue === true || approval !== 'approved') {
-              const pname = pf.nombre?.stringValue || 'Producto';
-              res.status(400).json({ error: `"${pname}" no está aprobado para la venta en este momento.` });
-              return;
-            }
-            const availStock = Number(pf.stock?.integerValue ?? pf.stock?.doubleValue ?? 0);
-            if (!Number.isFinite(availStock) || availStock < qty) {
-              const pname = pf.nombre?.stringValue || 'Producto';
-              res.status(400).json({ error: `Stock insuficiente para "${pname}". Disponible: ${availStock}.` });
-              return;
-            }
-            const rawPrice = Number(pf.precio_usd?.doubleValue ?? pf.precio_usd?.integerValue ?? 0);
-            if (!Number.isFinite(rawPrice) || rawPrice <= 0) {
-              res.status(400).json({ error: 'Precio inválido detectado en el catálogo.' });
-              return;
-            }
-            const bulkMin = Number(pf.descuento_cantidad_min?.integerValue ?? pf.descuento_cantidad_min?.doubleValue ?? 0);
-            const bulkPct = Number(pf.descuento_cantidad_pct?.doubleValue ?? pf.descuento_cantidad_pct?.integerValue ?? 0);
-            const effectiveUnitPrice =
-              bulkMin >= 2 && qty >= Math.floor(bulkMin) && bulkPct > 0 && bulkPct < 100
-                ? Math.max(0.01, round2(rawPrice * (1 - bulkPct / 100)))
-                : round2(rawPrice);
-            recalculatedSubtotal = round2(recalculatedSubtotal + effectiveUnitPrice * qty);
-          }
-          storeSubtotal = recalculatedSubtotal;
-          authoritativeSubtotals.set(merchantId, recalculatedSubtotal);
+        let recalculatedSubtotal = 0;
+        const aggregatedItems = new Map<string, number>();
+        for (const it of g.items || []) {
+          const productId = String(it.productId || '').trim();
+          const qty = Math.floor(Number(it.quantity));
+          aggregatedItems.set(productId, (aggregatedItems.get(productId) || 0) + qty);
         }
+        for (const [productId, qty] of aggregatedItems.entries()) {
+          const prodResp = await fetch(`${baseUrl}/productos_alexpress/${encodeURIComponent(productId)}`, {
+            headers: fsHeaders,
+            signal: AbortSignal.timeout(3500),
+          });
+          if (!prodResp.ok) {
+            res.status(400).json({ error: 'Uno de los productos del carrito ya no está disponible.' });
+            return;
+          }
+          const prodDoc = (await prodResp.json()) as { fields?: Record<string, any> };
+          const pf = prodDoc.fields;
+          if (!pf || pf.vendedor_uid?.stringValue !== merchantId) {
+            res.status(400).json({ error: 'Uno de los productos no pertenece a la tienda indicada.' });
+            return;
+          }
+          const approval = pf.estado_aprobacion?.stringValue || 'approved';
+          if (pf.bloqueado_admin?.booleanValue === true || approval !== 'approved') {
+            const pname = pf.nombre?.stringValue || 'Producto';
+            res.status(400).json({ error: `"${pname}" no está aprobado para la venta en este momento.` });
+            return;
+          }
+          const availStock = Number(pf.stock?.integerValue ?? pf.stock?.doubleValue ?? 0);
+          if (!Number.isFinite(availStock) || availStock < qty) {
+            const pname = pf.nombre?.stringValue || 'Producto';
+            res.status(400).json({ error: `Stock insuficiente para "${pname}". Disponible: ${availStock}.` });
+            return;
+          }
+          const rawPrice = Number(pf.precio_usd?.doubleValue ?? pf.precio_usd?.integerValue ?? 0);
+          if (!Number.isFinite(rawPrice) || rawPrice <= 0) {
+            res.status(400).json({ error: 'Precio inválido detectado en el catálogo.' });
+            return;
+          }
+          const bulkMin = Number(pf.descuento_cantidad_min?.integerValue ?? pf.descuento_cantidad_min?.doubleValue ?? 0);
+          const bulkPct = Number(pf.descuento_cantidad_pct?.doubleValue ?? pf.descuento_cantidad_pct?.integerValue ?? 0);
+          const effectiveUnitPrice =
+            bulkMin >= 2 && qty >= Math.floor(bulkMin) && bulkPct > 0 && bulkPct < 100
+              ? Math.max(0.01, round2(rawPrice * (1 - bulkPct / 100)))
+              : round2(rawPrice);
+          recalculatedSubtotal = round2(recalculatedSubtotal + effectiveUnitPrice * qty);
+        }
+        const storeSubtotal = recalculatedSubtotal;
+        authoritativeSubtotals.set(merchantId, recalculatedSubtotal);
 
         const plainStore = fsFieldsToPlain(storeFields);
         const storeLoc =
@@ -7606,12 +7600,8 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     const rateInfo = await fetchExchangeRate(false);
     const computed = body.groups.map((g) => {
       const mid = String(g.merchantId || '').trim();
-      const verifiedSubtotal = authoritativeSubtotals.has(mid)
-        ? authoritativeSubtotals.get(mid)!
-        : Number(g.productsSubtotalUsd);
-      const verifiedDelivery = authoritativeDeliveryFees.has(mid)
-        ? authoritativeDeliveryFees.get(mid)!
-        : 0;
+      const verifiedSubtotal = authoritativeSubtotals.get(mid)!;
+      const verifiedDelivery = authoritativeDeliveryFees.get(mid)!;
       const split = calculateSubOrderFinancials(
         verifiedSubtotal,
         verifiedDelivery,

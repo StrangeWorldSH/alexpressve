@@ -82,6 +82,24 @@ function normalizeIdempotencyKey(raw: unknown): string {
   return clean;
 }
 
+export function isSafeProofUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (trimmed.length < 5 || trimmed.length > 500000) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith('data:')) {
+    return /^data:(image\/(jpeg|jpg|png|webp|gif|avif)|application\/pdf);base64,[a-z0-9+/=\s]+$/i.test(
+      trimmed
+    );
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 function writeServerAudit(
   tx: Transaction,
   db: Firestore,
@@ -196,11 +214,16 @@ export async function executeCreateOrderTransaction(
       throw httpError('Debes tener tu verificación KYC aprobada antes de comprar.', 403);
     }
 
+    if (!Number.isFinite(params.rate) || params.rate <= 0) {
+      throw httpError('Tasa de cambio no válida para calcular la compra.', 503);
+    }
+
     const validatedGroups: Array<{
       merchantId: string;
       storeSlug: string;
       items: Array<{ productId: string; qty: number }>;
     }> = [];
+    const seenMerchants = new Set<string>();
     const uniqueProductIds = new Set<string>();
 
     for (const g of params.groups) {
@@ -209,6 +232,10 @@ export async function executeCreateOrderTransaction(
       if (!merchantId || !Array.isArray(g.items) || g.items.length === 0 || g.items.length > 100) {
         throw httpError('Estructura de tienda o productos inválida.', 400);
       }
+      if (seenMerchants.has(merchantId)) {
+        throw httpError('No se permite duplicar una misma tienda en el mismo checkout.', 400);
+      }
+      seenMerchants.add(merchantId);
       const lineQtyMap = new Map<string, number>();
       for (const it of g.items) {
         const productId = String(it.productId || '').trim();
@@ -480,11 +507,16 @@ export async function executeCreateFiadoTransaction(
       throw httpError('Cuenta no elegible para solicitar Fiado.', 403);
     }
 
+    if (!Number.isFinite(params.rate) || params.rate <= 0) {
+      throw httpError('Tasa de cambio no válida para calcular el fiado.', 503);
+    }
+
     const validatedGroups: Array<{
       merchantId: string;
       storeSlug: string;
       items: Array<{ productId: string; qty: number }>;
     }> = [];
+    const seenMerchants = new Set<string>();
     const uniqueProductIds = new Set<string>();
 
     for (const g of params.groups) {
@@ -493,6 +525,10 @@ export async function executeCreateFiadoTransaction(
       if (!merchantId || !Array.isArray(g.items) || g.items.length === 0 || g.items.length > 100) {
         throw httpError('Tienda o productos inválidos en Fiado.', 400);
       }
+      if (seenMerchants.has(merchantId)) {
+        throw httpError('No se permite duplicar una misma tienda en el mismo fiado.', 400);
+      }
+      seenMerchants.add(merchantId);
       const lineQtyMap = new Map<string, number>();
       for (const it of g.items) {
         const productId = String(it.productId || '').trim();
@@ -572,7 +608,8 @@ export async function executeCreateFiadoTransaction(
           throw httpError('Producto no disponible para Fiado.', 400);
         }
         const nextTotalQty = (totalRequestedQty.get(it.productId) || 0) + it.qty;
-        if (Number(pData.stock ?? 0) < nextTotalQty) {
+        const availStock = Number(pData.stock ?? 0);
+        if (!Number.isFinite(availStock) || availStock < nextTotalQty) {
           throw httpError(`Stock insuficiente para "${String(pData.nombre || 'Producto')}".`, 409);
         }
         totalRequestedQty.set(it.productId, nextTotalQty);
@@ -722,8 +759,7 @@ export async function executeAdminReviewPaymentTransaction(
     }
 
     const hasProof =
-      typeof md.comprobante_url === 'string' &&
-      md.comprobante_url.trim().length >= 5 &&
+      isSafeProofUrl(md.comprobante_url) &&
       typeof md.referencia_pago === 'string' &&
       md.referencia_pago.trim().length >= 4;
 
@@ -1283,8 +1319,10 @@ export function registerPhase2SecurityRoutes(deps: {
     }
     const cleanRef = String(body.paymentReference || '').trim().slice(0, 60);
     const cleanProofUrl = String(body.proofUrl || '').trim().slice(0, 500000);
-    if (cleanRef.length < 4 || cleanProofUrl.length < 5) {
-      res.status(400).json({ error: 'Debes adjuntar referencia y comprobante de pago válidos.' });
+    if (cleanRef.length < 4 || !isSafeProofUrl(cleanProofUrl)) {
+      res.status(400).json({
+        error: 'Debes adjuntar referencia y un comprobante de pago válido (URL HTTPS/HTTP, imagen raster o PDF).',
+      });
       return;
     }
     if (!Array.isArray(body.groups) || body.groups.length === 0 || body.groups.length > 20) {

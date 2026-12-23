@@ -9,6 +9,8 @@ export const TURNSTILE_SITEVERIFY_URL = 'https://challenges.cloudflare.com/turns
 export const TURNSTILE_MAX_TOKEN_LENGTH = 2048;
 export const TURNSTILE_MIN_TOKEN_LENGTH = 10;
 export const TURNSTILE_DEFAULT_TIMEOUT_MS = 5000;
+export const TURNSTILE_MAX_CHALLENGE_AGE_MS = 5 * 60 * 1000;
+export const TURNSTILE_MAX_FUTURE_SKEW_MS = 60 * 1000;
 
 export const ALLOWED_TURNSTILE_ACTIONS = new Set<string>([
   'signup',
@@ -331,6 +333,31 @@ export async function verifyTurnstileSiteverifyToken(
         error: 'La verificación CAPTCHA no proviene de un dominio autorizado.',
       },
     };
+  }
+
+  // Freshness check on challenge_ts when supplied by Cloudflare Siteverify.
+  if (outcome.challenge_ts !== undefined) {
+    const parsedTs = typeof outcome.challenge_ts === 'string' ? Date.parse(outcome.challenge_ts) : NaN;
+    if (!Number.isFinite(parsedTs)) {
+      return {
+        httpStatus: 403,
+        body: {
+          ok: false,
+          error: 'Marca de tiempo del desafío CAPTCHA inválida. Recarga el desafío.',
+          codes: ['invalid-challenge-ts'],
+        },
+      };
+    }
+    if (now - parsedTs > TURNSTILE_MAX_CHALLENGE_AGE_MS || parsedTs - now > TURNSTILE_MAX_FUTURE_SKEW_MS) {
+      return {
+        httpStatus: 403,
+        body: {
+          ok: false,
+          error: 'El desafío CAPTCHA expiró. Completa la verificación nuevamente.',
+          codes: ['challenge-expired'],
+        },
+      };
+    }
   }
 
   return {

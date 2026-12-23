@@ -4,6 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { deleteApp, getApps, initializeApp } from 'firebase-admin/app';
+import type { Firestore } from 'firebase-admin/firestore';
+import { calculateSubOrderFinancials } from '../src/lib/commission.ts';
+import {
+  executeCreateFiadoTransaction,
+  executeCreateOrderTransaction,
+  isSafeProofUrl,
+} from '../server/securityRoutes.ts';
 import {
   detectCredentialCandidate,
   getFirebaseAdmin,
@@ -1072,4 +1080,378 @@ test('Unified Firebase Admin readiness gate: buyer & merchant registration fail 
   const secRoutesSrc = fs.readFileSync('server/securityRoutes.ts', 'utf8');
   assert.ok(secRoutesSrc.includes('isFirebaseAdminReady(adminState)'));
   assert.ok(!secRoutesSrc.includes('if (!configured || !db)'));
+});
+
+// ---------------------------------------------------------------------------
+// 4. PHASE 2 HARDENING REGRESSION TESTS
+// ---------------------------------------------------------------------------
+
+test('Firebase Admin: rejects pre-existing default app without projectId', async () => {
+  const origInline = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const origGac = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+
+  const { privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+  });
+  const validSa = {
+    type: 'service_account',
+    project_id: 'marketplaceomnicanal',
+    client_email: 'dummy-test@marketplaceomnicanal.iam.gserviceaccount.com',
+    private_key: privateKey,
+  };
+
+  resetFirebaseAdminForTests();
+  await Promise.all(getApps().map((app) => deleteApp(app)));
+  const rogueApp = initializeApp({});
+  process.env.FIREBASE_SERVICE_ACCOUNT_JSON = JSON.stringify(validSa);
+  try {
+    const state = getFirebaseAdmin();
+    assert.equal(state.configured, false);
+    assert.equal(state.ready, false);
+    assert.equal(state.projectMatched, false);
+    assert.equal(state.errorCode, 'project_mismatch');
+    assert.equal(isFirebaseAdminReady(state), false);
+  } finally {
+    await deleteApp(rogueApp).catch(() => {});
+    if (origInline === undefined) delete process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+    else process.env.FIREBASE_SERVICE_ACCOUNT_JSON = origInline;
+    if (origGac === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    else process.env.GOOGLE_APPLICATION_CREDENTIALS = origGac;
+    resetFirebaseAdminForTests();
+  }
+});
+
+test('IDENTITY_HMAC_SECRET: rejects short, low-entropy, and placeholder secrets', () => {
+  const doc = normalizeIdentityDocument('CEDULA', 'V-19876543');
+  const weakSecrets = [
+    '',
+    'short_secret',
+    'aaaaaaaaaaaaaaaaaaaaaaaa',
+    '1234567890123456',
+    '0123456789abcdef',
+    'abcdefghijklmnop',
+    'changeme_production_key_01',
+    'your-secret-value-here-123',
+    'replace-me-with-real-secret',
+    'placeholder_secret_123456',
+  ];
+  for (const weak of weakSecrets) {
+    assert.throws(
+      () => deriveIdentityHmacKey(doc, weak),
+      `Expected weak secret "${weak}" to be rejected`
+    );
+  }
+  const strongKey = deriveIdentityHmacKey(doc, crypto.randomBytes(24).toString('base64url'));
+  assert.match(strongKey, /^[a-f0-9]{64}$/);
+});
+
+test('Turnstile: validates challenge_ts freshness (accepts valid, rejects expired, future skew, malformed)', async () => {
+  const makeDeps = (challengeTs: string) => ({
+    secret: 'test-secret-not-real',
+    allowedHostnames: ['strangeworldsh.github.io'],
+    isProduction: true,
+    replayCache: new InMemoryTurnstileReplayCache(),
+    fetchFn: makeMockFetch(200, {
+      success: true,
+      action: 'buyer_register',
+      hostname: 'strangeworldsh.github.io',
+      challenge_ts: challengeTs,
+    }),
+  });
+
+  const fresh = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_ts_fresh_1234567890_ok', expectedAction: 'buyer_register' },
+    makeDeps(new Date(Date.now() - 15_000).toISOString())
+  );
+  assert.equal(fresh.httpStatus, 200);
+  assert.equal(fresh.body.ok, true);
+
+  const expired = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_ts_expired_1234567890', expectedAction: 'buyer_register' },
+    makeDeps(new Date(Date.now() - 6 * 60 * 1000).toISOString())
+  );
+  assert.equal(expired.httpStatus, 403);
+  assert.equal(expired.body.ok, false);
+  assert.deepEqual(expired.body.codes, ['challenge-expired']);
+
+  const future = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_ts_future_1234567890', expectedAction: 'buyer_register' },
+    makeDeps(new Date(Date.now() + 2 * 60 * 1000).toISOString())
+  );
+  assert.equal(future.httpStatus, 403);
+  assert.equal(future.body.ok, false);
+  assert.deepEqual(future.body.codes, ['challenge-expired']);
+
+  const malformed = await verifyTurnstileSiteverifyToken(
+    { token: 'tok_ts_bad_fmt_1234567890', expectedAction: 'buyer_register' },
+    makeDeps('not-a-valid-iso-timestamp')
+  );
+  assert.equal(malformed.httpStatus, 403);
+  assert.equal(malformed.body.ok, false);
+  assert.deepEqual(malformed.body.codes, ['invalid-challenge-ts']);
+});
+
+test('Proof URL sanitization: blocks dangerous schemes and SVG/HTML data URLs', () => {
+  assert.equal(isSafeProofUrl('https://storage.googleapis.com/bucket/proof.jpg'), true);
+  assert.equal(isSafeProofUrl('http://localhost:3000/comprobante.png'), true);
+  assert.equal(isSafeProofUrl('data:image/png;base64,iVBORw0KGgo='), true);
+  assert.equal(isSafeProofUrl('data:image/jpeg;base64,/9j/4AAQSkZJRg=='), true);
+  assert.equal(isSafeProofUrl('data:application/pdf;base64,JVBERi0xLjQ='), true);
+
+  for (const unsafe of [
+    '',
+    'javascript:alert(1)',
+    'vbscript:msgbox(1)',
+    'data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==',
+    'data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+',
+    'ftp://example.com/proof.png',
+    'file:///etc/passwd',
+    'not a url at all',
+  ]) {
+    assert.equal(isSafeProofUrl(unsafe), false, `Expected unsafe URL "${unsafe}" to be rejected`);
+  }
+});
+
+test('Commission integer-cent math: exact 20/80/0 split with zero rounding drift', () => {
+  const cases = [
+    { products: 19.99, delivery: 4.5, rate: 52.35 },
+    { products: 33.33, delivery: 0, rate: 61.12 },
+    { products: 0.01, delivery: 2.0, rate: 50 },
+    { products: 100.0, delivery: 15.0, rate: 48.9 },
+    { products: 14.95, delivery: 3.75, rate: 55.25 },
+  ];
+  for (const tc of cases) {
+    const fin = calculateSubOrderFinancials(tc.products, tc.delivery, tc.rate);
+    const prodCents = Math.round(tc.products * 100);
+    const delivCents = Math.round(tc.delivery * 100);
+    const commCents = Math.round(fin.alExpressCommissionUsd * 100);
+    const storeCents = Math.round(fin.storeNetProductsUsd * 100);
+    const totalCents = Math.round(fin.totalChargeUsd * 100);
+    assert.equal(commCents + storeCents, prodCents, `20/80 split drift on ${tc.products}`);
+    assert.equal(totalCents, prodCents + delivCents, `Total charge drift on ${tc.products}+${tc.delivery}`);
+  }
+  const zeroDeliveryCheck = calculateSubOrderFinancials(100, 25, 50);
+  assert.equal(zeroDeliveryCheck.alExpressCommissionUsd, 20);
+  assert.equal(zeroDeliveryCheck.storeNetProductsUsd, 80);
+  assert.equal(zeroDeliveryCheck.deliveryCostUsd, 25);
+  assert.equal(zeroDeliveryCheck.totalChargeUsd, 125);
+});
+
+test('Checkout & Fiado server guards: reject duplicate merchant groups, bad rate, NaN stock; validate-checkout requires items', async () => {
+  const makeStubDb = (stockVal: unknown = 10) => {
+    const docs = new Map<string, Record<string, unknown>>([
+      ['compradores_alexpress/buyer_1', { kyc_estado: 'approved', cuenta_suspendida: false, nombre_completo: 'Buyer' }],
+      [
+        'tiendas_publicas/store-a',
+        { vendedor_uid: 'merch_1', slug: 'store-a', nombre_tienda: 'Store A', delivery_habilitado: true, delivery_modo: 'free' },
+      ],
+      [
+        'productos_alexpress/prod_1',
+        { vendedor_uid: 'merch_1', nombre: 'Harina', precio_usd: 5, stock: stockVal, estado_aprobacion: 'approved' },
+      ],
+    ]);
+    const refFor = (col: string, id: string) => ({ path: `${col}/${id}`, id });
+    return {
+      collection: (col: string) => ({
+        doc: (id?: string) => refFor(col, id || 'auto_1'),
+        where: () => ({ limit: () => ({ path: col, docs: [] }) }),
+      }),
+      runTransaction: async <T>(fn: (tx: unknown) => Promise<T>) =>
+        fn({
+          get: async (ref: { path: string }) => {
+            const data = docs.get(ref.path);
+            return { exists: Boolean(data), data: () => data, docs: [] };
+          },
+          set: () => {},
+          update: () => {},
+        }),
+    } as unknown as Firestore;
+  };
+
+  // Duplicate merchant group rejected in Order
+  await assert.rejects(
+    () =>
+      executeCreateOrderTransaction(makeStubDb(10), {
+        uid: 'buyer_1',
+        idempotencyKey: 'idem_dup_merch_1234',
+        cleanAddress: 'Av. Bolívar, Caracas',
+        lat: 10.48,
+        lng: -66.9,
+        paymentMethod: 'pago_movil',
+        paymentBankOrigin: 'Banesco',
+        cleanRef: '123456',
+        paymentDateTime: '2026-12-23T10:00',
+        cleanProofUrl: 'https://example.com/proof.jpg',
+        rate: 50,
+        rateSource: 'bcv_oficial',
+        groups: [
+          { merchantId: 'merch_1', storeSlug: 'store-a', items: [{ productId: 'prod_1', quantity: 1 }] },
+          { merchantId: 'merch_1', storeSlug: 'store-a', items: [{ productId: 'prod_1', quantity: 1 }] },
+        ],
+      }),
+    (err: { status?: number; message?: string }) =>
+      err.status === 400 && Boolean(err.message?.includes('duplicar'))
+  );
+
+  // Non-finite exchange rate rejected in Order
+  await assert.rejects(
+    () =>
+      executeCreateOrderTransaction(makeStubDb(10), {
+        uid: 'buyer_1',
+        idempotencyKey: 'idem_bad_rate_1234',
+        cleanAddress: 'Av. Bolívar, Caracas',
+        lat: 10.48,
+        lng: -66.9,
+        paymentMethod: 'pago_movil',
+        paymentBankOrigin: 'Banesco',
+        cleanRef: '123456',
+        paymentDateTime: '2026-12-23T10:00',
+        cleanProofUrl: 'https://example.com/proof.jpg',
+        rate: Number.NaN,
+        rateSource: 'bcv_oficial',
+        groups: [{ merchantId: 'merch_1', storeSlug: 'store-a', items: [{ productId: 'prod_1', quantity: 1 }] }],
+      }),
+    (err: { status?: number }) => err.status === 503
+  );
+
+  // Duplicate merchant group rejected in Fiado
+  await assert.rejects(
+    () =>
+      executeCreateFiadoTransaction(makeStubDb(10), {
+        uid: 'buyer_1',
+        idempotencyKey: 'idem_fiado_dup_1234',
+        cleanAddress: 'Av. Bolívar, Caracas',
+        lat: 10.48,
+        lng: -66.9,
+        notes: 'Test',
+        rate: 50,
+        groups: [
+          { merchantId: 'merch_1', storeSlug: 'store-a', items: [{ productId: 'prod_1', quantity: 1 }] },
+          { merchantId: 'merch_1', storeSlug: 'store-a', items: [{ productId: 'prod_1', quantity: 1 }] },
+        ],
+      }),
+    (err: { status?: number; message?: string }) =>
+      err.status === 400 && Boolean(err.message?.includes('duplicar'))
+  );
+
+  // NaN stock rejected in Fiado
+  await assert.rejects(
+    () =>
+      executeCreateFiadoTransaction(makeStubDb(Number.NaN), {
+        uid: 'buyer_1',
+        idempotencyKey: 'idem_fiado_nan_1234',
+        cleanAddress: 'Av. Bolívar, Caracas',
+        lat: 10.48,
+        lng: -66.9,
+        notes: 'Test',
+        rate: 50,
+        groups: [{ merchantId: 'merch_1', storeSlug: 'store-a', items: [{ productId: 'prod_1', quantity: 1 }] }],
+      }),
+    (err: { status?: number; message?: string }) =>
+      err.status === 409 && Boolean(err.message?.includes('Stock insuficiente'))
+  );
+
+  // Static verification of /api/orders/validate-checkout in server.ts
+  const serverSrc = fs.readFileSync('server.ts', 'utf8');
+  const startIdx = serverSrc.indexOf("app.post('/api/orders/validate-checkout'");
+  assert.ok(startIdx > 0, 'validate-checkout route must exist');
+  const block = serverSrc.slice(startIdx, startIdx + 9000);
+  assert.ok(block.includes('!Array.isArray(g.items) || g.items.length === 0'));
+  assert.ok(block.includes('seenMerchants'));
+  assert.ok(block.includes('aggregatedItems'));
+  assert.ok(!block.includes('Number(g.productsSubtotalUsd'));
+});
+
+test('Identity reservation uses atomic tx.create() for new documents', async () => {
+  const store = new Map<string, Record<string, unknown>>();
+  const createdPaths: string[] = [];
+  const setPaths: string[] = [];
+
+  const spyDb: RegistrationDbAdapter = {
+    doc: (col, id) => ({ id, path: `${col}/${id}` }),
+    serverTimestamp: () => 'SERVER_TS',
+    runTransaction: async (fn) =>
+      fn({
+        get: async (ref) => {
+          const data = store.get(ref.path);
+          return { exists: Boolean(data), data: () => data };
+        },
+        create: (ref, data) => {
+          if (store.has(ref.path)) throw new Error('ALREADY_EXISTS');
+          createdPaths.push(ref.path);
+          store.set(ref.path, data);
+        },
+        set: (ref, data) => {
+          setPaths.push(ref.path);
+          store.set(ref.path, data);
+        },
+        update: (ref, data) => {
+          const cur = store.get(ref.path) || {};
+          store.set(ref.path, { ...cur, ...data });
+        },
+        delete: (ref) => {
+          store.delete(ref.path);
+        },
+      }),
+  };
+
+  const spyAuth: RegistrationAuthAdapter = {
+    createUser: async () => ({ uid: 'uid_new_buyer_1' }),
+    deleteUser: async () => {},
+  };
+
+  const res = await executeSecureAccountRegistration(
+    {
+      accountType: 'comprador',
+      turnstileToken: 'tok_valid_tx_create_1234567890',
+      email: 'tx-create-test@example.com',
+      password: 'Password123!',
+      docType: 'CEDULA',
+      docNumber: 'V-18765432',
+      phone: '04121234567',
+      address: 'Av. Bolívar, Caracas, Venezuela',
+      location: { lat: 10.48, lng: -66.9, source: 'gps' },
+      fullName: 'Comprador TxCreate',
+      birthDate: '1991-03-14',
+      biometricConsentAccepted: true,
+      refundPagoMovil: {
+        bankName: 'Banesco',
+        phone: '04121234567',
+        documentId: 'V-18765432',
+        holderName: 'Comprador TxCreate',
+      },
+    },
+    {
+      turnstileSecret: 'dummy_turnstile_secret',
+      allowedHostnames: ['strangeworldsh.github.io'],
+      isProduction: true,
+      identityHmacSecret: crypto.randomBytes(24).toString('base64url'),
+      adminConfigured: true,
+      adminProjectMatched: true,
+      adminDatabaseConfigured: true,
+      db: spyDb,
+      auth: spyAuth,
+      fetchFn: makeMockFetch(200, {
+        success: true,
+        action: 'signup_buyer',
+        hostname: 'strangeworldsh.github.io',
+        challenge_ts: new Date().toISOString(),
+      }),
+    }
+  );
+
+  assert.equal(res.httpStatus, 201);
+  assert.equal(res.body.ok, true);
+  assert.ok(
+    createdPaths.some((p) => p.startsWith('identidades_registradas/')),
+    'First-time identity reservation must call tx.create()'
+  );
+  assert.ok(
+    !setPaths.some((p) => p.startsWith('identidades_registradas/')),
+    'First-time identity reservation must NOT call tx.set()'
+  );
 });

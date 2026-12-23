@@ -392,9 +392,9 @@ export function getFirebaseAdmin(): {
           if (getApps().length > 0) {
             const existing = getApp();
             const existingProjectId = (existing.options.projectId || '').trim();
-            if (existingProjectId && existingProjectId !== targetProjectId) {
+            if (!existingProjectId || existingProjectId !== targetProjectId) {
               cachedErrorCode = 'project_mismatch';
-              cachedInitError = 'La instancia previa de Firebase Admin pertenece a otro proyecto.';
+              cachedInitError = 'La instancia previa de Firebase Admin no define un projectId coincidente.';
               cachedPublicError = mapPublicErrorForCode(cachedErrorCode);
               cachedCredentialSource = 'none';
             } else {
@@ -451,9 +451,11 @@ export function getFirebaseAdmin(): {
   const appProjectId = (cachedApp?.options.projectId || '').trim();
   const projectMatched = Boolean(
     configured &&
+      expectedProject &&
       cachedProjectId &&
-      (!expectedProject || cachedProjectId === expectedProject) &&
-      (!appProjectId || appProjectId === cachedProjectId)
+      appProjectId &&
+      cachedProjectId === expectedProject &&
+      appProjectId === expectedProject
   );
   const databaseConfigured = Boolean(cachedDatabaseId && cachedDatabaseId !== '(default)');
   const ready = isFirebaseAdminReady({

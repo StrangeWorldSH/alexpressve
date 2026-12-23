@@ -67,22 +67,27 @@ export function calculateSubOrderFinancials(
   deliveryCostUsd: number,
   exchangeRate: number
 ) {
-  const safeProducts = Math.max(0, round2(productsSubtotalUsd));
-  const safeDelivery = Math.max(0, round2(deliveryCostUsd));
-  const safeRate = exchangeRate > 0 ? exchangeRate : 0;
+  const safeProductsCents = Number.isFinite(productsSubtotalUsd)
+    ? Math.max(0, Math.round((productsSubtotalUsd + Number.EPSILON) * 100))
+    : 0;
+  const safeDeliveryCents = Number.isFinite(deliveryCostUsd)
+    ? Math.max(0, Math.round((deliveryCostUsd + Number.EPSILON) * 100))
+    : 0;
+  const safeRate = Number.isFinite(exchangeRate) && exchangeRate > 0 ? exchangeRate : 0;
 
-  const alExpressCommissionUsd = round2(safeProducts * PRODUCT_COMMISSION_RATE);
-  const storeNetProductsUsd = round2(safeProducts - alExpressCommissionUsd);
-  const totalChargeUsd = round2(safeProducts + safeDelivery);
-  const totalChargeVes = safeRate > 0 ? round2(totalChargeUsd * safeRate) : 0;
+  // Exact integer-cent split: 20% commission on products ONLY; store receives exact remainder (80%).
+  const commissionCents = Math.round(safeProductsCents * PRODUCT_COMMISSION_RATE);
+  const storeNetCents = safeProductsCents - commissionCents;
+  const totalChargeCents = safeProductsCents + safeDeliveryCents;
+  const totalChargeVesCents = safeRate > 0 ? Math.round(totalChargeCents * safeRate) : 0;
 
   return {
-    productsSubtotalUsd: safeProducts,
-    deliveryCostUsd: safeDelivery,
-    alExpressCommissionUsd,
-    storeNetProductsUsd,
-    totalChargeUsd,
-    totalChargeVes,
+    productsSubtotalUsd: safeProductsCents / 100,
+    deliveryCostUsd: safeDeliveryCents / 100,
+    alExpressCommissionUsd: commissionCents / 100,
+    storeNetProductsUsd: storeNetCents / 100,
+    totalChargeUsd: totalChargeCents / 100,
+    totalChargeVes: totalChargeVesCents / 100,
   };
 }
 

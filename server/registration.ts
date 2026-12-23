@@ -109,6 +109,25 @@ export function deriveIdentityHmacKey(
       'IDENTITY_HMAC_SECRET no está configurado o es demasiado corto (mínimo 16 caracteres) en el servidor.'
     );
   }
+  const uniqueChars = new Set(secret).size;
+  const lower = secret.toLowerCase();
+  const weakPatterns = [
+    'changeme',
+    'change-me',
+    'change_me',
+    'your-secret',
+    'your_secret',
+    'replace-me',
+    'placeholder',
+    '1234567890123456',
+    '0123456789abcdef',
+    'abcdefghijklmnop',
+  ];
+  if (uniqueChars < 6 || weakPatterns.some((p) => lower.includes(p))) {
+    throw new Error(
+      'IDENTITY_HMAC_SECRET es demasiado débil o predecible. Usa un valor aleatorio criptográfico (mínimo 32 bytes).'
+    );
+  }
   return crypto
     .createHmac('sha256', secret)
     .update(doc.canonicalKeyInput, 'utf8')
@@ -517,18 +536,16 @@ export async function executeSecureAccountRegistration(
           throw dupErr;
         }
       }
-      if (repIdentityRef && normalizedRepDoc) {
-        const repSnap = await tx.get(repIdentityRef);
-        if (repSnap.exists) {
-          const repState = String(repSnap.data()?.estado || 'activa');
-          if (repState !== 'liberada_admin') {
-            const dupErr = new Error(DUPLICATE_IDENTITY_ERROR_MESSAGE) as Error & { code?: string };
-            dupErr.code = 'identity_duplicate';
-            throw dupErr;
-          }
+      const repSnap = repIdentityRef && normalizedRepDoc ? await tx.get(repIdentityRef) : null;
+      if (repIdentityRef && normalizedRepDoc && repSnap?.exists) {
+        const repState = String(repSnap.data()?.estado || 'activa');
+        if (repState !== 'liberada_admin') {
+          const dupErr = new Error(DUPLICATE_IDENTITY_ERROR_MESSAGE) as Error & { code?: string };
+          dupErr.code = 'identity_duplicate';
+          throw dupErr;
         }
       }
-      tx.set(identityRef, {
+      const identityPayload = {
         estado: 'reservada' satisfies IdentityRecordStatus,
         tipo_cuenta: input.accountType,
         doc_type: normalizedDoc.docType,
@@ -538,9 +555,14 @@ export async function executeSecureAccountRegistration(
         reservation_token: reservationToken,
         created_at: db.serverTimestamp(),
         updated_at: db.serverTimestamp(),
-      });
+      };
+      if (snap.exists) {
+        tx.set(identityRef, identityPayload);
+      } else {
+        tx.create(identityRef, identityPayload);
+      }
       if (repIdentityRef && normalizedRepDoc) {
-        tx.set(repIdentityRef, {
+        const repPayload = {
           estado: 'reservada' satisfies IdentityRecordStatus,
           tipo_cuenta: 'comercio',
           rol_identidad: 'representante_legal',
@@ -552,7 +574,12 @@ export async function executeSecureAccountRegistration(
           reservation_token: reservationToken,
           created_at: db.serverTimestamp(),
           updated_at: db.serverTimestamp(),
-        });
+        };
+        if (repSnap?.exists) {
+          tx.set(repIdentityRef, repPayload);
+        } else {
+          tx.create(repIdentityRef, repPayload);
+        }
       }
     });
   } catch (err) {

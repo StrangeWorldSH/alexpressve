@@ -38,6 +38,46 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor-react',
+                test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 40,
+              },
+              {
+                name: 'vendor-firebase',
+                test: /node_modules[\\/](firebase|@firebase)[\\/]/,
+                priority: 35,
+              },
+              {
+                name: 'vendor-maps',
+                test: /node_modules[\\/](leaflet|@vis\.gl[\\/]react-google-maps)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: 'vendor-pdf-qr',
+                test: /node_modules[\\/](jspdf|html2canvas|html5-qrcode|qrcode|dompurify|fflate|canvg)[\\/]/,
+                priority: 30,
+              },
+              {
+                name: 'vendor-motion',
+                test: /node_modules[\\/](motion|framer-motion)[\\/]/,
+                priority: 25,
+              },
+              {
+                name: 'vendor-icons',
+                test: /node_modules[\\/]lucide-react[\\/]/,
+                priority: 25,
+              },
+            ],
+          },
+        },
+      },
+    },
     server: {
       host: '0.0.0.0',
       port: 3000,
