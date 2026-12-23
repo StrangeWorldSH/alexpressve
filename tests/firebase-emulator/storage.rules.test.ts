@@ -22,7 +22,7 @@ import {
   assertSucceeds,
   type RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
-import { ref, uploadBytes, getBytes, deleteObject } from 'firebase/storage';
+import { ref, uploadBytes, getBytes, deleteObject, updateMetadata } from 'firebase/storage';
 
 const PROJECT_ID = 'marketplaceomnicanal-storage-test';
 const EMULATOR_HOST = process.env.FIREBASE_STORAGE_EMULATOR_HOST || '';
@@ -105,21 +105,46 @@ test('SVG uploads and extension/MIME mismatches are rejected across buckets', as
   await assertFails(uploadBytes(ref(owner, 'soporte/user_a/note.html'), TINY_TEXT, { contentType: 'text/plain' }));
 });
 
-test('immutable receipts and delivery proofs reject overwrite and deletion', async (t) => {
+test('immutable receipts, support, and delivery proofs reject overwrite, metadata update, deletion, nested paths, and traversal', async (t) => {
   if (skipIfNoEmulator(t)) return;
   const owner = testEnv.authenticatedContext('user_a').storage();
+  const merchant = testEnv.authenticatedContext('merchant_a').storage();
+  const stranger = testEnv.authenticatedContext('user_b').storage();
   const admin = testEnv.authenticatedContext('admin_1', { admin: true }).storage();
 
+  // Receipts: create succeeds once; overwrite/updateMetadata/delete fail for owner, stranger, merchant, and admin
   const receiptRef = ref(owner, 'comprobantes/user_a/inmutable.pdf');
   await assertSucceeds(uploadBytes(receiptRef, TINY_PDF, { contentType: 'application/pdf' }));
   await assertFails(uploadBytes(receiptRef, TINY_PDF, { contentType: 'application/pdf' }));
+  await assertFails(uploadBytes(ref(stranger, 'comprobantes/user_a/inmutable.pdf'), TINY_PDF, { contentType: 'application/pdf' }));
+  await assertFails(uploadBytes(ref(merchant, 'comprobantes/user_a/inmutable.pdf'), TINY_PDF, { contentType: 'application/pdf' }));
+  await assertFails(uploadBytes(ref(admin, 'comprobantes/user_a/inmutable.pdf'), TINY_PDF, { contentType: 'application/pdf' }));
+  await assertFails(updateMetadata(receiptRef, { customMetadata: { tampered: 'true' } }));
+  await assertFails(updateMetadata(ref(admin, 'comprobantes/user_a/inmutable.pdf'), { customMetadata: { tampered: 'true' } }));
   await assertFails(deleteObject(receiptRef));
+  await assertFails(deleteObject(ref(stranger, 'comprobantes/user_a/inmutable.pdf')));
+  await assertFails(deleteObject(ref(merchant, 'comprobantes/user_a/inmutable.pdf')));
   await assertFails(deleteObject(ref(admin, 'comprobantes/user_a/inmutable.pdf')));
 
+  // Delivery proofs: create succeeds once; overwrite/updateMetadata/delete fail for owner, stranger, and admin
   const proofRef = ref(owner, 'entregas/user_a/evidencia.png');
   await assertSucceeds(uploadBytes(proofRef, TINY_PNG, { contentType: 'image/png' }));
   await assertFails(uploadBytes(proofRef, TINY_PNG, { contentType: 'image/png' }));
+  await assertFails(uploadBytes(ref(stranger, 'entregas/user_a/evidencia.png'), TINY_PNG, { contentType: 'image/png' }));
+  await assertFails(uploadBytes(ref(admin, 'entregas/user_a/evidencia.png'), TINY_PNG, { contentType: 'image/png' }));
+  await assertFails(updateMetadata(proofRef, { customMetadata: { tampered: 'true' } }));
   await assertFails(deleteObject(proofRef));
+  await assertFails(deleteObject(ref(admin, 'entregas/user_a/evidencia.png')));
+
+  // Support attachments: create succeeds once; overwrite/delete fail
+  const supportRef = ref(owner, 'soporte/user_a/ticket.txt');
+  await assertSucceeds(uploadBytes(supportRef, TINY_TEXT, { contentType: 'text/plain' }));
+  await assertFails(uploadBytes(supportRef, TINY_TEXT, { contentType: 'text/plain' }));
+  await assertFails(deleteObject(supportRef));
+
+  // Nested alternate paths and '..' filenames rejected
+  await assertFails(uploadBytes(ref(owner, 'comprobantes/user_a/alt/inmutable.pdf'), TINY_PDF, { contentType: 'application/pdf' }));
+  await assertFails(uploadBytes(ref(owner, 'comprobantes/user_a/a..b.pdf'), TINY_PDF, { contentType: 'application/pdf' }));
 });
 
 test('admin claim role is required in Storage; email without email_verified fails', async (t) => {

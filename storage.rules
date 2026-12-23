@@ -27,7 +27,8 @@ service firebase.storage {
     function isValidFileName(fileName) {
       return fileName.size() >= 1
         && fileName.size() <= 160
-        && fileName.matches('^[a-zA-Z0-9._-]+$');
+        && fileName.matches('^[a-zA-Z0-9._-]+$')
+        && !fileName.matches('.*\\.\\..*');
     }
 
     function isSafeRasterImage(fileName) {
@@ -67,6 +68,7 @@ service firebase.storage {
     match /compradores_kyc/{uid}/{fileName} {
       allow read: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
       allow create: if isValidFileName(fileName)
+        && resource == null
         && isOwner(uid)
         && request.resource.size > 0
         && request.resource.size < 5 * 1024 * 1024
@@ -75,10 +77,11 @@ service firebase.storage {
       allow delete: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
     }
 
-    // Payment proofs & admin transfer/refund receipts (immutable evidence; owner + admin only)
+    // Payment proofs & admin transfer/refund receipts (immutable evidence; owner + admin only; NO overwrite or delete)
     match /comprobantes/{uid}/{fileName} {
       allow read: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
       allow create: if isValidFileName(fileName)
+        && resource == null
         && (isOwner(uid) || isAdmin())
         && request.resource.size > 0
         && request.resource.size < 6 * 1024 * 1024
@@ -101,6 +104,7 @@ service firebase.storage {
     match /resenas/{uid}/{fileName} {
       allow read: if isValidFileName(fileName);
       allow create: if isValidFileName(fileName)
+        && resource == null
         && isOwner(uid)
         && request.resource.size > 0
         && request.resource.size < 5 * 1024 * 1024
@@ -109,10 +113,11 @@ service firebase.storage {
       allow delete: if isValidFileName(fileName) && isAdmin();
     }
 
-    // Support chat & ticket attachments (private to owner and admin; safe MIME+extension coherence)
+    // Support chat & ticket attachments (private to owner and admin; immutable evidence; safe MIME+extension coherence)
     match /soporte/{uid}/{fileName} {
       allow read: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
       allow create: if isValidFileName(fileName)
+        && resource == null
         && (isOwner(uid) || isAdmin())
         && request.resource.size > 0
         && request.resource.size < 6 * 1024 * 1024
@@ -120,10 +125,11 @@ service firebase.storage {
       allow update, delete: if false;
     }
 
-    // Mandatory seller delivery proof photos & videos sent to Admin (immutable evidence)
+    // Mandatory seller delivery proof photos & videos sent to Admin (immutable evidence; NO overwrite or delete)
     match /entregas/{uid}/{fileName} {
       allow read: if isValidFileName(fileName) && (isOwner(uid) || isAdmin());
       allow create: if isValidFileName(fileName)
+        && resource == null
         && isOwner(uid)
         && request.resource.size > 0
         && request.resource.size < 20 * 1024 * 1024

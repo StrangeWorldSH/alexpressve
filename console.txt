@@ -1413,13 +1413,15 @@ service cloud.firestore {
         && (
           (
             // Full merchant edit: locked admin/sales/rating/inventory fields; stock and availability changes run exclusively via backend Admin SDK.
-            // Substantive edits ALWAYS require pending_review and force disponible=false.
+            // Substantive edits ALWAYS require pending_review (backend sets disponible=false).
             existing().vendedor_uid == request.auth.uid
             && existing().get('bloqueado_admin', false) != true
             && isValidProduct(incoming())
             && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
             && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
+            && !incoming().diff(existing()).affectedKeys().hasAny(['stock', 'disponible'])
             && incoming().get('stock', 0) == existing().get('stock', 0)
+            && incoming().get('disponible', false) == existing().get('disponible', false)
             && incoming().get('ventas_totales', 0) == existing().get('ventas_totales', 0)
             && incoming().get('bloqueado_admin', false) == existing().get('bloqueado_admin', false)
             && incoming().get('revisado_por_uid', '') == existing().get('revisado_por_uid', '')
@@ -1436,7 +1438,6 @@ service cloud.firestore {
               (
                 incoming().get('estado_aprobacion', 'pending_review') == 'pending_review'
                 && incoming().get('aprobado_admin', false) == false
-                && incoming().get('disponible', false) == false
               )
               || (
                 !incoming().diff(existing()).affectedKeys().hasAny([
@@ -1445,7 +1446,6 @@ service cloud.firestore {
                 ])
                 && incoming().get('estado_aprobacion', 'approved') == existing().get('estado_aprobacion', 'approved')
                 && incoming().get('aprobado_admin', false) == existing().get('aprobado_admin', false)
-                && incoming().get('disponible', false) == existing().get('disponible', false)
               )
             )
           ) || (
@@ -1460,8 +1460,11 @@ service cloud.firestore {
             && incoming().calificacion_total is int
             && incoming().calificacion_total == existing().get('calificacion_total', 0) + 1
           ) || (
+            // Even Admin clients CANNOT mutate stock or disponible directly; use backend Admin SDK routes.
             isAdmin()
-            && incoming().stock is int && incoming().stock >= 0 && incoming().stock <= 1000000
+            && !incoming().diff(existing()).affectedKeys().hasAny(['stock', 'disponible'])
+            && incoming().get('stock', 0) == existing().get('stock', 0)
+            && incoming().get('disponible', false) == existing().get('disponible', false)
           )
         );
       allow delete: if isSignedIn()

@@ -1871,6 +1871,17 @@ function mapMerchantVerificationRequest(id: string, d: Record<string, unknown>):
   };
 }
 
+const CLIENT_TELEMETRY_ALLOWED_ACTIONS = new Set([
+  'UI_MERCHANT_VERIFICATION_SUBMITTED',
+  'UI_MERCHANT_RIF_UPGRADE_SUBMITTED',
+  'UI_PRODUCT_DRAFT_SUBMITTED',
+  'UI_PRODUCT_BULK_EDIT_APPLIED',
+  'UI_PAYMENT_PROOF_RESUBMITTED',
+  'UI_DELIVERY_PROOF_SUBMITTED',
+  'UI_FIADO_DELIVERY_PROOF_SUBMITTED',
+  'UI_GLOBAL_BANNER_TOGGLED',
+]);
+
 export async function writeAuditLog(payload: {
   actorName: string;
   actorRole: UserRole | 'system';
@@ -1881,20 +1892,21 @@ export async function writeAuditLog(payload: {
 }): Promise<void> {
   const user = auth.currentUser;
   if (!user || isStaticNoBackendHost()) return;
+  const action = payload.action.trim();
+  // Privileged audit events are written exclusively by backend transactions (server also enforces strict 403 allowlist).
+  if (!CLIENT_TELEMETRY_ALLOWED_ACTIONS.has(action)) return;
   try {
     await apiFetch('/api/audit/log', {
       method: 'POST',
       body: JSON.stringify({
-        actorName: payload.actorName.slice(0, 100),
-        actorRole: payload.actorRole,
-        action: payload.action.slice(0, 120),
-        targetType: payload.targetType.slice(0, 60),
-        targetId: payload.targetId.slice(0, 128),
-        details: payload.details.slice(0, 500),
+        action,
+        targetType: payload.targetType.trim().slice(0, 60),
+        targetId: payload.targetId.trim().slice(0, 128),
+        details: payload.details.slice(0, 400),
       }),
     });
   } catch {
-    // Non-blocking audit log (backend-only collection; direct client writes are forbidden)
+    // Non-blocking UI telemetry (server enforces allowlist, identity, validation, and rate limit)
   }
 }
 
@@ -3357,7 +3369,7 @@ export async function submitMerchantVerificationToAdmin(payload: {
   void writeAuditLog({
     actorName: payload.merchant.sellerName,
     actorRole: 'vendedor',
-    action: 'MERCHANT_VERIFICATION_SUBMITTED',
+    action: 'UI_MERCHANT_VERIFICATION_SUBMITTED',
     targetType: 'verificacion_rif',
     targetId: createdReqId || user.uid,
     details: `${payload.merchant.storeName} (${payload.merchant.docType}: ${payload.merchant.docNumber}) envió recaudos a Consola Admin.`,
@@ -3437,7 +3449,7 @@ export async function upgradeMerchantToRif(
   void writeAuditLog({
     actorName: merchant.sellerName,
     actorRole: 'vendedor',
-    action: 'MERCHANT_RIF_UPGRADE_SUBMITTED',
+    action: 'UI_MERCHANT_RIF_UPGRADE_SUBMITTED',
     targetType: 'verificacion_rif',
     targetId: verificationDocId,
     details: `${merchant.storeName} actualizó documento a RIF ${seniat.normalized} para revisión administrativa.`,
@@ -3871,11 +3883,14 @@ export function subscribeAllProductsForAdmin(
 }
 
 export async function adminSetProductBlocked(productId: string, blocked: boolean): Promise<void> {
-  await updateDoc(doc(db, COLLECTIONS.PRODUCTS, productId), {
-    bloqueado_admin: blocked,
-    disponible: !blocked,
-    ...(blocked ? { estado_aprobacion: 'rejected', aprobado_admin: false } : {}),
-    updated_at: serverTimestamp(),
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad, el bloqueo/desbloqueo de productos requiere el backend seguro con Firebase Admin SDK.'
+    );
+  }
+  await apiFetch(`/api/admin/products/${encodeURIComponent(productId)}/block`, {
+    method: 'POST',
+    body: JSON.stringify({ blocked }),
   });
 }
 
@@ -3883,30 +3898,21 @@ export async function adminReviewProduct(
   product: Product,
   decision: 'approved' | 'rejected',
   reason: string,
-  admin: { uid: string; name: string }
+  _admin: { uid: string; name: string }
 ): Promise<void> {
   const cleanReason = reason.trim().slice(0, 350);
   if (decision === 'rejected' && cleanReason.length < 4) {
     throw new Error('Indica el motivo del rechazo del producto (mínimo 4 caracteres).');
   }
-  const updates: Record<string, unknown> = {
-    estado_aprobacion: decision,
-    aprobado_admin: decision === 'approved',
-    bloqueado_admin: decision === 'rejected',
-    disponible: decision === 'approved' ? product.stock > 0 : false,
-    motivo_rechazo_admin: decision === 'rejected' ? cleanReason : '',
-    revisado_por_uid: admin.uid,
-    revisado_por_nombre: admin.name.slice(0, 120),
-    updated_at: serverTimestamp(),
-  };
-  try {
-    await updateDoc(doc(db, COLLECTIONS.PRODUCTS, product.id), updates);
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.PRODUCTS}/${product.id}`);
-    }
-    throw err;
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad, la aprobación o rechazo de productos requiere el backend seguro con Firebase Admin SDK.'
+    );
   }
+  await apiFetch(`/api/admin/products/${encodeURIComponent(product.id)}/review`, {
+    method: 'POST',
+    body: JSON.stringify({ decision, reason: cleanReason }),
+  });
 
   await sendNotification({
     targetUid: product.merchantId,
@@ -3922,15 +3928,6 @@ export async function adminReviewProduct(
         : `Tu producto "${product.name}" fue rechazado por Administración: ${cleanReason}.`,
     linkModule: 'comercios',
     referenceId: product.id,
-  });
-
-  await writeAuditLog({
-    actorName: admin.name,
-    actorRole: 'admin',
-    action: decision === 'approved' ? 'PRODUCT_APPROVED' : 'PRODUCT_REJECTED',
-    targetType: 'producto',
-    targetId: product.id,
-    details: `${product.name} (${product.storeName}) · ${cleanReason || decision}`,
   });
 }
 
@@ -4246,7 +4243,7 @@ export async function createProduct(payload: {
   await writeAuditLog({
     actorName: payload.merchant.storeName,
     actorRole: 'vendedor',
-    action: 'PRODUCT_SUBMITTED_FOR_ADMIN_REVIEW',
+    action: 'UI_PRODUCT_DRAFT_SUBMITTED',
     targetType: 'producto',
     targetId: ref.id,
     details: `${cleanName} · Cód. ${cleanBarcode} · Pendiente revisión humana admin`,
@@ -4390,7 +4387,6 @@ export async function updateProduct(payload: {
     comision_tienda_pct: commPct,
     en_oferta: offerActive,
     precio_oferta_usd: offerActive && payload.offerPriceUsd ? round2(payload.offerPriceUsd) : 0,
-    ...(nextApprovalStatus === 'pending_review' ? { disponible: false } : {}),
     estado_aprobacion: nextApprovalStatus,
     aprobado_admin: nextAdminApproved,
     moderado_por_ia: 'human_admin',
@@ -4412,8 +4408,8 @@ export async function updateProduct(payload: {
     throw err;
   }
 
-  // Stock and availability mutations are strictly backend Admin SDK exclusive.
-  if (stockChanged || (nextApprovalStatus !== 'pending_review' && availableChanged)) {
+  // Stock and availability mutations are strictly backend Admin SDK exclusive (including pending_review hide).
+  if (stockChanged || availableChanged || nextApprovalStatus === 'pending_review') {
     if (isStaticNoBackendHost()) {
       throw new Error(
         'Por seguridad, el stock y la disponibilidad se actualizan exclusivamente a través del backend seguro con Firebase Admin SDK.'
@@ -5129,7 +5125,7 @@ export async function resubmitRejectedMasterPayment(payload: {
   await writeAuditLog({
     actorName: payload.buyerName,
     actorRole: 'comprador',
-    action: 'COMPRA_COMPROBANTE_REENVIADO',
+    action: 'UI_PAYMENT_PROOF_RESUBMITTED',
     targetType: 'compra_general',
     targetId: payload.purchase.id,
     details: `Ref ${cleanRef}`,
@@ -5353,7 +5349,7 @@ export async function updateSubOrderFulfillment(
       await writeAuditLog({
         actorName: storeNameSafe || 'Comercio',
         actorRole: 'vendedor',
-        action: 'ENTREGA_CONFIRMADA_CON_EVIDENCIA',
+        action: 'UI_DELIVERY_PROOF_SUBMITTED',
         targetType: 'subpedido',
         targetId: subOrder.id,
         details: `Evidencia (${proofType === 'video' ? 'video' : 'foto'}) enviada a Administración · ${cleanProofNotes || 'Sin nota adicional'}`,
@@ -6783,7 +6779,7 @@ export function subscribeAuditLogs(
               actorName: String(x.actor_nombre || ''),
               actorRole: (x.actor_rol as AuditLogEntry['actorRole']) || 'system',
               action: String(x.accion || ''),
-              targetType: String(x.objetivo_tipo || ''),
+              targetType: String(x.tipo_objetivo || x.objetivo_tipo || ''),
               targetId: String(x.objetivo_id || ''),
               details: String(x.detalles || ''),
               createdAt: toIsoDate(x.created_at),
@@ -8843,7 +8839,7 @@ export async function updateDespensaDeliveryStatus(
     await writeAuditLog({
       actorName: storeNameSafe || 'Comercio',
       actorRole: 'vendedor',
-      action: 'ENTREGA_FIADO_CONFIRMADA_CON_EVIDENCIA',
+      action: 'UI_FIADO_DELIVERY_PROOF_SUBMITTED',
       targetType: 'ventas_despensa',
       targetId: sale.id,
       details: `Evidencia (${proofType === 'video' ? 'video' : 'foto'}) enviada a Administración · ${cleanProofNotes || 'Sin nota adicional'}`,
@@ -8949,129 +8945,30 @@ export async function verifyDespensaSalePayment(
   if (!user || user.uid !== sale.merchantId) {
     throw new Error('Debes iniciar sesión como dueño del comercio para verificar el pago.');
   }
-
-  const saleRef = doc(db, COLLECTIONS.DESPENSA_SALES, sale.id);
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad, verificar el pago y descontar inventario requiere el backend seguro con Firebase Admin SDK.'
+    );
+  }
   const cleanMethodNote = (options?.paymentMethodNote || sale.paymentMethodNote || '').trim().slice(0, 80);
   const cleanNotes = (options?.notes || sale.notes || '').trim().slice(0, 400);
-
-  try {
-    await runTransaction(db, async (tx) => {
-      const saleSnap = await tx.get(saleRef);
-      if (!saleSnap.exists()) {
-        throw new Error('El registro de Despensa no existe.');
-      }
-      const saleData = saleSnap.data() as Record<string, unknown>;
-      if (Boolean(saleData.pago_verificado)) {
-        throw new Error('Este pago ya fue verificado previamente.');
-      }
-
-      const mapped = mapDespensaSaleDoc(saleSnap.id, saleData);
-      const alreadyDeducted = Boolean(saleData.stock_descontado);
-      const prodSnapshots = alreadyDeducted
-        ? []
-        : await Promise.all(mapped.items.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId))));
-
-      if (!alreadyDeducted) {
-        for (let i = 0; i < mapped.items.length; i++) {
-          const item = mapped.items[i];
-          const snap = prodSnapshots[i];
-          if (!snap.exists()) {
-            throw new Error(`El producto "${item.name}" ya no existe en el catálogo.`);
-          }
-          const pData = snap.data() as Record<string, unknown>;
-          if (String(pData.vendedor_uid || '') !== user.uid) continue;
-          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-          if (currentStock < item.quantity) {
-            throw new Error(
-              `Stock insuficiente para "${item.name}". Disponible: ${currentStock}, requerido: ${item.quantity}.`
-            );
-          }
-        }
-      }
-
-      tx.update(saleRef, {
-        pago_verificado: true,
-        stock_descontado: true,
-        estado: 'pagado_verificado',
-        ...(cleanMethodNote ? { metodo_pago_detalle: cleanMethodNote } : {}),
-        ...(cleanNotes ? { notas: cleanNotes } : {}),
-        verificado_at: serverTimestamp(),
-        updated_at: serverTimestamp(),
-      });
-
-      if (!alreadyDeducted) {
-        for (let i = 0; i < mapped.items.length; i++) {
-          const item = mapped.items[i];
-          const snap = prodSnapshots[i];
-          if (!snap.exists()) continue;
-          const pData = snap.data() as Record<string, unknown>;
-          if (String(pData.vendedor_uid || '') !== user.uid) continue;
-          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-          const nextStock = Math.max(0, currentStock - item.quantity);
-          // Phase 2 security rules forbid client ventas_totales mutation
-          tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
-            stock: nextStock,
-            disponible: nextStock > 0 ? pData.disponible !== false : false,
-            updated_at: serverTimestamp(),
-          });
-        }
-      }
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.DESPENSA_SALES}/${sale.id}`);
-    }
-    throw err;
-  }
+  await apiFetch(`/api/despensa/sales/${encodeURIComponent(sale.id)}/verify-payment`, {
+    method: 'POST',
+    body: JSON.stringify({ paymentMethodNote: cleanMethodNote, notes: cleanNotes }),
+  });
 }
 
 export async function deleteUnverifiedDespensaSale(saleId: string): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error('Sesión no activa.');
-
-  const saleRef = doc(db, COLLECTIONS.DESPENSA_SALES, saleId);
-  try {
-    await runTransaction(db, async (tx) => {
-      const saleSnap = await tx.get(saleRef);
-      if (!saleSnap.exists()) return;
-      const saleData = saleSnap.data() as Record<string, unknown>;
-      if (Boolean(saleData.pago_verificado)) {
-        throw new Error('No puedes eliminar un registro con pago ya verificado.');
-      }
-
-      const mapped = mapDespensaSaleDoc(saleSnap.id, saleData);
-      const shouldRestoreStock = Boolean(saleData.stock_descontado) && String(saleData.vendedor_uid || '') === user.uid;
-      const prodSnapshots = shouldRestoreStock
-        ? await Promise.all(mapped.items.map((item) => tx.get(doc(db, COLLECTIONS.PRODUCTS, item.productId))))
-        : [];
-
-      if (shouldRestoreStock) {
-        for (let i = 0; i < mapped.items.length; i++) {
-          const item = mapped.items[i];
-          const snap = prodSnapshots[i];
-          if (!snap.exists()) continue;
-          const pData = snap.data() as Record<string, unknown>;
-          if (String(pData.vendedor_uid || '') !== user.uid) continue;
-          const currentStock = Math.max(0, Math.floor(Number(pData.stock || 0)));
-          const currentSales = Math.max(0, Math.floor(Number(pData.ventas_totales || 0)));
-          const nextStock = currentStock + item.quantity;
-          tx.update(doc(db, COLLECTIONS.PRODUCTS, item.productId), {
-            stock: nextStock,
-            ventas_totales: Math.max(0, currentSales - item.quantity),
-            disponible: pData.bloqueado_admin ? false : true,
-            updated_at: serverTimestamp(),
-          });
-        }
-      }
-
-      tx.delete(saleRef);
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.DELETE, `${COLLECTIONS.DESPENSA_SALES}/${saleId}`);
-    }
-    throw err;
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad, eliminar registros no verificados y restaurar inventario requiere el backend seguro con Firebase Admin SDK.'
+    );
   }
+  await apiFetch(`/api/despensa/sales/${encodeURIComponent(saleId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export const CONFIG_PLATFORM_DOC_ID = 'plataforma';
@@ -10756,7 +10653,7 @@ export async function adminSaveGlobalBanner(
   await writeAuditLog({
     actorName: admin.name,
     actorRole: 'admin',
-    action: banner.active ? 'GLOBAL_BANNER_ENABLED' : 'GLOBAL_BANNER_DISABLED',
+    action: 'UI_GLOBAL_BANNER_TOGGLED',
     targetType: 'configuracion',
     targetId: 'aviso_global',
     details: banner.active ? `${payload.titulo}: ${payload.mensaje}` : 'Aviso global desactivado',
@@ -10889,6 +10786,7 @@ export async function bulkUpdateMerchantProducts(
   const rate = exchangeRate && exchangeRate > 0 ? exchangeRate : null;
   const batch = writeBatch(db);
   const lowStockAlerts: Array<{ id: string; name: string; stock: number; min: number }> = [];
+  const inventoryChanges: Array<{ productId: string; stock: number; disponible: boolean }> = [];
 
   for (const row of updates) {
     const cleanStock = Math.max(0, Math.min(1000000, Math.floor(Number(row.stock || 0))));
@@ -10897,20 +10795,30 @@ export async function bulkUpdateMerchantProducts(
     const nextVes = rate ? round2(cleanUsd * rate) : row.product.priceVes ?? 0;
     const nextAvailable = cleanStock > 0 ? row.available : false;
 
+    // Commercial fields only — stock & disponible are strictly backend Admin SDK exclusive.
     batch.update(doc(db, COLLECTIONS.PRODUCTS, row.product.id), {
       precio: cleanUsd,
       moneda: 'USD',
       precio_usd: cleanUsd,
       precio_ves: nextVes,
-      stock: cleanStock,
       alerta_stock_minimo: cleanMin,
       ...(typeof row.profitMarginPercent === 'number'
         ? { porcentaje_ganancia: Math.max(0, round2(row.profitMarginPercent)) }
         : {}),
-      disponible: nextAvailable,
       ...(rate ? { tasa_usd_ves: rate } : {}),
       updated_at: serverTimestamp(),
     });
+
+    if (
+      cleanStock !== row.product.stock ||
+      nextAvailable !== (row.product.available !== false)
+    ) {
+      inventoryChanges.push({
+        productId: row.product.id,
+        stock: cleanStock,
+        disponible: nextAvailable,
+      });
+    }
 
     if (cleanStock <= cleanMin) {
       lowStockAlerts.push({ id: row.product.id, name: row.product.name, stock: cleanStock, min: cleanMin });
@@ -10918,6 +10826,23 @@ export async function bulkUpdateMerchantProducts(
   }
 
   await batch.commit();
+
+  if (inventoryChanges.length > 0) {
+    if (isStaticNoBackendHost()) {
+      throw new Error(
+        'Por seguridad, el stock y la disponibilidad se actualizan exclusivamente a través del backend seguro con Firebase Admin SDK.'
+      );
+    }
+    for (const ch of inventoryChanges) {
+      await apiFetch(`/api/merchant/products/${encodeURIComponent(ch.productId)}/stock`, {
+        method: 'POST',
+        body: JSON.stringify({
+          stock: ch.stock,
+          disponible: ch.disponible,
+        }),
+      });
+    }
+  }
 
   for (const item of lowStockAlerts.slice(0, 5)) {
     void sendNotification({
@@ -10934,7 +10859,7 @@ export async function bulkUpdateMerchantProducts(
   await writeAuditLog({
     actorName: merchant.storeName,
     actorRole: 'vendedor',
-    action: 'PRODUCTS_BULK_UPDATED',
+    action: 'UI_PRODUCT_BULK_EDIT_APPLIED',
     targetType: 'producto',
     targetId: merchant.id,
     details: `Edición rápida de ${updates.length} producto(s).`,

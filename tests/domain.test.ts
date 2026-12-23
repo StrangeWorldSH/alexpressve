@@ -562,7 +562,10 @@ test('Merchant Despensa supports + multi-product selection, paid vs fiado flow, 
   assert.equal(apiCode.includes('subscribeMerchantDespensaSales'), true);
   assert.equal(apiCode.includes('createDespensaSale'), true);
   assert.equal(apiCode.includes('verifyDespensaSalePayment'), true);
-  assert.equal(apiCode.includes('stock: nextStock'), true);
+  assert.equal(apiCode.includes('/verify-payment'), true);
+  const serverSecCode = fs.readFileSync('server/securityRoutes.ts', 'utf8');
+  assert.equal(serverSecCode.includes('executeVerifyDespensaPaymentTransaction'), true);
+  assert.equal(serverSecCode.includes('stock: u.nextStock'), true);
 
   const dashboardCode = fs.readFileSync('src/components/MerchantDashboard.tsx', 'utf8');
   assert.equal(dashboardCode.includes("id: 'despensa'"), true);
@@ -716,9 +719,12 @@ test('Fiado buyer confirmation and immediate atomic stock deduction/restoration 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('export async function confirmBuyerFiadoRequest'), true);
   assert.equal(apiCode.includes('export async function confirmSellerFiadoAndDeductStock'), true);
-  assert.equal(apiCode.includes('const alreadyDeducted = Boolean(saleData.stock_descontado)'), true);
-  assert.equal(apiCode.includes("throw new Error('Este pago ya fue verificado previamente.');"), true);
-  assert.equal(apiCode.includes('const shouldRestoreStock = Boolean(saleData.stock_descontado)'), true);
+  assert.equal(apiCode.includes('/verify-payment'), true);
+  assert.equal(apiCode.includes("method: 'DELETE'"), true);
+  const serverSecCode = fs.readFileSync('server/securityRoutes.ts', 'utf8');
+  assert.equal(serverSecCode.includes('const alreadyDeducted = sd.stock_descontado === true;'), true);
+  assert.equal(serverSecCode.includes('Este pago ya fue verificado previamente.'), true);
+  assert.equal(serverSecCode.includes('const shouldRestore = sd.stock_descontado === true;'), true);
 
   const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
   assert.equal(rulesCode.includes("incoming().get('comprador_confirmado', false) == true"), true);

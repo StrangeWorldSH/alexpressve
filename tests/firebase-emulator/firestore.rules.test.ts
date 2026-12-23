@@ -305,6 +305,28 @@ test('merchant_b cannot modify merchant_a product; merchant_a cannot manipulate 
       updated_at: serverTimestamp(),
     })
   );
+
+  // Admin direct client stock/disponible mutations MUST also fail (backend Admin SDK exclusive)
+  const adminDb = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+  await assertFails(
+    updateDoc(doc(adminDb, 'productos_alexpress', 'prod_a'), {
+      stock: 999,
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(adminDb, 'productos_alexpress', 'prod_a'), {
+      disponible: false,
+      updated_at: serverTimestamp(),
+    })
+  );
+  // Admin non-inventory moderation note update succeeds without touching stock/disponible
+  await assertSucceeds(
+    updateDoc(doc(adminDb, 'productos_alexpress', 'prod_a'), {
+      motivo_rechazo_admin: 'Revisión de calidad',
+      updated_at: serverTimestamp(),
+    })
+  );
 });
 
 test('direct client creates on compras_generales, subpedidos_alexpress, and idempotencias_checkout are blocked', async (t) => {

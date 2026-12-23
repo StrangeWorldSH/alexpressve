@@ -17,6 +17,12 @@
      - JSON `{ "ok": false, "error": "Esta región no está permitida", "code": "GEO_REGION_NOT_ALLOWED" }` para `/api/*`.
    - Elimina cabeceras falsificables del cliente (`x-vercel-ip-country`, `x-appengine-country`, `x-alexpress-edge-secret`) antes de reenviar tráfico venezolano al origen con `cf-ipcountry: VE` y `x-alexpress-edge-secret`.
 
+   - **Corrección de prefijo `/alexpressve` y bloqueo de path traversal:** `buildUpstreamUrl()` conserva el prefijo de `FRONTEND_ORIGIN` (p. ej. `https://strangeworldsh.github.io/alexpressve`) para la página principal, rutas internas SPA, JS, CSS, imágenes, fuentes y archivos estáticos, evita doble prefijo (`/alexpressve/alexpressve/...`) y bloquea secuencias `..` para que no escapen de `/alexpressve`. Las rutas `/api` y `/api/*` se envían siempre a `BACKEND_ORIGIN`.
+   - **Limitación pendiente de bypass directo (`ALTO`):** incluso con el Worker desplegado en un dominio propio, el hostname público `https://strangeworldsh.github.io/alexpressve/` **sigue accesible directamente sin pasar por Cloudflare**, porque GitHub Pages no permite bloquear tráfico que no provenga del Worker ni autenticar cabeceras de origen. Alternativas viables (no migradas ni desplegadas en esta fase):
+     1. **Cloudflare Pages** (recomendada): alojar el build estático `dist/` directamente tras el Worker/reglas WAF por país (`ip.geoip.country ne "VE"` -> 404), retirando o redirigiendo el sitio público de GitHub Pages.
+     2. **Servicio web en Render/Fly/Cloud Run tras Cloudflare**: servir `dist/` desde un origen que valide `x-alexpress-edge-secret` al igual que `server/geoBlock.ts` y desactivar GitHub Pages.
+     - Nota: mientras el frontend siga publicado en `strangeworldsh.github.io`, el bloqueo geográfico **no** puede considerarse total sobre el frontend.
+
 2. **Capa de origen (`server/geoBlock.ts` conectado en `server.ts`)**
    - Cuando `GEO_ENFORCE_EDGE_SECRET=true` en Render:
      - Exige `GEO_EDGE_SECRET` (`>= 16` caracteres) y validación en tiempo constante (`crypto.timingSafeEqual` sobre SHA-256) de la cabecera `x-alexpress-edge-secret`.

@@ -9,14 +9,21 @@ import {
   renderGeoBlockedHtml,
 } from '../server/geoBlock.ts';
 import {
+  ALLOWED_CLIENT_TELEMETRY_ACTIONS,
+  checkAuditRateLimit,
+  executeAdminBlockProductTransaction,
+  executeAdminReviewProductTransaction,
   executeConfirmDespensaStockTransaction,
   executeCreateDespensaSaleTransaction,
+  executeDeleteUnverifiedDespensaSaleTransaction,
+  executeVerifyDespensaPaymentTransaction,
   isPrivateOrReservedIp,
   isSafeProofUrl,
+  resetAuditRateLimitForTest,
   safeFetchWithRedirectValidation,
   validateRemoteUrlForFetch,
 } from '../server/securityRoutes.ts';
-import geoWorker from '../cloudflare/geo-block-worker.mjs';
+import geoWorker, { buildUpstreamUrl } from '../cloudflare/geo-block-worker.mjs';
 
 const VALID_EDGE_SECRET = 'edge-secret-test-9f8e7d6c5b4a3210fedcba';
 
@@ -497,9 +504,24 @@ test('Static invariants: firestore.rules & console.txt lock audit_logs and merch
   assert.equal(auditSection[0].includes('allow create, update, delete: if false;'), true);
   assert.equal(auditSection[0].includes('allow create: if isSignedIn()'), false);
 
-  // productos_alexpress blocks direct merchant stock changes
+  // productos_alexpress blocks direct merchant AND admin stock/disponible changes
   assert.equal(rules.includes("incoming().diff(existing()).affectedKeys().hasOnly(['stock', 'disponible', 'updated_at'])"), false);
   assert.equal(rules.includes("incoming().get('stock', 0) == existing().get('stock', 0)"), true);
+  assert.equal(rules.includes("incoming().get('disponible', false) == existing().get('disponible', false)"), true);
+  assert.equal(rules.includes('isAdmin() && incoming().stock is int'), false);
+  assert.equal(
+    rules.includes("!incoming().diff(existing()).affectedKeys().hasAny(['stock', 'disponible'])"),
+    true
+  );
+
+  // storage.rules enforces resource == null on all 5 immutable paths and blocks '..' filenames
+  const storageRules = fs.readFileSync('storage.rules', 'utf8');
+  assert.equal(storageRules.includes("!fileName.matches('.*\\\\.\\\\..*')"), true);
+  for (const seg of ['compradores_kyc', 'comprobantes', 'resenas', 'soporte', 'entregas']) {
+    const m = storageRules.match(new RegExp(`match /${seg}/[\\s\\S]*?allow create:[^;]+;`));
+    assert.ok(m, `storage.rules allow create block missing for ${seg}`);
+    assert.equal(m[0].includes('resource == null'), true, `storage.rules ${seg} must enforce resource == null on create`);
+  }
 
   // Raffles & legacy private payments remain absent (default deny)
   assert.equal(rules.includes('match /rifas_alexpress'), false);
@@ -511,3 +533,224 @@ test('Static invariants: firestore.rules & console.txt lock audit_logs and merch
   assert.equal(ciYml.includes("java-version: '17'"), true);
   assert.equal(ciYml.includes('REQUIRE_EMULATOR=true bun run test:emulator'), true);
 });
+
+test('Cloudflare Worker buildUpstreamUrl preserves /alexpressve prefix across SPA routes, assets, API, and blocks traversal', () => {
+  const frontend = 'https://strangeworldsh.github.io/alexpressve';
+  const backend = 'https://alexpressve-backend.onrender.com';
+
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/');
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/registro', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/registro');
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/tienda/demo?tab=tiendas', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/tienda/demo?tab=tiendas');
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/assets/index-abc.js', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/assets/index-abc.js');
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/assets/index-abc.css', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/assets/index-abc.css');
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/assets/aistudio/favicon_36039323.jpeg', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/assets/aistudio/favicon_36039323.jpeg');
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/favicon-192x192.png', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/favicon-192x192.png');
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/assets/font.woff2', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/assets/font.woff2');
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/sw.js', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/sw.js');
+  // Avoid double prefixing
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/alexpressve/assets/index-abc.js', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/assets/index-abc.js');
+  // Traversal cannot escape /alexpressve
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/../../other-repo/secret', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/');
+  // API routes always go to BACKEND_ORIGIN without frontend prefix
+  assert.equal(buildUpstreamUrl('https://alexpressve.example/api/geo/check-venezuela', backend, true).toString(), 'https://alexpressve-backend.onrender.com/api/geo/check-venezuela');
+});
+
+test('SSRF guards block trailing-dot hostnames and extra IPv6 reserved ranges', async () => {
+  for (const badIp of ['2002::1', '2001:0::1', '2001:0000::1', '0100::1', '2001:db8::1', '2001:0db8::1']) {
+    assert.equal(isPrivateOrReservedIp(badIp), true, `IPv6 ${badIp} must be blocked`);
+  }
+  for (const badUrl of [
+    'https://localhost./secret',
+    'https://127.0.0.1./secret',
+    'https://metadata.google.internal./computeMetadata/v1/',
+  ]) {
+    await assert.rejects(
+      () => validateRemoteUrlForFetch(badUrl, { lookupFn: async () => [{ address: '8.8.8.8', family: 4 }] }),
+      /bloqueado|privada|reservada/i
+    );
+  }
+});
+
+test('Admin product review/block & despensa verify/delete transactions enforce RBAC, availability coherence, and backend audit origin', async () => {
+  const store = new Map<string, Record<string, unknown>>();
+  store.set('productos_alexpress/prod_r1', {
+    vendedor_uid: 'merch_1',
+    nombre: 'Cafe 500g',
+    stock: 8,
+    ventas_totales: 3,
+    disponible: false,
+    estado_aprobacion: 'pending_review',
+    aprobado_admin: false,
+    bloqueado_admin: false,
+  });
+  store.set('productos_alexpress/prod_zero', {
+    vendedor_uid: 'merch_1',
+    nombre: 'Sin Stock',
+    stock: 0,
+    ventas_totales: 0,
+    disponible: false,
+    estado_aprobacion: 'pending_review',
+    aprobado_admin: false,
+    bloqueado_admin: false,
+  });
+
+  const makeMockDb = () => ({
+    collection: (col: string) => ({
+      doc: (id?: string) => ({ id: id || `auto_${store.size + 1}`, __path: `${col}/${id || `auto_${store.size + 1}`}` }),
+    }),
+    runTransaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+      const tx = {
+        get: async (ref: { __path: string }) => {
+          const data = store.get(ref.__path);
+          return { exists: data !== undefined, data: () => (data ? { ...data } : undefined) };
+        },
+        set: (ref: { __path: string }, data: Record<string, unknown>) => {
+          store.set(ref.__path, { ...data });
+        },
+        update: (ref: { __path: string }, patch: Record<string, unknown>) => {
+          store.set(ref.__path, { ...(store.get(ref.__path) || {}), ...patch });
+        },
+        delete: (ref: { __path: string }) => {
+          store.delete(ref.__path);
+        },
+      };
+      return fn(tx);
+    },
+  });
+
+  const db = makeMockDb();
+
+  // Approve with stock > 0 -> disponible true
+  const revOk = await executeAdminReviewProductTransaction(db as never, {
+    productId: 'prod_r1',
+    decision: 'approved',
+    reason: '',
+    actorUid: 'admin_1',
+    actorEmail: 'admin@alexpress.ve',
+    actorRole: 'admin',
+  });
+  assert.equal(revOk.disponible, true);
+  assert.equal(store.get('productos_alexpress/prod_r1')?.disponible, true);
+
+  // Approve with stock == 0 -> disponible stays false
+  const revZero = await executeAdminReviewProductTransaction(db as never, {
+    productId: 'prod_zero',
+    decision: 'approved',
+    reason: '',
+    actorUid: 'admin_1',
+    actorEmail: 'admin@alexpress.ve',
+    actorRole: 'admin',
+  });
+  assert.equal(revZero.disponible, false);
+
+  // Block -> disponible false, estado_aprobacion rejected
+  const blk = await executeAdminBlockProductTransaction(db as never, {
+    productId: 'prod_r1',
+    blocked: true,
+    reason: 'Contenido inválido',
+    actorUid: 'admin_1',
+    actorEmail: 'admin@alexpress.ve',
+    actorRole: 'admin',
+  });
+  assert.equal(blk.disponible, false);
+  assert.equal(store.get('productos_alexpress/prod_r1')?.estado_aprobacion, 'rejected');
+
+  // Unblock rejected item keeps disponible false until approved again
+  const unblk = await executeAdminBlockProductTransaction(db as never, {
+    productId: 'prod_r1',
+    blocked: false,
+    actorUid: 'admin_1',
+    actorEmail: 'admin@alexpress.ve',
+    actorRole: 'admin',
+  });
+  assert.equal(unblk.disponible, false);
+
+  // Despensa verify-payment & delete-unverified enforce owner and update stock/ventas_totales strictly server-side
+  store.set('productos_alexpress/prod_d1', {
+    vendedor_uid: 'merch_1',
+    nombre: 'Azucar 1kg',
+    stock: 5,
+    ventas_totales: 2,
+    disponible: true,
+    estado_aprobacion: 'approved',
+    aprobado_admin: true,
+    bloqueado_admin: false,
+  });
+  store.set('ventas_despensa/sale_v1', {
+    vendedor_uid: 'merch_1',
+    pago_verificado: false,
+    stock_descontado: false,
+    items: [{ productId: 'prod_d1', quantity: 2, name: 'Azucar 1kg' }],
+  });
+  await assert.rejects(
+    () =>
+      executeVerifyDespensaPaymentTransaction(db as never, {
+        saleId: 'sale_v1',
+        merchantUid: 'merch_other',
+        actorEmail: 'other@example.com',
+      }),
+    /permiso/i
+  );
+  await executeVerifyDespensaPaymentTransaction(db as never, {
+    saleId: 'sale_v1',
+    merchantUid: 'merch_1',
+    actorEmail: 'm1@example.com',
+  });
+  assert.equal(store.get('productos_alexpress/prod_d1')?.stock, 3);
+  assert.equal(store.get('ventas_despensa/sale_v1')?.pago_verificado, true);
+
+  store.set('ventas_despensa/sale_del', {
+    vendedor_uid: 'merch_1',
+    pago_verificado: false,
+    stock_descontado: true,
+    items: [{ productId: 'prod_d1', quantity: 2, name: 'Azucar 1kg' }],
+  });
+  await executeDeleteUnverifiedDespensaSaleTransaction(db as never, {
+    saleId: 'sale_del',
+    merchantUid: 'merch_1',
+    actorEmail: 'm1@example.com',
+  });
+  assert.equal(store.get('productos_alexpress/prod_d1')?.stock, 5);
+  assert.equal(store.get('productos_alexpress/prod_d1')?.ventas_totales, 0);
+  assert.equal(store.has('ventas_despensa/sale_del'), false);
+
+  const audits = Array.from(store.entries())
+    .filter(([k]) => k.startsWith('audit_logs/'))
+    .map(([, v]) => v);
+  assert.ok(audits.length >= 6);
+  for (const a of audits) {
+    assert.equal(a.origen, 'backend_transaccion');
+  }
+});
+
+test('Client telemetry allowlist excludes all privileged actions and rate limiter caps per-UID bursts', () => {
+  const allowed = Object.keys(ALLOWED_CLIENT_TELEMETRY_ACTIONS);
+  assert.ok(allowed.length >= 8);
+  for (const act of allowed) {
+    assert.equal(act.startsWith('UI_'), true, `Telemetry action ${act} must use UI_ prefix`);
+  }
+  for (const privileged of [
+    'PRODUCT_APPROVED',
+    'PRODUCT_REJECTED',
+    'PAGO_APROBADO',
+    'PAGO_RECHAZADO',
+    'STORE_PAYOUT_PAID',
+    'STOCK_ACTUALIZADO_SERVIDOR',
+    'IP_BLOCKED',
+    'REFUND_APPROVED',
+    'USER_VERIFIED',
+    'ADMIN_GRANTED',
+  ]) {
+    assert.equal(Object.prototype.hasOwnProperty.call(ALLOWED_CLIENT_TELEMETRY_ACTIONS, privileged), false);
+  }
+
+  resetAuditRateLimitForTest();
+  const base = 1_700_000_000_000;
+  for (let i = 0; i < 15; i++) {
+    assert.equal(checkAuditRateLimit('uid_burst', base + i), true);
+  }
+  assert.equal(checkAuditRateLimit('uid_burst', base + 20), false);
+  assert.equal(checkAuditRateLimit('uid_other', base + 20), true);
+  assert.equal(checkAuditRateLimit('uid_burst', base + 61_000), true);
+});
+

@@ -69,10 +69,54 @@ function blockedResponse(isApi, logoDataUrl) {
   return new Response(buildBlockedHtml(logoDataUrl), { status: 404, headers });
 }
 
+/**
+ * Builds the upstream URL while preserving any path prefix on `targetOrigin`
+ * (e.g. `https://strangeworldsh.github.io/alexpressve`).
+ *
+ * Without this, `new URL('/assets/app.js', 'https://host/alexpressve')` drops `/alexpressve`.
+ */
+export function buildUpstreamUrl(requestUrl, targetOrigin, isApi) {
+  const rawStr = requestUrl instanceof URL ? requestUrl.toString() : String(requestUrl);
+  const rawAfterScheme = rawStr.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*/, '');
+  const rawPathOnly = rawAfterScheme.split(/[?#]/)[0] || '/';
+  const rawHasTraversal = rawPathOnly.split('/').some((seg) => {
+    try {
+      return decodeURIComponent(seg) === '..';
+    } catch {
+      return seg === '..';
+    }
+  });
+  const incoming = requestUrl instanceof URL ? requestUrl : new URL(rawStr);
+  const base = new URL(String(targetOrigin));
+  if (isApi) {
+    return new URL(`${incoming.pathname}${incoming.search}`, base.origin);
+  }
+  const basePath = base.pathname.replace(/\/+$/, '');
+  const reqPath = incoming.pathname.startsWith('/') ? incoming.pathname : `/${incoming.pathname}`;
+  if (basePath && basePath !== '/' && rawHasTraversal) {
+    return new URL(`${basePath}/${incoming.search}`, base.origin);
+  }
+  let combinedPath = reqPath;
+  if (basePath && basePath !== '/') {
+    if (reqPath === basePath || reqPath.startsWith(`${basePath}/`)) {
+      combinedPath = reqPath;
+    } else {
+      combinedPath = `${basePath}${reqPath}`;
+    }
+  }
+  const resolved = new URL(`${combinedPath}${incoming.search}`, base.origin);
+  if (basePath && basePath !== '/') {
+    if (resolved.pathname !== basePath && !resolved.pathname.startsWith(`${basePath}/`)) {
+      return new URL(`${basePath}/${incoming.search}`, base.origin);
+    }
+  }
+  return resolved;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const isApi = url.pathname.startsWith('/api/');
+    const isApi = url.pathname === '/api' || url.pathname.startsWith('/api/');
 
     // Geo verification from Cloudflare edge metadata ONLY (cannot be spoofed by client headers).
     const rawCountry = String(request.cf?.country || '').trim().toUpperCase();
@@ -100,7 +144,7 @@ export default {
       );
     }
 
-    const upstreamUrl = new URL(`${url.pathname}${url.search}`, targetOrigin);
+    const upstreamUrl = buildUpstreamUrl(url, targetOrigin, isApi);
     const forwardedHeaders = new Headers(request.headers);
 
     // Strip any client-spoofed geo or origin-auth headers before injecting trusted edge values.

@@ -87,3 +87,28 @@ También se pueden ejecutar individualmente:
 npx firebase emulators:exec --only firestore "FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 tsx --test tests/firebase-emulator/firestore.rules.test.ts"
 npx firebase emulators:exec --only storage "FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:9199 tsx --test tests/firebase-emulator/storage.rules.test.ts"
 ```
+
+---
+
+## 5. Estado de seguridad Fase 2 (A / B / C)
+
+### A. Correcciones implementadas en código (repositorio local)
+- **`storage.rules`:** añadida condición `resource == null` en `allow create` para las 5 rutas inmutables (`compradores_kyc`, `comprobantes`, `resenas`, `soporte`, `entregas`) y bloqueo de `..` en `isValidFileName`.
+- **`firestore.rules` y `console.txt` (sincronizados byte a byte):** bloqueo total de mutación directa desde cliente de `stock` y `disponible` en `productos_alexpress` tanto para comercios como para `isAdmin()`.
+- **Backend Admin SDK (`server/securityRoutes.ts`):**
+  - Nuevas rutas `POST /api/admin/products/:productId/review`, `POST /api/admin/products/:productId/block`, `POST /api/despensa/sales/:saleId/verify-payment` y `DELETE /api/despensa/sales/:saleId` con auditoría atómica (`origen: 'backend_transaccion'`).
+  - `POST /api/audit/log` restringido por allowlist estricta (`UI_*`), identidad derivada exclusivamente en servidor, validación de `targetType`/`targetId`/`details`, límite por UID (`15/min`) y marca `origen: 'cliente_telemetria'`.
+  - Guardias SSRF endurecidos frente a hostnames con punto final (`localhost.`, `127.0.0.1.`, `metadata.google.internal.`) y rangos IPv6 reservados adicionales (`2002::/16`, `2001:0::/32`, `0100::/64`).
+- **Cloudflare Worker (`cloudflare/geo-block-worker.mjs`):** `buildUpstreamUrl()` conserva el prefijo `/alexpressve`, evita doble prefijo y bloquea path traversal fuera de `basePath`.
+
+### B. Pruebas ejecutadas vs. pendientes de emulador
+- Pruebas estáticas, build, `verify:dist`, `bun run test` y `bun run test:security` ejecutables sin JVM.
+- **Pendiente de ejecución dinámica con Java 17+:** `tests/firebase-emulator/firestore.rules.test.ts` y `tests/firebase-emulator/storage.rules.test.ts` requieren ejecución real en el job `emulator-rules` de GitHub Actions (`REQUIRE_EMULATOR=true`) o en máquina local con Java 17+.
+
+### C. Configuración externa pendiente (propietario; no modificada por el agente)
+- `IDENTITY_HMAC_SECRET` en Render.
+- Render Secret File `firebase-service-account.json` (`/etc/secrets/firebase-service-account.json`) y verificación manual IAM (`iamVerified: false`).
+- `GEO_EDGE_SECRET` y `GEO_ENFORCE_EDGE_SECRET=true` en Render + despliegue de `cloudflare/geo-block-worker.mjs` con dominio propio.
+- Migración de frontend fuera de `strangeworldsh.github.io` si se requiere impedir el acceso directo al sitio estático sin pasar por Cloudflare.
+- Despliegue autorizado de `firestore.rules` y `storage.rules` en Firebase producción (**reglas en repositorio ≠ reglas validadas en emulador ≠ reglas activas en producción**).
+

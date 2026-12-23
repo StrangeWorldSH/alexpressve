@@ -125,6 +125,12 @@ export function isPrivateOrReservedIp(ipRaw: string): boolean {
       ip.startsWith('feb') ||
       ip.startsWith('ff') ||
       ip.startsWith('2001:db8:') ||
+      ip.startsWith('2001:0db8:') ||
+      ip.startsWith('2001:0:') ||
+      ip.startsWith('2001:0000:') ||
+      ip.startsWith('2002:') ||
+      ip.startsWith('0100:') ||
+      ip.startsWith('100:') ||
       ip.startsWith('64:ff9b:')
     ) {
       return true;
@@ -135,7 +141,7 @@ export function isPrivateOrReservedIp(ipRaw: string): boolean {
 }
 
 function isPrivateOrDisallowedHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!h || h === 'localhost' || h === '::1' || h === '0.0.0.0') return true;
   if (h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.localhost')) return true;
   if (net.isIP(h)) return isPrivateOrReservedIp(h);
@@ -431,6 +437,7 @@ function writeServerAudit(
     tipo_objetivo: payload.targetType.slice(0, 60),
     objetivo_id: payload.targetId.slice(0, 128),
     detalles: payload.details.slice(0, 900),
+    origen: 'backend_transaccion',
     ...(payload.evidencePresent !== undefined ? { evidencia_presente: payload.evidencePresent } : {}),
     created_at: FieldValue.serverTimestamp(),
   });
@@ -1546,6 +1553,377 @@ export async function executeUpdateProductStockTransaction(
   });
 }
 
+export async function executeAdminReviewProductTransaction(
+  db: Firestore,
+  params: {
+    productId: string;
+    decision: 'approved' | 'rejected';
+    reason: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanId = String(params.productId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanId)) {
+    throw httpError('Identificador de producto inválido.', 400);
+  }
+  if (params.decision !== 'approved' && params.decision !== 'rejected') {
+    throw httpError('Decisión inválida (debe ser approved o rejected).', 400);
+  }
+  const cleanReason = String(params.reason || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 350);
+  if (params.decision === 'rejected' && cleanReason.length < 4) {
+    throw httpError('Indica el motivo del rechazo del producto (mínimo 4 caracteres).', 400);
+  }
+
+  return db.runTransaction(async (tx) => {
+    const ref = db.collection('productos_alexpress').doc(cleanId);
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw httpError('Producto no encontrado.', 404);
+    const pd = snap.data() || {};
+    const currentStock = Math.max(0, Math.floor(Number(pd.stock ?? 0)));
+    const nextDisponible = params.decision === 'approved' ? currentStock > 0 : false;
+
+    tx.update(ref, {
+      estado_aprobacion: params.decision,
+      aprobado_admin: params.decision === 'approved',
+      bloqueado_admin: params.decision === 'rejected',
+      disponible: nextDisponible,
+      motivo_rechazo_admin: params.decision === 'rejected' ? cleanReason : '',
+      revisado_por_uid: params.actorUid,
+      revisado_por_nombre: String(params.actorEmail || 'Admin').slice(0, 120),
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: params.actorEmail || 'Admin',
+      actorRole: params.actorRole,
+      action: params.decision === 'approved' ? 'PRODUCT_APPROVED' : 'PRODUCT_REJECTED',
+      targetType: 'producto',
+      targetId: cleanId,
+      details: `${String(pd.nombre || cleanId).slice(0, 120)} · decision=${params.decision} · disponible=${nextDisponible} · stock=${currentStock}${cleanReason ? ` · ${cleanReason}` : ''}`,
+    });
+
+    return {
+      ok: true,
+      productId: cleanId,
+      decision: params.decision,
+      disponible: nextDisponible,
+      stock: currentStock,
+    };
+  });
+}
+
+export async function executeAdminBlockProductTransaction(
+  db: Firestore,
+  params: {
+    productId: string;
+    blocked: boolean;
+    reason?: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanId = String(params.productId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanId)) {
+    throw httpError('Identificador de producto inválido.', 400);
+  }
+  if (typeof params.blocked !== 'boolean') {
+    throw httpError('Valor de bloqueo inválido (debe ser booleano).', 400);
+  }
+  const cleanReason = String(params.reason || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 300);
+
+  return db.runTransaction(async (tx) => {
+    const ref = db.collection('productos_alexpress').doc(cleanId);
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw httpError('Producto no encontrado.', 404);
+    const pd = snap.data() || {};
+    const currentStock = Math.max(0, Math.floor(Number(pd.stock ?? 0)));
+    const isApproved =
+      !params.blocked &&
+      pd.estado_aprobacion !== 'rejected' &&
+      pd.estado_aprobacion !== 'pending_review' &&
+      pd.aprobado_admin !== false;
+    const nextDisponible = !params.blocked && isApproved && currentStock > 0;
+
+    tx.update(ref, {
+      bloqueado_admin: params.blocked,
+      disponible: nextDisponible,
+      ...(params.blocked
+        ? {
+            estado_aprobacion: 'rejected',
+            aprobado_admin: false,
+            ...(cleanReason ? { motivo_rechazo_admin: cleanReason } : {}),
+          }
+        : {}),
+      revisado_por_uid: params.actorUid,
+      revisado_por_nombre: String(params.actorEmail || 'Admin').slice(0, 120),
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: params.actorEmail || 'Admin',
+      actorRole: params.actorRole,
+      action: params.blocked ? 'PRODUCT_BLOCKED_ADMIN' : 'PRODUCT_UNBLOCKED_ADMIN',
+      targetType: 'producto',
+      targetId: cleanId,
+      details: `${String(pd.nombre || cleanId).slice(0, 120)} · bloqueado=${params.blocked} · disponible=${nextDisponible} · stock=${currentStock}${cleanReason ? ` · ${cleanReason}` : ''}`,
+    });
+
+    return {
+      ok: true,
+      productId: cleanId,
+      blocked: params.blocked,
+      disponible: nextDisponible,
+      stock: currentStock,
+    };
+  });
+}
+
+export const ALLOWED_CLIENT_TELEMETRY_ACTIONS: Record<string, readonly string[]> = {
+  UI_MERCHANT_VERIFICATION_SUBMITTED: ['verificacion_rif'],
+  UI_MERCHANT_RIF_UPGRADE_SUBMITTED: ['verificacion_rif'],
+  UI_PRODUCT_DRAFT_SUBMITTED: ['producto'],
+  UI_PRODUCT_BULK_EDIT_APPLIED: ['producto'],
+  UI_PAYMENT_PROOF_RESUBMITTED: ['compra_general'],
+  UI_DELIVERY_PROOF_SUBMITTED: ['subpedido'],
+  UI_FIADO_DELIVERY_PROOF_SUBMITTED: ['ventas_despensa'],
+  UI_GLOBAL_BANNER_TOGGLED: ['configuracion'],
+};
+
+const AUDIT_TARGET_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
+const AUDIT_RATE_WINDOW_MS = 60_000;
+const AUDIT_RATE_MAX_PER_WINDOW = 15;
+const auditRateBuckets = new Map<string, number[]>();
+
+export function checkAuditRateLimit(uid: string, now = Date.now()): boolean {
+  const cutoff = now - AUDIT_RATE_WINDOW_MS;
+  const bucket = (auditRateBuckets.get(uid) || []).filter((ts) => ts > cutoff);
+  if (bucket.length >= AUDIT_RATE_MAX_PER_WINDOW) {
+    auditRateBuckets.set(uid, bucket);
+    return false;
+  }
+  bucket.push(now);
+  auditRateBuckets.set(uid, bucket);
+  if (auditRateBuckets.size > 5000) {
+    for (const [key, list] of auditRateBuckets.entries()) {
+      const fresh = list.filter((ts) => ts > cutoff);
+      if (fresh.length === 0) auditRateBuckets.delete(key);
+      else auditRateBuckets.set(key, fresh);
+    }
+  }
+  return true;
+}
+
+export function resetAuditRateLimitForTest(): void {
+  auditRateBuckets.clear();
+}
+
+export async function executeVerifyDespensaPaymentTransaction(
+  db: Firestore,
+  params: {
+    saleId: string;
+    merchantUid: string;
+    actorEmail: string;
+    paymentMethodNote?: string;
+    notes?: string;
+  }
+) {
+  const cleanSaleId = String(params.saleId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanSaleId)) {
+    throw httpError('Identificador de venta inválido.', 400);
+  }
+  const cleanMethodNote = String(params.paymentMethodNote || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80);
+  const cleanNotes = String(params.notes || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 400);
+
+  return db.runTransaction(async (tx) => {
+    const saleRef = db.collection('ventas_despensa').doc(cleanSaleId);
+    const saleSnap = await tx.get(saleRef);
+    if (!saleSnap.exists) throw httpError('El registro de Despensa no existe.', 404);
+    const sd = saleSnap.data() || {};
+    if (String(sd.vendedor_uid || '') !== params.merchantUid) {
+      throw httpError('No tienes permiso para verificar el pago de otro comercio.', 403);
+    }
+    if (sd.pago_verificado === true) {
+      throw httpError('Este pago ya fue verificado previamente.', 409);
+    }
+
+    const alreadyDeducted = sd.stock_descontado === true;
+    const rawItems = Array.isArray(sd.items) ? sd.items : [];
+    const aggregated = new Map<string, { qty: number; name: string }>();
+    if (!alreadyDeducted) {
+      for (const raw of rawItems) {
+        const it = (raw || {}) as Record<string, unknown>;
+        const pid = String(it.producto_id || it.productId || '').trim();
+        const qty = Math.floor(Number(it.cantidad ?? it.quantity ?? 0));
+        if (!/^[a-zA-Z0-9_-]{4,128}$/.test(pid) || qty < 1) continue;
+        const prev = aggregated.get(pid);
+        aggregated.set(pid, {
+          qty: (prev?.qty || 0) + qty,
+          name: String(it.nombre || it.name || prev?.name || 'Producto').slice(0, 120),
+        });
+      }
+    }
+
+    const entries = Array.from(aggregated.entries());
+    const prodSnaps = await Promise.all(
+      entries.map(([pid]) => tx.get(db.collection('productos_alexpress').doc(pid)))
+    );
+
+    const updates: Array<{ ref: DocumentReference; nextStock: number; nextDisponible: boolean }> = [];
+    for (let i = 0; i < entries.length; i++) {
+      const [pid, meta] = entries[i];
+      const snap = prodSnaps[i];
+      if (!snap.exists) throw httpError(`El producto "${meta.name}" ya no existe en el catálogo.`, 404);
+      const pd = snap.data() || {};
+      if (String(pd.vendedor_uid || '') !== params.merchantUid) continue;
+      const rawStock = Number(pd.stock ?? 0);
+      if (!Number.isFinite(rawStock) || rawStock < meta.qty) {
+        throw httpError(
+          `Stock insuficiente para "${meta.name}". Disponible: ${Math.max(0, Math.floor(rawStock))}, requerido: ${meta.qty}.`,
+          409
+        );
+      }
+      const nextStock = Math.floor(rawStock) - meta.qty;
+      const canBeAvail =
+        nextStock > 0 &&
+        pd.bloqueado_admin !== true &&
+        pd.estado_aprobacion !== 'rejected' &&
+        pd.estado_aprobacion !== 'pending_review' &&
+        pd.aprobado_admin !== false;
+      updates.push({
+        ref: db.collection('productos_alexpress').doc(pid),
+        nextStock,
+        nextDisponible: canBeAvail ? pd.disponible !== false : false,
+      });
+    }
+
+    tx.update(saleRef, {
+      pago_verificado: true,
+      stock_descontado: true,
+      estado: 'pagado_verificado',
+      ...(cleanMethodNote ? { metodo_pago_detalle: cleanMethodNote } : {}),
+      ...(cleanNotes ? { notas: cleanNotes } : {}),
+      verificado_at: FieldValue.serverTimestamp(),
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    for (const u of updates) {
+      tx.update(u.ref, {
+        stock: u.nextStock,
+        disponible: u.nextDisponible,
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    writeServerAudit(tx, db, {
+      actorUid: params.merchantUid,
+      actorName: params.actorEmail || 'Comercio',
+      actorRole: 'vendedor',
+      action: 'DESPENSA_PAGO_VERIFICADO_SERVIDOR',
+      targetType: 'ventas_despensa',
+      targetId: cleanSaleId,
+      details: `Pago de despensa verificado (${updates.length} productos descontados)`,
+    });
+
+    return { ok: true, saleId: cleanSaleId, deductedProducts: updates.length };
+  });
+}
+
+export async function executeDeleteUnverifiedDespensaSaleTransaction(
+  db: Firestore,
+  params: {
+    saleId: string;
+    merchantUid: string;
+    actorEmail: string;
+  }
+) {
+  const cleanSaleId = String(params.saleId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanSaleId)) {
+    throw httpError('Identificador de venta inválido.', 400);
+  }
+
+  return db.runTransaction(async (tx) => {
+    const saleRef = db.collection('ventas_despensa').doc(cleanSaleId);
+    const saleSnap = await tx.get(saleRef);
+    if (!saleSnap.exists) return { ok: true, deleted: false, restoredProducts: 0 };
+    const sd = saleSnap.data() || {};
+    if (String(sd.vendedor_uid || '') !== params.merchantUid) {
+      throw httpError('No tienes permiso para eliminar registros de otro comercio.', 403);
+    }
+    if (sd.pago_verificado === true) {
+      throw httpError('No puedes eliminar un registro con pago ya verificado.', 409);
+    }
+
+    const shouldRestore = sd.stock_descontado === true;
+    const rawItems = Array.isArray(sd.items) ? sd.items : [];
+    const aggregated = new Map<string, number>();
+    if (shouldRestore) {
+      for (const raw of rawItems) {
+        const it = (raw || {}) as Record<string, unknown>;
+        const pid = String(it.producto_id || it.productId || '').trim();
+        const qty = Math.floor(Number(it.cantidad ?? it.quantity ?? 0));
+        if (!/^[a-zA-Z0-9_-]{4,128}$/.test(pid) || qty < 1) continue;
+        aggregated.set(pid, (aggregated.get(pid) || 0) + qty);
+      }
+    }
+
+    const entries = Array.from(aggregated.entries());
+    const prodSnaps = await Promise.all(
+      entries.map(([pid]) => tx.get(db.collection('productos_alexpress').doc(pid)))
+    );
+
+    const updates: Array<{ ref: DocumentReference; nextStock: number; nextSales: number; nextDisponible: boolean }> = [];
+    for (let i = 0; i < entries.length; i++) {
+      const [pid, qty] = entries[i];
+      const snap = prodSnaps[i];
+      if (!snap.exists) continue;
+      const pd = snap.data() || {};
+      if (String(pd.vendedor_uid || '') !== params.merchantUid) continue;
+      const nextStock = Math.max(0, Math.floor(Number(pd.stock ?? 0))) + qty;
+      const nextSales = Math.max(0, Math.floor(Number(pd.ventas_totales ?? 0)) - qty);
+      const canBeAvail =
+        nextStock > 0 &&
+        pd.bloqueado_admin !== true &&
+        pd.estado_aprobacion !== 'rejected' &&
+        pd.estado_aprobacion !== 'pending_review' &&
+        pd.aprobado_admin !== false;
+      updates.push({
+        ref: db.collection('productos_alexpress').doc(pid),
+        nextStock,
+        nextSales,
+        nextDisponible: canBeAvail,
+      });
+    }
+
+    for (const u of updates) {
+      tx.update(u.ref, {
+        stock: u.nextStock,
+        ventas_totales: u.nextSales,
+        disponible: u.nextDisponible,
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    tx.delete(saleRef);
+
+    writeServerAudit(tx, db, {
+      actorUid: params.merchantUid,
+      actorName: params.actorEmail || 'Comercio',
+      actorRole: 'vendedor',
+      action: 'DESPENSA_VENTA_NO_VERIFICADA_ELIMINADA',
+      targetType: 'ventas_despensa',
+      targetId: cleanSaleId,
+      details: `Registro no verificado eliminado (${updates.length} productos restaurados)`,
+    });
+
+    return { ok: true, deleted: true, restoredProducts: updates.length };
+  });
+}
+
 export async function executeCreateDespensaSaleTransaction(
   db: Firestore,
   params: {
@@ -2097,52 +2475,149 @@ export function registerPhase2SecurityRoutes(deps: {
     }
   });
 
-  // 7) Backend-exclusive audit log ingestion (clients can never write directly to audit_logs)
+  // 6b) Admin-only product approval/rejection (replaces direct client Firestore writes touching disponible)
+  app.post('/api/admin/products/:productId/review', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const productId = String(req.params.productId || '').trim();
+    const decision = req.body?.decision;
+    const reason = String(req.body?.reason || '').trim();
+    if (decision !== 'approved' && decision !== 'rejected') {
+      res.status(400).json({ error: 'decision debe ser approved o rejected.' });
+      return;
+    }
+
+    try {
+      const outcome = await executeAdminReviewProductTransaction(db, {
+        productId,
+        decision,
+        reason,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Admin',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo revisar el producto.' });
+    }
+  });
+
+  // 6c) Admin-only product block/unblock (replaces direct client Firestore writes touching disponible)
+  app.post('/api/admin/products/:productId/block', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const productId = String(req.params.productId || '').trim();
+    if (typeof req.body?.blocked !== 'boolean') {
+      res.status(400).json({ error: 'blocked debe ser booleano.' });
+      return;
+    }
+
+    try {
+      const outcome = await executeAdminBlockProductTransaction(db, {
+        productId,
+        blocked: req.body.blocked,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Admin',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo actualizar el bloqueo del producto.' });
+    }
+  });
+
+  // 7) Hardened UI telemetry ingestion ONLY (strict allowlist; server-derived identity; rate-limited)
   app.post('/api/audit/log', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
 
-    const action = String(req.body?.action || '').trim().slice(0, 120);
-    const targetType = String(req.body?.targetType || 'general').trim().slice(0, 60);
-    const targetId = String(req.body?.targetId || '').trim().slice(0, 128);
-    const details = String(req.body?.details || '').trim().slice(0, 900);
-    const actorName = String(req.body?.actorName || req.claims?.email || 'Usuario').trim().slice(0, 100);
-    const requestedRole = String(req.body?.actorRole || '').trim();
-
-    if (action.length < 2) {
-      res.status(400).json({ error: 'Acción de auditoría inválida.' });
+    const uid = req.uid!;
+    if (!checkAuditRateLimit(uid)) {
+      res.status(429).json({
+        error: 'Demasiados eventos de auditoría en poco tiempo. Intenta nuevamente en un minuto.',
+        code: 'RATE_LIMIT_EXCEEDED',
+      });
       return;
     }
 
-    const claims = req.claims || { uid: req.uid! };
+    const action = typeof req.body?.action === 'string' ? req.body.action.trim() : '';
+    const allowedTargets = Object.prototype.hasOwnProperty.call(ALLOWED_CLIENT_TELEMETRY_ACTIONS, action)
+      ? ALLOWED_CLIENT_TELEMETRY_ACTIONS[action]
+      : null;
+
+    if (!allowedTargets) {
+      res.status(403).json({
+        error: 'Evento de auditoría no autorizado desde el cliente.',
+        code: 'AUDIT_ACTION_NOT_ALLOWED',
+      });
+      return;
+    }
+
+    const targetType = typeof req.body?.targetType === 'string' ? req.body.targetType.trim() : '';
+    if (!allowedTargets.includes(targetType)) {
+      res.status(400).json({ error: 'Tipo de objetivo inválido para este evento de telemetría.' });
+      return;
+    }
+
+    const targetId = typeof req.body?.targetId === 'string' ? req.body.targetId.trim() : '';
+    if (!AUDIT_TARGET_ID_RE.test(targetId)) {
+      res.status(400).json({ error: 'Identificador de objetivo inválido.' });
+      return;
+    }
+
+    const rawDetails = typeof req.body?.details === 'string' ? req.body.details : '';
+    const details = rawDetails.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 400);
+
+    // Derive actor_rol and actor_nombre STRICTLY from verified server-side state (never trust client actorName/actorRole).
+    const claims = req.claims || { uid };
     const isAdmin = isAdminClaimOrBootstrap(claims);
     let verifiedRole: 'comprador' | 'vendedor' | 'admin' | 'super_admin' = 'comprador';
-    if (isAdmin) {
-      verifiedRole = claims.role === 'super_admin' ? 'super_admin' : 'admin';
-    } else if (requestedRole === 'vendedor') {
-      try {
-        const merchantSnap = await db.collection('comercios_alexpress').doc(req.uid!).get();
-        if (merchantSnap.exists) verifiedRole = 'vendedor';
-      } catch {
-        verifiedRole = 'comprador';
+    let verifiedName = '';
+
+    try {
+      if (isAdmin) {
+        verifiedRole = claims.role === 'super_admin' ? 'super_admin' : 'admin';
+      } else {
+        const merchantSnap = await db.collection('comercios_alexpress').doc(uid).get();
+        if (merchantSnap.exists) {
+          verifiedRole = 'vendedor';
+          const md = merchantSnap.data() || {};
+          verifiedName = String(md.nombre_tienda || md.nombre_vendedor || '').trim().slice(0, 120);
+        } else {
+          const buyerSnap = await db.collection('compradores_alexpress').doc(uid).get();
+          if (buyerSnap.exists) {
+            const bd = buyerSnap.data() || {};
+            verifiedName = String(bd.nombre_completo || bd.nombre || '').trim().slice(0, 120);
+          }
+        }
       }
+    } catch {
+      // Keep fail-safe defaults from verified claims below
+    }
+
+    if (!verifiedName) {
+      verifiedName = String(claims.email || 'Usuario verificado').trim().slice(0, 120);
     }
 
     try {
       const ref = db.collection('audit_logs').doc();
       await ref.set({
-        actor_uid: req.uid!,
-        actor_nombre: actorName || 'Usuario',
+        actor_uid: uid,
+        actor_nombre: verifiedName,
         actor_rol: verifiedRole,
         accion: action,
-        objetivo_tipo: targetType,
+        tipo_objetivo: targetType,
         objetivo_id: targetId,
         detalles: details,
+        origen: 'cliente_telemetria',
         created_at: FieldValue.serverTimestamp(),
       });
       res.status(201).json({ ok: true, id: ref.id });
     } catch {
-      res.status(500).json({ error: 'No se pudo registrar el evento de auditoría.' });
+      res.status(500).json({ error: 'No se pudo registrar el evento de telemetría.' });
     }
   });
 
@@ -2190,6 +2665,44 @@ export function registerPhase2SecurityRoutes(deps: {
     } catch (err) {
       const e = err as HttpStatusError;
       res.status(e.status || 500).json({ error: e.message || 'No se pudo confirmar el fiado.' });
+    }
+  });
+
+  // 10) Atomic despensa payment verification with backend-only stock deduction
+  app.post('/api/despensa/sales/:saleId/verify-payment', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const saleId = String(req.params.saleId || '').trim();
+    try {
+      const outcome = await executeVerifyDespensaPaymentTransaction(db, {
+        saleId,
+        merchantUid: req.uid!,
+        actorEmail: req.claims?.email || 'Comercio',
+        paymentMethodNote: typeof req.body?.paymentMethodNote === 'string' ? req.body.paymentMethodNote : '',
+        notes: typeof req.body?.notes === 'string' ? req.body.notes : '',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo verificar el pago de despensa.' });
+    }
+  });
+
+  // 11) Atomic unverified despensa sale deletion with backend-only stock/sales restoration
+  app.delete('/api/despensa/sales/:saleId', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const saleId = String(req.params.saleId || '').trim();
+    try {
+      const outcome = await executeDeleteUnverifiedDespensaSaleTransaction(db, {
+        saleId,
+        merchantUid: req.uid!,
+        actorEmail: req.claims?.email || 'Comercio',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo eliminar el registro de despensa.' });
     }
   });
 }
