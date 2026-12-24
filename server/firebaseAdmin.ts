@@ -502,7 +502,7 @@ export function isAdminClaimOrBootstrap(claims: {
   email?: string;
   emailVerified?: boolean;
 }): boolean {
-  if (claims.admin === true) return true;
+  if (claims.admin === true && claims.emailVerified === true) return true;
   if (
     typeof claims.email === 'string' &&
     claims.email.toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL &&

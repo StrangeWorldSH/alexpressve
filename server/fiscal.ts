@@ -665,17 +665,21 @@ export function resolveVerifiedAdminFromClaims(params: {
     };
   }
   const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
+  const isEmailVerified = claims.emailVerified === true;
   const isBootstrapSuperAdmin =
     Boolean(email) &&
     email === params.bootstrapSuperAdminEmail.trim().toLowerCase() &&
-    claims.emailVerified === true;
-  const hasAdminClaim = claims.admin === true;
+    isEmailVerified;
+  const hasAdminClaim = claims.admin === true && isEmailVerified;
 
   if (!hasAdminClaim && !isBootstrapSuperAdmin) {
     return {
       ok: false,
       httpStatus: 403,
-      reason: 'Solo administradores autorizados mediante token verificado pueden revisar el estado fiscal de un comercio.',
+      reason:
+        claims.admin === true && !isEmailVerified
+          ? 'La cuenta administrativa requiere un correo electrónico verificado.'
+          : 'Solo administradores autorizados mediante token verificado pueden revisar el estado fiscal de un comercio.',
     };
   }
 

@@ -2,9 +2,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import {
+  executeAdminAddMerchantStrikeTransaction,
+  executeAdminCleanupMerchantStrikesTransaction,
   executeAdminConfirmStorePayoutTransaction,
   executeAdminProcessRefundTransaction,
+  executeAdminResetMerchantStrikesTransaction,
+  executeAdminReviewAccountRequestTransaction,
+  executeAdminReviewMerchantVerificationTransaction,
+  executeAdminSetMerchantVerificationTransaction,
   executeAdminStartStorePayoutTransaction,
+  executeAdminSuspendMerchantTransaction,
+  executeAdminUnsuspendMerchantTransaction,
   executeConfirmDespensaStockTransaction,
   executeCreateDespensaSaleTransaction,
   executeVerifyDespensaPaymentTransaction,
@@ -22,7 +30,7 @@ import {
 } from '../server/registration.ts';
 import { isAdminClaimOrBootstrap, isFirebaseAdminReady } from '../server/firebaseAdmin.ts';
 
-import { computeSeniatCheckDigit } from '../server/fiscal.ts';
+import { computeSeniatCheckDigit, resolveVerifiedAdminFromClaims } from '../server/fiscal.ts';
 
 const TEST_HMAC_SECRET = 'test-identity-hmac-secret-32-chars-minimum-phase2';
 
@@ -906,7 +914,23 @@ test('Admin payouts & refunds run atomically via server math, block cross-store/
   );
 
   // Refund processing computes server amount and blocks double refund
+  db.store.set('compras_generales/master_ref_1', {
+    comprador_uid: 'buyer_1',
+    estado_pago: 'approved',
+  });
+  db.store.set('subpedidos_alexpress/sub_ref_1', {
+    compra_general_id: 'master_ref_1',
+    comprador_uid: 'buyer_1',
+    vendedor_uid: 'merch_1',
+    estado_pago: 'approved',
+    estado: 'Cancelado',
+    subtotal_productos_usd: 25,
+    costo_delivery_usd: 5,
+    total_cobro_usd: 30,
+  });
   db.store.set('reembolsos_alexpress/ref_1', {
+    compra_general_id: 'master_ref_1',
+    subpedido_id: 'sub_ref_1',
     comprador_uid: 'buyer_1',
     comprador_nombre: 'Ana Ruiz',
     monto_usd: 30,
@@ -1060,4 +1084,550 @@ test('Rules lock unauthorized direct writes, prevent receipt/proof overwrite or 
   assert.equal(validateIdentityHmacSecret('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').ok, false);
   assert.equal(validateIdentityHmacSecret('changeme-example-secret-1234567890-abcdef').ok, false);
 });
+
+test('Final phase: emailVerified admin enforcement, strict Firestore rules locks, strict currency/date/linkage financial checks, concurrent refunds, and atomic merchant admin endpoints', async () => {
+  const VALID_RECEIPT_URL = 'https://firebasestorage.googleapis.com/v0/b/marketplaceomnicanal.appspot.com/o/comprobantes%2Freceipt.png?alt=media';
+
+  // 1) Admin claim verification strictly requires emailVerified === true everywhere
+  assert.equal(isAdminClaimOrBootstrap({ admin: true }), false);
+  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: false }), false);
+  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: true }), true);
+  assert.equal(isAdminClaimOrBootstrap({ admin: 'true', emailVerified: true }), false);
+  assert.equal(isAdminClaimOrBootstrap({ role: 'admin', emailVerified: true } as never), false);
+  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: false }), false);
+  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: true }), true);
+
+  const rUnverifiedAdmin = resolveVerifiedAdminFromClaims({
+    claims: { uid: 'admin_u1', email: 'admin@test.com', emailVerified: false, admin: true },
+    bootstrapSuperAdminEmail: 'carlosescalonash@gmail.com',
+  });
+  assert.equal(rUnverifiedAdmin.ok, false);
+  if (!rUnverifiedAdmin.ok) assert.equal(rUnverifiedAdmin.httpStatus, 403);
+
+  assert.equal(
+    resolveVerifiedAdminFromClaims({
+      claims: { uid: 'admin_u2', email: 'admin@test.com', emailVerified: true, admin: true },
+      bootstrapSuperAdminEmail: 'carlosescalonash@gmail.com',
+    }).ok,
+    true
+  );
+
+  const rStringAdmin = resolveVerifiedAdminFromClaims({
+    claims: { uid: 'admin_u3', email: 'admin@test.com', emailVerified: true, admin: 'true' },
+    bootstrapSuperAdminEmail: 'carlosescalonash@gmail.com',
+  });
+  assert.equal(rStringAdmin.ok, false);
+  if (!rStringAdmin.ok) assert.equal(rStringAdmin.httpStatus, 403);
+
+  const rUnverifiedBootstrap = resolveVerifiedAdminFromClaims({
+    claims: { uid: 'admin_u4', email: 'carlosescalonash@gmail.com', emailVerified: false },
+    bootstrapSuperAdminEmail: 'carlosescalonash@gmail.com',
+  });
+  assert.equal(rUnverifiedBootstrap.ok, false);
+  if (!rUnverifiedBootstrap.ok) assert.equal(rUnverifiedBootstrap.httpStatus, 403);
+
+  assert.equal(
+    resolveVerifiedAdminFromClaims({
+      claims: { uid: 'admin_u5', email: 'carlosescalonash@gmail.com', emailVerified: true },
+      bootstrapSuperAdminEmail: 'carlosescalonash@gmail.com',
+    }).ok,
+    true
+  );
+
+  // 2) Rules contract: email_verified required, NO isAdmin() update on comercios_alexpress/tiendas_publicas/solicitudes_cuentas/verificaciones_rif_comercios, console.txt synced
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const consoleTxt = fs.readFileSync('console.txt', 'utf8');
+  const storageRules = fs.readFileSync('storage.rules', 'utf8');
+  assert.equal(rules, consoleTxt, 'firestore.rules and console.txt must match byte-for-byte');
+  assert.ok(rules.includes("request.auth.token.get('admin', false) == true\n          && request.auth.token.email_verified == true"));
+  assert.ok(storageRules.includes("request.auth.token.email_verified == true"));
+
+  const merchantBlock = rules.match(/match \/comercios_alexpress\/\{merchantId\}[\s\S]*?match \/seguridad/);
+  assert.ok(merchantBlock, 'comercios_alexpress block must exist');
+  const merchantUpdate = merchantBlock[0].split('allow update:')[1]?.split('allow delete:')[0] || '';
+  assert.equal(merchantUpdate.includes('isAdmin()'), false, 'comercios_alexpress allow update must not have isAdmin() branch');
+  const merchantHasOnly = merchantUpdate.split('hasOnly([')[1]?.split('])')[0] || '';
+  assert.ok(merchantHasOnly.length > 0, 'comercios_alexpress hasOnly allowlist must exist');
+  assert.equal(merchantHasOnly.includes("'cuenta_suspendida'"), false, 'owner must not be able to mutate cuenta_suspendida');
+  assert.equal(merchantHasOnly.includes("'estado_cuenta'"), false, 'owner must not be able to mutate estado_cuenta');
+  assert.equal(merchantHasOnly.includes("'strikes'"), false, 'owner must not be able to mutate strikes');
+  assert.equal(merchantHasOnly.includes("'verificado'"), false, 'owner must not be able to mutate verificado');
+  assert.equal(merchantHasOnly.includes("'fecha_verificacion'"), false, 'owner must not be able to mutate fecha_verificacion');
+  assert.equal(merchantUpdate.includes("incoming().get('strikes', 0) == existing().get('strikes', 0)"), true);
+  assert.equal(merchantUpdate.includes("incoming().get('verificado', false) == existing().get('verificado', false)"), true);
+  assert.equal(merchantUpdate.includes("incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)"), true);
+  // Legitimate owner profile update fields preserved
+  assert.equal(merchantHasOnly.includes("'telefono', 'descripcion', 'pagina_web', 'direccion'"), true);
+
+  const pubStoreBlock = rules.match(/match \/tiendas_publicas\/\{slug\}[\s\S]*?allow delete: if false;/);
+  assert.ok(pubStoreBlock, 'tiendas_publicas block must exist');
+  const pubUpdate = pubStoreBlock[0].split('allow update:')[1] || '';
+  const pubHasOnly = pubUpdate.split('hasOnly([')[1]?.split('])')[0] || '';
+  assert.equal(pubUpdate.includes('isAdmin()'), false, 'tiendas_publicas allow update must not have isAdmin() branch');
+  assert.equal(pubHasOnly.includes("'cuenta_suspendida'"), false, 'public store owner must not mutate cuenta_suspendida');
+  assert.equal(pubHasOnly.includes("'strikes'"), false, 'public store owner must not mutate strikes');
+  assert.equal(pubHasOnly.includes("'verificado'"), false, 'public store owner must not mutate verificado');
+  assert.equal(pubUpdate.includes("incoming().get('strikes', 0) == existing().get('strikes', 0)"), true);
+
+  const reqBlock = rules.match(/match \/solicitudes_cuentas\/\{requestId\}[\s\S]*?allow delete: if false;/);
+  assert.ok(reqBlock && reqBlock[0].includes('allow update: if false;'), 'solicitudes_cuentas updates must be backend-only');
+  const verifBlock = rules.match(/match \/verificaciones_rif_comercios\/\{verificationId\}[\s\S]*?allow delete: if false;/);
+  assert.ok(verifBlock && verifBlock[0].includes('allow update: if false;'), 'verificaciones_rif_comercios updates must be backend-only');
+
+  // 3) Strict currency, date, and suborder integrity validations on payout confirm
+  const db = makeSerializedFirestoreDb();
+  db.store.set('liquidaciones_tiendas/pay_missing', {
+    vendedor_uid: 'merch_1',
+    nombre_tienda: 'Tienda 1',
+    subpedidos_ids: ['sub_exists', 'sub_missing'],
+    total_transferencia_usd: 100,
+    estado: 'Transferencia en proceso',
+    tasa_bcv: 60,
+  });
+  db.store.set('subpedidos_alexpress/sub_exists', {
+    vendedor_uid: 'merch_1',
+    liquidacion_id: 'pay_missing',
+    estado_liquidacion: 'Transferencia en proceso',
+    subtotal_productos_usd: 100,
+    comision_alexpress_usd: 0,
+    ganancia_tienda_usd: 100,
+    costo_delivery_usd: 0,
+  });
+
+  // Invalid currencies rejected
+  for (const badCurrency of ['EUR', '', null, 123, 'VES ']) {
+    await assert.rejects(
+      () =>
+        executeAdminConfirmStorePayoutTransaction(db as never, {
+          payoutId: 'pay_missing',
+          currency: badCurrency,
+          exchangeRateUsd: 60,
+          referenceNumber: 'REF-1000',
+          transferDate: '2026-12-24',
+          receiptUrl: VALID_RECEIPT_URL,
+          actorUid: 'adm_1',
+          actorEmail: 'admin@test.com',
+          actorRole: 'admin',
+        }),
+      /Moneda de pago inválida/i
+    );
+  }
+  // Invalid calendar date rejected
+  await assert.rejects(
+    () =>
+      executeAdminConfirmStorePayoutTransaction(db as never, {
+        payoutId: 'pay_missing',
+        currency: 'VES',
+        exchangeRateUsd: 60,
+        referenceNumber: 'REF-1000',
+        transferDate: '2026-02-30',
+        receiptUrl: VALID_RECEIPT_URL,
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /Fecha de transferencia inválida/i
+  );
+  // Missing suborder aborts entire payout confirmation (status remains 'Transferencia en proceso')
+  await assert.rejects(
+    () =>
+      executeAdminConfirmStorePayoutTransaction(db as never, {
+        payoutId: 'pay_missing',
+        currency: 'VES',
+        exchangeRateUsd: 60,
+        referenceNumber: 'REF-1000',
+        transferDate: '2026-12-24',
+        receiptUrl: VALID_RECEIPT_URL,
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /no existe/i
+  );
+  assert.equal(db.store.get('liquidaciones_tiendas/pay_missing')?.estado, 'Transferencia en proceso');
+  assert.equal(db.store.get('subpedidos_alexpress/sub_exists')?.estado_liquidacion, 'Transferencia en proceso');
+
+  // Cross-store suborder rejected
+  db.store.set('liquidaciones_tiendas/pay_cross', {
+    vendedor_uid: 'merch_1',
+    nombre_tienda: 'Tienda 1',
+    subpedidos_ids: ['sub_other_store'],
+    total_transferencia_usd: 50,
+    estado: 'Transferencia en proceso',
+    tasa_bcv: 60,
+  });
+  db.store.set('subpedidos_alexpress/sub_other_store', {
+    vendedor_uid: 'merch_2',
+    liquidacion_id: 'pay_cross',
+    estado_liquidacion: 'Transferencia en proceso',
+    subtotal_productos_usd: 50,
+    comision_alexpress_usd: 0,
+    ganancia_tienda_usd: 50,
+    costo_delivery_usd: 0,
+  });
+  await assert.rejects(
+    () =>
+      executeAdminConfirmStorePayoutTransaction(db as never, {
+        payoutId: 'pay_cross',
+        currency: 'USD',
+        exchangeRateUsd: 60,
+        referenceNumber: 'REF-CROSS',
+        transferDate: '2026-12-24',
+        receiptUrl: VALID_RECEIPT_URL,
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /no pertenece al vendedor/i
+  );
+
+  // Wrong liquidacion_id rejected
+  db.store.set('liquidaciones_tiendas/pay_wrong_id', {
+    vendedor_uid: 'merch_1',
+    nombre_tienda: 'Tienda 1',
+    subpedidos_ids: ['sub_wrong_liq'],
+    total_transferencia_usd: 50,
+    estado: 'Transferencia en proceso',
+    tasa_bcv: 60,
+  });
+  db.store.set('subpedidos_alexpress/sub_wrong_liq', {
+    vendedor_uid: 'merch_1',
+    liquidacion_id: 'pay_other',
+    estado_liquidacion: 'Transferencia en proceso',
+    subtotal_productos_usd: 50,
+    comision_alexpress_usd: 0,
+    ganancia_tienda_usd: 50,
+    costo_delivery_usd: 0,
+  });
+  await assert.rejects(
+    () =>
+      executeAdminConfirmStorePayoutTransaction(db as never, {
+        payoutId: 'pay_wrong_id',
+        currency: 'USD',
+        exchangeRateUsd: 60,
+        referenceNumber: 'REF-WRNG',
+        transferDate: '2026-12-24',
+        receiptUrl: VALID_RECEIPT_URL,
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /liquidacion_id distinto/i
+  );
+
+  // Sum mismatch rejected
+  db.store.set('liquidaciones_tiendas/pay_mismatch', {
+    vendedor_uid: 'merch_1',
+    nombre_tienda: 'Tienda 1',
+    subpedidos_ids: ['sub_mismatch'],
+    total_transferencia_usd: 150,
+    estado: 'Transferencia en proceso',
+    tasa_bcv: 60,
+  });
+  db.store.set('subpedidos_alexpress/sub_mismatch', {
+    vendedor_uid: 'merch_1',
+    liquidacion_id: 'pay_mismatch',
+    estado_liquidacion: 'Transferencia en proceso',
+    subtotal_productos_usd: 50,
+    comision_alexpress_usd: 0,
+    ganancia_tienda_usd: 50,
+    costo_delivery_usd: 0,
+  });
+  await assert.rejects(
+    () =>
+      executeAdminConfirmStorePayoutTransaction(db as never, {
+        payoutId: 'pay_mismatch',
+        currency: 'USD',
+        exchangeRateUsd: 60,
+        referenceNumber: 'REF-MISM',
+        transferDate: '2026-12-24',
+        receiptUrl: VALID_RECEIPT_URL,
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /Inconsistencia financiera/i
+  );
+
+  // 4) Strict refund validations + concurrent dual refund prevention
+  db.store.set('subpedidos_alexpress/sub_r_race', {
+    comprador_uid: 'b_race',
+    vendedor_uid: 'merch_1',
+    estado_pago: 'approved',
+    estado: 'Cancelado',
+    subtotal_productos_usd: 40,
+    costo_delivery_usd: 10,
+    total_cobro_usd: 50,
+  });
+  db.store.set('reembolsos_alexpress/ref_too_high', {
+    subpedido_id: 'sub_r_race',
+    comprador_uid: 'b_race',
+    comprador_nombre: 'Luis',
+    monto_usd: 55,
+    estado: 'Pendiente',
+  });
+  for (const badCurrency of ['EUR', '', null, 123]) {
+    await assert.rejects(
+      () =>
+        executeAdminProcessRefundTransaction(db as never, {
+          refundId: 'ref_too_high',
+          currency: badCurrency,
+          exchangeRateUsd: 60,
+          referenceNumber: 'REEMB-BADCUR',
+          refundDate: '2026-12-24',
+          receiptUrl: VALID_RECEIPT_URL,
+          actorUid: 'adm_1',
+          actorEmail: 'admin@test.com',
+          actorRole: 'admin',
+        }),
+      /Moneda de reembolso inválida/i
+    );
+  }
+  await assert.rejects(
+    () =>
+      executeAdminProcessRefundTransaction(db as never, {
+        refundId: 'ref_too_high',
+        currency: 'USD',
+        exchangeRateUsd: 60,
+        referenceNumber: 'REEMB-HIGH',
+        refundDate: '2026-12-24',
+        receiptUrl: VALID_RECEIPT_URL,
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /excede el importe reembolsable/i
+  );
+
+  // Two distinct refund documents targeting the same suborder concurrently -> exactly 1 wins!
+  db.store.set('reembolsos_alexpress/ref_race_a', {
+    subpedido_id: 'sub_r_race',
+    comprador_uid: 'b_race',
+    comprador_nombre: 'Luis',
+    monto_usd: 50,
+    estado: 'Pendiente',
+  });
+  db.store.set('reembolsos_alexpress/ref_race_b', {
+    subpedido_id: 'sub_r_race',
+    comprador_uid: 'b_race',
+    comprador_nombre: 'Luis',
+    monto_usd: 50,
+    estado: 'Pendiente',
+  });
+  const raceResults = await Promise.allSettled([
+    executeAdminProcessRefundTransaction(db as never, {
+      refundId: 'ref_race_a',
+      currency: 'USD',
+      exchangeRateUsd: 60,
+      referenceNumber: 'REEMB-RACE-A',
+      refundDate: '2026-12-24',
+      receiptUrl: VALID_RECEIPT_URL,
+      actorUid: 'adm_1',
+      actorEmail: 'admin@test.com',
+      actorRole: 'admin',
+    }),
+    executeAdminProcessRefundTransaction(db as never, {
+      refundId: 'ref_race_b',
+      currency: 'USD',
+      exchangeRateUsd: 60,
+      referenceNumber: 'REEMB-RACE-B',
+      refundDate: '2026-12-24',
+      receiptUrl: VALID_RECEIPT_URL,
+      actorUid: 'adm_1',
+      actorEmail: 'admin@test.com',
+      actorRole: 'admin',
+    }),
+  ]);
+  const wins = raceResults.filter((r) => r.status === 'fulfilled');
+  const losses = raceResults.filter((r) => r.status === 'rejected');
+  assert.equal(wins.length, 1, 'Exactly one concurrent refund on the same suborder must succeed');
+  assert.equal(losses.length, 1, 'Second concurrent refund on the same suborder must fail');
+  assert.equal(db.store.get('subpedidos_alexpress/sub_r_race')?.reembolso_procesado, true);
+
+  // 5) Backend merchant admin transactions update both collections, write audit logs + single notification, and reject missing merchants
+  await assert.rejects(
+    () =>
+      executeAdminSetMerchantVerificationTransaction(db as never, {
+        merchantId: 'merch_nonexistent',
+        verified: true,
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /no existe/i
+  );
+
+  db.store.set('comercios_alexpress/merch_adm', {
+    slug: 'tienda-adm',
+    nombre_tienda: 'Tienda Admin Test',
+    verificado: false,
+    strikes: 0,
+    strike_historial: [],
+    cuenta_suspendida: false,
+    estado_cuenta: 'activa',
+  });
+  db.store.set('tiendas_publicas/tienda-adm', {
+    vendedor_uid: 'merch_adm',
+    slug: 'tienda-adm',
+    verificado: false,
+    strikes: 0,
+    cuenta_suspendida: false,
+  });
+
+  const notifCount = () =>
+    Array.from(db.store.keys()).filter((k) => k.startsWith('notificaciones_alexpress/')).length;
+
+  const beforeNotifs = notifCount();
+  await executeAdminSetMerchantVerificationTransaction(db as never, {
+    merchantId: 'merch_adm',
+    verified: true,
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(db.store.get('comercios_alexpress/merch_adm')?.verificado, true);
+  assert.equal(db.store.get('tiendas_publicas/tienda-adm')?.verificado, true);
+  assert.equal(notifCount(), beforeNotifs + 1);
+
+  await executeAdminSetMerchantVerificationTransaction(db as never, {
+    merchantId: 'merch_adm',
+    verified: false,
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(db.store.get('comercios_alexpress/merch_adm')?.verificado, false);
+  assert.equal(db.store.get('tiendas_publicas/tienda-adm')?.verificado, false);
+
+  // Add 3 strikes -> 3rd strike auto-suspends both private and public docs
+  await executeAdminAddMerchantStrikeTransaction(db as never, {
+    merchantId: 'merch_adm',
+    reason: 'Motivo strike uno',
+    expireDays: 0,
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  await executeAdminAddMerchantStrikeTransaction(db as never, {
+    merchantId: 'merch_adm',
+    reason: 'Motivo strike dos',
+    expireDays: 60,
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  const third = await executeAdminAddMerchantStrikeTransaction(db as never, {
+    merchantId: 'merch_adm',
+    reason: 'Motivo strike tres',
+    expireDays: 60,
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(third.nextStrikes, 3);
+  assert.equal(third.autoSuspended, true);
+  assert.equal(db.store.get('comercios_alexpress/merch_adm')?.cuenta_suspendida, true);
+  assert.equal(db.store.get('tiendas_publicas/tienda-adm')?.cuenta_suspendida, true);
+
+  // Cleanup index 0 -> drops to 2 active strikes and auto-unsuspends
+  const cleaned = await executeAdminCleanupMerchantStrikesTransaction(db as never, {
+    merchantId: 'merch_adm',
+    clearIndex: 0,
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(cleaned.activeStrikes, 2);
+  assert.equal(cleaned.unsuspended, true);
+  assert.equal(db.store.get('comercios_alexpress/merch_adm')?.cuenta_suspendida, false);
+  assert.equal(db.store.get('tiendas_publicas/tienda-adm')?.cuenta_suspendida, false);
+
+  // Reset strikes
+  await executeAdminResetMerchantStrikesTransaction(db as never, {
+    merchantId: 'merch_adm',
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(db.store.get('comercios_alexpress/merch_adm')?.strikes, 0);
+  assert.equal(db.store.get('tiendas_publicas/tienda-adm')?.strikes, 0);
+
+  // Suspend & unsuspend
+  await executeAdminSuspendMerchantTransaction(db as never, {
+    merchantId: 'merch_adm',
+    reason: 'Revisión manual de inventario',
+    durationHours: 48,
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(db.store.get('comercios_alexpress/merch_adm')?.cuenta_suspendida, true);
+  assert.equal(db.store.get('tiendas_publicas/tienda-adm')?.cuenta_suspendida, true);
+
+  await executeAdminUnsuspendMerchantTransaction(db as never, {
+    merchantId: 'merch_adm',
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(db.store.get('comercios_alexpress/merch_adm')?.cuenta_suspendida, false);
+  assert.equal(db.store.get('tiendas_publicas/tienda-adm')?.cuenta_suspendida, false);
+
+  // Account request & merchant verification review backend transactions
+  db.store.set('solicitudes_cuentas/comercio_merch_adm', {
+    uid: 'merch_adm',
+    tipo_cuenta: 'comercio',
+    estado: 'pending_review',
+  });
+  await executeAdminReviewAccountRequestTransaction(db as never, {
+    requestId: 'comercio_merch_adm',
+    decision: 'approved',
+    reason: '',
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(db.store.get('solicitudes_cuentas/comercio_merch_adm')?.estado, 'approved');
+  assert.equal(db.store.get('comercios_alexpress/merch_adm')?.aprobado_admin, true);
+  assert.equal(db.store.get('tiendas_publicas/tienda-adm')?.estado_aprobacion, 'approved');
+
+  db.store.set('verificaciones_rif_comercios/verif_1', {
+    vendedor_uid: 'merch_adm',
+    slug: 'tienda-adm',
+    nombre_tienda: 'Tienda Admin Test',
+    tipo_documento: 'RIF',
+    rif_cedula: 'J-12345678-9',
+    estado: 'pending_review',
+  });
+  await executeAdminReviewMerchantVerificationTransaction(db as never, {
+    verificationId: 'verif_1',
+    decision: 'approved',
+    reason: '',
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(db.store.get('verificaciones_rif_comercios/verif_1')?.estado, 'approved');
+  assert.equal(db.store.get('comercios_alexpress/merch_adm')?.verificado, true);
+  assert.equal(db.store.get('tiendas_publicas/tienda-adm')?.verificado, true);
+
+  const actions = Array.from(db.store.entries())
+    .filter(([k]) => k.startsWith('audit_logs/'))
+    .map(([, v]) => String(v.accion || ''));
+  for (const expectedAction of [
+    'MERCHANT_VERIFIED_SERVIDOR',
+    'MERCHANT_VERIFICATION_REVOKED_SERVIDOR',
+    'MERCHANT_STRIKE_ADDED_SERVIDOR',
+    'MERCHANT_STRIKE_3_SUSPENDED_SERVIDOR',
+    'MERCHANT_STRIKES_CLEANED_SERVIDOR',
+    'MERCHANT_STRIKES_RESET_SERVIDOR',
+    'MERCHANT_SUSPENDED_SERVIDOR',
+    'MERCHANT_UNSUSPENDED_SERVIDOR',
+    'ACCOUNT_REQUEST_APPROVED_SERVIDOR',
+    'MERCHANT_RIF_APPROVED_SERVIDOR',
+  ]) {
+    assert.equal(actions.includes(expectedAction), true, `Missing audit action: ${expectedAction}`);
+  }
+});
+
 

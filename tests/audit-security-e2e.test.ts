@@ -2368,16 +2368,19 @@ test('Rules & source invariants: backend-only signup, locked internal collection
   assert.equal(merchantBlock.includes("'seniat_razon_social'"), false, 'comercios_alexpress client rules must not allow mutating seniat_razon_social');
   const merchantUpdateBlock = merchantBlock.slice(merchantBlock.indexOf('allow update:'));
   assert.equal(
-    merchantUpdateBlock.indexOf("incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')") <
-      merchantUpdateBlock.indexOf('isOwner(merchantId)'),
-    true,
-    'fiscal_estado immutability must apply to both owner and admin client updates'
+    merchantUpdateBlock.includes('isAdmin()'),
+    false,
+    'comercios_alexpress allow update must not contain an isAdmin() client update branch'
   );
   assert.equal(
-    merchantUpdateBlock.indexOf("incoming().get('seniat_status', '') == existing().get('seniat_status', '')") <
-      merchantUpdateBlock.indexOf('isOwner(merchantId)'),
+    merchantUpdateBlock.includes("incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')"),
     true,
-    'seniat_status immutability must apply to both owner and admin client updates'
+    'fiscal_estado immutability must be enforced on comercios_alexpress client updates'
+  );
+  assert.equal(
+    merchantUpdateBlock.includes("incoming().get('seniat_status', '') == existing().get('seniat_status', '')"),
+    true,
+    'seniat_status immutability must be enforced on comercios_alexpress client updates'
   );
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');

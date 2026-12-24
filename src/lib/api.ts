@@ -3171,11 +3171,6 @@ export async function updateProfile(payload: {
   if (typeof payload.payoutHolderName === 'string' && payload.payoutHolderName.trim()) {
     updates.titular_pago_nombre = payload.payoutHolderName.trim().slice(0, 100);
   }
-  if (typeof payload.suspended === 'boolean') {
-    updates.cuenta_suspendida = payload.suspended;
-    updates.estado_cuenta = payload.suspended ? 'suspendida' : 'activa';
-    publicUpdates.cuenta_suspendida = payload.suspended;
-  }
   if (payload.logoFile) {
     try {
       const uploaded = (await uploadAsset(payload.logoFile, user.uid, 'perfil')).slice(0, 145000);
@@ -3522,20 +3517,10 @@ export async function requestAccountDeletion(payload: {
   if (payload.confirmation.trim() !== 'ELIMINAR') throw new Error('Escribe exactamente ELIMINAR.');
   await reauthenticateWithCredential(user, EmailAuthProvider.credential(user.email, payload.currentPassword));
   const merchantRef = doc(db, COLLECTIONS.MERCHANTS, user.uid);
-  const snap = await getDoc(merchantRef);
-  const slug = snap.exists() ? String((snap.data() as Record<string, unknown>).slug || '') : '';
   await updateDoc(merchantRef, {
     solicitud_eliminacion: true,
-    cuenta_suspendida: true,
-    estado_cuenta: 'eliminacion_solicitada',
     updated_at: serverTimestamp(),
   });
-  if (slug) {
-    await updateDoc(doc(db, COLLECTIONS.PUBLIC_STORES, slug), {
-      cuenta_suspendida: true,
-      updated_at: serverTimestamp(),
-    }).catch(() => undefined);
-  }
   const merchant = await loadMerchantByUid(user.uid);
   if (!merchant) throw new Error('Comercio no encontrado.');
   return { merchant };
@@ -5570,96 +5555,19 @@ export async function adminReviewAccountRequest(
   request: AccountCreationRequest,
   decision: 'approved' | 'rejected',
   reason: string,
-  admin: { uid: string; name: string }
+  _admin: { uid: string; name: string }
 ): Promise<void> {
   const cleanReason = reason.trim().slice(0, 300);
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.ACCOUNT_REQUESTS, request.id), {
-    estado: decision,
-    revisado_por_uid: admin.uid,
-    revisado_por_nombre: admin.name.slice(0, 120),
-    motivo_rechazo: decision === 'rejected' ? cleanReason : '',
-    updated_at: serverTimestamp(),
-  });
-
-  if (request.accountType === 'comercio') {
-    const merchantRef = doc(db, COLLECTIONS.MERCHANTS, request.uid);
-    const merchantSnap = await getDoc(merchantRef).catch(() => null);
-    if (merchantSnap?.exists()) {
-      const mData = merchantSnap.data() as Record<string, unknown>;
-      const slug = String(mData.slug || '');
-      batch.update(merchantRef, {
-        estado_aprobacion: decision,
-        aprobado_admin: decision === 'approved',
-        aprobacion_motivo: decision === 'rejected' ? cleanReason : '',
-        cuenta_suspendida: decision === 'rejected',
-        estado_cuenta: decision === 'rejected' ? 'suspendida' : 'activa',
-        suspension_motivo: decision === 'rejected' ? cleanReason : '',
-        suspension_hasta: '',
-        updated_at: serverTimestamp(),
-      });
-      if (slug) {
-        const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, slug);
-        const pubSnap = await getDoc(pubRef).catch(() => null);
-        if (pubSnap?.exists()) {
-          batch.update(pubRef, {
-            estado_aprobacion: decision,
-            cuenta_suspendida: decision === 'rejected',
-            suspension_motivo: decision === 'rejected' ? cleanReason : '',
-            suspension_hasta: '',
-            updated_at: serverTimestamp(),
-          });
-        }
-      }
+  await apiFetch<{ ok: boolean }>(
+    `/api/admin/account-requests/${encodeURIComponent(request.id)}/review`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        decision,
+        reason: cleanReason,
+      }),
     }
-  } else {
-    const buyerRef = doc(db, COLLECTIONS.BUYERS, request.uid);
-    const buyerSnap = await getDoc(buyerRef).catch(() => null);
-    if (buyerSnap?.exists()) {
-      batch.update(buyerRef, {
-        estado_aprobacion: decision,
-        aprobado_admin: decision === 'approved',
-        aprobacion_motivo: decision === 'rejected' ? cleanReason : '',
-        cuenta_suspendida: decision === 'rejected',
-        suspension_motivo: decision === 'rejected' ? cleanReason : '',
-        updated_at: serverTimestamp(),
-      });
-    }
-  }
-
-  try {
-    await batch.commit();
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.ACCOUNT_REQUESTS}/${request.id}`);
-    }
-    throw err;
-  }
-
-  await sendNotification({
-    targetUid: request.uid,
-    targetRole: request.accountType === 'comercio' ? 'vendedor' : 'comprador',
-    eventKey: 'registro_aprobado_rechazado',
-    title:
-      decision === 'approved'
-        ? 'Cuenta aprobada por Administración'
-        : 'Solicitud de cuenta rechazada',
-    body:
-      decision === 'approved'
-        ? `Tu cuenta ${request.storeName ? `(${request.storeName})` : ''} fue aprobada en la Consola de Administración.`
-        : `Tu solicitud de cuenta fue rechazada: ${cleanReason || 'Contacta a soporte para más detalles.'}`,
-    linkModule: request.accountType === 'comercio' ? 'comercios' : 'compradores',
-    referenceId: request.id,
-  });
-
-  await writeAuditLog({
-    actorName: admin.name,
-    actorRole: 'admin',
-    action: decision === 'approved' ? 'ACCOUNT_REQUEST_APPROVED' : 'ACCOUNT_REQUEST_REJECTED',
-    targetType: request.accountType,
-    targetId: request.uid,
-    details: cleanReason || decision,
-  });
+  );
 }
 
 export function subscribeMerchantVerificationsForAdmin(
@@ -5694,83 +5602,19 @@ export async function adminReviewMerchantVerification(
   req: MerchantVerificationRequest,
   decision: 'approved' | 'rejected',
   reason: string,
-  admin: { uid: string; name: string }
+  _admin: { uid: string; name: string }
 ): Promise<void> {
   const cleanReason = reason.trim().slice(0, 300);
-  const nowIso = new Date().toISOString().slice(0, 45);
-  const batch = writeBatch(db);
-
-  batch.update(doc(db, COLLECTIONS.MERCHANT_VERIFICATIONS, req.id), {
-    estado: decision,
-    revisado_por_uid: admin.uid,
-    revisado_por_nombre: admin.name.slice(0, 120),
-    motivo_rechazo: decision === 'rejected' ? cleanReason : '',
-    updated_at: serverTimestamp(),
-  });
-
-  const merchantRef = doc(db, COLLECTIONS.MERCHANTS, req.merchantUid);
-  const merchantSnap = await getDoc(merchantRef).catch(() => null);
-  let targetSlug = req.slug;
-  if (merchantSnap?.exists()) {
-    const mData = merchantSnap.data() as Record<string, unknown>;
-    if (!targetSlug) targetSlug = String(mData.slug || '');
-    batch.update(merchantRef, {
-      verificado: decision === 'approved',
-      fecha_verificacion: decision === 'approved' ? nowIso : '',
-      verificacion_estado: decision,
-      verificacion_resumen:
-        decision === 'approved'
-          ? `Verificación ${req.docType} (${req.docNumber}) aprobada por ${admin.name}.`.slice(0, 290)
-          : `Verificación rechazada por ${admin.name}: ${cleanReason}`.slice(0, 290),
-      verificacion_motivo_rechazo: decision === 'rejected' ? cleanReason : '',
-      updated_at: serverTimestamp(),
-    });
-  }
-
-  if (targetSlug) {
-    const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, targetSlug);
-    const pubSnap = await getDoc(pubRef).catch(() => null);
-    if (pubSnap?.exists()) {
-      batch.update(pubRef, {
-        verificado: decision === 'approved',
-        updated_at: serverTimestamp(),
-      });
+  await apiFetch<{ ok: boolean }>(
+    `/api/admin/merchant-verifications/${encodeURIComponent(req.id)}/review`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        decision,
+        reason: cleanReason,
+      }),
     }
-  }
-
-  try {
-    await batch.commit();
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MERCHANT_VERIFICATIONS}/${req.id}`);
-    }
-    throw err;
-  }
-
-  await sendNotification({
-    targetUid: req.merchantUid,
-    targetRole: 'vendedor',
-    eventKey: 'verificacion_identidad',
-    title:
-      decision === 'approved'
-        ? `Verificación ${req.docType} aprobada`
-        : `Verificación ${req.docType} rechazada`,
-    body:
-      decision === 'approved'
-        ? `${req.storeName} quedó verificada oficialmente (${req.docType}: ${req.docNumber}).`
-        : `Tu solicitud de verificación fue rechazada: ${cleanReason || 'Sube nuevamente documentos legibles.'}`,
-    linkModule: 'comercios',
-    referenceId: req.id,
-  });
-
-  await writeAuditLog({
-    actorName: admin.name,
-    actorRole: 'admin',
-    action: decision === 'approved' ? 'MERCHANT_RIF_APPROVED' : 'MERCHANT_RIF_REJECTED',
-    targetType: 'comercio',
-    targetId: req.merchantUid,
-    details: `${req.docType} ${req.docNumber} · ${cleanReason || decision}`,
-  });
+  );
 }
 
 export function subscribeAllMasterPurchasesForAdmin(
@@ -6736,50 +6580,28 @@ export function subscribeAllMerchantsForAdmin(
 
 export async function adminGrantVerification(
   target: { id: string; slug: string; storeName: string },
-  adminName: string
+  _adminName: string
 ): Promise<void> {
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
-    verificado: true,
-    fecha_verificacion: new Date().toISOString().slice(0, 45),
-    verificacion_estado: 'approved',
-    verificacion_resumen: `Verificado por administrador (${adminName}).`.slice(0, 290),
-    verificacion_motivo_rechazo: '',
-    updated_at: serverTimestamp(),
-  });
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, { verificado: true, updated_at: serverTimestamp() });
-  }
-  await batch.commit();
-  await sendNotification({
-    targetUid: target.id,
-    targetRole: 'vendedor',
-    eventKey: 'verificacion_identidad',
-    title: 'Tienda verificada oficialmente',
-    body: `${target.storeName} ahora muestra el check normal de tienda verificada.`,
-    linkModule: 'comercios',
-  });
+  await apiFetch<{ ok: boolean }>(
+    `/api/admin/merchants/${encodeURIComponent(target.id)}/verification`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ verified: true }),
+    }
+  );
 }
 
 export async function adminRevokeVerification(
   target: { id: string; slug: string; storeName: string },
-  adminName: string
+  _adminName: string
 ): Promise<void> {
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
-    verificado: false,
-    verificacion_estado: 'rejected',
-    verificacion_resumen: `Verificación retirada por ${adminName}.`.slice(0, 290),
-    updated_at: serverTimestamp(),
-  });
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, { verificado: false, updated_at: serverTimestamp() });
-  }
-  await batch.commit();
+  await apiFetch<{ ok: boolean }>(
+    `/api/admin/merchants/${encodeURIComponent(target.id)}/verification`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ verified: false }),
+    }
+  );
 }
 
 export async function adminAddMerchantStrike(
@@ -6791,101 +6613,30 @@ export async function adminAddMerchantStrike(
     strikeHistory?: MerchantStrikeEntry[];
   },
   reason: string,
-  admin: { uid: string; name: string },
+  _admin: { uid: string; name: string },
   expireDays = 60
 ): Promise<{ nextStrikes: number; autoSuspended: boolean }> {
-  const cleanReason = reason.trim().slice(0, 260) || 'Incumplimiento de normas de AlExpressVE.';
+  const cleanReason = reason.trim().slice(0, 260);
   if (cleanReason.length < 4) {
     throw new Error('Indica el motivo del strike (mínimo 4 caracteres).');
   }
-  const existingHistory = Array.isArray(target.strikeHistory) ? target.strikeHistory : [];
-  const activeExisting = countActiveMerchantStrikes(existingHistory, target.strikes ?? 0);
-  const nextStrikes = Math.min(10, activeExisting + 1);
-  const autoSuspended = nextStrikes >= 3;
-  const nowIso = new Date().toISOString();
   const safeDays = Number.isFinite(expireDays) ? Math.floor(expireDays) : 60;
-  const expiresAtIso =
-    safeDays > 0 ? new Date(Date.now() + safeDays * 86_400_000).toISOString() : '';
-
-  const nextHistory = [
-    ...existingHistory.slice(-19).map((h) => ({
-      strike_numero: h.strikeNumber,
-      motivo: h.reason,
-      admin_uid: h.adminUid,
-      admin_nombre: h.adminName,
-      fecha: h.createdAt,
-      ...(h.expiresAt ? { vence_at: h.expiresAt } : {}),
-      ...(h.expired ? { expirado: true } : {}),
-      ...(h.clearedByName ? { limpiado_por: h.clearedByName } : {}),
-      ...(h.clearedAt ? { limpiado_at: h.clearedAt } : {}),
-    })),
-    {
-      strike_numero: nextStrikes,
-      motivo: cleanReason,
-      admin_uid: admin.uid,
-      admin_nombre: admin.name.slice(0, 100),
-      fecha: nowIso,
-      ...(expiresAtIso ? { vence_at: expiresAtIso } : {}),
-      expirado: false,
-    },
-  ];
-
-  const suspensionReason = autoSuspended
-    ? `Cuenta suspendida por acumular ${nextStrikes} strikes. Motivo último strike: ${cleanReason}`.slice(0, 280)
-    : undefined;
-
-  const merchantUpdate: Record<string, unknown> = {
-    strikes: nextStrikes,
-    strike_motivo: cleanReason,
-    strike_historial: nextHistory,
-    updated_at: serverTimestamp(),
-  };
-  const publicUpdate: Record<string, unknown> = {
-    strikes: nextStrikes,
-    updated_at: serverTimestamp(),
-  };
-
-  if (autoSuspended && suspensionReason) {
-    merchantUpdate.cuenta_suspendida = true;
-    merchantUpdate.estado_cuenta = 'suspendida';
-    merchantUpdate.suspension_motivo = suspensionReason;
-    publicUpdate.cuenta_suspendida = true;
-    publicUpdate.suspension_motivo = suspensionReason;
-  }
-
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), merchantUpdate);
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, publicUpdate);
-  }
-  await batch.commit();
-
-  await sendNotification({
-    targetUid: target.id,
-    targetRole: 'vendedor',
-    eventKey: 'registro_aprobado_rechazado',
-    title: autoSuspended
-      ? `Cuenta suspendida (${nextStrikes}/3 strikes): ${target.storeName}`
-      : `Strike recibido (${nextStrikes}/3): ${target.storeName}`,
-    body: autoSuspended
-      ? `Has acumulado ${nextStrikes} strikes (${cleanReason}) y tu cuenta de vendedor fue suspendida. Comunícate mediante un ticket con soporte humano.`
-      : `Administración aplicó el strike #${nextStrikes} de 3: ${cleanReason}.${expiresAtIso ? ` Vence el ${new Date(expiresAtIso).toLocaleDateString('es-VE')}.` : ''} Al llegar a 3 strikes activos tu cuenta será suspendida.`,
-    linkModule: 'comercios',
-    referenceId: target.id,
+  const res = await apiFetch<{
+    ok: boolean;
+    merchantId: string;
+    nextStrikes: number;
+    autoSuspended: boolean;
+  }>(`/api/admin/merchants/${encodeURIComponent(target.id)}/strikes`, {
+    method: 'POST',
+    body: JSON.stringify({
+      reason: cleanReason,
+      expireDays: safeDays,
+    }),
   });
-
-  await writeAuditLog({
-    actorName: admin.name,
-    actorRole: 'admin',
-    action: autoSuspended ? 'MERCHANT_STRIKE_3_SUSPENDED' : 'MERCHANT_STRIKE_ADDED',
-    targetType: 'comercio',
-    targetId: target.id,
-    details: `Strike ${nextStrikes}/3 aplicado a ${target.storeName}: ${cleanReason}`,
-  });
-
-  return { nextStrikes, autoSuspended };
+  return {
+    nextStrikes: res.nextStrikes,
+    autoSuspended: res.autoSuspended,
+  };
 }
 
 export async function adminCleanupExpiredMerchantStrikes(
@@ -6896,230 +6647,67 @@ export async function adminCleanupExpiredMerchantStrikes(
     suspended?: boolean;
     strikeHistory?: MerchantStrikeEntry[];
   },
-  adminName: string,
+  _adminName: string,
   clearIndex?: number
 ): Promise<{ activeStrikes: number; unsuspended: boolean }> {
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const existing = Array.isArray(target.strikeHistory) ? target.strikeHistory : [];
-  const nextMapped: MerchantStrikeEntry[] = existing.map((entry, idx) => {
-    const expiredByDate = Boolean(entry.expiresAt && Date.parse(entry.expiresAt) <= nowMs);
-    const shouldExpire = clearIndex === idx || expiredByDate;
-    if (!shouldExpire || entry.expired) return entry;
-    return {
-      ...entry,
-      expired: true,
-      clearedByName: adminName,
-      clearedAt: nowIso,
-    };
+  const res = await apiFetch<{
+    ok: boolean;
+    merchantId: string;
+    activeStrikes: number;
+    unsuspended: boolean;
+  }>(`/api/admin/merchants/${encodeURIComponent(target.id)}/strikes/cleanup`, {
+    method: 'POST',
+    body: JSON.stringify(clearIndex !== undefined ? { clearIndex } : {}),
   });
-
-  const activeStrikes = countActiveMerchantStrikes(nextMapped, 0, nowMs);
-  const nextHistoryPayload = nextMapped.map((h) => ({
-    strike_numero: h.strikeNumber,
-    motivo: h.reason,
-    admin_uid: h.adminUid,
-    admin_nombre: h.adminName,
-    fecha: h.createdAt,
-    ...(h.expiresAt ? { vence_at: h.expiresAt } : {}),
-    expirado: Boolean(h.expired),
-    ...(h.clearedByName ? { limpiado_por: h.clearedByName } : {}),
-    ...(h.clearedAt ? { limpiado_at: h.clearedAt } : {}),
-  }));
-
-  const unsuspended = Boolean(target.suspended && activeStrikes < 3);
-  const merchantUpdate: Record<string, unknown> = {
-    strikes: activeStrikes,
-    strike_historial: nextHistoryPayload,
-    updated_at: serverTimestamp(),
+  return {
+    activeStrikes: res.activeStrikes,
+    unsuspended: res.unsuspended,
   };
-  const publicUpdate: Record<string, unknown> = {
-    strikes: activeStrikes,
-    updated_at: serverTimestamp(),
-  };
-  if (unsuspended) {
-    merchantUpdate.cuenta_suspendida = false;
-    merchantUpdate.estado_cuenta = 'activa';
-    merchantUpdate.suspension_motivo = '';
-    publicUpdate.cuenta_suspendida = false;
-    publicUpdate.suspension_motivo = '';
-  }
-
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), merchantUpdate);
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, publicUpdate);
-  }
-  await batch.commit();
-
-  await sendNotification({
-    targetUid: target.id,
-    targetRole: 'vendedor',
-    eventKey: 'registro_aprobado_rechazado',
-    title: `Strikes actualizados (${activeStrikes}/3): ${target.storeName}`,
-    body: unsuspended
-      ? `Se limpiaron strikes vencidos de "${target.storeName}" y tu tienda fue reactivada (${activeStrikes}/3 activos).`
-      : `Administración actualizó el historial de strikes de "${target.storeName}". Activos: ${activeStrikes}/3.`,
-    linkModule: 'comercios',
-    referenceId: target.id,
-  });
-
-  await writeAuditLog({
-    actorName: adminName,
-    actorRole: 'admin',
-    action: 'MERCHANT_STRIKES_CLEANED',
-    targetType: 'comercio',
-    targetId: target.id,
-    details: `Historial de strikes limpiado para ${target.storeName}. Activos restantes: ${activeStrikes}/3.`,
-  });
-
-  return { activeStrikes, unsuspended };
 }
 
 export async function adminResetMerchantStrikes(
   target: { id: string; slug: string; storeName: string; strikeHistory?: MerchantStrikeEntry[] },
-  adminName: string
+  _adminName: string
 ): Promise<void> {
-  const nowIso = new Date().toISOString();
-  const clearedHistory = Array.isArray(target.strikeHistory)
-    ? target.strikeHistory.map((h) => ({
-        strike_numero: h.strikeNumber,
-        motivo: h.reason,
-        admin_uid: h.adminUid,
-        admin_nombre: h.adminName,
-        fecha: h.createdAt,
-        ...(h.expiresAt ? { vence_at: h.expiresAt } : {}),
-        expirado: true,
-        limpiado_por: h.clearedByName || adminName,
-        limpiado_at: h.clearedAt || nowIso,
-      }))
-    : [];
-
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
-    strikes: 0,
-    strike_motivo: '',
-    strike_historial: clearedHistory,
-    updated_at: serverTimestamp(),
-  });
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, {
-      strikes: 0,
-      updated_at: serverTimestamp(),
-    });
-  }
-  await batch.commit();
-
-  await sendNotification({
-    targetUid: target.id,
-    targetRole: 'vendedor',
-    eventKey: 'registro_aprobado_rechazado',
-    title: `Strikes reiniciados (0/3): ${target.storeName}`,
-    body: `Administración reinició el historial de strikes de tu comercio "${target.storeName}".`,
-    linkModule: 'comercios',
-    referenceId: target.id,
-  });
-
-  await writeAuditLog({
-    actorName: adminName,
-    actorRole: 'admin',
-    action: 'MERCHANT_STRIKES_RESET',
-    targetType: 'comercio',
-    targetId: target.id,
-    details: `Strikes reiniciados a 0 para ${target.storeName}`,
-  });
+  await apiFetch<{ ok: boolean }>(
+    `/api/admin/merchants/${encodeURIComponent(target.id)}/strikes/reset`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }
+  );
 }
 
 export async function adminSuspendMerchant(
   target: { id: string; slug: string; storeName: string },
   reason: string,
   durationHours: number,
-  adminName: string
+  _adminName: string
 ): Promise<void> {
-  const cleanReason = reason.trim().slice(0, 280) || 'Suspendido por administración.';
-  const untilIso = new Date(Date.now() + Math.max(1, durationHours) * 3600 * 1000).toISOString().slice(0, 45);
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
-    cuenta_suspendida: true,
-    estado_cuenta: 'suspendida',
-    suspension_motivo: cleanReason,
-    suspension_hasta: untilIso,
-    updated_at: serverTimestamp(),
-  });
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, {
-      cuenta_suspendida: true,
-      suspension_motivo: cleanReason,
-      suspension_hasta: untilIso,
-      updated_at: serverTimestamp(),
-    });
-  }
-  await batch.commit();
-  await sendNotification({
-    targetUid: target.id,
-    targetRole: 'vendedor',
-    eventKey: 'registro_aprobado_rechazado',
-    title: `Cuenta suspendida: ${target.storeName}`,
-    body: `Tu tienda fue suspendida (${cleanReason}). Puedes abrir un ticket con soporte humano desde tu panel.`,
-    linkModule: 'comercios',
-    referenceId: target.id,
-  });
-  await writeAuditLog({
-    actorName: adminName,
-    actorRole: 'admin',
-    action: 'MERCHANT_SUSPENDED',
-    targetType: 'comercio',
-    targetId: target.id,
-    details: cleanReason,
-  });
+  const cleanReason = reason.trim().slice(0, 280);
+  await apiFetch<{ ok: boolean }>(
+    `/api/admin/merchants/${encodeURIComponent(target.id)}/suspend`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        reason: cleanReason,
+        durationHours: Math.max(1, Math.floor(Number(durationHours) || 24)),
+      }),
+    }
+  );
 }
 
 export async function adminUnsuspendMerchant(
   target: { id: string; slug: string; storeName: string },
-  adminName: string
+  _adminName: string
 ): Promise<void> {
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.MERCHANTS, target.id), {
-    cuenta_suspendida: false,
-    estado_cuenta: 'activa',
-    suspension_motivo: '',
-    suspension_hasta: '',
-    updated_at: serverTimestamp(),
-  });
-  const pubRef = doc(db, COLLECTIONS.PUBLIC_STORES, target.slug);
-  const pubSnap = await getDoc(pubRef).catch(() => null);
-  if (pubSnap?.exists()) {
-    batch.update(pubRef, {
-      cuenta_suspendida: false,
-      suspension_motivo: '',
-      suspension_hasta: '',
-      updated_at: serverTimestamp(),
-    });
-  }
-  await batch.commit();
-  await sendNotification({
-    targetUid: target.id,
-    targetRole: 'vendedor',
-    eventKey: 'registro_aprobado_rechazado',
-    title: `Cuenta reactivada: ${target.storeName}`,
-    body: `Administración levantó la suspensión de "${target.storeName}". Ya puedes operar nuevamente.`,
-    linkModule: 'comercios',
-    referenceId: target.id,
-  });
-  await writeAuditLog({
-    actorName: adminName,
-    actorRole: 'admin',
-    action: 'MERCHANT_UNSUSPENDED',
-    targetType: 'comercio',
-    targetId: target.id,
-    details: 'Reactivado',
-  });
+  await apiFetch<{ ok: boolean }>(
+    `/api/admin/merchants/${encodeURIComponent(target.id)}/unsuspend`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }
+  );
 }
 
 // ======================================================

@@ -2570,11 +2570,81 @@ export async function executeAdminStartStorePayoutTransaction(
   });
 }
 
+function isValidIsoCalendarDate(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null;
+  if (year < 2020 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function parseStrictCurrency(raw: unknown): 'USD' | 'VES' | null {
+  if (raw === 'USD') return 'USD';
+  if (raw === 'VES') return 'VES';
+  return null;
+}
+
+function writeServerNotification(
+  tx: Transaction,
+  db: Firestore,
+  payload: {
+    targetUid: string;
+    targetRole: 'comprador' | 'vendedor' | 'admin';
+    eventKey: string;
+    title: string;
+    body: string;
+    linkModule?: 'compradores' | 'comercios' | 'admin';
+    referenceId?: string;
+  }
+) {
+  const cleanTarget = String(payload.targetUid || '').trim();
+  if (!cleanTarget) return;
+  const ref = db.collection('notificaciones_alexpress').doc();
+  tx.set(ref, {
+    target_uid: cleanTarget,
+    target_role: payload.targetRole,
+    event_key: payload.eventKey.slice(0, 60),
+    titulo: payload.title.slice(0, 140),
+    cuerpo: payload.body.slice(0, 500),
+    leido: false,
+    ...(payload.linkModule ? { link_module: payload.linkModule } : {}),
+    ...(payload.referenceId ? { referencia_id: payload.referenceId.slice(0, 128) } : {}),
+    created_at: FieldValue.serverTimestamp(),
+  });
+}
+
+function isServerStrikeActive(entry: Record<string, unknown>, nowMs: number): boolean {
+  if (entry.expirado === true) return false;
+  if (typeof entry.vence_at === 'string' && entry.vence_at.trim() !== '') {
+    const expMs = Date.parse(entry.vence_at);
+    if (Number.isFinite(expMs) && expMs <= nowMs) return false;
+  }
+  return true;
+}
+
+function countActiveServerStrikes(history: Array<Record<string, unknown>>, fallbackCount: number, nowMs: number): number {
+  if (history.length === 0) return Math.max(0, Math.min(10, Math.floor(fallbackCount)));
+  return history.filter((entry) => isServerStrikeActive(entry, nowMs)).length;
+}
+
 export async function executeAdminConfirmStorePayoutTransaction(
   db: Firestore,
   params: {
     payoutId: string;
-    currency: 'USD' | 'VES';
+    currency: unknown;
     exchangeRateUsd: number;
     referenceNumber: string;
     transferDate: string;
@@ -2588,21 +2658,27 @@ export async function executeAdminConfirmStorePayoutTransaction(
   if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanPayoutId)) {
     throw httpError('Identificador de liquidación inválido.', 400);
   }
-  const currency = params.currency === 'USD' ? 'USD' : params.currency === 'VES' ? 'VES' : null;
+  const currency = parseStrictCurrency(params.currency);
   if (!currency) {
-    throw httpError('Moneda de pago inválida (USD o VES).', 400);
+    throw httpError('Moneda de pago inválida. Solo se permite USD o VES.', 400);
   }
   const cleanRef = String(params.referenceNumber || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80);
   if (cleanRef.length < 4) {
     throw httpError('Ingresa una referencia bancaria válida (mínimo 4 caracteres).', 400);
   }
-  const cleanDate = String(params.transferDate || '').trim().slice(0, 40) || new Date().toISOString().slice(0, 10);
+  const cleanDate = isValidIsoCalendarDate(params.transferDate);
+  if (!cleanDate) {
+    throw httpError('Fecha de transferencia inválida (usa formato YYYY-MM-DD real).', 400);
+  }
   if (!isSafeProofUrl(params.receiptUrl)) {
     throw httpError('Comprobante bancario inválido. Usa un archivo alojado en Storage/Cloudinary por HTTPS, imagen raster válida o PDF.', 400);
   }
   const rate = Number(params.exchangeRateUsd);
   if (currency === 'VES' && (!Number.isFinite(rate) || rate <= 0)) {
     throw httpError('Tasa BCV autoritativa no disponible en el servidor.', 503);
+  }
+  if (currency === 'USD' && params.exchangeRateUsd !== 0 && (!Number.isFinite(rate) || rate < 0)) {
+    throw httpError('Tasa BCV inválida en el servidor.', 400);
   }
 
   return db.runTransaction(async (tx) => {
@@ -2620,24 +2696,82 @@ export async function executeAdminConfirmStorePayoutTransaction(
       throw httpError(`No se puede confirmar una liquidación en estado "${currentStatus}".`, 409);
     }
 
+    const payoutMerchantUid = String(pd.vendedor_uid || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(payoutMerchantUid)) {
+      throw httpError('La liquidación no tiene un comercio válido asociado.', 409);
+    }
     const totalUsd = round2(Number(pd.total_transferencia_usd ?? 0));
     if (!Number.isFinite(totalUsd) || totalUsd <= 0) {
       throw httpError('La liquidación no tiene un monto USD válido para confirmar.', 409);
     }
-    const effectiveRate = Number.isFinite(rate) && rate > 0 ? rate : Number(pd.tasa_bcv ?? 0);
-    const authoritativePaidAmount = currency === 'USD' ? totalUsd : round2(totalUsd * effectiveRate);
-    const subOrderIds = Array.isArray(pd.subpedidos_ids)
-      ? pd.subpedidos_ids.map((x) => String(x || '').trim()).filter((x) => /^[a-zA-Z0-9_-]{4,128}$/.test(x))
-      : [];
-    const subSnaps = await Promise.all(
-      subOrderIds.map((id) => tx.get(db.collection('subpedidos_alexpress').doc(id)))
-    );
+
+    const rawSubOrderIds = Array.isArray(pd.subpedidos_ids) ? pd.subpedidos_ids : null;
+    if (!rawSubOrderIds || rawSubOrderIds.length === 0) {
+      throw httpError('La liquidación no contiene subpedidos asociados válidos.', 409);
+    }
+    const subOrderIds: string[] = [];
+    const seenSub = new Set<string>();
+    for (const rawId of rawSubOrderIds) {
+      const sid = typeof rawId === 'string' ? rawId.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{4,128}$/.test(sid)) {
+        throw httpError('La liquidación contiene un identificador de subpedido inválido.', 409);
+      }
+      if (seenSub.has(sid)) {
+        throw httpError(`Subpedido duplicado detectado en la liquidación (${sid}).`, 409);
+      }
+      seenSub.add(sid);
+      subOrderIds.push(sid);
+    }
+
+    const subRefs = subOrderIds.map((id) => db.collection('subpedidos_alexpress').doc(id));
+    const subSnaps = await Promise.all(subRefs.map((ref) => tx.get(ref)));
+
+    let recomputedTotalUsd = 0;
+    for (let i = 0; i < subOrderIds.length; i++) {
+      const sid = subOrderIds[i];
+      const snap = subSnaps[i];
+      if (!snap.exists) {
+        throw httpError(`El subpedido ${sid} referenciado en la liquidación no existe. Operación abortada.`, 409);
+      }
+      const sd = snap.data() || {};
+      if (String(sd.vendedor_uid || '') !== payoutMerchantUid) {
+        throw httpError(`El subpedido ${sid} no pertenece al vendedor de esta liquidación.`, 409);
+      }
+      if (String(sd.liquidacion_id || '') !== cleanPayoutId) {
+        throw httpError(`El subpedido ${sid} tiene un liquidacion_id distinto al de esta liquidación.`, 409);
+      }
+      if (String(sd.estado_liquidacion || '') !== 'Transferencia en proceso') {
+        throw httpError(
+          `El subpedido ${sid} está en un estado incompatible para confirmación (${String(sd.estado_liquidacion || 'desconocido')}).`,
+          409
+        );
+      }
+      const subProd = Math.max(0, round2(Number(sd.subtotal_productos_usd ?? 0)));
+      const subComm = Math.max(0, round2(Number(sd.comision_alexpress_usd ?? 0)));
+      const subNet = Math.max(0, round2(Number(sd.ganancia_tienda_usd ?? subProd - subComm)));
+      const subDel = Math.max(0, round2(Number(sd.costo_delivery_usd ?? 0)));
+      recomputedTotalUsd = round2(recomputedTotalUsd + subNet + subDel);
+    }
+
+    if (Math.abs(recomputedTotalUsd - totalUsd) > 0.02) {
+      throw httpError(
+        `Inconsistencia financiera detectada: el monto de la liquidación ($${totalUsd.toFixed(2)}) no coincide con la suma de sus subpedidos ($${recomputedTotalUsd.toFixed(2)}).`,
+        409
+      );
+    }
+
+    const storedRate = Number(pd.tasa_bcv ?? 0);
+    const effectiveRate = Number.isFinite(rate) && rate > 0 ? rate : storedRate;
+    if (currency === 'VES' && (!Number.isFinite(effectiveRate) || effectiveRate <= 0)) {
+      throw httpError('No hay una tasa BCV válida para calcular el pago en bolívares.', 503);
+    }
+    const authoritativePaidAmount = currency === 'USD' ? recomputedTotalUsd : round2(recomputedTotalUsd * effectiveRate);
 
     tx.update(payoutRef, {
       estado: 'Pagado',
       moneda_pago: currency,
       monto_pagado: authoritativePaidAmount,
-      tasa_bcv: effectiveRate,
+      tasa_bcv: Number.isFinite(effectiveRate) && effectiveRate > 0 ? effectiveRate : 0,
       referencia_bancaria: cleanRef,
       fecha_transferencia: cleanDate,
       comprobante_url: params.receiptUrl.trim(),
@@ -2646,9 +2780,8 @@ export async function executeAdminConfirmStorePayoutTransaction(
       updated_at: FieldValue.serverTimestamp(),
     });
 
-    for (let i = 0; i < subOrderIds.length; i++) {
-      if (!subSnaps[i].exists) continue;
-      tx.update(db.collection('subpedidos_alexpress').doc(subOrderIds[i]), {
+    for (const ref of subRefs) {
+      tx.update(ref, {
         estado_liquidacion: 'Pagado',
         updated_at: FieldValue.serverTimestamp(),
       });
@@ -2661,18 +2794,18 @@ export async function executeAdminConfirmStorePayoutTransaction(
       action: 'STORE_PAYOUT_PAID_SERVIDOR',
       targetType: 'liquidaciones_tiendas',
       targetId: cleanPayoutId,
-      details: `${String(pd.nombre_tienda || 'Comercio')} · ${currency} ${authoritativePaidAmount.toFixed(2)} · Ref ${cleanRef} (conciliación manual admin)`,
+      details: `${String(pd.nombre_tienda || 'Comercio')} · ${subOrderIds.length} subpedido(s) · ${currency} ${authoritativePaidAmount.toFixed(2)} · Ref ${cleanRef} (conciliación manual admin)`,
       evidencePresent: true,
     });
 
     return {
       ok: true as const,
       payoutId: cleanPayoutId,
-      merchantId: String(pd.vendedor_uid || ''),
+      merchantId: payoutMerchantUid,
       storeName: String(pd.nombre_tienda || ''),
       currency,
       paidAmount: authoritativePaidAmount,
-      exchangeRate: effectiveRate,
+      exchangeRate: Number.isFinite(effectiveRate) && effectiveRate > 0 ? effectiveRate : 0,
       referenceNumber: cleanRef,
     };
   });
@@ -2682,7 +2815,7 @@ export async function executeAdminProcessRefundTransaction(
   db: Firestore,
   params: {
     refundId: string;
-    currency: 'USD' | 'VES';
+    currency: unknown;
     exchangeRateUsd: number;
     referenceNumber: string;
     refundDate: string;
@@ -2696,21 +2829,27 @@ export async function executeAdminProcessRefundTransaction(
   if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanRefundId)) {
     throw httpError('Identificador de reembolso inválido.', 400);
   }
-  const currency = params.currency === 'USD' ? 'USD' : params.currency === 'VES' ? 'VES' : null;
+  const currency = parseStrictCurrency(params.currency);
   if (!currency) {
-    throw httpError('Moneda de reembolso inválida (USD o VES).', 400);
+    throw httpError('Moneda de reembolso inválida. Solo se permite USD o VES.', 400);
   }
   const cleanRef = String(params.referenceNumber || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80);
   if (cleanRef.length < 4) {
     throw httpError('Ingresa una referencia bancaria válida para el reembolso (mínimo 4 caracteres).', 400);
   }
-  const cleanDate = String(params.refundDate || '').trim().slice(0, 40) || new Date().toISOString().slice(0, 10);
+  const cleanDate = isValidIsoCalendarDate(params.refundDate);
+  if (!cleanDate) {
+    throw httpError('Fecha de reembolso inválida (usa formato YYYY-MM-DD real).', 400);
+  }
   if (!isSafeProofUrl(params.receiptUrl)) {
     throw httpError('Comprobante de reembolso inválido. Usa un archivo alojado en Storage/Cloudinary por HTTPS, imagen raster válida o PDF.', 400);
   }
   const rate = Number(params.exchangeRateUsd);
   if (currency === 'VES' && (!Number.isFinite(rate) || rate <= 0)) {
     throw httpError('Tasa BCV autoritativa no disponible en el servidor.', 503);
+  }
+  if (currency === 'USD' && params.exchangeRateUsd !== 0 && (!Number.isFinite(rate) || rate < 0)) {
+    throw httpError('Tasa BCV inválida en el servidor.', 400);
   }
 
   return db.runTransaction(async (tx) => {
@@ -2732,19 +2871,89 @@ export async function executeAdminProcessRefundTransaction(
     if (!Number.isFinite(amountUsd) || amountUsd <= 0) {
       throw httpError('El reembolso no tiene un monto USD válido en el servidor.', 409);
     }
-    const effectiveRate = Number.isFinite(rate) && rate > 0 ? rate : Number(rd.tasa_bcv ?? 0);
+
+    const linkedSubOrderId = String(rd.subpedido_id || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(linkedSubOrderId)) {
+      throw httpError('El reembolso no está vinculado a un subpedido válido.', 409);
+    }
+    const subRef = db.collection('subpedidos_alexpress').doc(linkedSubOrderId);
+    const linkedMasterId = String(rd.compra_general_id || '').trim();
+    const masterRef = linkedMasterId && /^[a-zA-Z0-9_-]{4,128}$/.test(linkedMasterId)
+      ? db.collection('compras_generales').doc(linkedMasterId)
+      : null;
+
+    const [subSnap, masterSnap] = await Promise.all([
+      tx.get(subRef),
+      masterRef ? tx.get(masterRef) : Promise.resolve(null),
+    ]);
+
+    if (!subSnap.exists) {
+      throw httpError(`El subpedido vinculado (${linkedSubOrderId}) no existe.`, 409);
+    }
+    const sd = subSnap.data() || {};
+    if (linkedMasterId && masterRef && !masterSnap?.exists) {
+      throw httpError(`La compra general vinculada (${linkedMasterId}) no existe.`, 409);
+    }
+    if (String(sd.comprador_uid || '') !== String(rd.comprador_uid || '')) {
+      throw httpError('El comprador del reembolso no coincide con el comprador del subpedido.', 409);
+    }
+    if (String(sd.estado_pago || '') !== 'approved') {
+      throw httpError('Solo se pueden reembolsar subpedidos cuyo pago haya sido aprobado.', 409);
+    }
+    const subStatus = String(sd.estado || '');
+    if (subStatus !== 'Cancelado' && subStatus !== 'Rechazado por tienda') {
+      throw httpError(
+        `El subpedido no está en un estado reembolsable (estado actual: "${subStatus || 'desconocido'}").`,
+        409
+      );
+    }
+    if (sd.reembolso_procesado === true || (typeof sd.reembolso_id === 'string' && sd.reembolso_id.trim() !== '')) {
+      throw httpError('Ya existe un reembolso procesado para este subpedido. Doble reembolso bloqueado.', 409);
+    }
+
+    // Legacy compatibility: prefer total_cobro_usd, fall back to subtotal_productos_usd + costo_delivery_usd
+    const legacyMaxUsd = round2(
+      Math.max(0, Number(sd.subtotal_productos_usd ?? 0)) + Math.max(0, Number(sd.costo_delivery_usd ?? 0))
+    );
+    const maxRefundableUsd =
+      Number.isFinite(Number(sd.total_cobro_usd)) && Number(sd.total_cobro_usd) > 0
+        ? round2(Number(sd.total_cobro_usd))
+        : legacyMaxUsd;
+    if (!Number.isFinite(maxRefundableUsd) || maxRefundableUsd <= 0) {
+      throw httpError('No se pudo determinar el importe máximo reembolsable del subpedido.', 409);
+    }
+    if (amountUsd > maxRefundableUsd + 0.01) {
+      throw httpError(
+        `El importe del reembolso ($${amountUsd.toFixed(2)}) excede el importe reembolsable del subpedido ($${maxRefundableUsd.toFixed(2)}).`,
+        409
+      );
+    }
+
+    const storedRate = Number(rd.tasa_bcv ?? 0);
+    const effectiveRate = Number.isFinite(rate) && rate > 0 ? rate : storedRate;
+    if (currency === 'VES' && (!Number.isFinite(effectiveRate) || effectiveRate <= 0)) {
+      throw httpError('No hay una tasa BCV válida para calcular el reembolso en bolívares.', 503);
+    }
     const authoritativePaidAmount = currency === 'USD' ? amountUsd : round2(amountUsd * effectiveRate);
 
     tx.update(refundRef, {
       estado: 'Reembolsado',
       moneda: currency,
       monto_pagado: authoritativePaidAmount,
-      tasa_bcv: effectiveRate,
+      tasa_bcv: Number.isFinite(effectiveRate) && effectiveRate > 0 ? effectiveRate : 0,
       referencia_bancaria: cleanRef,
       fecha_reembolso: cleanDate,
       comprobante_url: params.receiptUrl.trim(),
       admin_uid: params.actorUid,
       admin_nombre: params.actorEmail.slice(0, 120) || 'Admin',
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    tx.update(subRef, {
+      reembolso_procesado: true,
+      reembolso_id: cleanRefundId,
+      reembolso_monto_usd: amountUsd,
+      reembolso_at: FieldValue.serverTimestamp(),
       updated_at: FieldValue.serverTimestamp(),
     });
 
@@ -2755,20 +2964,771 @@ export async function executeAdminProcessRefundTransaction(
       action: 'BUYER_REFUND_PROCESSED_SERVIDOR',
       targetType: 'reembolsos_alexpress',
       targetId: cleanRefundId,
-      details: `${String(rd.comprador_nombre || 'Comprador')} · $${amountUsd.toFixed(2)} (${currency} ${authoritativePaidAmount.toFixed(2)}) · Ref ${cleanRef} (conciliación manual admin)`,
+      details: `${String(rd.comprador_nombre || 'Comprador')} · sub=${linkedSubOrderId} · $${amountUsd.toFixed(2)} (${currency} ${authoritativePaidAmount.toFixed(2)}) · Ref ${cleanRef} (conciliación manual admin)`,
       evidencePresent: true,
     });
 
     return {
       ok: true as const,
       refundId: cleanRefundId,
+      subOrderId: linkedSubOrderId,
       buyerUid: String(rd.comprador_uid || ''),
       amountUsd,
       currency,
       amountPaid: authoritativePaidAmount,
-      exchangeRate: effectiveRate,
+      exchangeRate: Number.isFinite(effectiveRate) && effectiveRate > 0 ? effectiveRate : 0,
       referenceNumber: cleanRef,
     };
+  });
+}
+
+// =========================================================================
+// Final Phase Hardening: Admin-only Merchant & Account Request Transactions
+// =========================================================================
+
+export async function executeAdminSetMerchantVerificationTransaction(
+  db: Firestore,
+  params: {
+    merchantId: string;
+    verified: boolean;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanMerchantId = String(params.merchantId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantId)) {
+    throw httpError('Identificador de comercio inválido.', 400);
+  }
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+
+  return db.runTransaction(async (tx) => {
+    const merchantRef = db.collection('comercios_alexpress').doc(cleanMerchantId);
+    const merchantSnap = await tx.get(merchantRef);
+    if (!merchantSnap.exists) {
+      throw httpError('El comercio no existe.', 404);
+    }
+    const md = merchantSnap.data() || {};
+    const slug = String(md.slug || '').trim();
+    const storeName = String(md.nombre_tienda || md.nombre_vendedor || 'Comercio').trim().slice(0, 120);
+    const pubRef = slug ? db.collection('tiendas_publicas').doc(slug) : null;
+    const pubSnap = pubRef ? await tx.get(pubRef) : null;
+
+    if (params.verified) {
+      tx.update(merchantRef, {
+        verificado: true,
+        fecha_verificacion: new Date().toISOString().slice(0, 45),
+        verificacion_estado: 'approved',
+        verificacion_resumen: `Verificado por administrador (${actorLabel}).`.slice(0, 290),
+        verificacion_motivo_rechazo: '',
+        updated_at: FieldValue.serverTimestamp(),
+      });
+      if (pubRef && pubSnap?.exists) {
+        tx.update(pubRef, {
+          verificado: true,
+          updated_at: FieldValue.serverTimestamp(),
+        });
+      }
+      writeServerNotification(tx, db, {
+        targetUid: cleanMerchantId,
+        targetRole: 'vendedor',
+        eventKey: 'verificacion_identidad',
+        title: 'Tienda verificada oficialmente',
+        body: `${storeName} ahora muestra el check normal de tienda verificada.`,
+        linkModule: 'comercios',
+        referenceId: cleanMerchantId,
+      });
+    } else {
+      tx.update(merchantRef, {
+        verificado: false,
+        verificacion_estado: 'rejected',
+        verificacion_resumen: `Verificación retirada por ${actorLabel}.`.slice(0, 290),
+        updated_at: FieldValue.serverTimestamp(),
+      });
+      if (pubRef && pubSnap?.exists) {
+        tx.update(pubRef, {
+          verificado: false,
+          updated_at: FieldValue.serverTimestamp(),
+        });
+      }
+      writeServerNotification(tx, db, {
+        targetUid: cleanMerchantId,
+        targetRole: 'vendedor',
+        eventKey: 'verificacion_identidad',
+        title: 'Verificación de tienda retirada',
+        body: `Administración retiró temporalmente la insignia de verificación de "${storeName}".`,
+        linkModule: 'comercios',
+        referenceId: cleanMerchantId,
+      });
+    }
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: params.verified ? 'MERCHANT_VERIFIED_SERVIDOR' : 'MERCHANT_VERIFICATION_REVOKED_SERVIDOR',
+      targetType: 'comercios_alexpress',
+      targetId: cleanMerchantId,
+      details: `${storeName}: verificado=${String(params.verified)}`,
+    });
+
+    return { ok: true as const, merchantId: cleanMerchantId, verified: params.verified };
+  });
+}
+
+export async function executeAdminAddMerchantStrikeTransaction(
+  db: Firestore,
+  params: {
+    merchantId: string;
+    reason: string;
+    expireDays?: number;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanMerchantId = String(params.merchantId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantId)) {
+    throw httpError('Identificador de comercio inválido.', 400);
+  }
+  const cleanReason = String(params.reason || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 260);
+  if (cleanReason.length < 4) {
+    throw httpError('Indica el motivo del strike (mínimo 4 caracteres).', 400);
+  }
+  const rawDays = params.expireDays ?? 60;
+  const safeDays = typeof rawDays === 'number' && Number.isFinite(rawDays)
+    ? Math.max(0, Math.min(3650, Math.floor(rawDays)))
+    : 60;
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+
+  return db.runTransaction(async (tx) => {
+    const merchantRef = db.collection('comercios_alexpress').doc(cleanMerchantId);
+    const merchantSnap = await tx.get(merchantRef);
+    if (!merchantSnap.exists) {
+      throw httpError('El comercio no existe.', 404);
+    }
+    const md = merchantSnap.data() || {};
+    const slug = String(md.slug || '').trim();
+    const storeName = String(md.nombre_tienda || md.nombre_vendedor || 'Comercio').trim().slice(0, 120);
+    const pubRef = slug ? db.collection('tiendas_publicas').doc(slug) : null;
+    const pubSnap = pubRef ? await tx.get(pubRef) : null;
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const existingHistory = Array.isArray(md.strike_historial)
+      ? (md.strike_historial as Array<Record<string, unknown>>)
+      : [];
+    const activeExisting = countActiveServerStrikes(existingHistory, Number(md.strikes ?? 0), nowMs);
+    const nextStrikes = Math.min(10, activeExisting + 1);
+    const autoSuspended = nextStrikes >= 3;
+    const expiresAtIso = safeDays > 0 ? new Date(nowMs + safeDays * 86_400_000).toISOString() : '';
+
+    const nextHistory = [
+      ...existingHistory.slice(-19),
+      {
+        strike_numero: nextStrikes,
+        motivo: cleanReason,
+        admin_uid: params.actorUid,
+        admin_nombre: actorLabel.slice(0, 100),
+        fecha: nowIso,
+        ...(expiresAtIso ? { vence_at: expiresAtIso } : {}),
+        expirado: false,
+      },
+    ];
+
+    const suspensionReason = autoSuspended
+      ? `Cuenta suspendida por acumular ${nextStrikes} strikes. Motivo último strike: ${cleanReason}`.slice(0, 280)
+      : undefined;
+
+    const merchantUpdate: Record<string, unknown> = {
+      strikes: nextStrikes,
+      strike_motivo: cleanReason,
+      strike_historial: nextHistory,
+      updated_at: FieldValue.serverTimestamp(),
+    };
+    const publicUpdate: Record<string, unknown> = {
+      strikes: nextStrikes,
+      updated_at: FieldValue.serverTimestamp(),
+    };
+    if (autoSuspended && suspensionReason) {
+      merchantUpdate.cuenta_suspendida = true;
+      merchantUpdate.estado_cuenta = 'suspendida';
+      merchantUpdate.suspension_motivo = suspensionReason;
+      publicUpdate.cuenta_suspendida = true;
+      publicUpdate.suspension_motivo = suspensionReason;
+    }
+
+    tx.update(merchantRef, merchantUpdate);
+    if (pubRef && pubSnap?.exists) {
+      tx.update(pubRef, publicUpdate);
+    }
+
+    writeServerNotification(tx, db, {
+      targetUid: cleanMerchantId,
+      targetRole: 'vendedor',
+      eventKey: 'registro_aprobado_rechazado',
+      title: autoSuspended
+        ? `Cuenta suspendida (${nextStrikes}/3 strikes): ${storeName}`
+        : `Strike recibido (${nextStrikes}/3): ${storeName}`,
+      body: autoSuspended
+        ? `Has acumulado ${nextStrikes} strikes (${cleanReason}) y tu cuenta de vendedor fue suspendida. Comunícate mediante un ticket con soporte humano.`
+        : `Administración aplicó el strike #${nextStrikes} de 3: ${cleanReason}.${expiresAtIso ? ` Vence el ${new Date(expiresAtIso).toLocaleDateString('es-VE')}.` : ''} Al llegar a 3 strikes activos tu cuenta será suspendida.`,
+      linkModule: 'comercios',
+      referenceId: cleanMerchantId,
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: autoSuspended ? 'MERCHANT_STRIKE_3_SUSPENDED_SERVIDOR' : 'MERCHANT_STRIKE_ADDED_SERVIDOR',
+      targetType: 'comercios_alexpress',
+      targetId: cleanMerchantId,
+      details: `Strike ${nextStrikes}/3 aplicado a ${storeName}: ${cleanReason}`,
+    });
+
+    return { ok: true as const, merchantId: cleanMerchantId, nextStrikes, autoSuspended };
+  });
+}
+
+export async function executeAdminCleanupMerchantStrikesTransaction(
+  db: Firestore,
+  params: {
+    merchantId: string;
+    clearIndex?: number;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanMerchantId = String(params.merchantId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantId)) {
+    throw httpError('Identificador de comercio inválido.', 400);
+  }
+  if (
+    params.clearIndex !== undefined &&
+    (typeof params.clearIndex !== 'number' || !Number.isInteger(params.clearIndex) || params.clearIndex < 0 || params.clearIndex > 100)
+  ) {
+    throw httpError('Índice de strike inválido.', 400);
+  }
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+
+  return db.runTransaction(async (tx) => {
+    const merchantRef = db.collection('comercios_alexpress').doc(cleanMerchantId);
+    const merchantSnap = await tx.get(merchantRef);
+    if (!merchantSnap.exists) {
+      throw httpError('El comercio no existe.', 404);
+    }
+    const md = merchantSnap.data() || {};
+    const slug = String(md.slug || '').trim();
+    const storeName = String(md.nombre_tienda || md.nombre_vendedor || 'Comercio').trim().slice(0, 120);
+    const pubRef = slug ? db.collection('tiendas_publicas').doc(slug) : null;
+    const pubSnap = pubRef ? await tx.get(pubRef) : null;
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const existing = Array.isArray(md.strike_historial)
+      ? (md.strike_historial as Array<Record<string, unknown>>)
+      : [];
+    const nextHistory = existing.map((entry, idx) => {
+      const expiredByDate =
+        typeof entry.vence_at === 'string' &&
+        entry.vence_at.trim() !== '' &&
+        Date.parse(entry.vence_at) <= nowMs;
+      const shouldExpire = params.clearIndex === idx || expiredByDate;
+      if (!shouldExpire || entry.expirado === true) return entry;
+      return {
+        ...entry,
+        expirado: true,
+        limpiado_por: actorLabel,
+        limpiado_at: nowIso,
+      };
+    });
+
+    const activeStrikes = countActiveServerStrikes(nextHistory, 0, nowMs);
+    const wasSuspended = md.cuenta_suspendida === true;
+    const unsuspended = wasSuspended && activeStrikes < 3;
+
+    const merchantUpdate: Record<string, unknown> = {
+      strikes: activeStrikes,
+      strike_historial: nextHistory,
+      updated_at: FieldValue.serverTimestamp(),
+    };
+    const publicUpdate: Record<string, unknown> = {
+      strikes: activeStrikes,
+      updated_at: FieldValue.serverTimestamp(),
+    };
+    if (unsuspended) {
+      merchantUpdate.cuenta_suspendida = false;
+      merchantUpdate.estado_cuenta = 'activa';
+      merchantUpdate.suspension_motivo = '';
+      publicUpdate.cuenta_suspendida = false;
+      publicUpdate.suspension_motivo = '';
+    }
+
+    tx.update(merchantRef, merchantUpdate);
+    if (pubRef && pubSnap?.exists) {
+      tx.update(pubRef, publicUpdate);
+    }
+
+    writeServerNotification(tx, db, {
+      targetUid: cleanMerchantId,
+      targetRole: 'vendedor',
+      eventKey: 'registro_aprobado_rechazado',
+      title: `Strikes actualizados (${activeStrikes}/3): ${storeName}`,
+      body: unsuspended
+        ? `Se limpiaron strikes vencidos de "${storeName}" y tu tienda fue reactivada (${activeStrikes}/3 activos).`
+        : `Administración actualizó el historial de strikes de "${storeName}". Activos: ${activeStrikes}/3.`,
+      linkModule: 'comercios',
+      referenceId: cleanMerchantId,
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: 'MERCHANT_STRIKES_CLEANED_SERVIDOR',
+      targetType: 'comercios_alexpress',
+      targetId: cleanMerchantId,
+      details: `Historial de strikes limpiado para ${storeName}. Activos restantes: ${activeStrikes}/3.`,
+    });
+
+    return { ok: true as const, merchantId: cleanMerchantId, activeStrikes, unsuspended };
+  });
+}
+
+export async function executeAdminResetMerchantStrikesTransaction(
+  db: Firestore,
+  params: {
+    merchantId: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanMerchantId = String(params.merchantId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantId)) {
+    throw httpError('Identificador de comercio inválido.', 400);
+  }
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+
+  return db.runTransaction(async (tx) => {
+    const merchantRef = db.collection('comercios_alexpress').doc(cleanMerchantId);
+    const merchantSnap = await tx.get(merchantRef);
+    if (!merchantSnap.exists) {
+      throw httpError('El comercio no existe.', 404);
+    }
+    const md = merchantSnap.data() || {};
+    const slug = String(md.slug || '').trim();
+    const storeName = String(md.nombre_tienda || md.nombre_vendedor || 'Comercio').trim().slice(0, 120);
+    const pubRef = slug ? db.collection('tiendas_publicas').doc(slug) : null;
+    const pubSnap = pubRef ? await tx.get(pubRef) : null;
+
+    const nowIso = new Date().toISOString();
+    const existing = Array.isArray(md.strike_historial)
+      ? (md.strike_historial as Array<Record<string, unknown>>)
+      : [];
+    const clearedHistory = existing.map((h) => ({
+      ...h,
+      expirado: true,
+      limpiado_por: typeof h.limpiado_por === 'string' && h.limpiado_por ? h.limpiado_por : actorLabel,
+      limpiado_at: typeof h.limpiado_at === 'string' && h.limpiado_at ? h.limpiado_at : nowIso,
+    }));
+
+    tx.update(merchantRef, {
+      strikes: 0,
+      strike_motivo: '',
+      strike_historial: clearedHistory,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+    if (pubRef && pubSnap?.exists) {
+      tx.update(pubRef, {
+        strikes: 0,
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    writeServerNotification(tx, db, {
+      targetUid: cleanMerchantId,
+      targetRole: 'vendedor',
+      eventKey: 'registro_aprobado_rechazado',
+      title: `Strikes reiniciados (0/3): ${storeName}`,
+      body: `Administración reinició el historial de strikes de tu comercio "${storeName}".`,
+      linkModule: 'comercios',
+      referenceId: cleanMerchantId,
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: 'MERCHANT_STRIKES_RESET_SERVIDOR',
+      targetType: 'comercios_alexpress',
+      targetId: cleanMerchantId,
+      details: `Strikes reiniciados a 0 para ${storeName}`,
+    });
+
+    return { ok: true as const, merchantId: cleanMerchantId, activeStrikes: 0 };
+  });
+}
+
+export async function executeAdminSuspendMerchantTransaction(
+  db: Firestore,
+  params: {
+    merchantId: string;
+    reason: string;
+    durationHours: number;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanMerchantId = String(params.merchantId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantId)) {
+    throw httpError('Identificador de comercio inválido.', 400);
+  }
+  const cleanReason = String(params.reason || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 280);
+  if (cleanReason.length < 4) {
+    throw httpError('Indica un motivo válido de suspensión (mínimo 4 caracteres).', 400);
+  }
+  const rawHours = Number(params.durationHours);
+  if (!Number.isFinite(rawHours) || rawHours < 1 || rawHours > 87600) {
+    throw httpError('Duración de suspensión inválida (1 a 87600 horas).', 400);
+  }
+  const safeHours = Math.floor(rawHours);
+  const untilIso = new Date(Date.now() + safeHours * 3600 * 1000).toISOString().slice(0, 45);
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+
+  return db.runTransaction(async (tx) => {
+    const merchantRef = db.collection('comercios_alexpress').doc(cleanMerchantId);
+    const merchantSnap = await tx.get(merchantRef);
+    if (!merchantSnap.exists) {
+      throw httpError('El comercio no existe.', 404);
+    }
+    const md = merchantSnap.data() || {};
+    const slug = String(md.slug || '').trim();
+    const storeName = String(md.nombre_tienda || md.nombre_vendedor || 'Comercio').trim().slice(0, 120);
+    const pubRef = slug ? db.collection('tiendas_publicas').doc(slug) : null;
+    const pubSnap = pubRef ? await tx.get(pubRef) : null;
+
+    tx.update(merchantRef, {
+      cuenta_suspendida: true,
+      estado_cuenta: 'suspendida',
+      suspension_motivo: cleanReason,
+      suspension_hasta: untilIso,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+    if (pubRef && pubSnap?.exists) {
+      tx.update(pubRef, {
+        cuenta_suspendida: true,
+        suspension_motivo: cleanReason,
+        suspension_hasta: untilIso,
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    writeServerNotification(tx, db, {
+      targetUid: cleanMerchantId,
+      targetRole: 'vendedor',
+      eventKey: 'registro_aprobado_rechazado',
+      title: `Cuenta suspendida: ${storeName}`,
+      body: `Tu tienda fue suspendida (${cleanReason}). Puedes abrir un ticket con soporte humano desde tu panel.`,
+      linkModule: 'comercios',
+      referenceId: cleanMerchantId,
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: 'MERCHANT_SUSPENDED_SERVIDOR',
+      targetType: 'comercios_alexpress',
+      targetId: cleanMerchantId,
+      details: `${storeName} · ${safeHours}h · ${cleanReason}`,
+    });
+
+    return { ok: true as const, merchantId: cleanMerchantId, suspended: true, suspendedUntil: untilIso };
+  });
+}
+
+export async function executeAdminUnsuspendMerchantTransaction(
+  db: Firestore,
+  params: {
+    merchantId: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanMerchantId = String(params.merchantId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantId)) {
+    throw httpError('Identificador de comercio inválido.', 400);
+  }
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+
+  return db.runTransaction(async (tx) => {
+    const merchantRef = db.collection('comercios_alexpress').doc(cleanMerchantId);
+    const merchantSnap = await tx.get(merchantRef);
+    if (!merchantSnap.exists) {
+      throw httpError('El comercio no existe.', 404);
+    }
+    const md = merchantSnap.data() || {};
+    const slug = String(md.slug || '').trim();
+    const storeName = String(md.nombre_tienda || md.nombre_vendedor || 'Comercio').trim().slice(0, 120);
+    const pubRef = slug ? db.collection('tiendas_publicas').doc(slug) : null;
+    const pubSnap = pubRef ? await tx.get(pubRef) : null;
+
+    tx.update(merchantRef, {
+      cuenta_suspendida: false,
+      estado_cuenta: 'activa',
+      suspension_motivo: '',
+      suspension_hasta: '',
+      updated_at: FieldValue.serverTimestamp(),
+    });
+    if (pubRef && pubSnap?.exists) {
+      tx.update(pubRef, {
+        cuenta_suspendida: false,
+        suspension_motivo: '',
+        suspension_hasta: '',
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    writeServerNotification(tx, db, {
+      targetUid: cleanMerchantId,
+      targetRole: 'vendedor',
+      eventKey: 'registro_aprobado_rechazado',
+      title: `Cuenta reactivada: ${storeName}`,
+      body: `Administración levantó la suspensión de "${storeName}". Ya puedes operar nuevamente.`,
+      linkModule: 'comercios',
+      referenceId: cleanMerchantId,
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: 'MERCHANT_UNSUSPENDED_SERVIDOR',
+      targetType: 'comercios_alexpress',
+      targetId: cleanMerchantId,
+      details: `${storeName} reactivado por administración`,
+    });
+
+    return { ok: true as const, merchantId: cleanMerchantId, suspended: false };
+  });
+}
+
+export async function executeAdminReviewAccountRequestTransaction(
+  db: Firestore,
+  params: {
+    requestId: string;
+    decision: 'approved' | 'rejected';
+    reason: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanReqId = String(params.requestId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanReqId)) {
+    throw httpError('Identificador de solicitud inválido.', 400);
+  }
+  if (params.decision !== 'approved' && params.decision !== 'rejected') {
+    throw httpError('Decisión inválida (approved o rejected).', 400);
+  }
+  const cleanReason = String(params.reason || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 300);
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+
+  return db.runTransaction(async (tx) => {
+    const reqRef = db.collection('solicitudes_cuentas').doc(cleanReqId);
+    const reqSnap = await tx.get(reqRef);
+    if (!reqSnap.exists) {
+      throw httpError('La solicitud de cuenta no existe.', 404);
+    }
+    const rd = reqSnap.data() || {};
+    const targetUid = String(rd.uid || '').trim();
+    const accountType = rd.tipo_cuenta === 'comercio' ? 'comercio' : 'comprador';
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(targetUid)) {
+      throw httpError('La solicitud no tiene un UID válido asociado.', 409);
+    }
+
+    const accountRef = db
+      .collection(accountType === 'comercio' ? 'comercios_alexpress' : 'compradores_alexpress')
+      .doc(targetUid);
+    const accountSnap = await tx.get(accountRef);
+    const slug = accountType === 'comercio' && accountSnap.exists ? String(accountSnap.data()?.slug || '').trim() : '';
+    const pubRef = slug ? db.collection('tiendas_publicas').doc(slug) : null;
+    const pubSnap = pubRef ? await tx.get(pubRef) : null;
+
+    tx.update(reqRef, {
+      estado: params.decision,
+      revisado_por_uid: params.actorUid,
+      revisado_por_nombre: actorLabel,
+      motivo_rechazo: params.decision === 'rejected' ? cleanReason : '',
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    if (accountSnap.exists) {
+      if (accountType === 'comercio') {
+        tx.update(accountRef, {
+          estado_aprobacion: params.decision,
+          aprobado_admin: params.decision === 'approved',
+          aprobacion_motivo: params.decision === 'rejected' ? cleanReason : '',
+          cuenta_suspendida: params.decision === 'rejected',
+          estado_cuenta: params.decision === 'rejected' ? 'suspendida' : 'activa',
+          suspension_motivo: params.decision === 'rejected' ? cleanReason : '',
+          suspension_hasta: '',
+          updated_at: FieldValue.serverTimestamp(),
+        });
+        if (pubRef && pubSnap?.exists) {
+          tx.update(pubRef, {
+            estado_aprobacion: params.decision,
+            cuenta_suspendida: params.decision === 'rejected',
+            suspension_motivo: params.decision === 'rejected' ? cleanReason : '',
+            suspension_hasta: '',
+            updated_at: FieldValue.serverTimestamp(),
+          });
+        }
+      } else {
+        tx.update(accountRef, {
+          estado_aprobacion: params.decision,
+          aprobado_admin: params.decision === 'approved',
+          aprobacion_motivo: params.decision === 'rejected' ? cleanReason : '',
+          cuenta_suspendida: params.decision === 'rejected',
+          suspension_motivo: params.decision === 'rejected' ? cleanReason : '',
+          updated_at: FieldValue.serverTimestamp(),
+        });
+      }
+    }
+
+    writeServerNotification(tx, db, {
+      targetUid,
+      targetRole: accountType === 'comercio' ? 'vendedor' : 'comprador',
+      eventKey: 'registro_aprobado_rechazado',
+      title: params.decision === 'approved' ? 'Cuenta aprobada por Administración' : 'Solicitud de cuenta rechazada',
+      body:
+        params.decision === 'approved'
+          ? 'Tu cuenta ha sido aprobada por Administración y ya puedes operar en AlExpressVE.'
+          : `Tu solicitud fue rechazada: ${cleanReason || 'Sin motivo especificado.'}`,
+      linkModule: accountType === 'comercio' ? 'comercios' : 'compradores',
+      referenceId: cleanReqId,
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: params.decision === 'approved' ? 'ACCOUNT_REQUEST_APPROVED_SERVIDOR' : 'ACCOUNT_REQUEST_REJECTED_SERVIDOR',
+      targetType: 'solicitudes_cuentas',
+      targetId: cleanReqId,
+      details: `${accountType} (${targetUid}) -> ${params.decision}${cleanReason ? `: ${cleanReason}` : ''}`,
+    });
+
+    return { ok: true as const, requestId: cleanReqId, decision: params.decision, accountType, targetUid };
+  });
+}
+
+export async function executeAdminReviewMerchantVerificationTransaction(
+  db: Firestore,
+  params: {
+    verificationId: string;
+    decision: 'approved' | 'rejected';
+    reason: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanVerificationId = String(params.verificationId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanVerificationId)) {
+    throw httpError('Identificador de verificación inválido.', 400);
+  }
+  if (params.decision !== 'approved' && params.decision !== 'rejected') {
+    throw httpError('Decisión inválida (approved o rejected).', 400);
+  }
+  const cleanReason = String(params.reason || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 300);
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+  const nowIso = new Date().toISOString().slice(0, 45);
+
+  return db.runTransaction(async (tx) => {
+    const reqRef = db.collection('verificaciones_rif_comercios').doc(cleanVerificationId);
+    const reqSnap = await tx.get(reqRef);
+    if (!reqSnap.exists) {
+      throw httpError('La solicitud de verificación no existe.', 404);
+    }
+    const rd = reqSnap.data() || {};
+    const merchantUid = String(rd.vendedor_uid || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(merchantUid)) {
+      throw httpError('La solicitud no tiene un vendedor válido asociado.', 409);
+    }
+    const docType = String(rd.tipo_documento || 'RIF').slice(0, 20);
+    const docNumber = String(rd.rif_cedula || '').slice(0, 30);
+    const storeName = String(rd.nombre_tienda || 'Comercio').slice(0, 120);
+
+    const merchantRef = db.collection('comercios_alexpress').doc(merchantUid);
+    const merchantSnap = await tx.get(merchantRef);
+    if (!merchantSnap.exists) {
+      throw httpError('El comercio asociado a la verificación no existe.', 404);
+    }
+    const md = merchantSnap.data() || {};
+    const slug = String(md.slug || rd.slug || '').trim();
+    const pubRef = slug ? db.collection('tiendas_publicas').doc(slug) : null;
+    const pubSnap = pubRef ? await tx.get(pubRef) : null;
+
+    tx.update(reqRef, {
+      estado: params.decision,
+      revisado_por_uid: params.actorUid,
+      revisado_por_nombre: actorLabel,
+      motivo_rechazo: params.decision === 'rejected' ? cleanReason : '',
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    tx.update(merchantRef, {
+      verificado: params.decision === 'approved',
+      fecha_verificacion: params.decision === 'approved' ? nowIso : '',
+      verificacion_estado: params.decision,
+      verificacion_resumen:
+        params.decision === 'approved'
+          ? `Verificación ${docType} (${docNumber}) aprobada por ${actorLabel}.`.slice(0, 290)
+          : `Verificación rechazada por ${actorLabel}: ${cleanReason}`.slice(0, 290),
+      verificacion_motivo_rechazo: params.decision === 'rejected' ? cleanReason : '',
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    if (pubRef && pubSnap?.exists) {
+      tx.update(pubRef, {
+        verificado: params.decision === 'approved',
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    writeServerNotification(tx, db, {
+      targetUid: merchantUid,
+      targetRole: 'vendedor',
+      eventKey: 'verificacion_identidad',
+      title:
+        params.decision === 'approved'
+          ? `Verificación ${docType} aprobada`
+          : `Verificación ${docType} rechazada`,
+      body:
+        params.decision === 'approved'
+          ? `${storeName} quedó verificada oficialmente (${docType}: ${docNumber}).`
+          : `Tu solicitud de verificación fue rechazada: ${cleanReason || 'Sube nuevamente documentos legibles.'}`,
+      linkModule: 'comercios',
+      referenceId: cleanVerificationId,
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: params.decision === 'approved' ? 'MERCHANT_RIF_APPROVED_SERVIDOR' : 'MERCHANT_RIF_REJECTED_SERVIDOR',
+      targetType: 'verificaciones_rif_comercios',
+      targetId: cleanVerificationId,
+      details: `${merchantUid} · ${docType} ${docNumber} · ${cleanReason || params.decision}`,
+    });
+
+    return { ok: true as const, verificationId: cleanVerificationId, merchantUid, decision: params.decision };
   });
 }
 
@@ -3392,7 +4352,7 @@ export function registerPhase2SecurityRoutes(deps: {
     }
   });
 
-  // 13) Admin-only store payout confirmation (blocks double confirmation; validates receipt & server amount)
+  // 13) Admin-only store payout confirmation (strict currency, linkage & server math validation)
   app.post('/api/admin/payouts/:payoutId/confirm', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
@@ -3403,12 +4363,17 @@ export function registerPhase2SecurityRoutes(deps: {
       transferDate?: unknown;
       receiptUrl?: unknown;
     };
+    const currency = parseStrictCurrency(body.currency);
+    if (!currency) {
+      res.status(400).json({ error: 'Moneda de pago inválida. Solo se permite USD o VES.' });
+      return;
+    }
     try {
       const rateInfo = await fetchExchangeRate(false);
       const serverRate = Number(rateInfo?.rate || 0);
       const outcome = await executeAdminConfirmStorePayoutTransaction(db, {
         payoutId,
-        currency: body.currency === 'USD' ? 'USD' : 'VES',
+        currency,
         exchangeRateUsd: serverRate,
         referenceNumber: typeof body.referenceNumber === 'string' ? body.referenceNumber : '',
         transferDate: typeof body.transferDate === 'string' ? body.transferDate : '',
@@ -3424,7 +4389,7 @@ export function registerPhase2SecurityRoutes(deps: {
     }
   });
 
-  // 14) Admin-only buyer refund processing (blocks double refund; validates receipt & server amount)
+  // 14) Admin-only buyer refund processing (strict currency, purchase linkage, max amount & double-refund guard)
   app.post('/api/admin/refunds/:refundId/process', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
@@ -3435,12 +4400,17 @@ export function registerPhase2SecurityRoutes(deps: {
       refundDate?: unknown;
       receiptUrl?: unknown;
     };
+    const currency = parseStrictCurrency(body.currency);
+    if (!currency) {
+      res.status(400).json({ error: 'Moneda de reembolso inválida. Solo se permite USD o VES.' });
+      return;
+    }
     try {
       const rateInfo = await fetchExchangeRate(false);
       const serverRate = Number(rateInfo?.rate || 0);
       const outcome = await executeAdminProcessRefundTransaction(db, {
         refundId,
-        currency: body.currency === 'USD' ? 'USD' : 'VES',
+        currency,
         exchangeRateUsd: serverRate,
         referenceNumber: typeof body.referenceNumber === 'string' ? body.referenceNumber : '',
         refundDate: typeof body.refundDate === 'string' ? body.refundDate : '',
@@ -3453,6 +4423,189 @@ export function registerPhase2SecurityRoutes(deps: {
     } catch (err) {
       const e = err as HttpStatusError;
       res.status(e.status || 500).json({ error: e.message || 'No se pudo procesar el reembolso.' });
+    }
+  });
+
+  // 15) Admin-only merchant verification grant/revoke (actor strictly from verified token claims)
+  app.post('/api/admin/merchants/:merchantId/verification', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const merchantId = String(req.params.merchantId || '').trim();
+    if (typeof req.body?.verified !== 'boolean') {
+      res.status(400).json({ error: 'El campo verified debe ser booleano.' });
+      return;
+    }
+    try {
+      const outcome = await executeAdminSetMerchantVerificationTransaction(db, {
+        merchantId,
+        verified: req.body.verified,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo actualizar la verificación del comercio.' });
+    }
+  });
+
+  // 16) Admin-only add strike to merchant (auto-suspends at 3 active strikes)
+  app.post('/api/admin/merchants/:merchantId/strikes', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const merchantId = String(req.params.merchantId || '').trim();
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+    const expireDays = typeof req.body?.expireDays === 'number' ? req.body.expireDays : 60;
+    try {
+      const outcome = await executeAdminAddMerchantStrikeTransaction(db, {
+        merchantId,
+        reason,
+        expireDays,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo aplicar el strike al comercio.' });
+    }
+  });
+
+  // 17) Admin-only cleanup expired merchant strikes (or clear single index)
+  app.post('/api/admin/merchants/:merchantId/strikes/cleanup', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const merchantId = String(req.params.merchantId || '').trim();
+    const clearIndex = req.body?.clearIndex;
+    try {
+      const outcome = await executeAdminCleanupMerchantStrikesTransaction(db, {
+        merchantId,
+        ...(clearIndex !== undefined ? { clearIndex } : {}),
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudieron limpiar los strikes del comercio.' });
+    }
+  });
+
+  // 18) Admin-only reset all merchant strikes to 0
+  app.post('/api/admin/merchants/:merchantId/strikes/reset', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const merchantId = String(req.params.merchantId || '').trim();
+    try {
+      const outcome = await executeAdminResetMerchantStrikesTransaction(db, {
+        merchantId,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudieron reiniciar los strikes del comercio.' });
+    }
+  });
+
+  // 19) Admin-only suspend merchant
+  app.post('/api/admin/merchants/:merchantId/suspend', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const merchantId = String(req.params.merchantId || '').trim();
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+    const durationHours = Number(req.body?.durationHours);
+    try {
+      const outcome = await executeAdminSuspendMerchantTransaction(db, {
+        merchantId,
+        reason,
+        durationHours,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo suspender el comercio.' });
+    }
+  });
+
+  // 20) Admin-only unsuspend/reactivate merchant
+  app.post('/api/admin/merchants/:merchantId/unsuspend', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const merchantId = String(req.params.merchantId || '').trim();
+    try {
+      const outcome = await executeAdminUnsuspendMerchantTransaction(db, {
+        merchantId,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo reactivar el comercio.' });
+    }
+  });
+
+  // 21) Admin-only account creation request review (updates solicitudes_cuentas + comercios/compradores + tiendas_publicas atomically)
+  app.post('/api/admin/account-requests/:requestId/review', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const requestId = String(req.params.requestId || '').trim();
+    const decision = req.body?.decision;
+    if (decision !== 'approved' && decision !== 'rejected') {
+      res.status(400).json({ error: 'decision debe ser approved o rejected.' });
+      return;
+    }
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+    try {
+      const outcome = await executeAdminReviewAccountRequestTransaction(db, {
+        requestId,
+        decision,
+        reason,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo revisar la solicitud de cuenta.' });
+    }
+  });
+
+  // 22) Admin-only merchant RIF/ID verification review
+  app.post('/api/admin/merchant-verifications/:verificationId/review', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const verificationId = String(req.params.verificationId || '').trim();
+    const decision = req.body?.decision;
+    if (decision !== 'approved' && decision !== 'rejected') {
+      res.status(400).json({ error: 'decision debe ser approved o rejected.' });
+      return;
+    }
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+    try {
+      const outcome = await executeAdminReviewMerchantVerificationTransaction(db, {
+        verificationId,
+        decision,
+        reason,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo revisar la verificación del comercio.' });
     }
   });
 }

@@ -28,6 +28,7 @@ service cloud.firestore {
         || (
           isSignedIn()
           && request.auth.token.get('admin', false) == true
+          && request.auth.token.email_verified == true
         );
     }
 
@@ -36,6 +37,7 @@ service cloud.firestore {
         || (
           isSignedIn()
           && request.auth.token.get('admin', false) == true
+          && request.auth.token.email_verified == true
           && request.auth.token.get('role', '') == 'super_admin'
         );
     }
@@ -1187,7 +1189,8 @@ service cloud.firestore {
       allow get: if (isOwner(merchantId) || isAdmin()) && isValidId(merchantId);
       allow list: if isAdmin();
       allow create: if false;
-      allow update: if isValidId(merchantId)
+      allow update: if isOwner(merchantId)
+        && isValidId(merchantId)
         && incoming().get('uid', merchantId) == existing().get('uid', merchantId)
         && (!('created_at' in existing()) || (('created_at' in incoming()) && incoming().created_at == existing().created_at))
         && incoming().get('rol', 'vendedor') == existing().get('rol', 'vendedor')
@@ -1199,49 +1202,36 @@ service cloud.firestore {
         && incoming().get('telefono_verificado', false) == existing().get('telefono_verificado', false)
         && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
         && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
-        && incoming().updated_at == request.time
+        && incoming().get('verificado', false) == existing().get('verificado', false)
+        && incoming().get('fecha_verificacion', '') == existing().get('fecha_verificacion', '')
+        && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
+        && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
+        && incoming().get('strikes', 0) == existing().get('strikes', 0)
+        && incoming().get('strike_motivo', '') == existing().get('strike_motivo', '')
+        && incoming().get('strike_historial', []) == existing().get('strike_historial', [])
+        && incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)
+        && incoming().get('estado_cuenta', 'activa') == existing().get('estado_cuenta', 'activa')
+        && incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')
+        && incoming().get('suspension_hasta', '') == existing().get('suspension_hasta', '')
         && (
-          (
-            isOwner(merchantId)
-            && isValidMerchantOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
-            && ((!('verificado' in existing()) && incoming().get('verificado', false) == false) || (('verificado' in existing()) && incoming().verificado == existing().verificado))
-            && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
-            && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
-            && incoming().get('verificacion_estado', existing().get('verificacion_estado', 'unverified')) in ['unverified', 'pending_review', existing().get('verificacion_estado', 'unverified')]
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'telefono', 'descripcion', 'pagina_web', 'direccion',
-              'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
-              'delivery_habilitado', 'delivery_modo', 'delivery_tarifa_fija_usd',
-              'delivery_gratis_desde_usd', 'delivery_zonas', 'delivery_condiciones',
-              'horarios_resumen', 'horarios_semana',
-              'banco_receptor', 'telefono_pago', 'cedula_titular_pago', 'titular_pago_nombre',
-              'foto_perfil', 'cuenta_suspendida', 'estado_cuenta', 'email',
-              'secret_key_hash', 'secret_key_version', 'solicitud_eliminacion',
-              'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
-              'tipo_comercio', 'ultimo_ip', 'updated_at'
-            ])
-            && (
-              existing().get('cuenta_suspendida', false) == false
-              || (incoming().cuenta_suspendida == existing().cuenta_suspendida && incoming().estado_cuenta == existing().estado_cuenta)
-            )
-          ) || (
-            isAdmin()
-            && incoming().verificado is bool
-            && incoming().cuenta_suspendida is bool
-            && incoming().estado_cuenta in ['activa', 'suspendida', 'eliminacion_solicitada']
-            && incoming().get('estado_aprobacion', 'approved') in ['pending_review', 'approved', 'rejected']
-            && (!('strikes' in incoming()) || (incoming().strikes is int && incoming().strikes >= 0 && incoming().strikes <= 10))
-            && (!('strike_motivo' in incoming()) || (incoming().strike_motivo is string && incoming().strike_motivo.size() <= 400))
-            && (!('strike_historial' in incoming()) || (incoming().strike_historial is list && incoming().strike_historial.size() <= 25))
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'verificado', 'fecha_verificacion', 'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
-              'estado_aprobacion', 'aprobado_admin', 'aprobacion_motivo',
-              'cuenta_suspendida', 'estado_cuenta', 'suspension_motivo', 'suspension_hasta',
-              'strikes', 'strike_motivo', 'strike_historial',
-              'updated_at'
-            ])
-          )
-        );
+          incoming().get('verificacion_motivo_rechazo', '') == existing().get('verificacion_motivo_rechazo', '')
+          || (incoming().get('verificacion_motivo_rechazo', '') == '' && incoming().get('verificacion_estado', '') == 'pending_review')
+        )
+        && isValidMerchantOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
+        && incoming().get('verificacion_estado', existing().get('verificacion_estado', 'unverified')) in ['unverified', 'pending_review', existing().get('verificacion_estado', 'unverified')]
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'telefono', 'descripcion', 'pagina_web', 'direccion',
+          'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
+          'delivery_habilitado', 'delivery_modo', 'delivery_tarifa_fija_usd',
+          'delivery_gratis_desde_usd', 'delivery_zonas', 'delivery_condiciones',
+          'horarios_resumen', 'horarios_semana',
+          'banco_receptor', 'telefono_pago', 'cedula_titular_pago', 'titular_pago_nombre',
+          'foto_perfil', 'email',
+          'secret_key_hash', 'secret_key_version', 'solicitud_eliminacion',
+          'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
+          'tipo_comercio', 'ultimo_ip', 'updated_at'
+        ])
+        && incoming().updated_at == request.time;
       allow delete: if false;
 
       match /seguridad/{docId} {
@@ -1297,10 +1287,10 @@ service cloud.firestore {
             && isValidPublicStoreOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
             && incoming().get('verificado', false) == existing().get('verificado', false)
             && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
-            && (
-              existing().get('cuenta_suspendida', false) == false
-              || incoming().cuenta_suspendida == existing().cuenta_suspendida
-            )
+            && incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)
+            && incoming().get('strikes', 0) == existing().get('strikes', 0)
+            && incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')
+            && incoming().get('suspension_hasta', '') == existing().get('suspension_hasta', '')
             && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
             && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1309,13 +1299,7 @@ service cloud.firestore {
               'delivery_habilitado', 'delivery_modo', 'delivery_tarifa_fija_usd',
               'delivery_gratis_desde_usd', 'delivery_condiciones', 'delivery_zonas',
               'horarios_resumen', 'horarios_semana', 'foto_perfil',
-              'cuenta_suspendida', 'updated_at'
-            ])
-          ) || (
-            isAdmin()
-            && (!('strikes' in incoming()) || (incoming().strikes is int && incoming().strikes >= 0 && incoming().strikes <= 10))
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'verificado', 'estado_aprobacion', 'cuenta_suspendida', 'strikes', 'suspension_motivo', 'suspension_hasta', 'updated_at'
+              'updated_at'
             ])
           ) || (
             isNotSuspendedBuyer(request.auth.uid)
@@ -1346,17 +1330,7 @@ service cloud.firestore {
         && incoming().estado == 'pending_review'
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
-      allow update: if isAdmin()
-        && isValidId(requestId)
-        && isValidAccountRequest(incoming())
-        && incoming().uid == existing().uid
-        && incoming().tipo_cuenta == existing().tipo_cuenta
-        && incoming().created_at == existing().created_at
-        && incoming().estado in ['pending_review', 'approved', 'rejected']
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'estado', 'revisado_por_uid', 'revisado_por_nombre', 'motivo_rechazo', 'updated_at'
-        ])
-        && incoming().updated_at == request.time;
+      allow update: if false;
       allow delete: if false;
     }
 
@@ -1371,16 +1345,7 @@ service cloud.firestore {
         && incoming().estado == 'pending_review'
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
-      allow update: if isAdmin()
-        && isValidId(verificationId)
-        && isValidMerchantVerification(incoming())
-        && incoming().vendedor_uid == existing().vendedor_uid
-        && incoming().created_at == existing().created_at
-        && incoming().estado in ['pending_review', 'approved', 'rejected']
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'estado', 'revisado_por_uid', 'revisado_por_nombre', 'motivo_rechazo', 'updated_at'
-        ])
-        && incoming().updated_at == request.time;
+      allow update: if false;
       allow delete: if false;
     }
 

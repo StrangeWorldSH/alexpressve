@@ -1577,10 +1577,10 @@ async function getFirebaseTokenClaims(idToken: string): Promise<VerifiedTokenCla
     };
     return {
       uid,
-      email: typeof payload.email === 'string' ? payload.email.toLowerCase() : undefined,
-      emailVerified: Boolean(payload.email_verified),
+      email: typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : undefined,
+      emailVerified: payload.email_verified === true,
       admin: payload.admin === true,
-      role: typeof payload.role === 'string' ? payload.role : undefined,
+      role: typeof payload.role === 'string' ? payload.role.trim() : undefined,
     };
   } catch {
     return { uid };
@@ -5089,7 +5089,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
             claims: {
               uid: decoded.uid,
               email: decoded.email,
-              emailVerified: Boolean(decoded.email_verified),
+              emailVerified: decoded.email_verified === true,
               admin: decoded.admin,
             },
             bootstrapSuperAdminEmail: BOOTSTRAP_SUPER_ADMIN_EMAIL,

@@ -503,7 +503,7 @@ test('RIF verifications and account creations route to Admin Console with strict
   assert.equal(rulesCode.includes('match /verificaciones_rif_comercios/{verificationId}'), true);
   assert.equal(rulesCode.includes('isValidAccountRequest(incoming())'), true);
   assert.equal(rulesCode.includes('isValidMerchantVerification(incoming())'), true);
-  assert.equal(rulesCode.includes('incoming().verificado == existing().verificado'), true);
+  assert.equal(rulesCode.includes("incoming().get('verificado', false) == existing().get('verificado', false)"), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('COLLECTIONS.ACCOUNT_REQUESTS'), true);
@@ -2123,9 +2123,11 @@ test('RedTeam security hardening invariants across Firestore rules, Storage rule
 test('Phase 2 hardening: unified admin claims, raffles fully removed, backend-only order writes, and Storage MIME coherence', async () => {
   // 1) Unit test: isAdminClaimOrBootstrap strictly rejects spoofed/unverified claims
   const { isAdminClaimOrBootstrap } = await import('../server/firebaseAdmin.ts');
-  assert.equal(isAdminClaimOrBootstrap({ admin: true }), true);
+  assert.equal(isAdminClaimOrBootstrap({ admin: true }), false);
+  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: false }), false);
+  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: true }), true);
   assert.equal(isAdminClaimOrBootstrap({ admin: false, email: 'user@example.com', emailVerified: true }), false);
-  assert.equal(isAdminClaimOrBootstrap({ admin: 'true' }), false);
+  assert.equal(isAdminClaimOrBootstrap({ admin: 'true', emailVerified: true }), false);
   assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: false }), false);
   assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: true }), true);
   assert.equal(isAdminClaimOrBootstrap({ email: 'CARLOSESCALONASH@GMAIL.COM', emailVerified: true }), true);
