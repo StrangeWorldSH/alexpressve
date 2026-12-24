@@ -637,6 +637,25 @@ export async function executeSecureAccountRegistration(
   } catch (err) {
     const code = (err as { code?: string })?.code;
     if (code === 'identity_duplicate') {
+      // Best-effort anonymized duplicate-attempt audit record (NO PII of existing owner exposed).
+      try {
+        const dupAuditId = `dup_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+        await db.runTransaction(async (auditTx) => {
+          auditTx.create(db.doc(IDENTITY_AUDIT_COLLECTION, dupAuditId), {
+            audit_id: dupAuditId,
+            accion: 'duplicate_identity_attempt_blocked',
+            tipo_cuenta: input.accountType,
+            doc_type: normalizedDoc.docType,
+            doc_masked: normalizedDoc.masked,
+            identity_key_prefix: identityKey.slice(0, 12),
+            resultado: 'blocked_409',
+            verificacion_oficial_seniat: false,
+            created_at: db.serverTimestamp(),
+          });
+        });
+      } catch {
+        // Do not alter fail-closed 409 response if audit write transiently fails.
+      }
       return {
         httpStatus: 409,
         body: {
@@ -778,6 +797,7 @@ export async function executeSecureAccountRegistration(
           estado_aprobacion: 'pending_review',
           aprobado_admin: false,
           identidad_verificada_backend: true,
+          telefono_verificado: false,
           pais: 'VE',
           created_at: db.serverTimestamp(),
           updated_at: db.serverTimestamp(),
@@ -859,6 +879,7 @@ export async function executeSecureAccountRegistration(
           calificacion_promedio: 0,
           calificacion_total: 0,
           identidad_verificada_backend: true,
+          telefono_verificado: false,
           created_at: db.serverTimestamp(),
           updated_at: db.serverTimestamp(),
         });
@@ -1229,9 +1250,9 @@ export async function executeMerchantResubmitRifTransaction(params: {
       }
     }
 
-    // ALL WRITES BELOW
+    // ALL WRITES BELOW (use tx.create for brand-new identity docs to prevent race overwrites)
     if (newIdentityRef) {
-      tx.set(newIdentityRef, {
+      const nextIdentityPayload = {
         estado: 'activa' satisfies IdentityRecordStatus,
         tipo_cuenta: 'comercio',
         doc_type: normalizedDoc.docType,
@@ -1241,11 +1262,16 @@ export async function executeMerchantResubmitRifTransaction(params: {
         reservation_token: null,
         activated_at: params.db.serverTimestamp(),
         updated_at: params.db.serverTimestamp(),
-      });
+      };
+      if (newIdentitySnap?.exists) {
+        tx.set(newIdentityRef, nextIdentityPayload);
+      } else {
+        tx.create(newIdentityRef, nextIdentityPayload);
+      }
     }
 
     if (repRef && repNorm) {
-      tx.set(repRef, {
+      const nextRepPayload = {
         estado: 'activa' satisfies IdentityRecordStatus,
         tipo_cuenta: 'comercio',
         rol_identidad: 'representante_legal',
@@ -1257,7 +1283,12 @@ export async function executeMerchantResubmitRifTransaction(params: {
         reservation_token: null,
         activated_at: params.db.serverTimestamp(),
         updated_at: params.db.serverTimestamp(),
-      });
+      };
+      if (repSnap?.exists) {
+        tx.set(repRef, nextRepPayload);
+      } else {
+        tx.create(repRef, nextRepPayload);
+      }
     }
 
     // NEVER preserve verified when a merchant updates or resubmits their RIF.

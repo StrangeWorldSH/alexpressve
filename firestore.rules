@@ -1105,6 +1105,8 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().rol == existing().rol
         && incoming().cedula == existing().cedula
+        && incoming().get('identidad_verificada_backend', false) == existing().get('identidad_verificada_backend', false)
+        && incoming().get('telefono_verificado', false) == existing().get('telefono_verificado', false)
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && (
@@ -1188,6 +1190,8 @@ service cloud.firestore {
         && incoming().get('rif_cedula', '') == existing().get('rif_cedula', '')
         && incoming().get('tipo_documento', '') == existing().get('tipo_documento', '')
         && incoming().get('cedula_representante', '') == existing().get('cedula_representante', '')
+        && incoming().get('identidad_verificada_backend', false) == existing().get('identidad_verificada_backend', false)
+        && incoming().get('telefono_verificado', false) == existing().get('telefono_verificado', false)
         && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
         && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
         && incoming().updated_at == request.time
@@ -1885,90 +1889,45 @@ service cloud.firestore {
         || existing().comprador_uid == request.auth.uid
         || isAdmin()
       );
-      // Phase 2: Buyer online Fiado checkouts run exclusively via backend Admin SDK (/api/orders/fiado/create).
-      // Merchant POS in-store sales remain allowed for verified non-suspended store owners.
-      allow create: if isSignedIn()
-        && isValidId(saleId)
-        && isValidDespensaSale(incoming())
-        && incoming().created_at == request.time
-        && incoming().updated_at == request.time
-        && incoming().vendedor_uid == request.auth.uid
-        && incoming().get('origen', 'tienda_pos') == 'tienda_pos'
-        && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
-        && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true;
+      // ALL Despensa POS & Buyer Fiado sales are created exclusively via backend Admin SDK
+      // (/api/despensa/sales and /api/orders/fiado/create). Direct client create/delete is forbidden.
+      allow create: if false;
+      // Direct client update is strictly limited to delivery tracking/evidence on delivery orders.
+      // Financial fields, pago_verificado, stock_descontado, estado, and items are backend Admin SDK exclusive.
       allow update: if isSignedIn()
         && isValidId(saleId)
         && isValidDespensaSale(incoming())
-        && (
-          existing().vendedor_uid == request.auth.uid
-          || existing().get('comprador_uid', '') == request.auth.uid
-          || isAdmin()
-        )
+        && existing().vendedor_uid == request.auth.uid
+        && existing().get('requiere_entrega', false) == true
         && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().pago_verificado == existing().pago_verificado
+        && incoming().stock_descontado == existing().stock_descontado
+        && incoming().estado == existing().estado
+        && incoming().total_usd == existing().total_usd
+        && incoming().total_ves == existing().total_ves
+        && incoming().tasa_bcv == existing().tasa_bcv
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && (
-          isAdmin()
-          || (
-            existing().vendedor_uid == request.auth.uid
-            && existing().pago_verificado == false
-            && incoming().pago_verificado == true
-            && incoming().stock_descontado == true
-            && incoming().estado == 'pagado_verificado'
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'pago_verificado', 'stock_descontado', 'estado',
-              'metodo_pago_detalle', 'notas', 'verificado_at', 'updated_at'
-            ])
+          (
+            incoming().entrega_estado == 'en_camino'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['entrega_estado', 'updated_at'])
           )
           || (
-            existing().vendedor_uid == request.auth.uid
-            && existing().tipo_pago == 'fiado'
-            && existing().pago_verificado == false
-            && incoming().pago_verificado == false
-            && incoming().stock_descontado == true
-            && incoming().get('vendedor_confirmado', false) == true
-            && incoming().estado == 'fiado_pendiente'
+            incoming().entrega_estado == 'entregado'
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'stock_descontado', 'vendedor_confirmado', 'vendedor_confirmado_at', 'estado', 'updated_at'
+              'entrega_estado', 'evidencia_entrega_url', 'evidencia_entrega_tipo',
+              'evidencia_entrega_at', 'evidencia_entrega_notas', 'updated_at'
             ])
-          )
-          || (
-            existing().vendedor_uid == request.auth.uid
-            && existing().get('requiere_entrega', false) == true
-            && (
-              (
-                incoming().entrega_estado == 'en_camino'
-                && incoming().diff(existing()).affectedKeys().hasOnly(['entrega_estado', 'updated_at'])
-              )
-              || (
-                incoming().entrega_estado == 'entregado'
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'entrega_estado', 'evidencia_entrega_url', 'evidencia_entrega_tipo',
-                  'evidencia_entrega_at', 'evidencia_entrega_notas', 'updated_at'
-                ])
-                && hasValidEmbeddedDeliveryProof(incoming())
-              )
-            )
-          )
-          || (
-            existing().get('comprador_uid', '') == request.auth.uid
-            && existing().tipo_pago == 'fiado'
-            && existing().pago_verificado == false
-            && existing().get('comprador_confirmado', false) == false
-            && incoming().get('comprador_confirmado', false) == true
-            && incoming().stock_descontado == true
-            && incoming().estado == 'fiado_pendiente'
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'comprador_confirmado', 'comprador_confirmado_at', 'stock_descontado', 'estado', 'updated_at'
-            ])
+            && hasValidEmbeddedDeliveryProof(incoming())
           )
         );
-      allow delete: if isSignedIn()
-        && isValidId(saleId)
-        && (
-          (existing().vendedor_uid == request.auth.uid && existing().pago_verificado == false)
-          || isAdmin()
-        );
+      allow delete: if false;
+    }
+
+    // 17b. Server-side Despensa idempotency keys (Admin SDK exclusive)
+    match /idempotencias_despensa/{idemId} {
+      allow read, write: if false;
     }
 
     // 18. Store <-> Buyer Direct Messaging (mensajes_tiendas)

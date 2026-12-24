@@ -2,13 +2,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import {
-  createGeoBlockMiddleware,
-  EDGE_SECRET_HEADER,
-  evaluateGeoAccess,
-  GEO_BLOCK_MESSAGE,
-  renderGeoBlockedHtml,
-} from '../server/geoBlock.ts';
-import {
   ALLOWED_CLIENT_TELEMETRY_ACTIONS,
   checkAuditRateLimit,
   executeAdminBlockProductTransaction,
@@ -23,9 +16,6 @@ import {
   safeFetchWithRedirectValidation,
   validateRemoteUrlForFetch,
 } from '../server/securityRoutes.ts';
-import geoWorker, { buildUpstreamUrl } from '../cloudflare/geo-block-worker.mjs';
-
-const VALID_EDGE_SECRET = 'edge-secret-test-9f8e7d6c5b4a3210fedcba';
 
 function makeMockRes() {
   const headers: Record<string, string> = {};
@@ -67,200 +57,6 @@ function makeMockRes() {
     },
   };
 }
-
-test('Geo-blocking: VE with valid edge secret allowed; non-VE, unknown, spoofed, and direct bypass return 404', () => {
-  const env: NodeJS.ProcessEnv = {
-    GEO_ENFORCE_EDGE_SECRET: 'true',
-    GEO_EDGE_SECRET: VALID_EDGE_SECRET,
-    GEO_ALLOW_HEALTHCHECK: 'true',
-  };
-
-  // Valid VE through trusted edge
-  for (const p of ['/', '/registro', '/api/auth/register-buyer', '/api/orders/create', '/api/fiscal/status']) {
-    const ok = evaluateGeoAccess({
-      path: p,
-      headers: { [EDGE_SECRET_HEADER]: VALID_EDGE_SECRET, 'cf-ipcountry': 'VE' },
-      env,
-    });
-    assert.equal(ok.allowed, true, `VE should be allowed on ${p}`);
-    assert.equal(ok.status, 200);
-    assert.equal(ok.geoVerified, true);
-    assert.equal(ok.countryCode, 'VE');
-  }
-
-  // Non-VE countries blocked with 404 across main page, routes, APIs, admin/fiscal
-  for (const cc of ['US', 'CO', 'ES', 'BR', 'MX']) {
-    for (const p of ['/', '/login', '/api/auth/register-buyer', '/api/orders/create', '/api/fiscal/admin/review-rif']) {
-      const blocked = evaluateGeoAccess({
-        path: p,
-        headers: { [EDGE_SECRET_HEADER]: VALID_EDGE_SECRET, 'cf-ipcountry': cc },
-        env,
-      });
-      assert.equal(blocked.allowed, false);
-      assert.equal(blocked.status, 404);
-      assert.equal(blocked.countryCode, cc);
-      assert.equal(blocked.reason, 'blocked_country');
-    }
-  }
-
-  // Unknown/missing/XX/T1/ZZ country codes fail closed with 404
-  for (const unknown of ['', 'XX', 'T1', 'ZZ', 'INVALID']) {
-    const res = evaluateGeoAccess({
-      path: '/',
-      headers: { [EDGE_SECRET_HEADER]: VALID_EDGE_SECRET, 'cf-ipcountry': unknown },
-      env,
-    });
-    assert.equal(res.allowed, false, `Unknown country "${unknown}" must fail closed`);
-    assert.equal(res.status, 404);
-    assert.equal(res.reason, 'unknown_country');
-  }
-
-  // Spoofed headers without valid edge secret MUST be blocked (direct Render origin bypass)
-  for (const headers of [
-    { 'cf-ipcountry': 'VE' },
-    { 'x-vercel-ip-country': 'VE' },
-    { 'x-appengine-country': 'VE' },
-    { [EDGE_SECRET_HEADER]: 'wrong-secret-0000000000000000', 'cf-ipcountry': 'VE' },
-    {},
-  ] as Array<Record<string, string>>) {
-    const res = evaluateGeoAccess({ path: '/api/auth/register-buyer', headers, env });
-    assert.equal(res.allowed, false);
-    assert.equal(res.status, 404);
-    assert.equal(res.reason, 'untrusted_origin_bypass');
-  }
-
-  // Misconfigured short secret fails closed when enforcement is enabled
-  const misconf = evaluateGeoAccess({
-    path: '/',
-    headers: { [EDGE_SECRET_HEADER]: 'short', 'cf-ipcountry': 'VE' },
-    env: { GEO_ENFORCE_EDGE_SECRET: 'true', GEO_EDGE_SECRET: 'short' },
-  });
-  assert.equal(misconf.allowed, false);
-  assert.equal(misconf.status, 404);
-  assert.equal(misconf.reason, 'edge_secret_misconfigured');
-
-  // /api/health allowed when GEO_ALLOW_HEALTHCHECK=true, blocked when false
-  assert.equal(evaluateGeoAccess({ path: '/api/health', headers: {}, env }).allowed, true);
-  assert.equal(
-    evaluateGeoAccess({
-      path: '/api/health',
-      headers: {},
-      env: { ...env, GEO_ALLOW_HEALTHCHECK: 'false' },
-    }).status,
-    404
-  );
-
-  // When enforcement is disabled (local dev), spoofed headers are NOT trusted
-  const devDecision = evaluateGeoAccess({
-    path: '/api/geo/check-venezuela',
-    headers: { 'cf-ipcountry': 'VE', 'x-vercel-ip-country': 'US' },
-    env: { GEO_ENFORCE_EDGE_SECRET: 'false' },
-  });
-  assert.equal(devDecision.allowed, true);
-  assert.equal(devDecision.geoVerified, false);
-  assert.equal(devDecision.edgeEnforcementActive, false);
-  assert.equal(devDecision.countryCode, null);
-});
-
-test('Geo-block middleware renders branded 404 HTML with official logo and JSON 404 for /api/*', () => {
-  const logoDataUrl = 'data:image/png;base64,iVBORw0KGgo=';
-  const mw = createGeoBlockMiddleware({
-    logoDataUrl,
-    env: { GEO_ENFORCE_EDGE_SECRET: 'true', GEO_EDGE_SECRET: VALID_EDGE_SECRET },
-  });
-
-  // HTML 404 for browser route
-  let nextCalled = false;
-  const htmlRes = makeMockRes();
-  mw(
-    { path: '/', headers: { [EDGE_SECRET_HEADER]: VALID_EDGE_SECRET, 'cf-ipcountry': 'US' } } as never,
-    htmlRes as never,
-    () => {
-      nextCalled = true;
-    }
-  );
-  assert.equal(nextCalled, false);
-  assert.equal(htmlRes.statusCode, 404);
-  assert.equal(typeof htmlRes.body, 'string');
-  assert.equal((htmlRes.body as string).includes(GEO_BLOCK_MESSAGE), true);
-  assert.equal((htmlRes.body as string).includes(logoDataUrl), true);
-  assert.equal(htmlRes.headers['cache-control'], 'no-store');
-  assert.equal(htmlRes.headers['x-content-type-options'], 'nosniff');
-
-  // JSON 404 for API route
-  const apiRes = makeMockRes();
-  mw(
-    { path: '/api/orders/create', headers: { 'cf-ipcountry': 'VE' } } as never,
-    apiRes as never,
-    () => {
-      nextCalled = true;
-    }
-  );
-  assert.equal(nextCalled, false);
-  assert.equal(apiRes.statusCode, 404);
-  assert.deepEqual(apiRes.body, {
-    ok: false,
-    error: GEO_BLOCK_MESSAGE,
-    code: 'GEO_REGION_NOT_ALLOWED',
-  });
-
-  assert.equal(renderGeoBlockedHtml(logoDataUrl).includes('AlExpressVE'), true);
-});
-
-test('Cloudflare Worker blocks non-VE/unknown with 404 and forwards VE with stripped spoofed headers', async () => {
-  const env = {
-    ORIGIN_EDGE_SECRET: VALID_EDGE_SECRET,
-    BACKEND_ORIGIN: 'https://alexpressve-backend.onrender.com',
-    FRONTEND_ORIGIN: 'https://strangeworldsh.github.io',
-    OFFICIAL_LOGO_DATA_URL: 'data:image/png;base64,TESTLOGO',
-  };
-
-  // Non-VE HTML -> 404
-  const usReq = Object.assign(new Request('https://alexpressve.example/'), { cf: { country: 'US' } });
-  const usResp = await geoWorker.fetch(usReq, env);
-  assert.equal(usResp.status, 404);
-  const usHtml = await usResp.text();
-  assert.equal(usHtml.includes(GEO_BLOCK_MESSAGE), true);
-  assert.equal(usHtml.includes('data:image/png;base64,TESTLOGO'), true);
-
-  // Unknown country API -> 404 JSON fail-closed
-  const unkReq = Object.assign(new Request('https://alexpressve.example/api/fiscal/status'), { cf: {} });
-  const unkResp = await geoWorker.fetch(unkReq, env);
-  assert.equal(unkResp.status, 404);
-  const unkJson = (await unkResp.json()) as { error?: string };
-  assert.equal(unkJson.error, GEO_BLOCK_MESSAGE);
-
-  // VE API -> forwards to BACKEND_ORIGIN with trusted secret and stripped spoofed headers
-  const originalFetch = globalThis.fetch;
-  const captured: { url: string; headers: Headers | null } = { url: '', headers: null };
-  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-    captured.url = String(url);
-    captured.headers = new Headers(init?.headers);
-    return new Response(JSON.stringify({ ok: true }), { status: 200 });
-  }) as typeof fetch;
-
-  try {
-    const veReq = Object.assign(
-      new Request('https://alexpressve.example/api/geo/check-venezuela', {
-        headers: {
-          [EDGE_SECRET_HEADER]: 'spoofed-client-secret',
-          'x-vercel-ip-country': 'US',
-          'x-appengine-country': 'US',
-        },
-      }),
-      { cf: { country: 'VE' } }
-    );
-    const veResp = await geoWorker.fetch(veReq, env);
-    assert.equal(veResp.status, 200);
-    assert.equal(captured.url, 'https://alexpressve-backend.onrender.com/api/geo/check-venezuela');
-    assert.equal(captured.headers?.get(EDGE_SECRET_HEADER), VALID_EDGE_SECRET);
-    assert.equal(captured.headers?.get('cf-ipcountry'), 'VE');
-    assert.equal(captured.headers?.get('x-vercel-ip-country'), null);
-    assert.equal(captured.headers?.get('x-appengine-country'), null);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
 
 test('Proof validation validates full decoded structure for GIF, WEBP, AVIF, PDF and rejects corrupt/invalid base64', () => {
   const validGif = Buffer.concat([
@@ -400,8 +196,19 @@ test('SSRF guards block private/reserved/metadata IPv4+IPv6, DNS rebinding IPs, 
 
 test('Despensa POS & Fiado transactions enforce ownership, atomic stock deduction, and idempotency', async () => {
   const store = new Map<string, Record<string, unknown>>();
+  store.set('comercios_alexpress/merch_1', {
+    nombre_tienda: 'Bodega Central',
+    cuenta_suspendida: false,
+  });
+  store.set('comercios_alexpress/merch_other', {
+    nombre_tienda: 'Otra Tienda',
+    cuenta_suspendida: false,
+  });
   store.set('productos_alexpress/prod_1', {
     vendedor_uid: 'merch_1',
+    nombre: 'Harina',
+    categoria: 'Alimentos',
+    precio_usd: 2.5,
     stock: 10,
     disponible: true,
     estado_aprobacion: 'approved',
@@ -425,6 +232,10 @@ test('Despensa POS & Fiado transactions enforce ownership, atomic stock deductio
           const data = store.get(ref.__path);
           return { exists: data !== undefined, data: () => (data ? { ...data } : undefined) };
         },
+        create: (ref: { __path: string }, data: Record<string, unknown>) => {
+          if (store.has(ref.__path)) throw new Error(`Doc already exists: ${ref.__path}`);
+          store.set(ref.__path, { ...data });
+        },
         set: (ref: { __path: string }, data: Record<string, unknown>) => {
           store.set(ref.__path, { ...data });
         },
@@ -445,9 +256,12 @@ test('Despensa POS & Fiado transactions enforce ownership, atomic stock deductio
       executeCreateDespensaSaleTransaction(db as never, {
         merchantUid: 'merch_other',
         actorEmail: 'x@example.com',
-        saleId: 'sale_bad',
-        saleDoc: { total_usd: 10 },
-        items: [{ productId: 'prod_1', quantity: 2, name: 'Harina' }],
+        exchangeRateUsd: 50,
+        customerName: 'Cliente Prueba',
+        customerPhone: '04121234567',
+        paymentType: 'pago_tienda',
+        verifyPaymentNow: true,
+        items: [{ productId: 'prod_1', quantity: 2 }],
       }),
     /permiso/i
   );
@@ -456,11 +270,16 @@ test('Despensa POS & Fiado transactions enforce ownership, atomic stock deductio
   const saleRes = await executeCreateDespensaSaleTransaction(db as never, {
     merchantUid: 'merch_1',
     actorEmail: 'm1@example.com',
-    saleId: 'sale_ok_1',
-    saleDoc: { total_usd: 10 },
-    items: [{ productId: 'prod_1', quantity: 4, name: 'Harina' }],
+    exchangeRateUsd: 50,
+    customerName: 'Cliente Prueba',
+    customerPhone: '04121234567',
+    paymentType: 'pago_tienda',
+    verifyPaymentNow: true,
+    items: [{ productId: 'prod_1', quantity: 4 }],
   });
   assert.equal(saleRes.ok, true);
+  assert.equal(saleRes.sale.totalUsd, 10);
+  assert.equal(saleRes.sale.totalVes, 500);
   assert.equal(store.get('productos_alexpress/prod_1')?.stock, 6);
 
   // Buyer Fiado confirmation deducts remaining stock exactly once (idempotent on retry)
@@ -532,27 +351,6 @@ test('Static invariants: firestore.rules & console.txt lock audit_logs and merch
   assert.equal(ciYml.includes('actions/setup-java@v4'), true);
   assert.equal(ciYml.includes("java-version: '17'"), true);
   assert.equal(ciYml.includes('REQUIRE_EMULATOR=true bun run test:emulator'), true);
-});
-
-test('Cloudflare Worker buildUpstreamUrl preserves /alexpressve prefix across SPA routes, assets, API, and blocks traversal', () => {
-  const frontend = 'https://strangeworldsh.github.io/alexpressve';
-  const backend = 'https://alexpressve-backend.onrender.com';
-
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/');
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/registro', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/registro');
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/tienda/demo?tab=tiendas', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/tienda/demo?tab=tiendas');
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/assets/index-abc.js', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/assets/index-abc.js');
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/assets/index-abc.css', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/assets/index-abc.css');
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/assets/aistudio/favicon_36039323.jpeg', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/assets/aistudio/favicon_36039323.jpeg');
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/favicon-192x192.png', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/favicon-192x192.png');
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/assets/font.woff2', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/assets/font.woff2');
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/sw.js', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/sw.js');
-  // Avoid double prefixing
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/alexpressve/assets/index-abc.js', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/assets/index-abc.js');
-  // Traversal cannot escape /alexpressve
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/../../other-repo/secret', frontend, false).toString(), 'https://strangeworldsh.github.io/alexpressve/');
-  // API routes always go to BACKEND_ORIGIN without frontend prefix
-  assert.equal(buildUpstreamUrl('https://alexpressve.example/api/geo/check-venezuela', backend, true).toString(), 'https://alexpressve-backend.onrender.com/api/geo/check-venezuela');
 });
 
 test('SSRF guards block trailing-dot hostnames and extra IPv6 reserved ranges', async () => {
@@ -666,6 +464,8 @@ test('Admin product review/block & despensa verify/delete transactions enforce R
   assert.equal(unblk.disponible, false);
 
   // Despensa verify-payment & delete-unverified enforce owner and update stock/ventas_totales strictly server-side
+  store.set('comercios_alexpress/merch_1', { nombre_tienda: 'Tienda 1', cuenta_suspendida: false });
+  store.set('comercios_alexpress/merch_other', { nombre_tienda: 'Tienda 2', cuenta_suspendida: false });
   store.set('productos_alexpress/prod_d1', {
     vendedor_uid: 'merch_1',
     nombre: 'Azucar 1kg',

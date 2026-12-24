@@ -47,7 +47,6 @@ const PublicStorefront = lazy(() =>
 import {
   addTicketReply,
   checkUserPinConfigured,
-  checkVenezuelaGeo,
   completePasswordResetWithOobCode,
   createOrUpdateUserPin,
   createSupportTicket,
@@ -89,7 +88,6 @@ import type {
   AppModule,
   BuyerAccount,
   ExchangeRateInfo,
-  GeoCheckResult,
   GlobalBannerConfig,
   IpBlockRecord,
   NotificationItem,
@@ -171,7 +169,6 @@ export default function App() {
   const [pinRecoveryOpen, setPinRecoveryOpen] = useState(false);
 
   const [exchangeRate, setExchangeRate] = useState<ExchangeRateInfo | null>(null);
-  const [geoStatus, setGeoStatus] = useState<GeoCheckResult | null>(null);
   const [quotaExceeded, setQuotaExceeded] = useState(false);
 
   const healthProbeUrl = useMemo(() => resolveApiUrl('/api/health'), []);
@@ -388,18 +385,12 @@ export default function App() {
     };
   }, [refreshRate]);
 
-  // Venezuela geo check + Firebase auth state listener (with fail-safe boot timeout for slow static hosts)
+  // Firebase auth state listener (with fail-safe boot timeout for slow static hosts)
   useEffect(() => {
     let active = true;
     const bootFailsafeTimer = window.setTimeout(() => {
       if (active) setCheckingAuth(false);
     }, 4500);
-
-    checkVenezuelaGeo()
-      .then((res) => {
-        if (active) setGeoStatus(res);
-      })
-      .catch(() => undefined);
 
     const syncAuthUser = async (user: User | null) => {
       if (!active || isRegistrationAuthTransition()) return;
@@ -1449,7 +1440,6 @@ export default function App() {
             )}
             <AuthPortal
               exchangeRate={exchangeRate}
-              geoStatus={geoStatus}
               onOpenPublicStore={handleOpenPublicStore}
               onAuthenticated={(authenticatedMerchant) => {
                 if (auth.currentUser) {

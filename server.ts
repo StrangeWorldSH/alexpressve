@@ -27,11 +27,6 @@ import {
   type RifVerificationAuditEntry,
 } from './server/fiscal.ts';
 import {
-  createGeoBlockMiddleware,
-  evaluateGeoAccess,
-  GEO_BLOCK_MESSAGE,
-} from './server/geoBlock.ts';
-import {
   executeAdminReleaseIdentityTransaction,
   executeMerchantResubmitRifTransaction,
   executeSecureAccountRegistration,
@@ -2792,19 +2787,6 @@ async function createApp() {
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
 
-  // Load lightweight official AlExpressVE logo once so HTTP 404 geo-block pages require zero extra asset fetches.
-  let geoLogoDataUrl = '';
-  for (const logoCandidate of [
-    path.resolve(__dirname, 'public', 'favicon-192x192.png'),
-    path.resolve(__dirname, 'dist', 'favicon-192x192.png'),
-  ]) {
-    if (fs.existsSync(logoCandidate)) {
-      geoLogoDataUrl = `data:image/png;base64,${fs.readFileSync(logoCandidate).toString('base64')}`;
-      break;
-    }
-  }
-  app.use(createGeoBlockMiddleware({ logoDataUrl: geoLogoDataUrl }));
-
   app.use((req, res, next) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -2819,7 +2801,7 @@ async function createApp() {
       if (allowed) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
-        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Admin-Device-Id');
       }
       if (req.method === 'OPTIONS') {
@@ -4079,56 +4061,6 @@ async function createApp() {
       storesCount,
       categoriesCount,
       exchangeRateUsd,
-    });
-  });
-
-  app.get('/api/geo/check-venezuela', (req, res) => {
-    const decision = evaluateGeoAccess({ path: req.path, headers: req.headers });
-
-    const latRaw = req.query.lat;
-    const lngRaw = req.query.lng;
-    const hasCoords = typeof latRaw === 'string' && typeof lngRaw === 'string';
-    let inVenezuelaByCoords: boolean | null = null;
-    if (hasCoords) {
-      const lat = Number(latRaw);
-      const lng = Number(lngRaw);
-      inVenezuelaByCoords = isInsideVenezuela(lat, lng);
-    }
-
-    if (!decision.allowed) {
-      res.status(404).json({
-        allowed: false,
-        countryCode: decision.countryCode,
-        inVenezuelaByCoords,
-        geoVerified: decision.geoVerified,
-        edgeEnforcementActive: decision.edgeEnforcementActive,
-        message: GEO_BLOCK_MESSAGE,
-      });
-      return;
-    }
-
-    if (inVenezuelaByCoords === false) {
-      res.status(403).json({
-        allowed: false,
-        countryCode: decision.countryCode,
-        inVenezuelaByCoords: false,
-        geoVerified: decision.geoVerified,
-        edgeEnforcementActive: decision.edgeEnforcementActive,
-        message:
-          'Las coordenadas seleccionadas están fuera de Venezuela. AlExpressVE funciona exclusivamente en territorio venezolano.',
-      });
-      return;
-    }
-
-    res.json({
-      allowed: true,
-      countryCode: decision.countryCode,
-      inVenezuelaByCoords,
-      geoVerified: decision.geoVerified,
-      edgeEnforcementActive: decision.edgeEnforcementActive,
-      message: decision.geoVerified
-        ? 'Servicio exclusivo para Venezuela habilitado.'
-        : 'Validación geográfica de borde no activa en este entorno; las coordenadas GPS dentro de Venezuela se validan al operar.',
     });
   });
 

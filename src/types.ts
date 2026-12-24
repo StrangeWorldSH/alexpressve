@@ -730,13 +730,6 @@ export interface SeniatVerificationResult {
   message: string;
 }
 
-export interface GeoCheckResult {
-  allowed: boolean;
-  countryCode: string | null;
-  inVenezuelaByCoords: boolean | null;
-  message: string;
-}
-
 export interface GeoAddressAnalysis {
   streetAddress: string;
   streetType: string;

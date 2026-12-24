@@ -7,7 +7,6 @@ import {
   ArrowRight,
   CheckCircle2,
   FileText,
-  Globe2,
   ImagePlus,
   KeyRound,
   Loader2,
@@ -26,7 +25,6 @@ import {
   UserPlus,
 } from 'lucide-react';
 import {
-  checkVenezuelaGeo,
   listActivePublicStores,
   loginMerchant,
   normalizeImageFileToDataUrl,
@@ -48,7 +46,6 @@ import { isInsideVenezuela } from '../lib/venezuela';
 import type {
   DocType,
   ExchangeRateInfo,
-  GeoCheckResult,
   MerchantAccount,
   PublicStoreDirectoryItem,
   SeniatVerificationResult,
@@ -63,7 +60,6 @@ import { VerificationBadge } from './VerificationBadge';
 
 interface AuthPortalProps {
   exchangeRate: ExchangeRateInfo | null;
-  geoStatus: GeoCheckResult | null;
   onOpenPublicStore?: (slug: string) => void;
   onAuthenticated: (merchant: MerchantAccount) => void;
   onSwitchToBuyer?: () => void;
@@ -86,7 +82,6 @@ const VENEZUELAN_BANKS = [
 
 export const AuthPortal: React.FC<AuthPortalProps> = ({
   exchangeRate,
-  geoStatus,
   onOpenPublicStore,
   onAuthenticated,
   onSwitchToBuyer,
@@ -484,11 +479,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
     setRegLoading(true);
     try {
-      const geoCheck = await checkVenezuelaGeo({
-        lat: storeLocation.lat,
-        lng: storeLocation.lng,
-      });
-      if (!geoCheck.allowed) throw new Error(geoCheck.message);
+      if (!isInsideVenezuela(storeLocation.lat, storeLocation.lng)) {
+        throw new Error('Las coordenadas de la tienda deben estar ubicadas dentro del territorio operativo de Venezuela.');
+      }
 
       const pre = await validateBeforeOtp({
         sellerName,
@@ -802,13 +795,6 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         </header>
 
         <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-10 py-8 lg:py-10">
-          {geoStatus && geoStatus.countryCode && geoStatus.countryCode !== 'VE' && (
-            <div className="mb-6 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs sm:text-sm flex items-start gap-2.5">
-              <Globe2 className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-              <span>{geoStatus.message}</span>
-            </div>
-          )}
-
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
             {/* Left Showcase Column */}
             <div className="lg:col-span-5 space-y-5">

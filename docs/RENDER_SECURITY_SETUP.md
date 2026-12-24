@@ -99,7 +99,8 @@ npx firebase emulators:exec --only storage "FIREBASE_STORAGE_EMULATOR_HOST=127.0
   - Nuevas rutas `POST /api/admin/products/:productId/review`, `POST /api/admin/products/:productId/block`, `POST /api/despensa/sales/:saleId/verify-payment` y `DELETE /api/despensa/sales/:saleId` con auditoría atómica (`origen: 'backend_transaccion'`).
   - `POST /api/audit/log` restringido por allowlist estricta (`UI_*`), identidad derivada exclusivamente en servidor, validación de `targetType`/`targetId`/`details`, límite por UID (`15/min`) y marca `origen: 'cliente_telemetria'`.
   - Guardias SSRF endurecidos frente a hostnames con punto final (`localhost.`, `127.0.0.1.`, `metadata.google.internal.`) y rangos IPv6 reservados adicionales (`2002::/16`, `2001:0::/32`, `0100::/64`).
-- **Cloudflare Worker (`cloudflare/geo-block-worker.mjs`):** `buildUpstreamUrl()` conserva el prefijo `/alexpressve`, evita doble prefijo y bloquea path traversal fuera de `basePath`.
+  - **Bloqueo geográfico por IP/país eliminado:** eliminados `server/geoBlock.ts`, `cloudflare/geo-block-worker.mjs`, `cloudflare/wrangler.toml.example`, `docs/GEO_BLOCKING_CLOUDFLARE.md` y el endpoint `/api/geo/check-venezuela`. Se mantienen Cloudflare Turnstile, controles de identidad, antifraude y protección SSRF.
+  - **Despensa y CORS:** `POST /api/despensa/sales` genera ID en servidor, impide sobrescritura, valida una única lista de productos, recalcula totales con tasa autoritativa del servidor, soporta idempotencia opcional y `Access-Control-Allow-Methods` ahora incluye `DELETE`.
 
 ### B. Pruebas ejecutadas vs. pendientes de emulador
 - Pruebas estáticas, build, `verify:dist`, `bun run test` y `bun run test:security` ejecutables sin JVM.
@@ -108,7 +109,6 @@ npx firebase emulators:exec --only storage "FIREBASE_STORAGE_EMULATOR_HOST=127.0
 ### C. Configuración externa pendiente (propietario; no modificada por el agente)
 - `IDENTITY_HMAC_SECRET` en Render.
 - Render Secret File `firebase-service-account.json` (`/etc/secrets/firebase-service-account.json`) y verificación manual IAM (`iamVerified: false`).
-- `GEO_EDGE_SECRET` y `GEO_ENFORCE_EDGE_SECRET=true` en Render + despliegue de `cloudflare/geo-block-worker.mjs` con dominio propio.
-- Migración de frontend fuera de `strangeworldsh.github.io` si se requiere impedir el acceso directo al sitio estático sin pasar por Cloudflare.
+- Verificación telefónica por OTP real (SMS/WhatsApp) aún no conectada a un proveedor externo (solo existe OTP por correo vía EmailJS).
+- Verificación fiscal oficial SENIAT requiere integración autorizada con fuente oficial o revisión administrativa manual; la validación Módulo-11 es solo de formato.
 - Despliegue autorizado de `firestore.rules` y `storage.rules` en Firebase producción (**reglas en repositorio ≠ reglas validadas en emulador ≠ reglas activas en producción**).
-

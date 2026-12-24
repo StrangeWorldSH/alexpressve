@@ -123,7 +123,6 @@ import type {
   ExternalAiProviderId,
   FavoriteItemRecord,
   GeoAddressAnalysis,
-  GeoCheckResult,
   GeoSearchResult,
   GlobalBannerConfig,
   GoogleImageOption,
@@ -864,34 +863,6 @@ export async function getMapsConfig(): Promise<{ apiKey: string }> {
   } catch {
     return { apiKey: envKey === 'MY_GOOGLE_MAPS_API_KEY' ? '' : envKey };
   }
-}
-
-export async function checkVenezuelaGeo(coords?: { lat: number; lng: number }): Promise<GeoCheckResult> {
-  const qs = coords
-    ? `?lat=${encodeURIComponent(coords.lat)}&lng=${encodeURIComponent(coords.lng)}`
-    : '';
-  if (!isStaticNoBackendHost() && !isBackendCurrentlyOffline()) {
-    try {
-      return await apiFetch<GeoCheckResult>(`/api/geo/check-venezuela${qs}`);
-    } catch {
-      // Fallback below
-    }
-  }
-  const inside = coords ? isInsideVenezuela(coords.lat, coords.lng) : null;
-  if (coords && inside === false) {
-    return {
-      allowed: false,
-      countryCode: null,
-      inVenezuelaByCoords: false,
-      message: 'La ubicación seleccionada está fuera del territorio de Venezuela.',
-    };
-  }
-  return {
-    allowed: true,
-    countryCode: 'VE',
-    inVenezuelaByCoords: inside,
-    message: 'Operación exclusiva para Venezuela habilitada.',
-  };
 }
 
 export async function searchVenezuelaLocation(
@@ -8431,11 +8402,17 @@ export async function createDespensaSale(payload: {
   paymentMethodNote?: string;
   notes?: string;
   exchangeRate: number | null;
+  idempotencyKey?: string;
   items: Array<{ product: Product; quantity: number }>;
 }): Promise<{ sale: DespensaSaleRecord }> {
   const user = auth.currentUser;
   if (!user || user.uid !== payload.merchant.id) {
     throw new Error('Debes iniciar sesión con tu cuenta de comercio para registrar en Despensa.');
+  }
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad, el registro de ventas en Despensa requiere el backend seguro con Firebase Admin SDK.'
+    );
   }
 
   const cleanCustomerName = payload.customerName.trim().slice(0, 120);
@@ -8453,134 +8430,91 @@ export async function createDespensaSale(payload: {
     throw new Error('Puedes incluir hasta 40 productos distintos por registro de Despensa.');
   }
 
-  const safeNum = (v: unknown) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
-  const rate = payload.exchangeRate && Number.isFinite(payload.exchangeRate) && payload.exchangeRate > 0 ? payload.exchangeRate : 0;
-  const normalizedItems: DespensaSaleItem[] = payload.items.map(({ product, quantity }) => {
-    const qty = Math.floor(Number(quantity));
-    if (!Number.isFinite(qty) || qty < 1) {
-      throw new Error(`Cantidad inválida para "${product.name}".`);
+  const requestItems = payload.items.map(({ product, quantity }) => {
+    const qty = Number(quantity);
+    if (!Number.isInteger(qty) || qty < 1 || qty > 100000) {
+      throw new Error(`Cantidad inválida para "${product.name}". Usa un número entero positivo.`);
     }
-    const baseUsd =
-      product.isOffer && product.offerPriceUsd && product.offerPriceUsd > 0
-        ? product.offerPriceUsd
-        : product.priceUsd && product.priceUsd > 0
-          ? product.priceUsd
-          : rate > 0 && product.priceVes
-            ? round2(product.priceVes / rate)
-            : round2(product.price);
-    const unitPriceUsd = round2(safeNum(baseUsd));
-    const unitPriceVes = rate > 0 ? round2(unitPriceUsd * rate) : round2(safeNum(product.priceVes));
-    const subtotalUsd = round2(unitPriceUsd * qty);
-    const subtotalVes = round2(unitPriceVes * qty);
     return {
       productId: product.id,
-      name: (product.name || 'Producto').trim().slice(0, 140) || 'Producto',
-      category: (product.category || 'General').trim().slice(0, 80) || 'General',
       quantity: qty,
-      unitPriceUsd,
-      unitPriceVes,
-      subtotalUsd,
-      subtotalVes,
-      ...(product.imageUrl && product.imageUrl.length <= 400000
-        ? { imageUrl: product.imageUrl.slice(0, 400000) }
-        : {}),
     };
   });
 
-  const totalItemsCount = normalizedItems.reduce((acc, it) => acc + it.quantity, 0);
-  const totalUsd = round2(normalizedItems.reduce((acc, it) => acc + it.subtotalUsd, 0));
-  const totalVes = round2(normalizedItems.reduce((acc, it) => acc + it.subtotalVes, 0));
-
-  const verifyNow = payload.paymentType === 'pago_tienda' && payload.verifyPaymentNow;
-  const confirmFiado = payload.paymentType === 'fiado' && payload.confirmFiadoNow !== false;
-  const deductStockNow = verifyNow || confirmFiado;
-  const status: DespensaSaleStatus = verifyNow
-    ? 'pagado_verificado'
-    : payload.paymentType === 'fiado'
-      ? 'fiado_pendiente'
-      : 'pendiente_verificacion';
-
   const cleanMethodNote = (payload.paymentMethodNote || '').trim().slice(0, 80);
   const cleanNotes = (payload.notes || '').trim().slice(0, 400);
+  const idemKey =
+    payload.idempotencyKey && /^[a-zA-Z0-9_-]{8,128}$/.test(payload.idempotencyKey)
+      ? payload.idempotencyKey
+      : makeClientIdempotencyKey('despensa');
 
-  const saleRef = doc(collection(db, COLLECTIONS.DESPENSA_SALES));
-  const baseSaleDoc: Record<string, unknown> = {
-    vendedor_uid: user.uid,
-    nombre_tienda: payload.merchant.storeName.trim().slice(0, 120) || 'Tienda',
-    origen: 'tienda_pos',
-    requiere_entrega: false,
-    cliente_nombre: cleanCustomerName,
-    cliente_telefono: cleanCustomerPhone,
-    tipo_pago: payload.paymentType,
-    ...(cleanMethodNote ? { metodo_pago_detalle: cleanMethodNote } : {}),
-    pago_verificado: verifyNow,
-    stock_descontado: deductStockNow,
-    ...(confirmFiado ? { vendedor_confirmado: true, vendedor_confirmado_at: serverTimestamp() } : {}),
-    estado: status,
-    items: normalizedItems,
-    total_unidades: totalItemsCount,
-    total_usd: totalUsd,
-    total_ves: totalVes,
-    tasa_bcv: rate,
-    ...(cleanNotes ? { notas: cleanNotes } : {}),
-    ...(verifyNow ? { verificado_at: serverTimestamp() } : {}),
-    created_at: serverTimestamp(),
-    updated_at: serverTimestamp(),
-  };
+  const verifyNow = payload.paymentType === 'pago_tienda' && payload.verifyPaymentNow === true;
+  const confirmFiado = payload.paymentType === 'fiado' && payload.confirmFiadoNow !== false;
 
-  if (deductStockNow) {
-    if (isStaticNoBackendHost()) {
-      throw new Error(
-        'Por seguridad, el descuento automático de inventario en ventas POS requiere el backend seguro con Firebase Admin SDK.'
-      );
-    }
-    const { created_at: _c, updated_at: _u, vendedor_confirmado_at: _vc, verificado_at: _va, ...serializableDoc } = baseSaleDoc;
-    await apiFetch('/api/despensa/sales', {
-      method: 'POST',
-      body: JSON.stringify({
-        saleId: saleRef.id,
-        saleDoc: serializableDoc,
-        items: normalizedItems.map((it) => ({
-          productId: it.productId,
-          quantity: it.quantity,
-          name: it.name,
-        })),
-      }),
-    });
-  } else {
-    try {
-      await setDoc(saleRef, baseSaleDoc);
-    } catch (err) {
-      if (isPermissionDenied(err)) {
-        handleFirestoreError(err, OperationType.CREATE, `${COLLECTIONS.DESPENSA_SALES}/${saleRef.id}`);
-      }
-      throw err;
-    }
-  }
-
-  const nowIso = new Date().toISOString();
-  return {
+  const res = await apiFetch<{
+    ok: boolean;
+    saleId: string;
+    idempotentReplay?: boolean;
     sale: {
-      id: saleRef.id,
-      merchantId: user.uid,
-      storeName: payload.merchant.storeName,
-      origin: 'tienda_pos',
-      requiresDelivery: false,
+      id: string;
+      merchantId: string;
+      storeName: string;
+      origin: 'tienda_pos';
+      requiresDelivery: false;
+      customerName: string;
+      customerPhone: string;
+      paymentType: DespensaPaymentType;
+      paymentMethodNote?: string;
+      paymentVerified: boolean;
+      stockDeducted: boolean;
+      sellerConfirmed?: boolean;
+      status: DespensaSaleStatus;
+      items: DespensaSaleItem[];
+      totalItemsCount: number;
+      totalUsd: number;
+      totalVes: number;
+      exchangeRate: number;
+      notes?: string;
+    };
+  }>('/api/despensa/sales', {
+    method: 'POST',
+    body: JSON.stringify({
+      idempotencyKey: idemKey,
       customerName: cleanCustomerName,
       customerPhone: cleanCustomerPhone,
       paymentType: payload.paymentType,
+      verifyPaymentNow: verifyNow,
+      confirmFiadoNow: confirmFiado,
       ...(cleanMethodNote ? { paymentMethodNote: cleanMethodNote } : {}),
-      paymentVerified: verifyNow,
-      stockDeducted: deductStockNow,
-      ...(confirmFiado ? { sellerConfirmed: true, sellerConfirmedAt: nowIso } : {}),
-      status,
-      items: normalizedItems,
-      totalItemsCount,
-      totalUsd,
-      totalVes,
-      exchangeRate: rate,
       ...(cleanNotes ? { notes: cleanNotes } : {}),
-      ...(verifyNow ? { verifiedAt: nowIso } : {}),
+      items: requestItems,
+    }),
+  });
+
+  const nowIso = new Date().toISOString();
+  const s = res.sale;
+  return {
+    sale: {
+      id: s.id,
+      merchantId: s.merchantId,
+      storeName: s.storeName,
+      origin: s.origin,
+      requiresDelivery: false,
+      customerName: s.customerName,
+      customerPhone: s.customerPhone,
+      paymentType: s.paymentType,
+      ...(s.paymentMethodNote ? { paymentMethodNote: s.paymentMethodNote } : {}),
+      paymentVerified: s.paymentVerified,
+      stockDeducted: s.stockDeducted,
+      ...(s.sellerConfirmed ? { sellerConfirmed: true, sellerConfirmedAt: nowIso } : {}),
+      status: s.status,
+      items: s.items,
+      totalItemsCount: s.totalItemsCount,
+      totalUsd: s.totalUsd,
+      totalVes: s.totalVes,
+      exchangeRate: s.exchangeRate,
+      ...(s.notes ? { notes: s.notes } : {}),
+      ...(s.paymentVerified ? { verifiedAt: nowIso } : {}),
       createdAt: nowIso,
       updatedAt: nowIso,
     },

@@ -556,7 +556,7 @@ test('Merchant Despensa supports + multi-product selection, paid vs fiado flow, 
   const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
   assert.equal(rulesCode.includes('match /ventas_despensa/{saleId}'), true);
   assert.equal(rulesCode.includes('isValidDespensaSale(incoming())'), true);
-  assert.equal(rulesCode.includes('existing().pago_verificado == false'), true);
+  assert.equal(rulesCode.includes('match /idempotencias_despensa/{idemId}'), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('subscribeMerchantDespensaSales'), true);
@@ -606,7 +606,7 @@ test('Buyer cart Realizar shows Pago Móvil, Transferencia, and Fiado (disabled 
   assert.equal(despensaCode.includes('s.deliveryAddress'), true);
 
   const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
-  assert.equal(rulesCode.includes("incoming().get('origen', 'tienda_pos') == 'tienda_pos'"), true);
+  assert.equal(rulesCode.includes('allow create: if false;'), true);
   assert.equal(rulesCode.includes("incoming().entrega_estado == 'en_camino'"), true);
   assert.equal(rulesCode.includes("incoming().entrega_estado == 'entregado'"), true);
 });
@@ -727,9 +727,9 @@ test('Fiado buyer confirmation and immediate atomic stock deduction/restoration 
   assert.equal(serverSecCode.includes('const shouldRestore = sd.stock_descontado === true;'), true);
 
   const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
-  assert.equal(rulesCode.includes("incoming().get('comprador_confirmado', false) == true"), true);
-  assert.equal(rulesCode.includes("incoming().get('vendedor_confirmado', false) == true"), true);
-  assert.equal(rulesCode.includes("incoming().stock_descontado == true"), true);
+  assert.equal(rulesCode.includes('incoming().pago_verificado == existing().pago_verificado'), true);
+  assert.equal(rulesCode.includes('incoming().stock_descontado == existing().stock_descontado'), true);
+  assert.equal(rulesCode.includes('incoming().estado == existing().estado'), true);
 });
 
 test('Favicons exist in public and electron directories and are wired in index.html and server.ts', () => {
@@ -1226,7 +1226,7 @@ test('Fiado checkout rules, stock-only updates, and direct delivery completion w
   assert.equal(Boolean(blueprint.entities?.DespensaSale?.properties?.slug_tienda), true);
   assert.equal(rules.includes("!('slug_tienda' in data) || isValidSlug(data.slug_tienda)"), true);
   assert.equal(rules.includes('match /ventas_despensa/{saleId}'), true);
-  assert.equal(rules.includes("incoming().get('origen', 'tienda_pos') == 'tienda_pos'"), true);
+  assert.equal(rules.includes('match /idempotencias_despensa/{idemId}'), true);
 
   // Phase 2: Buyers can ONLY submit ratings on productos_alexpress (stock & ventas_totales are backend Admin SDK exclusive)
   assert.equal(

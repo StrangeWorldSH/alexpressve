@@ -1740,8 +1740,13 @@ export async function executeVerifyDespensaPaymentTransaction(
   const cleanNotes = String(params.notes || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 400);
 
   return db.runTransaction(async (tx) => {
+    const merchantRef = db.collection('comercios_alexpress').doc(params.merchantUid);
     const saleRef = db.collection('ventas_despensa').doc(cleanSaleId);
-    const saleSnap = await tx.get(saleRef);
+    const [merchantSnap, saleSnap] = await Promise.all([tx.get(merchantRef), tx.get(saleRef)]);
+    if (!merchantSnap.exists) throw httpError('Cuenta de comercio no encontrada.', 403);
+    if ((merchantSnap.data() || {}).cuenta_suspendida === true) {
+      throw httpError('Tu cuenta de comercio está suspendida y no puede verificar pagos.', 403);
+    }
     if (!saleSnap.exists) throw httpError('El registro de Despensa no existe.', 404);
     const sd = saleSnap.data() || {};
     if (String(sd.vendedor_uid || '') !== params.merchantUid) {
@@ -1758,11 +1763,13 @@ export async function executeVerifyDespensaPaymentTransaction(
       for (const raw of rawItems) {
         const it = (raw || {}) as Record<string, unknown>;
         const pid = String(it.producto_id || it.productId || '').trim();
-        const qty = Math.floor(Number(it.cantidad ?? it.quantity ?? 0));
-        if (!/^[a-zA-Z0-9_-]{4,128}$/.test(pid) || qty < 1) continue;
+        const rawQty = Number(it.cantidad ?? it.quantity ?? 0);
+        if (!/^[a-zA-Z0-9_-]{4,128}$/.test(pid) || !Number.isInteger(rawQty) || rawQty < 1 || rawQty > 100000) {
+          throw httpError('El registro contiene líneas de producto inválidas.', 400);
+        }
         const prev = aggregated.get(pid);
         aggregated.set(pid, {
-          qty: (prev?.qty || 0) + qty,
+          qty: (prev?.qty || 0) + rawQty,
           name: String(it.nombre || it.name || prev?.name || 'Producto').slice(0, 120),
         });
       }
@@ -1779,7 +1786,9 @@ export async function executeVerifyDespensaPaymentTransaction(
       const snap = prodSnaps[i];
       if (!snap.exists) throw httpError(`El producto "${meta.name}" ya no existe en el catálogo.`, 404);
       const pd = snap.data() || {};
-      if (String(pd.vendedor_uid || '') !== params.merchantUid) continue;
+      if (String(pd.vendedor_uid || '') !== params.merchantUid) {
+        throw httpError(`No tienes permiso para descontar inventario de "${meta.name}".`, 403);
+      }
       const rawStock = Number(pd.stock ?? 0);
       if (!Number.isFinite(rawStock) || rawStock < meta.qty) {
         throw httpError(
@@ -1924,85 +1933,305 @@ export async function executeDeleteUnverifiedDespensaSaleTransaction(
   });
 }
 
+export interface DespensaSaleInputItem {
+  productId: string;
+  quantity: number;
+}
+
+export interface DespensaServerSaleSummary {
+  id: string;
+  merchantId: string;
+  storeName: string;
+  origin: 'tienda_pos';
+  requiresDelivery: false;
+  customerName: string;
+  customerPhone: string;
+  paymentType: 'pago_tienda' | 'fiado';
+  paymentMethodNote?: string;
+  paymentVerified: boolean;
+  stockDeducted: boolean;
+  sellerConfirmed?: boolean;
+  status: 'pagado_verificado' | 'pendiente_verificacion' | 'fiado_pendiente';
+  items: Array<{
+    productId: string;
+    name: string;
+    category: string;
+    quantity: number;
+    unitPriceUsd: number;
+    unitPriceVes: number;
+    subtotalUsd: number;
+    subtotalVes: number;
+    imageUrl?: string;
+  }>;
+  totalItemsCount: number;
+  totalUsd: number;
+  totalVes: number;
+  exchangeRate: number;
+  notes?: string;
+}
+
 export async function executeCreateDespensaSaleTransaction(
   db: Firestore,
   params: {
     merchantUid: string;
     actorEmail: string;
-    saleId?: string;
-    saleDoc: Record<string, unknown>;
-    items: Array<{ productId: string; quantity: number; name?: string }>;
+    exchangeRateUsd: number;
+    customerName: string;
+    customerPhone: string;
+    paymentType: 'pago_tienda' | 'fiado';
+    verifyPaymentNow?: boolean;
+    confirmFiadoNow?: boolean;
+    paymentMethodNote?: string;
+    notes?: string;
+    idempotencyKey?: string;
+    items: Array<DespensaSaleInputItem>;
   }
-) {
+): Promise<{ ok: true; saleId: string; idempotentReplay: boolean; sale: DespensaServerSaleSummary }> {
   if (!params.merchantUid) throw httpError('Sesión de comercio requerida.', 401);
+
+  const cleanCustomerName = String(params.customerName || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 120);
+  const cleanCustomerPhone = String(params.customerPhone || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 30);
+  if (cleanCustomerName.length < 2) {
+    throw httpError('Ingresa el nombre completo del cliente.', 400);
+  }
+  if (cleanCustomerPhone.length < 7) {
+    throw httpError('Ingresa un número telefónico válido del cliente.', 400);
+  }
+
+  const paymentType = params.paymentType === 'fiado' ? 'fiado' : params.paymentType === 'pago_tienda' ? 'pago_tienda' : null;
+  if (!paymentType) {
+    throw httpError('Tipo de pago inválido para venta de despensa.', 400);
+  }
+
+  const rate = Number(params.exchangeRateUsd);
+  if (!Number.isFinite(rate) || rate <= 0) {
+    throw httpError('No se pudo obtener la tasa BCV autoritativa del servidor. Intenta nuevamente.', 503);
+  }
+
   if (!Array.isArray(params.items) || params.items.length === 0 || params.items.length > 40) {
     throw httpError('Cantidad de productos inválida para venta de despensa (1–40).', 400);
   }
 
-  const aggregated = new Map<string, { quantity: number; name: string }>();
+  const aggregated = new Map<string, number>();
   for (const it of params.items) {
-    const pid = String(it?.productId || '').trim();
-    const qty = Math.floor(Number(it?.quantity));
-    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(pid) || !Number.isInteger(qty) || qty < 1 || qty > 100000) {
-      throw httpError('Producto o cantidad inválida en la venta de despensa.', 400);
+    const pid = typeof it?.productId === 'string' ? it.productId.trim() : '';
+    const qty = it?.quantity;
+    if (
+      !/^[a-zA-Z0-9_-]{4,128}$/.test(pid) ||
+      typeof qty !== 'number' ||
+      !Number.isInteger(qty) ||
+      qty < 1 ||
+      qty > 100000
+    ) {
+      throw httpError('Producto o cantidad inválida en la venta de despensa (solo enteros positivos).', 400);
     }
-    const prev = aggregated.get(pid);
-    aggregated.set(pid, {
-      quantity: (prev?.quantity || 0) + qty,
-      name: String(it?.name || prev?.name || 'Producto').slice(0, 120),
-    });
+    const nextQty = (aggregated.get(pid) || 0) + qty;
+    if (nextQty > 100000) {
+      throw httpError('Cantidad total excede el límite permitido por producto (100,000).', 400);
+    }
+    aggregated.set(pid, nextQty);
   }
 
   const entries = Array.from(aggregated.entries());
-  const cleanSaleId = params.saleId && /^[a-zA-Z0-9_-]{4,128}$/.test(params.saleId) ? params.saleId : undefined;
+  if (entries.length === 0 || entries.length > 40) {
+    throw httpError('Cantidad de productos únicos inválida para venta de despensa (1–40).', 400);
+  }
+
+  const cleanIdemKey =
+    typeof params.idempotencyKey === 'string' && params.idempotencyKey.trim() !== ''
+      ? params.idempotencyKey.trim()
+      : '';
+  if (cleanIdemKey && !/^[a-zA-Z0-9_-]{8,128}$/.test(cleanIdemKey)) {
+    throw httpError('Clave de idempotencia inválida.', 400);
+  }
+
+  const cleanMethodNote = String(params.paymentMethodNote || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80);
+  const cleanNotes = String(params.notes || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 400);
+
+  // Server-derived payment/stock/status state (never accept arbitrary flags from client saleDoc).
+  const verifyNow = paymentType === 'pago_tienda' && params.verifyPaymentNow === true;
+  const confirmFiado = paymentType === 'fiado' && params.confirmFiadoNow !== false;
+  const deductStockNow = verifyNow || confirmFiado;
+  const status: DespensaServerSaleSummary['status'] = verifyNow
+    ? 'pagado_verificado'
+    : paymentType === 'fiado'
+      ? 'fiado_pendiente'
+      : 'pendiente_verificacion';
 
   return db.runTransaction(async (tx) => {
-    // Phase 1: reads
+    // Phase 1: ALL READS BEFORE ANY WRITES
+    const merchantRef = db.collection('comercios_alexpress').doc(params.merchantUid);
+    const idemRef = cleanIdemKey
+      ? db.collection('idempotencias_despensa').doc(cleanIdemKey)
+      : null;
+
+    const [merchantSnap, idemSnap] = await Promise.all([
+      tx.get(merchantRef),
+      idemRef ? tx.get(idemRef) : Promise.resolve(null),
+    ]);
+
+    if (!merchantSnap.exists) {
+      throw httpError('Cuenta de comercio no encontrada.', 403);
+    }
+    const md = merchantSnap.data() || {};
+    if (md.cuenta_suspendida === true) {
+      throw httpError('Tu cuenta de comercio está suspendida y no puede registrar ventas.', 403);
+    }
+
+    if (idemSnap?.exists) {
+      const prev = idemSnap.data() || {};
+      if (String(prev.vendedor_uid || '') !== params.merchantUid) {
+        throw httpError('La clave de idempotencia pertenece a otro comercio.', 409);
+      }
+      const existingSaleId = String(prev.sale_id || '').trim();
+      const existingSummary = prev.summary as DespensaServerSaleSummary | undefined;
+      if (existingSaleId && existingSummary) {
+        return { ok: true as const, saleId: existingSaleId, idempotentReplay: true, sale: existingSummary };
+      }
+      throw httpError('Registro idempotente en conflicto.', 409);
+    }
+
+    const storeName = String(md.nombre_tienda || md.nombre_vendedor || 'Tienda').trim().slice(0, 120) || 'Tienda';
+
     const prodSnaps = await Promise.all(
       entries.map(([pid]) => tx.get(db.collection('productos_alexpress').doc(pid)))
     );
 
+    const serverItems: DespensaServerSaleSummary['items'] = [];
     const updates: Array<{ ref: DocumentReference; nextStock: number; nextDisponible: boolean }> = [];
+
     for (let i = 0; i < entries.length; i++) {
-      const [pid, meta] = entries[i];
+      const [pid, qty] = entries[i];
       const snap = prodSnaps[i];
       if (!snap.exists) {
-        throw httpError(`El producto "${meta.name}" ya no existe en el catálogo.`, 404);
+        throw httpError(`El producto (${pid}) no existe en el catálogo.`, 404);
       }
       const pd = snap.data() || {};
+      const prodName = String(pd.nombre || 'Producto').trim().slice(0, 140) || 'Producto';
       if (String(pd.vendedor_uid || '') !== params.merchantUid) {
-        throw httpError(`No tienes permiso para descontar inventario de "${meta.name}".`, 403);
+        throw httpError(`No tienes permiso para vender o descontar inventario de "${prodName}".`, 403);
       }
-      const rawStock = Number(pd.stock);
-      if (!Number.isFinite(rawStock) || rawStock < meta.quantity) {
-        throw httpError(
-          `Stock insuficiente para "${meta.name}". Disponible: ${Number.isFinite(rawStock) ? Math.max(0, Math.floor(rawStock)) : 0}, solicitado: ${meta.quantity}.`,
-          409
-        );
-      }
-      const nextStock = Math.max(0, Math.floor(rawStock) - meta.quantity);
       const isBlocked = pd.bloqueado_admin === true;
       const approvalStatus = String(pd.estado_aprobacion || 'approved');
       const isAllowedAvail = !isBlocked && approvalStatus === 'approved' && pd.aprobado_admin !== false;
-      updates.push({
-        ref: db.collection('productos_alexpress').doc(pid),
-        nextStock,
-        nextDisponible: nextStock > 0 && isAllowedAvail ? pd.disponible !== false : false,
+      if (!isAllowedAvail) {
+        throw httpError(`El producto "${prodName}" no está disponible o aprobado para la venta.`, 409);
+      }
+
+      const rawOfferPrice = Number(pd.precio_oferta_usd);
+      const rawPriceUsd = Number(pd.precio_usd);
+      const rawPrice = Number(pd.precio);
+      const rawPriceVes = Number(pd.precio_ves);
+      const isOffer = pd.en_oferta === true && Number.isFinite(rawOfferPrice) && rawOfferPrice > 0;
+      const baseUsd = isOffer
+        ? rawOfferPrice
+        : Number.isFinite(rawPriceUsd) && rawPriceUsd > 0
+          ? rawPriceUsd
+          : Number.isFinite(rawPrice) && rawPrice > 0 && pd.moneda !== 'VES'
+            ? rawPrice
+            : Number.isFinite(rawPriceVes) && rawPriceVes > 0
+              ? round2(rawPriceVes / rate)
+              : 0;
+      const unitPriceUsd = round2(baseUsd);
+      if (!Number.isFinite(unitPriceUsd) || unitPriceUsd <= 0) {
+        throw httpError(`El producto "${prodName}" no tiene un precio válido configurado.`, 409);
+      }
+      const unitPriceVes = round2(unitPriceUsd * rate);
+      const subtotalUsd = round2(unitPriceUsd * qty);
+      const subtotalVes = round2(unitPriceVes * qty);
+      const rawImg = typeof pd.foto_url === 'string' && pd.foto_url.length <= 400000 ? pd.foto_url.slice(0, 400000) : '';
+
+      serverItems.push({
+        productId: pid,
+        name: prodName,
+        category: String(pd.categoria || 'General').trim().slice(0, 80) || 'General',
+        quantity: qty,
+        unitPriceUsd,
+        unitPriceVes,
+        subtotalUsd,
+        subtotalVes,
+        ...(rawImg ? { imageUrl: rawImg } : {}),
       });
+
+      if (deductStockNow) {
+        const rawStock = Number(pd.stock);
+        if (!Number.isFinite(rawStock) || rawStock < qty) {
+          throw httpError(
+            `Stock insuficiente para "${prodName}". Disponible: ${Number.isFinite(rawStock) ? Math.max(0, Math.floor(rawStock)) : 0}, solicitado: ${qty}.`,
+            409
+          );
+        }
+        const nextStock = Math.max(0, Math.floor(rawStock) - qty);
+        updates.push({
+          ref: db.collection('productos_alexpress').doc(pid),
+          nextStock,
+          nextDisponible: nextStock > 0 && isAllowedAvail ? pd.disponible !== false : false,
+        });
+      }
     }
 
-    // Phase 2: writes
-    const saleRef = cleanSaleId
-      ? db.collection('ventas_despensa').doc(cleanSaleId)
-      : db.collection('ventas_despensa').doc();
-    const safeSaleDoc: Record<string, unknown> = {
-      ...params.saleDoc,
+    const totalItemsCount = serverItems.reduce((acc, it) => acc + it.quantity, 0);
+    const totalUsd = round2(serverItems.reduce((acc, it) => acc + it.subtotalUsd, 0));
+    const totalVes = round2(serverItems.reduce((acc, it) => acc + it.subtotalVes, 0));
+
+    // Phase 2: ALL WRITES (strict server-generated ID + tx.create prevents ANY overwrite!)
+    const saleRef = db.collection('ventas_despensa').doc();
+    const saleDoc: Record<string, unknown> = {
       vendedor_uid: params.merchantUid,
-      stock_descontado: true,
+      nombre_tienda: storeName,
+      origen: 'tienda_pos',
+      requiere_entrega: false,
+      cliente_nombre: cleanCustomerName,
+      cliente_telefono: cleanCustomerPhone,
+      tipo_pago: paymentType,
+      ...(cleanMethodNote ? { metodo_pago_detalle: cleanMethodNote } : {}),
+      pago_verificado: verifyNow,
+      stock_descontado: deductStockNow,
+      ...(confirmFiado ? { vendedor_confirmado: true, vendedor_confirmado_at: FieldValue.serverTimestamp() } : {}),
+      estado: status,
+      items: serverItems,
+      total_unidades: totalItemsCount,
+      total_usd: totalUsd,
+      total_ves: totalVes,
+      tasa_bcv: rate,
+      ...(cleanNotes ? { notas: cleanNotes } : {}),
+      ...(verifyNow ? { verificado_at: FieldValue.serverTimestamp() } : {}),
       created_at: FieldValue.serverTimestamp(),
       updated_at: FieldValue.serverTimestamp(),
     };
-    tx.set(saleRef, safeSaleDoc);
+
+    const summary: DespensaServerSaleSummary = {
+      id: saleRef.id,
+      merchantId: params.merchantUid,
+      storeName,
+      origin: 'tienda_pos',
+      requiresDelivery: false,
+      customerName: cleanCustomerName,
+      customerPhone: cleanCustomerPhone,
+      paymentType,
+      ...(cleanMethodNote ? { paymentMethodNote: cleanMethodNote } : {}),
+      paymentVerified: verifyNow,
+      stockDeducted: deductStockNow,
+      ...(confirmFiado ? { sellerConfirmed: true } : {}),
+      status,
+      items: serverItems,
+      totalItemsCount,
+      totalUsd,
+      totalVes,
+      exchangeRate: rate,
+      ...(cleanNotes ? { notes: cleanNotes } : {}),
+    };
+
+    tx.create(saleRef, saleDoc);
+
+    if (idemRef) {
+      tx.create(idemRef, {
+        vendedor_uid: params.merchantUid,
+        sale_id: saleRef.id,
+        summary,
+        created_at: FieldValue.serverTimestamp(),
+      });
+    }
 
     for (const u of updates) {
       tx.update(u.ref, {
@@ -2014,15 +2243,15 @@ export async function executeCreateDespensaSaleTransaction(
 
     writeServerAudit(tx, db, {
       actorUid: params.merchantUid,
-      actorName: params.actorEmail || 'Comercio',
+      actorName: params.actorEmail || storeName,
       actorRole: 'vendedor',
-      action: 'DESPENSA_VENTA_STOCK_SERVIDOR',
-      targetType: 'venta_despensa',
+      action: deductStockNow ? 'DESPENSA_VENTA_STOCK_SERVIDOR' : 'DESPENSA_VENTA_PENDIENTE_SERVIDOR',
+      targetType: 'ventas_despensa',
       targetId: saleRef.id,
-      details: `Venta POS registrada y stock descontado para ${entries.length} producto(s).`,
+      details: `Venta POS registrada (${totalItemsCount} u., $${totalUsd.toFixed(2)}, pago=${status}, stockDescontado=${deductStockNow}).`,
     });
 
-    return { ok: true, saleId: saleRef.id };
+    return { ok: true as const, saleId: saleRef.id, idempotentReplay: false, sale: summary };
   });
 }
 
@@ -2621,27 +2850,44 @@ export function registerPhase2SecurityRoutes(deps: {
     }
   });
 
-  // 8) Atomic POS despensa sale creation with backend-only stock deduction
+  // 8) Atomic POS despensa sale creation — 100% server-authoritative ID, pricing, BCV rate, flags, and stock deduction
   app.post('/api/despensa/sales', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     const body = (req.body || {}) as {
-      saleId?: string;
-      saleDoc?: Record<string, unknown>;
-      items?: Array<{ productId: string; quantity: number; name?: string }>;
+      customerName?: unknown;
+      customerPhone?: unknown;
+      paymentType?: unknown;
+      verifyPaymentNow?: unknown;
+      confirmFiadoNow?: unknown;
+      paymentMethodNote?: unknown;
+      notes?: unknown;
+      idempotencyKey?: unknown;
+      items?: unknown;
+      // Legacy untrusted fields (saleId, saleDoc, total_usd, total_ves, tasa_bcv, pago_verificado, etc.) are intentionally IGNORED.
     };
     try {
-      const rawDoc = body.saleDoc && typeof body.saleDoc === 'object' ? body.saleDoc : {};
-      // Strip untrusted timestamp/owner keys; server enforces vendedor_uid, stock_descontado, and timestamps.
-      const { created_at: _c, updated_at: _u, vendedor_uid: _v, stock_descontado: _s, ...sanitized } = rawDoc;
+      const rateInfo = await fetchExchangeRate(false);
+      const serverRate = Number(rateInfo?.rate);
+      if (!Number.isFinite(serverRate) || serverRate <= 0) {
+        res.status(503).json({ error: 'No se pudo obtener la tasa BCV oficial del servidor.' });
+        return;
+      }
       const outcome = await executeCreateDespensaSaleTransaction(db, {
         merchantUid: req.uid!,
         actorEmail: req.claims?.email || 'Comercio',
-        saleId: body.saleId,
-        saleDoc: sanitized,
-        items: Array.isArray(body.items) ? body.items : [],
+        exchangeRateUsd: serverRate,
+        customerName: typeof body.customerName === 'string' ? body.customerName : '',
+        customerPhone: typeof body.customerPhone === 'string' ? body.customerPhone : '',
+        paymentType: body.paymentType === 'fiado' ? 'fiado' : body.paymentType === 'pago_tienda' ? 'pago_tienda' : ('' as 'pago_tienda'),
+        verifyPaymentNow: body.verifyPaymentNow === true,
+        confirmFiadoNow: body.confirmFiadoNow !== false,
+        paymentMethodNote: typeof body.paymentMethodNote === 'string' ? body.paymentMethodNote : '',
+        notes: typeof body.notes === 'string' ? body.notes : '',
+        idempotencyKey: typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '',
+        items: Array.isArray(body.items) ? (body.items as Array<DespensaSaleInputItem>) : [],
       });
-      res.status(201).json(outcome);
+      res.status(outcome.idempotentReplay ? 200 : 201).json(outcome);
     } catch (err) {
       const e = err as HttpStatusError;
       res.status(e.status || 500).json({ error: e.message || 'No se pudo registrar la venta de despensa.' });
