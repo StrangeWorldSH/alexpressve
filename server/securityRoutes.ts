@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -1812,6 +1813,9 @@ export async function executeVerifyDespensaPaymentTransaction(
 
     tx.update(saleRef, {
       pago_verificado: true,
+      origen_verificacion_pago: 'declaracion_vendedor_pos',
+      verificacion_bancaria: false,
+      verificacion_admin: false,
       stock_descontado: true,
       estado: 'pagado_verificado',
       ...(cleanMethodNote ? { metodo_pago_detalle: cleanMethodNote } : {}),
@@ -1832,13 +1836,20 @@ export async function executeVerifyDespensaPaymentTransaction(
       actorUid: params.merchantUid,
       actorName: params.actorEmail || 'Comercio',
       actorRole: 'vendedor',
-      action: 'DESPENSA_PAGO_VERIFICADO_SERVIDOR',
+      action: 'DESPENSA_PAGO_DECLARADO_VENDEDOR_POS',
       targetType: 'ventas_despensa',
       targetId: cleanSaleId,
-      details: `Pago de despensa verificado (${updates.length} productos descontados)`,
+      details: `Declaración de pago en tienda por el vendedor (no implica verificación bancaria ni aprobación admin; ${updates.length} productos descontados)`,
     });
 
-    return { ok: true, saleId: cleanSaleId, deductedProducts: updates.length };
+    return {
+      ok: true,
+      saleId: cleanSaleId,
+      deductedProducts: updates.length,
+      paymentVerificationOrigin: 'declaracion_vendedor_pos' as const,
+      bankVerified: false,
+      adminVerified: false,
+    };
   });
 }
 
@@ -1949,6 +1960,9 @@ export interface DespensaServerSaleSummary {
   paymentType: 'pago_tienda' | 'fiado';
   paymentMethodNote?: string;
   paymentVerified: boolean;
+  paymentVerificationOrigin: 'declaracion_vendedor_pos' | 'pendiente';
+  bankVerified: false;
+  adminVerified: false;
   stockDeducted: boolean;
   sellerConfirmed?: boolean;
   status: 'pagado_verificado' | 'pendiente_verificacion' | 'fiado_pendiente';
@@ -1970,6 +1984,16 @@ export interface DespensaServerSaleSummary {
   notes?: string;
 }
 
+/**
+ * Generates a deterministic per-merchant Firestore document ID for Despensa idempotency keys
+ * so two different merchants using the exact same idempotencyKey never collide.
+ */
+export function scopeDespensaIdempotencyDocId(merchantUid: string, idempotencyKey: string): string {
+  const cleanMerchant = String(merchantUid || '').trim();
+  const cleanKey = String(idempotencyKey || '').trim();
+  return `desp_${crypto.createHash('sha256').update(`${cleanMerchant}:${cleanKey}`).digest('hex')}`;
+}
+
 export async function executeCreateDespensaSaleTransaction(
   db: Firestore,
   params: {
@@ -1979,7 +2003,10 @@ export async function executeCreateDespensaSaleTransaction(
     customerName: string;
     customerPhone: string;
     paymentType: 'pago_tienda' | 'fiado';
+    /** Declaración del vendedor de pago recibido en mostrador (NO es verificación bancaria ni admin). */
     verifyPaymentNow?: boolean;
+    /** Alias explícito de verifyPaymentNow para ventas POS presenciales. */
+    sellerConfirmedInStorePayment?: boolean;
     confirmFiadoNow?: boolean;
     paymentMethodNote?: string;
     notes?: string;
@@ -2049,7 +2076,13 @@ export async function executeCreateDespensaSaleTransaction(
   const cleanNotes = String(params.notes || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 400);
 
   // Server-derived payment/stock/status state (never accept arbitrary flags from client saleDoc).
-  const verifyNow = paymentType === 'pago_tienda' && params.verifyPaymentNow === true;
+  // IMPORTANT: verifyNow ONLY records a seller declaration for an in-store POS sale;
+  // it does NOT represent independent bank confirmation or administrative approval.
+  const sellerDeclaredPaid = params.sellerConfirmedInStorePayment === true || params.verifyPaymentNow === true;
+  const verifyNow = paymentType === 'pago_tienda' && sellerDeclaredPaid;
+  const verificationOrigin: DespensaServerSaleSummary['paymentVerificationOrigin'] = verifyNow
+    ? 'declaracion_vendedor_pos'
+    : 'pendiente';
   const confirmFiado = paymentType === 'fiado' && params.confirmFiadoNow !== false;
   const deductStockNow = verifyNow || confirmFiado;
   const status: DespensaServerSaleSummary['status'] = verifyNow
@@ -2057,12 +2090,18 @@ export async function executeCreateDespensaSaleTransaction(
     : paymentType === 'fiado'
       ? 'fiado_pendiente'
       : 'pendiente_verificacion';
+  const scopedIdemDocId = cleanIdemKey
+    ? scopeDespensaIdempotencyDocId(params.merchantUid, cleanIdemKey)
+    : '';
+  const idemKeyHash = cleanIdemKey
+    ? crypto.createHash('sha256').update(cleanIdemKey).digest('hex')
+    : '';
 
   return db.runTransaction(async (tx) => {
     // Phase 1: ALL READS BEFORE ANY WRITES
     const merchantRef = db.collection('comercios_alexpress').doc(params.merchantUid);
-    const idemRef = cleanIdemKey
-      ? db.collection('idempotencias_despensa').doc(cleanIdemKey)
+    const idemRef = scopedIdemDocId
+      ? db.collection('idempotencias_despensa').doc(scopedIdemDocId)
       : null;
 
     const [merchantSnap, idemSnap] = await Promise.all([
@@ -2186,6 +2225,9 @@ export async function executeCreateDespensaSaleTransaction(
       tipo_pago: paymentType,
       ...(cleanMethodNote ? { metodo_pago_detalle: cleanMethodNote } : {}),
       pago_verificado: verifyNow,
+      origen_verificacion_pago: verificationOrigin,
+      verificacion_bancaria: false,
+      verificacion_admin: false,
       stock_descontado: deductStockNow,
       ...(confirmFiado ? { vendedor_confirmado: true, vendedor_confirmado_at: FieldValue.serverTimestamp() } : {}),
       estado: status,
@@ -2211,6 +2253,9 @@ export async function executeCreateDespensaSaleTransaction(
       paymentType,
       ...(cleanMethodNote ? { paymentMethodNote: cleanMethodNote } : {}),
       paymentVerified: verifyNow,
+      paymentVerificationOrigin: verificationOrigin,
+      bankVerified: false,
+      adminVerified: false,
       stockDeducted: deductStockNow,
       ...(confirmFiado ? { sellerConfirmed: true } : {}),
       status,
@@ -2227,6 +2272,7 @@ export async function executeCreateDespensaSaleTransaction(
     if (idemRef) {
       tx.create(idemRef, {
         vendedor_uid: params.merchantUid,
+        idempotency_key_hash: idemKeyHash,
         sale_id: saleRef.id,
         summary,
         created_at: FieldValue.serverTimestamp(),
@@ -2248,7 +2294,7 @@ export async function executeCreateDespensaSaleTransaction(
       action: deductStockNow ? 'DESPENSA_VENTA_STOCK_SERVIDOR' : 'DESPENSA_VENTA_PENDIENTE_SERVIDOR',
       targetType: 'ventas_despensa',
       targetId: saleRef.id,
-      details: `Venta POS registrada (${totalItemsCount} u., $${totalUsd.toFixed(2)}, pago=${status}, stockDescontado=${deductStockNow}).`,
+      details: `Venta POS registrada (${totalItemsCount} u., $${totalUsd.toFixed(2)}, pago=${status}, origenVerif=${verificationOrigin}, verificacionBancaria=false, stockDescontado=${deductStockNow}).`,
     });
 
     return { ok: true as const, saleId: saleRef.id, idempotentReplay: false, sale: summary };
@@ -2290,11 +2336,13 @@ export async function executeConfirmDespensaStockTransaction(
     if (!alreadyDeducted) {
       for (const it of rawItems) {
         const pid = String(it.productId || it.producto_id || '').trim();
-        const qty = Math.floor(Number(it.quantity ?? it.cantidad ?? 0));
-        if (!/^[a-zA-Z0-9_-]{4,128}$/.test(pid) || !Number.isInteger(qty) || qty < 1) continue;
+        const rawQty = Number(it.quantity ?? it.cantidad ?? 0);
+        if (!/^[a-zA-Z0-9_-]{4,128}$/.test(pid) || !Number.isInteger(rawQty) || rawQty < 1 || rawQty > 100000) {
+          throw httpError('El registro contiene líneas de producto con cantidades inválidas.', 400);
+        }
         const prev = aggregated.get(pid);
         aggregated.set(pid, {
-          quantity: (prev?.quantity || 0) + qty,
+          quantity: (prev?.quantity || 0) + rawQty,
           name: String(it.name || it.nombre || prev?.name || 'Producto').slice(0, 120),
         });
       }
@@ -2313,7 +2361,9 @@ export async function executeConfirmDespensaStockTransaction(
         throw httpError(`El producto "${meta.name}" ya no existe en el catálogo.`, 404);
       }
       const pd = snap.data() || {};
-      if (params.actorKind === 'vendedor' && String(pd.vendedor_uid || '') !== sellerUid) continue;
+      if (String(pd.vendedor_uid || '') !== sellerUid) {
+        throw httpError(`El producto "${meta.name}" no pertenece al comercio de este registro.`, 403);
+      }
       const rawStock = Number(pd.stock);
       if (!Number.isFinite(rawStock) || rawStock < meta.quantity) {
         throw httpError(`Stock insuficiente para "${meta.name}".`, 409);
@@ -2361,6 +2411,364 @@ export async function executeConfirmDespensaStockTransaction(
     });
 
     return { ok: true, saleId: cleanSaleId, alreadyDeducted, updatedProducts: updates.length };
+  });
+}
+
+// =========================================================================
+// Phase 1 Hardening: Admin-only Payout & Refund Transactions (Admin SDK)
+// =========================================================================
+
+export async function executeAdminStartStorePayoutTransaction(
+  db: Firestore,
+  params: {
+    merchantId: string;
+    subOrderIds: string[];
+    exchangeRateUsd: number;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanMerchantId = String(params.merchantId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanMerchantId)) {
+    throw httpError('Identificador de comercio inválido.', 400);
+  }
+  const uniqueSubIds = Array.from(
+    new Set(
+      (Array.isArray(params.subOrderIds) ? params.subOrderIds : [])
+        .map((id) => String(id || '').trim())
+        .filter((id) => /^[a-zA-Z0-9_-]{4,128}$/.test(id))
+    )
+  );
+  if (uniqueSubIds.length === 0 || uniqueSubIds.length > 100) {
+    throw httpError('Debes indicar entre 1 y 100 subpedidos válidos para liquidar.', 400);
+  }
+  const rate = Number(params.exchangeRateUsd);
+  if (!Number.isFinite(rate) || rate <= 0) {
+    throw httpError('Tasa BCV autoritativa no disponible en el servidor.', 503);
+  }
+
+  return db.runTransaction(async (tx) => {
+    const merchantRef = db.collection('comercios_alexpress').doc(cleanMerchantId);
+    const subRefs = uniqueSubIds.map((id) => db.collection('subpedidos_alexpress').doc(id));
+    const [merchantSnap, ...subSnaps] = await Promise.all([
+      tx.get(merchantRef),
+      ...subRefs.map((ref) => tx.get(ref)),
+    ]);
+
+    if (!merchantSnap.exists) {
+      throw httpError('No se encontró el comercio solicitado.', 404);
+    }
+    const md = merchantSnap.data() || {};
+    const bank = String(md.banco_receptor || '').trim().slice(0, 80);
+    const phone = String(md.telefono_pago || '').trim().slice(0, 40);
+    const docId = String(md.cedula_titular_pago || md.rif_cedula || '').trim().slice(0, 40);
+    const storeName = String(md.nombre_tienda || md.nombre_vendedor || 'Comercio').trim().slice(0, 120);
+    if (!bank || !phone || !docId) {
+      throw httpError(
+        'Este comercio no tiene completos sus datos bancarios de recepción (banco, teléfono y cédula/RIF).',
+        409
+      );
+    }
+
+    let productsGross = 0;
+    let commissionUsd = 0;
+    let netProducts = 0;
+    let deliveryUsd = 0;
+
+    for (let i = 0; i < subSnaps.length; i++) {
+      const snap = subSnaps[i];
+      const subId = uniqueSubIds[i];
+      if (!snap.exists) {
+        throw httpError(`El subpedido ${subId} no existe.`, 404);
+      }
+      const sd = snap.data() || {};
+      if (String(sd.vendedor_uid || '') !== cleanMerchantId) {
+        throw httpError(`El subpedido ${subId} no pertenece al comercio seleccionado.`, 403);
+      }
+      if (String(sd.estado_liquidacion || '') !== 'Disponible para transferencia') {
+        throw httpError(
+          `El subpedido ${subId} ya no está disponible para transferencia (estado actual: ${String(sd.estado_liquidacion || 'desconocido')}).`,
+          409
+        );
+      }
+      if (typeof sd.liquidacion_id === 'string' && sd.liquidacion_id.trim() !== '') {
+        throw httpError(`El subpedido ${subId} ya está asociado a una liquidación existente.`, 409);
+      }
+      const subProd = Math.max(0, round2(Number(sd.subtotal_productos_usd ?? 0)));
+      const subComm = Math.max(0, round2(Number(sd.comision_alexpress_usd ?? 0)));
+      const subNet = Math.max(0, round2(Number(sd.ganancia_tienda_usd ?? subProd - subComm)));
+      const subDel = Math.max(0, round2(Number(sd.costo_delivery_usd ?? 0)));
+      productsGross = round2(productsGross + subProd);
+      commissionUsd = round2(commissionUsd + subComm);
+      netProducts = round2(netProducts + subNet);
+      deliveryUsd = round2(deliveryUsd + subDel);
+    }
+
+    const totalTransferUsd = round2(netProducts + deliveryUsd);
+    const amountVes = round2(totalTransferUsd * rate);
+    if (totalTransferUsd <= 0) {
+      throw httpError('El monto total calculado de la liquidación debe ser mayor a cero.', 409);
+    }
+
+    const payoutRef = db.collection('liquidaciones_tiendas').doc();
+    const todayIso = new Date().toISOString().slice(0, 10);
+
+    tx.create(payoutRef, {
+      vendedor_uid: cleanMerchantId,
+      nombre_tienda: storeName,
+      subpedidos_ids: uniqueSubIds,
+      bruto_productos_usd: productsGross,
+      comision_alexpress_usd: commissionUsd,
+      neto_tienda_usd: netProducts,
+      delivery_total_usd: deliveryUsd,
+      total_transferencia_usd: totalTransferUsd,
+      moneda_pago: 'VES',
+      monto_pagado: amountVes,
+      tasa_bcv: rate,
+      estado: 'Transferencia en proceso',
+      banco_destino: bank,
+      telefono_pago: phone,
+      cedula_pago: docId,
+      referencia_bancaria: '',
+      fecha_transferencia: todayIso,
+      comprobante_url: '',
+      admin_uid: params.actorUid,
+      admin_nombre: params.actorEmail.slice(0, 120) || 'Admin',
+      created_at: FieldValue.serverTimestamp(),
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    for (const ref of subRefs) {
+      tx.update(ref, {
+        estado_liquidacion: 'Transferencia en proceso',
+        liquidacion_id: payoutRef.id,
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: params.actorEmail || 'Admin',
+      actorRole: params.actorRole,
+      action: 'STORE_PAYOUT_STARTED_SERVIDOR',
+      targetType: 'liquidaciones_tiendas',
+      targetId: payoutRef.id,
+      details: `${storeName} · ${uniqueSubIds.length} subpedido(s) · Total $${totalTransferUsd.toFixed(2)} (Bs ${amountVes.toFixed(2)} @ ${rate.toFixed(2)})`,
+    });
+
+    return {
+      ok: true as const,
+      payoutId: payoutRef.id,
+      storeName,
+      totalTransferUsd,
+      amountVes,
+      exchangeRate: rate,
+      bank,
+      subOrderCount: uniqueSubIds.length,
+    };
+  });
+}
+
+export async function executeAdminConfirmStorePayoutTransaction(
+  db: Firestore,
+  params: {
+    payoutId: string;
+    currency: 'USD' | 'VES';
+    exchangeRateUsd: number;
+    referenceNumber: string;
+    transferDate: string;
+    receiptUrl: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanPayoutId = String(params.payoutId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanPayoutId)) {
+    throw httpError('Identificador de liquidación inválido.', 400);
+  }
+  const currency = params.currency === 'USD' ? 'USD' : params.currency === 'VES' ? 'VES' : null;
+  if (!currency) {
+    throw httpError('Moneda de pago inválida (USD o VES).', 400);
+  }
+  const cleanRef = String(params.referenceNumber || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80);
+  if (cleanRef.length < 4) {
+    throw httpError('Ingresa una referencia bancaria válida (mínimo 4 caracteres).', 400);
+  }
+  const cleanDate = String(params.transferDate || '').trim().slice(0, 40) || new Date().toISOString().slice(0, 10);
+  if (!isSafeProofUrl(params.receiptUrl)) {
+    throw httpError('Comprobante bancario inválido. Usa un archivo alojado en Storage/Cloudinary por HTTPS, imagen raster válida o PDF.', 400);
+  }
+  const rate = Number(params.exchangeRateUsd);
+  if (currency === 'VES' && (!Number.isFinite(rate) || rate <= 0)) {
+    throw httpError('Tasa BCV autoritativa no disponible en el servidor.', 503);
+  }
+
+  return db.runTransaction(async (tx) => {
+    const payoutRef = db.collection('liquidaciones_tiendas').doc(cleanPayoutId);
+    const payoutSnap = await tx.get(payoutRef);
+    if (!payoutSnap.exists) {
+      throw httpError('La liquidación no existe.', 404);
+    }
+    const pd = payoutSnap.data() || {};
+    const currentStatus = String(pd.estado || '');
+    if (currentStatus === 'Pagado') {
+      throw httpError('Esta liquidación ya fue confirmada como Pagado previamente.', 409);
+    }
+    if (currentStatus !== 'Transferencia en proceso') {
+      throw httpError(`No se puede confirmar una liquidación en estado "${currentStatus}".`, 409);
+    }
+
+    const totalUsd = round2(Number(pd.total_transferencia_usd ?? 0));
+    if (!Number.isFinite(totalUsd) || totalUsd <= 0) {
+      throw httpError('La liquidación no tiene un monto USD válido para confirmar.', 409);
+    }
+    const effectiveRate = Number.isFinite(rate) && rate > 0 ? rate : Number(pd.tasa_bcv ?? 0);
+    const authoritativePaidAmount = currency === 'USD' ? totalUsd : round2(totalUsd * effectiveRate);
+    const subOrderIds = Array.isArray(pd.subpedidos_ids)
+      ? pd.subpedidos_ids.map((x) => String(x || '').trim()).filter((x) => /^[a-zA-Z0-9_-]{4,128}$/.test(x))
+      : [];
+    const subSnaps = await Promise.all(
+      subOrderIds.map((id) => tx.get(db.collection('subpedidos_alexpress').doc(id)))
+    );
+
+    tx.update(payoutRef, {
+      estado: 'Pagado',
+      moneda_pago: currency,
+      monto_pagado: authoritativePaidAmount,
+      tasa_bcv: effectiveRate,
+      referencia_bancaria: cleanRef,
+      fecha_transferencia: cleanDate,
+      comprobante_url: params.receiptUrl.trim(),
+      admin_uid: params.actorUid,
+      admin_nombre: params.actorEmail.slice(0, 120) || 'Admin',
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    for (let i = 0; i < subOrderIds.length; i++) {
+      if (!subSnaps[i].exists) continue;
+      tx.update(db.collection('subpedidos_alexpress').doc(subOrderIds[i]), {
+        estado_liquidacion: 'Pagado',
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: params.actorEmail || 'Admin',
+      actorRole: params.actorRole,
+      action: 'STORE_PAYOUT_PAID_SERVIDOR',
+      targetType: 'liquidaciones_tiendas',
+      targetId: cleanPayoutId,
+      details: `${String(pd.nombre_tienda || 'Comercio')} · ${currency} ${authoritativePaidAmount.toFixed(2)} · Ref ${cleanRef} (conciliación manual admin)`,
+      evidencePresent: true,
+    });
+
+    return {
+      ok: true as const,
+      payoutId: cleanPayoutId,
+      merchantId: String(pd.vendedor_uid || ''),
+      storeName: String(pd.nombre_tienda || ''),
+      currency,
+      paidAmount: authoritativePaidAmount,
+      exchangeRate: effectiveRate,
+      referenceNumber: cleanRef,
+    };
+  });
+}
+
+export async function executeAdminProcessRefundTransaction(
+  db: Firestore,
+  params: {
+    refundId: string;
+    currency: 'USD' | 'VES';
+    exchangeRateUsd: number;
+    referenceNumber: string;
+    refundDate: string;
+    receiptUrl: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanRefundId = String(params.refundId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanRefundId)) {
+    throw httpError('Identificador de reembolso inválido.', 400);
+  }
+  const currency = params.currency === 'USD' ? 'USD' : params.currency === 'VES' ? 'VES' : null;
+  if (!currency) {
+    throw httpError('Moneda de reembolso inválida (USD o VES).', 400);
+  }
+  const cleanRef = String(params.referenceNumber || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80);
+  if (cleanRef.length < 4) {
+    throw httpError('Ingresa una referencia bancaria válida para el reembolso (mínimo 4 caracteres).', 400);
+  }
+  const cleanDate = String(params.refundDate || '').trim().slice(0, 40) || new Date().toISOString().slice(0, 10);
+  if (!isSafeProofUrl(params.receiptUrl)) {
+    throw httpError('Comprobante de reembolso inválido. Usa un archivo alojado en Storage/Cloudinary por HTTPS, imagen raster válida o PDF.', 400);
+  }
+  const rate = Number(params.exchangeRateUsd);
+  if (currency === 'VES' && (!Number.isFinite(rate) || rate <= 0)) {
+    throw httpError('Tasa BCV autoritativa no disponible en el servidor.', 503);
+  }
+
+  return db.runTransaction(async (tx) => {
+    const refundRef = db.collection('reembolsos_alexpress').doc(cleanRefundId);
+    const refundSnap = await tx.get(refundRef);
+    if (!refundSnap.exists) {
+      throw httpError('El registro de reembolso no existe.', 404);
+    }
+    const rd = refundSnap.data() || {};
+    const currentStatus = String(rd.estado || '');
+    if (currentStatus === 'Reembolsado') {
+      throw httpError('Este reembolso ya fue procesado previamente.', 409);
+    }
+    if (currentStatus !== 'Pendiente') {
+      throw httpError(`No se puede procesar un reembolso en estado "${currentStatus}".`, 409);
+    }
+
+    const amountUsd = round2(Number(rd.monto_usd ?? rd.amount_usd ?? 0));
+    if (!Number.isFinite(amountUsd) || amountUsd <= 0) {
+      throw httpError('El reembolso no tiene un monto USD válido en el servidor.', 409);
+    }
+    const effectiveRate = Number.isFinite(rate) && rate > 0 ? rate : Number(rd.tasa_bcv ?? 0);
+    const authoritativePaidAmount = currency === 'USD' ? amountUsd : round2(amountUsd * effectiveRate);
+
+    tx.update(refundRef, {
+      estado: 'Reembolsado',
+      moneda: currency,
+      monto_pagado: authoritativePaidAmount,
+      tasa_bcv: effectiveRate,
+      referencia_bancaria: cleanRef,
+      fecha_reembolso: cleanDate,
+      comprobante_url: params.receiptUrl.trim(),
+      admin_uid: params.actorUid,
+      admin_nombre: params.actorEmail.slice(0, 120) || 'Admin',
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: params.actorEmail || 'Admin',
+      actorRole: params.actorRole,
+      action: 'BUYER_REFUND_PROCESSED_SERVIDOR',
+      targetType: 'reembolsos_alexpress',
+      targetId: cleanRefundId,
+      details: `${String(rd.comprador_nombre || 'Comprador')} · $${amountUsd.toFixed(2)} (${currency} ${authoritativePaidAmount.toFixed(2)}) · Ref ${cleanRef} (conciliación manual admin)`,
+      evidencePresent: true,
+    });
+
+    return {
+      ok: true as const,
+      refundId: cleanRefundId,
+      buyerUid: String(rd.comprador_uid || ''),
+      amountUsd,
+      currency,
+      amountPaid: authoritativePaidAmount,
+      exchangeRate: effectiveRate,
+      referenceNumber: cleanRef,
+    };
   });
 }
 
@@ -2881,6 +3289,7 @@ export function registerPhase2SecurityRoutes(deps: {
         customerPhone: typeof body.customerPhone === 'string' ? body.customerPhone : '',
         paymentType: body.paymentType === 'fiado' ? 'fiado' : body.paymentType === 'pago_tienda' ? 'pago_tienda' : ('' as 'pago_tienda'),
         verifyPaymentNow: body.verifyPaymentNow === true,
+        sellerConfirmedInStorePayment: (body as Record<string, unknown>).sellerConfirmedInStorePayment === true,
         confirmFiadoNow: body.confirmFiadoNow !== false,
         paymentMethodNote: typeof body.paymentMethodNote === 'string' ? body.paymentMethodNote : '',
         notes: typeof body.notes === 'string' ? body.notes : '',
@@ -2914,7 +3323,7 @@ export function registerPhase2SecurityRoutes(deps: {
     }
   });
 
-  // 10) Atomic despensa payment verification with backend-only stock deduction
+  // 10) Atomic despensa payment declaration (seller POS) with backend-only stock deduction
   app.post('/api/despensa/sales/:saleId/verify-payment', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
@@ -2949,6 +3358,101 @@ export function registerPhase2SecurityRoutes(deps: {
     } catch (err) {
       const e = err as HttpStatusError;
       res.status(e.status || 500).json({ error: e.message || 'No se pudo eliminar el registro de despensa.' });
+    }
+  });
+
+  // 12) Admin-only store payout creation (recomputes ALL totals server-side; prevents double payout)
+  app.post('/api/admin/payouts/start', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const body = (req.body || {}) as { merchantId?: unknown; subOrderIds?: unknown };
+    const merchantId = typeof body.merchantId === 'string' ? body.merchantId.trim() : '';
+    const subOrderIds = Array.isArray(body.subOrderIds)
+      ? body.subOrderIds.filter((x): x is string => typeof x === 'string')
+      : [];
+    try {
+      const rateInfo = await fetchExchangeRate(false);
+      const serverRate = Number(rateInfo?.rate);
+      if (!Number.isFinite(serverRate) || serverRate <= 0) {
+        res.status(503).json({ error: 'No se pudo obtener la tasa BCV oficial del servidor.' });
+        return;
+      }
+      const outcome = await executeAdminStartStorePayoutTransaction(db, {
+        merchantId,
+        subOrderIds,
+        exchangeRateUsd: serverRate,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Admin',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.status(201).json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo iniciar la liquidación.' });
+    }
+  });
+
+  // 13) Admin-only store payout confirmation (blocks double confirmation; validates receipt & server amount)
+  app.post('/api/admin/payouts/:payoutId/confirm', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const payoutId = String(req.params.payoutId || '').trim();
+    const body = (req.body || {}) as {
+      currency?: unknown;
+      referenceNumber?: unknown;
+      transferDate?: unknown;
+      receiptUrl?: unknown;
+    };
+    try {
+      const rateInfo = await fetchExchangeRate(false);
+      const serverRate = Number(rateInfo?.rate || 0);
+      const outcome = await executeAdminConfirmStorePayoutTransaction(db, {
+        payoutId,
+        currency: body.currency === 'USD' ? 'USD' : 'VES',
+        exchangeRateUsd: serverRate,
+        referenceNumber: typeof body.referenceNumber === 'string' ? body.referenceNumber : '',
+        transferDate: typeof body.transferDate === 'string' ? body.transferDate : '',
+        receiptUrl: typeof body.receiptUrl === 'string' ? body.receiptUrl : '',
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Admin',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo confirmar la liquidación.' });
+    }
+  });
+
+  // 14) Admin-only buyer refund processing (blocks double refund; validates receipt & server amount)
+  app.post('/api/admin/refunds/:refundId/process', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const refundId = String(req.params.refundId || '').trim();
+    const body = (req.body || {}) as {
+      currency?: unknown;
+      referenceNumber?: unknown;
+      refundDate?: unknown;
+      receiptUrl?: unknown;
+    };
+    try {
+      const rateInfo = await fetchExchangeRate(false);
+      const serverRate = Number(rateInfo?.rate || 0);
+      const outcome = await executeAdminProcessRefundTransaction(db, {
+        refundId,
+        currency: body.currency === 'USD' ? 'USD' : 'VES',
+        exchangeRateUsd: serverRate,
+        referenceNumber: typeof body.referenceNumber === 'string' ? body.referenceNumber : '',
+        refundDate: typeof body.refundDate === 'string' ? body.refundDate : '',
+        receiptUrl: typeof body.receiptUrl === 'string' ? body.receiptUrl : '',
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Admin',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo procesar el reembolso.' });
     }
   });
 }

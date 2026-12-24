@@ -5965,73 +5965,44 @@ export async function adminVerifyMasterPayment(
 export async function adminStartStorePayout(
   merchant: MerchantAccount,
   eligibleSubOrders: SubOrder[],
-  admin: { uid: string; name: string },
-  exchangeRate: number
+  _admin: { uid: string; name: string },
+  _exchangeRate: number
 ): Promise<string> {
   const trulyEligible = eligibleSubOrders.filter((s) => s.payoutStatus === 'Disponible para transferencia');
   if (trulyEligible.length === 0) throw new Error('No hay subpedidos disponibles para transferir.');
   if (!merchant.payoutBank || !merchant.payoutPhone || !merchant.payoutDocument) {
     throw new Error('Este comercio no tiene completos sus datos bancarios de recepción (banco, teléfono y cédula/RIF).');
   }
-  const productsGross = round2(trulyEligible.reduce((a, b) => a + b.productsSubtotalUsd, 0));
-  const commissionUsd = round2(trulyEligible.reduce((a, b) => a + b.alExpressCommissionUsd, 0));
-  const netProducts = round2(trulyEligible.reduce((a, b) => a + b.storeNetProductsUsd, 0));
-  const deliveryUsd = round2(trulyEligible.reduce((a, b) => a + b.deliveryCostUsd, 0));
-  const totalTransferUsd = round2(netProducts + deliveryUsd);
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad, el inicio de liquidaciones a comercios se procesa exclusivamente a través del backend seguro con Firebase Admin SDK.'
+    );
+  }
 
-  const payoutRef = doc(collection(db, COLLECTIONS.PAYOUTS));
-  const batch = writeBatch(db);
-  batch.set(payoutRef, {
-    vendedor_uid: merchant.id,
-    nombre_tienda: merchant.storeName,
-    subpedidos_ids: trulyEligible.map((s) => s.id),
-    bruto_productos_usd: productsGross,
-    comision_alexpress_usd: commissionUsd,
-    neto_tienda_usd: netProducts,
-    delivery_total_usd: deliveryUsd,
-    total_transferencia_usd: totalTransferUsd,
-    moneda_pago: 'VES',
-    monto_pagado: round2(totalTransferUsd * (exchangeRate || 1)),
-    tasa_bcv: exchangeRate || 0,
-    estado: 'Transferencia en proceso',
-    banco_destino: merchant.payoutBank,
-    telefono_pago: merchant.payoutPhone,
-    cedula_pago: merchant.payoutDocument,
-    referencia_bancaria: '',
-    fecha_transferencia: new Date().toISOString().slice(0, 10),
-    comprobante_url: '',
-    admin_uid: admin.uid,
-    admin_nombre: admin.name,
-    created_at: serverTimestamp(),
-    updated_at: serverTimestamp(),
+  const res = await apiFetch<{
+    ok: boolean;
+    payoutId: string;
+    totalTransferUsd: number;
+    bank: string;
+  }>('/api/admin/payouts/start', {
+    method: 'POST',
+    body: JSON.stringify({
+      merchantId: merchant.id,
+      subOrderIds: trulyEligible.map((s) => s.id),
+    }),
   });
-  for (const so of trulyEligible) {
-    batch.update(doc(db, COLLECTIONS.SUBORDERS, so.id), {
-      estado_liquidacion: 'Transferencia en proceso',
-      liquidacion_id: payoutRef.id,
-      updated_at: serverTimestamp(),
-    });
-  }
-  try {
-    await batch.commit();
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.WRITE, `${COLLECTIONS.PAYOUTS}/${payoutRef.id}`);
-    }
-    throw err;
-  }
 
   await sendNotification({
     targetUid: merchant.id,
     targetRole: 'vendedor',
     eventKey: 'transferencia_comercio',
     title: 'Liquidación en proceso',
-    body: `Administración inició la transferencia de $${totalTransferUsd.toFixed(2)} hacia ${merchant.payoutBank}.`,
+    body: `Administración inició la transferencia de $${res.totalTransferUsd.toFixed(2)} hacia ${res.bank || merchant.payoutBank}.`,
     linkModule: 'comercios',
-    referenceId: payoutRef.id,
+    referenceId: res.payoutId,
   });
 
-  return payoutRef.id;
+  return res.payoutId;
 }
 
 export async function adminConfirmStorePayout(
@@ -6046,53 +6017,37 @@ export async function adminConfirmStorePayout(
   },
   admin: { uid: string; name: string }
 ): Promise<void> {
-  if (payload.referenceNumber.trim().length < 4) throw new Error('Ingresa la referencia bancaria.');
+  const cleanRef = payload.referenceNumber.trim();
+  if (cleanRef.length < 4) throw new Error('Ingresa la referencia bancaria.');
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad, la confirmación de liquidaciones se procesa exclusivamente a través del backend seguro con Firebase Admin SDK.'
+    );
+  }
   const receiptUrl = await uploadAsset(payload.receiptFile, admin.uid, 'comprobante');
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.PAYOUTS, payout.id), {
-    estado: 'Pagado',
-    moneda_pago: payload.currency,
-    monto_pagado: round2(payload.paidAmount),
-    tasa_bcv: payload.exchangeRate,
-    referencia_bancaria: payload.referenceNumber.trim().slice(0, 80),
-    fecha_transferencia: payload.transferDate.slice(0, 40),
-    comprobante_url: receiptUrl,
-    admin_uid: admin.uid,
-    admin_nombre: admin.name,
-    updated_at: serverTimestamp(),
+  const res = await apiFetch<{
+    ok: boolean;
+    currency: 'USD' | 'VES';
+    paidAmount: number;
+    referenceNumber: string;
+  }>(`/api/admin/payouts/${encodeURIComponent(payout.id)}/confirm`, {
+    method: 'POST',
+    body: JSON.stringify({
+      currency: payload.currency,
+      referenceNumber: cleanRef,
+      transferDate: payload.transferDate.slice(0, 40),
+      receiptUrl,
+    }),
   });
-  for (const soId of payout.subOrderIds) {
-    batch.update(doc(db, COLLECTIONS.SUBORDERS, soId), {
-      estado_liquidacion: 'Pagado',
-      updated_at: serverTimestamp(),
-    });
-  }
-  try {
-    await batch.commit();
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.PAYOUTS}/${payout.id}`);
-    }
-    throw err;
-  }
 
   await sendNotification({
     targetUid: payout.merchantId,
     targetRole: 'vendedor',
     eventKey: 'transferencia_comercio',
     title: 'Transferencia pagada',
-    body: `Pago completado (${payload.currency} ${payload.paidAmount.toFixed(2)}) Ref. ${payload.referenceNumber}. Comprobante disponible en Finanzas.`,
+    body: `Pago completado (${res.currency} ${res.paidAmount.toFixed(2)}) Ref. ${res.referenceNumber}. Comprobante disponible en Finanzas.`,
     linkModule: 'comercios',
     referenceId: payout.id,
-  });
-
-  await writeAuditLog({
-    actorName: admin.name,
-    actorRole: 'admin',
-    action: 'STORE_PAYOUT_PAID',
-    targetType: 'liquidacion',
-    targetId: payout.id,
-    details: `${payout.storeName} · ${payload.currency} ${payload.paidAmount} · Ref ${payload.referenceNumber}`,
   });
 }
 
@@ -6108,45 +6063,38 @@ export async function adminProcessRefund(
   },
   admin: { uid: string; name: string }
 ): Promise<void> {
-  if (payload.referenceNumber.trim().length < 4) throw new Error('Ingresa la referencia del reembolso.');
-  const receiptUrl = await uploadAsset(payload.receiptFile, admin.uid, 'comprobante');
-  try {
-    await updateDoc(doc(db, COLLECTIONS.REFUNDS, refund.id), {
-      estado: 'Reembolsado',
-      moneda: payload.currency,
-      monto_pagado: round2(payload.amountPaid),
-      tasa_bcv: payload.exchangeRate,
-      referencia_bancaria: payload.referenceNumber.trim().slice(0, 80),
-      fecha_reembolso: payload.refundDate.slice(0, 40),
-      comprobante_url: receiptUrl,
-      admin_uid: admin.uid,
-      admin_nombre: admin.name,
-      updated_at: serverTimestamp(),
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.REFUNDS}/${refund.id}`);
-    }
-    throw err;
+  const cleanRef = payload.referenceNumber.trim();
+  if (cleanRef.length < 4) throw new Error('Ingresa la referencia del reembolso.');
+  if (isStaticNoBackendHost()) {
+    throw new Error(
+      'Por seguridad, el procesamiento de reembolsos se realiza exclusivamente a través del backend seguro con Firebase Admin SDK.'
+    );
   }
+  const receiptUrl = await uploadAsset(payload.receiptFile, admin.uid, 'comprobante');
+  const res = await apiFetch<{
+    ok: boolean;
+    amountUsd: number;
+    currency: 'USD' | 'VES';
+    amountPaid: number;
+    referenceNumber: string;
+  }>(`/api/admin/refunds/${encodeURIComponent(refund.id)}/process`, {
+    method: 'POST',
+    body: JSON.stringify({
+      currency: payload.currency,
+      referenceNumber: cleanRef,
+      refundDate: payload.refundDate.slice(0, 40),
+      receiptUrl,
+    }),
+  });
 
   await sendNotification({
     targetUid: refund.buyerUid,
     targetRole: 'comprador',
     eventKey: 'reembolso_procesado',
     title: 'Reembolso procesado',
-    body: `Se procesó tu reembolso de $${refund.amountUsd.toFixed(2)} (${payload.currency} ${payload.amountPaid.toFixed(2)}) Ref. ${payload.referenceNumber}.`,
+    body: `Se procesó tu reembolso de $${res.amountUsd.toFixed(2)} (${res.currency} ${res.amountPaid.toFixed(2)}) Ref. ${res.referenceNumber}.`,
     linkModule: 'compradores',
     referenceId: refund.id,
-  });
-
-  await writeAuditLog({
-    actorName: admin.name,
-    actorRole: 'admin',
-    action: 'BUYER_REFUND_PROCESSED',
-    targetType: 'reembolso',
-    targetId: refund.id,
-    details: `${refund.buyerName} · Ref ${payload.referenceNumber}`,
   });
 }
 
@@ -8324,6 +8272,11 @@ function mapDespensaSaleDoc(id: string, data: Record<string, unknown>): Despensa
       ? { paymentMethodNote: data.metodo_pago_detalle }
       : {}),
     paymentVerified: Boolean(data.pago_verificado),
+    ...(data.origen_verificacion_pago === 'declaracion_vendedor_pos' || data.origen_verificacion_pago === 'pendiente'
+      ? { paymentVerificationOrigin: data.origen_verificacion_pago }
+      : {}),
+    ...(typeof data.verificacion_bancaria === 'boolean' ? { bankVerified: data.verificacion_bancaria } : {}),
+    ...(typeof data.verificacion_admin === 'boolean' ? { adminVerified: data.verificacion_admin } : {}),
     stockDeducted: Boolean(data.stock_descontado),
     ...(typeof data.comprador_confirmado === 'boolean' ? { buyerConfirmed: data.comprador_confirmado } : {}),
     ...(data.comprador_confirmado_at ? { buyerConfirmedAt: toIsoDate(data.comprador_confirmado_at) } : {}),
@@ -8466,6 +8419,9 @@ export async function createDespensaSale(payload: {
       paymentType: DespensaPaymentType;
       paymentMethodNote?: string;
       paymentVerified: boolean;
+      paymentVerificationOrigin?: 'declaracion_vendedor_pos' | 'pendiente';
+      bankVerified?: boolean;
+      adminVerified?: boolean;
       stockDeducted: boolean;
       sellerConfirmed?: boolean;
       status: DespensaSaleStatus;
@@ -8484,6 +8440,7 @@ export async function createDespensaSale(payload: {
       customerPhone: cleanCustomerPhone,
       paymentType: payload.paymentType,
       verifyPaymentNow: verifyNow,
+      sellerConfirmedInStorePayment: verifyNow,
       confirmFiadoNow: confirmFiado,
       ...(cleanMethodNote ? { paymentMethodNote: cleanMethodNote } : {}),
       ...(cleanNotes ? { notes: cleanNotes } : {}),
@@ -8505,6 +8462,9 @@ export async function createDespensaSale(payload: {
       paymentType: s.paymentType,
       ...(s.paymentMethodNote ? { paymentMethodNote: s.paymentMethodNote } : {}),
       paymentVerified: s.paymentVerified,
+      ...(s.paymentVerificationOrigin ? { paymentVerificationOrigin: s.paymentVerificationOrigin } : {}),
+      bankVerified: s.bankVerified === true,
+      adminVerified: s.adminVerified === true,
       stockDeducted: s.stockDeducted,
       ...(s.sellerConfirmed ? { sellerConfirmed: true, sellerConfirmedAt: nowIso } : {}),
       status: s.status,

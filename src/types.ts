@@ -992,6 +992,9 @@ export interface DespensaSaleRecord {
   paymentType: DespensaPaymentType;
   paymentMethodNote?: string;
   paymentVerified: boolean;
+  paymentVerificationOrigin?: 'declaracion_vendedor_pos' | 'pendiente';
+  bankVerified?: boolean;
+  adminVerified?: boolean;
   stockDeducted: boolean;
   buyerConfirmed?: boolean;
   buyerConfirmedAt?: string;

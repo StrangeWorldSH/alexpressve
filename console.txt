@@ -633,7 +633,9 @@ service cloud.firestore {
           'cliente_nombre', 'cliente_telefono', 'cliente_cedula', 'cliente_email',
           'requiere_entrega', 'direccion_entrega', 'ubicacion_lat', 'ubicacion_lng',
           'zona_delivery', 'entrega_estado', 'subtotal_productos_usd', 'costo_delivery_usd',
-          'tipo_pago', 'metodo_pago_detalle', 'pago_verificado', 'stock_descontado',
+          'tipo_pago', 'metodo_pago_detalle', 'pago_verificado',
+          'origen_verificacion_pago', 'verificacion_bancaria', 'verificacion_admin',
+          'stock_descontado',
           'comprador_confirmado', 'comprador_confirmado_at', 'vendedor_confirmado', 'vendedor_confirmado_at',
           'estado', 'items', 'total_unidades', 'total_usd', 'total_ves', 'tasa_bcv',
           'notas', 'evidencia_entrega_url', 'evidencia_entrega_tipo', 'evidencia_entrega_at', 'evidencia_entrega_notas',
@@ -659,6 +661,9 @@ service cloud.firestore {
         && data.tipo_pago in ['pago_tienda', 'fiado']
         && (!('metodo_pago_detalle' in data) || (data.metodo_pago_detalle is string && data.metodo_pago_detalle.size() <= 80))
         && data.pago_verificado is bool
+        && (!('origen_verificacion_pago' in data) || data.origen_verificacion_pago in ['declaracion_vendedor_pos', 'pendiente'])
+        && (!('verificacion_bancaria' in data) || data.verificacion_bancaria == false)
+        && (!('verificacion_admin' in data) || data.verificacion_admin == false)
         && data.stock_descontado is bool
         && (!('comprador_confirmado' in data) || data.comprador_confirmado is bool)
         && (!('comprador_confirmado_at' in data) || data.comprador_confirmado_at is timestamp || (data.comprador_confirmado_at is string && data.comprador_confirmado_at.size() <= 50))
@@ -1487,16 +1492,13 @@ service cloud.firestore {
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && (
-          (
-            existing().comprador_uid == request.auth.uid
-            && existing().estado_pago in ['pending_proof', 'rejected']
-            && incoming().estado_pago == 'submitted'
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'metodo_pago', 'banco_origen', 'referencia_pago', 'fecha_hora_pago',
-              'comprobante_url', 'estado_pago', 'motivo_rechazo_pago', 'updated_at'
-            ])
-          ) ||
-          isAdmin()
+          existing().comprador_uid == request.auth.uid
+          && existing().estado_pago in ['pending_proof', 'rejected']
+          && incoming().estado_pago == 'submitted'
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'metodo_pago', 'banco_origen', 'referencia_pago', 'fecha_hora_pago',
+            'comprobante_url', 'estado_pago', 'motivo_rechazo_pago', 'updated_at'
+          ])
         );
       allow delete: if false;
     }
@@ -1574,47 +1576,23 @@ service cloud.firestore {
                 && incoming().diff(existing()).affectedKeys().hasOnly(['resenado', 'updated_at'])
               )
             )
-          ) ||
-          isAdmin()
+          )
         );
       allow delete: if false;
     }
 
-    // 7. Store Payouts (liquidaciones_tiendas) - Admin write ONLY, Seller read ONLY
+    // 7. Store Payouts (liquidaciones_tiendas) — Backend Admin SDK exclusive (no direct client writes)
     match /liquidaciones_tiendas/{payoutId} {
       allow get: if isSignedIn() && isValidId(payoutId) && (existing().vendedor_uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin());
-      allow create: if isAdmin()
-        && isValidId(payoutId)
-        && isValidPayout(incoming())
-        && incoming().created_at == request.time
-        && incoming().updated_at == request.time;
-      allow update: if isAdmin()
-        && isValidId(payoutId)
-        && isValidPayout(incoming())
-        && incoming().vendedor_uid == existing().vendedor_uid
-        && incoming().created_at == existing().created_at
-        && incoming().updated_at == request.time;
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
-    // 8. Refunds (reembolsos_alexpress) — Admin write ONLY
+    // 8. Refunds (reembolsos_alexpress) — Backend Admin SDK exclusive (no direct client writes)
     match /reembolsos_alexpress/{refundId} {
       allow get: if isSignedIn() && isValidId(refundId) && (existing().comprador_uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || isAdmin());
-      allow create: if isAdmin()
-        && isValidId(refundId)
-        && isValidRefund(incoming())
-        && incoming().estado == 'Pendiente'
-        && incoming().created_at == request.time
-        && incoming().updated_at == request.time;
-      allow update: if isAdmin()
-        && isValidId(refundId)
-        && isValidRefund(incoming())
-        && incoming().comprador_uid == existing().comprador_uid
-        && incoming().created_at == existing().created_at
-        && incoming().updated_at == request.time;
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     // 9. Verified Reviews & No-Delivery Store Ratings (resenas_alexpress)
@@ -1901,6 +1879,9 @@ service cloud.firestore {
         && existing().get('requiere_entrega', false) == true
         && incoming().vendedor_uid == existing().vendedor_uid
         && incoming().pago_verificado == existing().pago_verificado
+        && incoming().get('origen_verificacion_pago', '') == existing().get('origen_verificacion_pago', '')
+        && incoming().get('verificacion_bancaria', false) == existing().get('verificacion_bancaria', false)
+        && incoming().get('verificacion_admin', false) == existing().get('verificacion_admin', false)
         && incoming().stock_descontado == existing().stock_descontado
         && incoming().estado == existing().estado
         && incoming().total_usd == existing().total_usd

@@ -2,8 +2,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import {
+  executeAdminConfirmStorePayoutTransaction,
+  executeAdminProcessRefundTransaction,
+  executeAdminStartStorePayoutTransaction,
+  executeConfirmDespensaStockTransaction,
   executeCreateDespensaSaleTransaction,
   executeVerifyDespensaPaymentTransaction,
+  scopeDespensaIdempotencyDocId,
 } from '../server/securityRoutes.ts';
 import {
   deriveIdentityHmacKey,
@@ -12,8 +17,10 @@ import {
   IDENTITIES_COLLECTION,
   IDENTITY_AUDIT_COLLECTION,
   normalizeIdentityDocument,
+  validateIdentityHmacSecret,
   type RegistrationDbAdapter,
 } from '../server/registration.ts';
+import { isAdminClaimOrBootstrap, isFirebaseAdminReady } from '../server/firebaseAdmin.ts';
 
 import { computeSeniatCheckDigit } from '../server/fiscal.ts';
 
@@ -398,23 +405,48 @@ test('Despensa hardening: blocks ID reuse, divergent items, financial/state tamp
   assert.equal(secondIdem.idempotentReplay, true);
   assert.equal(secondIdem.saleId, firstIdem.saleId);
   assert.equal(db.store.get('productos_alexpress/prod_a1')?.stock, 6);
+  // Seller verifyPaymentNow MUST explicitly declare provenance as seller POS declaration, NOT bank/admin verified
+  assert.equal(firstIdem.sale.paymentVerified, true);
+  assert.equal(firstIdem.sale.paymentVerificationOrigin, 'declaracion_vendedor_pos');
+  assert.equal(firstIdem.sale.bankVerified, false);
+  assert.equal(firstIdem.sale.adminVerified, false);
 
-  // Another merchant reusing same idempotencyKey MUST be rejected with 409
-  await assert.rejects(
-    () =>
-      executeCreateDespensaSaleTransaction(db as never, {
-        merchantUid: 'merch_b',
-        actorEmail: 'b@example.com',
-        exchangeRateUsd: 50,
-        customerName: 'Intruso',
-        customerPhone: '04120000088',
-        paymentType: 'pago_tienda',
-        verifyPaymentNow: true,
-        idempotencyKey: 'despensa_retry_key_1234',
-        items: [{ productId: 'prod_b1', quantity: 1 }],
-      }),
-    /otro comercio/i
+  // Another merchant using the EXACT SAME idempotencyKey MUST NOT collide (isolated per merchantUid!)
+  assert.notEqual(
+    scopeDespensaIdempotencyDocId('merch_a', 'despensa_retry_key_1234'),
+    scopeDespensaIdempotencyDocId('merch_b', 'despensa_retry_key_1234')
   );
+  const merchBSameKey = await executeCreateDespensaSaleTransaction(db as never, {
+    merchantUid: 'merch_b',
+    actorEmail: 'b@example.com',
+    exchangeRateUsd: 50,
+    customerName: 'Cliente B',
+    customerPhone: '04120000088',
+    paymentType: 'pago_tienda',
+    verifyPaymentNow: true,
+    idempotencyKey: 'despensa_retry_key_1234',
+    items: [{ productId: 'prod_b1', quantity: 1 }],
+  });
+  assert.equal(merchBSameKey.idempotentReplay, false);
+  assert.notEqual(merchBSameKey.saleId, firstIdem.saleId);
+  assert.equal(db.store.get('productos_alexpress/prod_b1')?.stock, 4);
+  assert.equal(db.store.get('productos_alexpress/prod_a1')?.stock, 6);
+
+  // Replaying merch_b with the same key returns merch_b's own saleId without re-deducting
+  const merchBReplay = await executeCreateDespensaSaleTransaction(db as never, {
+    merchantUid: 'merch_b',
+    actorEmail: 'b@example.com',
+    exchangeRateUsd: 50,
+    customerName: 'Cliente B',
+    customerPhone: '04120000088',
+    paymentType: 'pago_tienda',
+    verifyPaymentNow: true,
+    idempotencyKey: 'despensa_retry_key_1234',
+    items: [{ productId: 'prod_b1', quantity: 1 }],
+  });
+  assert.equal(merchBReplay.idempotentReplay, true);
+  assert.equal(merchBReplay.saleId, merchBSameKey.saleId);
+  assert.equal(db.store.get('productos_alexpress/prod_b1')?.stock, 4);
 
   // Suspended merchant cannot verify pending payment
   db.store.set('ventas_despensa/susp_sale', {
@@ -431,6 +463,81 @@ test('Despensa hardening: blocks ID reuse, divergent items, financial/state tamp
         actorEmail: 's@example.com',
       }),
     /suspendida/i
+  );
+
+  // Active merchant verifying pending payment gets seller POS provenance (not bank/admin verified)
+  const rPendingVerify = await executeCreateDespensaSaleTransaction(db as never, {
+    merchantUid: 'merch_a',
+    actorEmail: 'a@example.com',
+    exchangeRateUsd: 50,
+    customerName: 'Cliente Pendiente',
+    customerPhone: '04125550011',
+    paymentType: 'pago_tienda',
+    verifyPaymentNow: false,
+    items: [{ productId: 'prod_a1', quantity: 1 }],
+  });
+  assert.equal(rPendingVerify.sale.paymentVerificationOrigin, 'pendiente');
+  assert.equal(rPendingVerify.sale.bankVerified, false);
+  assert.equal(rPendingVerify.sale.adminVerified, false);
+
+  const verifyRes = await executeVerifyDespensaPaymentTransaction(db as never, {
+    saleId: rPendingVerify.saleId,
+    merchantUid: 'merch_a',
+    actorEmail: 'a@example.com',
+    paymentMethodNote: 'Efectivo en caja',
+  });
+  assert.equal(verifyRes.paymentVerificationOrigin, 'declaracion_vendedor_pos');
+  assert.equal(verifyRes.bankVerified, false);
+  assert.equal(verifyRes.adminVerified, false);
+  assert.equal(db.store.get('productos_alexpress/prod_a1')?.stock, 5);
+  const verifiedDoc = db.store.get(`ventas_despensa/${rPendingVerify.saleId}`);
+  assert.equal(verifiedDoc?.origen_verificacion_pago, 'declaracion_vendedor_pos');
+  assert.equal(verifiedDoc?.verificacion_bancaria, false);
+  assert.equal(verifiedDoc?.verificacion_admin, false);
+  // Double verify MUST be rejected with 409
+  await assert.rejects(
+    () =>
+      executeVerifyDespensaPaymentTransaction(db as never, {
+        saleId: rPendingVerify.saleId,
+        merchantUid: 'merch_a',
+        actorEmail: 'a@example.com',
+      }),
+    /ya fue verificado/i
+  );
+
+  // executeConfirmDespensaStockTransaction rejects float quantities and cross-merchant product ownership
+  db.store.set('ventas_despensa/fiado_float', {
+    vendedor_uid: 'merch_a',
+    comprador_uid: 'buyer_1',
+    stock_descontado: false,
+    items: [{ productId: 'prod_a1', quantity: 1.5 }],
+  });
+  await assert.rejects(
+    () =>
+      executeConfirmDespensaStockTransaction(db as never, {
+        saleId: 'fiado_float',
+        actorUid: 'merch_a',
+        actorEmail: 'a@example.com',
+        actorKind: 'vendedor',
+      }),
+    /inválidas/i
+  );
+
+  db.store.set('ventas_despensa/fiado_cross', {
+    vendedor_uid: 'merch_a',
+    comprador_uid: 'buyer_1',
+    stock_descontado: false,
+    items: [{ productId: 'prod_b1', quantity: 1 }],
+  });
+  await assert.rejects(
+    () =>
+      executeConfirmDespensaStockTransaction(db as never, {
+        saleId: 'fiado_cross',
+        actorUid: 'merch_a',
+        actorEmail: 'a@example.com',
+        actorKind: 'vendedor',
+      }),
+    /no pertenece al comercio/i
   );
 });
 
@@ -649,3 +756,308 @@ test('Geo-blocking by IP/country is completely removed while Turnstile, SSRF, ru
   assert.equal(despensaBlock[0].includes('allow delete: if false;'), true);
   assert.equal(despensaBlock[0].includes('incoming().pago_verificado == existing().pago_verificado'), true);
 });
+
+// =========================================================================
+// 4. PHASE 6 AUDIT CLOSURE: PAYOUTS, REFUNDS, RULES, STORAGE, FAIL-CLOSED
+// =========================================================================
+
+test('Admin payouts & refunds run atomically via server math, block cross-store/tampering/double-execution, and write server audit logs', async () => {
+  const db = makeSerializedFirestoreDb();
+  const VALID_RECEIPT_URL = 'https://res.cloudinary.com/demo/image/upload/v1/comprobante.png';
+
+  db.store.set('comercios_alexpress/merch_1', {
+    nombre_tienda: 'Tienda Uno',
+    banco_receptor: 'Banesco',
+    telefono_pago: '04141234567',
+    cedula_titular_pago: 'J-41234567-8',
+  });
+  db.store.set('comercios_alexpress/merch_nobank', {
+    nombre_tienda: 'Tienda Sin Banco',
+  });
+  db.store.set('subpedidos_alexpress/sub_ok_1', {
+    vendedor_uid: 'merch_1',
+    estado_liquidacion: 'Disponible para transferencia',
+    subtotal_productos_usd: 100,
+    comision_alexpress_usd: 20,
+    ganancia_tienda_usd: 80,
+    costo_delivery_usd: 5,
+  });
+  db.store.set('subpedidos_alexpress/sub_ok_2', {
+    vendedor_uid: 'merch_1',
+    estado_liquidacion: 'Disponible para transferencia',
+    subtotal_productos_usd: 50,
+    comision_alexpress_usd: 10,
+    ganancia_tienda_usd: 40,
+    costo_delivery_usd: 0,
+  });
+  db.store.set('subpedidos_alexpress/sub_other_store', {
+    vendedor_uid: 'merch_other',
+    estado_liquidacion: 'Disponible para transferencia',
+    subtotal_productos_usd: 40,
+    comision_alexpress_usd: 8,
+    ganancia_tienda_usd: 32,
+    costo_delivery_usd: 0,
+  });
+
+  // Cross-store suborder MUST be rejected (403)
+  await assert.rejects(
+    () =>
+      executeAdminStartStorePayoutTransaction(db as never, {
+        merchantId: 'merch_1',
+        subOrderIds: ['sub_ok_1', 'sub_other_store'],
+        exchangeRateUsd: 60,
+        actorUid: 'admin_1',
+        actorEmail: 'admin@example.com',
+        actorRole: 'admin',
+      }),
+    /no pertenece al comercio/i
+  );
+
+  // Merchant missing bank details MUST be rejected (409)
+  await assert.rejects(
+    () =>
+      executeAdminStartStorePayoutTransaction(db as never, {
+        merchantId: 'merch_nobank',
+        subOrderIds: ['sub_ok_1'],
+        exchangeRateUsd: 60,
+        actorUid: 'admin_1',
+        actorEmail: 'admin@example.com',
+        actorRole: 'admin',
+      }),
+    /datos bancarios/i
+  );
+
+  // Authoritative payout start computes exact server totals: (80+5) + (40+0) = $125.00 -> Bs 7500.00 @ 60
+  const started = await executeAdminStartStorePayoutTransaction(db as never, {
+    merchantId: 'merch_1',
+    subOrderIds: ['sub_ok_1', 'sub_ok_2'],
+    exchangeRateUsd: 60,
+    actorUid: 'admin_1',
+    actorEmail: 'admin@example.com',
+    actorRole: 'admin',
+  });
+  assert.equal(started.totalTransferUsd, 125);
+  assert.equal(started.amountVes, 7500);
+  assert.equal(db.store.get('subpedidos_alexpress/sub_ok_1')?.estado_liquidacion, 'Transferencia en proceso');
+  assert.equal(db.store.get('subpedidos_alexpress/sub_ok_1')?.liquidacion_id, started.payoutId);
+
+  // Double payout start on same suborders MUST be blocked (409)
+  await assert.rejects(
+    () =>
+      executeAdminStartStorePayoutTransaction(db as never, {
+        merchantId: 'merch_1',
+        subOrderIds: ['sub_ok_1'],
+        exchangeRateUsd: 60,
+        actorUid: 'admin_1',
+        actorEmail: 'admin@example.com',
+        actorRole: 'admin',
+      }),
+    /ya no está disponible|ya está asociado/i
+  );
+
+  // Invalid receipt URL rejected on confirm
+  await assert.rejects(
+    () =>
+      executeAdminConfirmStorePayoutTransaction(db as never, {
+        payoutId: started.payoutId,
+        currency: 'VES',
+        exchangeRateUsd: 62,
+        referenceNumber: 'REF-123456',
+        transferDate: '2026-12-24',
+        receiptUrl: 'https://evil.example.com/fake.png',
+        actorUid: 'admin_1',
+        actorEmail: 'admin@example.com',
+        actorRole: 'admin',
+      }),
+    /Comprobante bancario inválido/i
+  );
+
+  // Authoritative confirm computes exact VES paidAmount from server rate 62 -> 125 * 62 = 7750
+  const confirmed = await executeAdminConfirmStorePayoutTransaction(db as never, {
+    payoutId: started.payoutId,
+    currency: 'VES',
+    exchangeRateUsd: 62,
+    referenceNumber: 'REF-123456',
+    transferDate: '2026-12-24',
+    receiptUrl: VALID_RECEIPT_URL,
+    actorUid: 'admin_1',
+    actorEmail: 'admin@example.com',
+    actorRole: 'admin',
+  });
+  assert.equal(confirmed.paidAmount, 7750);
+  assert.equal(db.store.get('subpedidos_alexpress/sub_ok_1')?.estado_liquidacion, 'Pagado');
+  assert.equal(db.store.get('subpedidos_alexpress/sub_ok_2')?.estado_liquidacion, 'Pagado');
+
+  // Double payout confirmation MUST be rejected (409)
+  await assert.rejects(
+    () =>
+      executeAdminConfirmStorePayoutTransaction(db as never, {
+        payoutId: started.payoutId,
+        currency: 'VES',
+        exchangeRateUsd: 62,
+        referenceNumber: 'REF-999999',
+        transferDate: '2026-12-24',
+        receiptUrl: VALID_RECEIPT_URL,
+        actorUid: 'admin_1',
+        actorEmail: 'admin@example.com',
+        actorRole: 'admin',
+      }),
+    /ya fue confirmada como Pagado/i
+  );
+
+  // Refund processing computes server amount and blocks double refund
+  db.store.set('reembolsos_alexpress/ref_1', {
+    comprador_uid: 'buyer_1',
+    comprador_nombre: 'Ana Ruiz',
+    monto_usd: 30,
+    estado: 'Pendiente',
+  });
+  const refunded = await executeAdminProcessRefundTransaction(db as never, {
+    refundId: 'ref_1',
+    currency: 'VES',
+    exchangeRateUsd: 60,
+    referenceNumber: 'REEMB-777888',
+    refundDate: '2026-12-24',
+    receiptUrl: VALID_RECEIPT_URL,
+    actorUid: 'admin_1',
+    actorEmail: 'admin@example.com',
+    actorRole: 'admin',
+  });
+  assert.equal(refunded.amountPaid, 1800);
+  assert.equal(db.store.get('reembolsos_alexpress/ref_1')?.estado, 'Reembolsado');
+
+  await assert.rejects(
+    () =>
+      executeAdminProcessRefundTransaction(db as never, {
+        refundId: 'ref_1',
+        currency: 'USD',
+        exchangeRateUsd: 60,
+        referenceNumber: 'REEMB-DUPE',
+        refundDate: '2026-12-24',
+        receiptUrl: VALID_RECEIPT_URL,
+        actorUid: 'admin_1',
+        actorEmail: 'admin@example.com',
+        actorRole: 'admin',
+      }),
+    /ya fue procesado previamente/i
+  );
+
+  // Server audit logs must exist for payout start, payout confirm, and refund process
+  const serverAudits = Array.from(db.store.entries())
+    .filter(([k]) => k.startsWith('audit_logs/'))
+    .map(([, v]) => v);
+  assert.equal(serverAudits.some((a) => a.accion === 'STORE_PAYOUT_STARTED_SERVIDOR' && a.origen === 'backend_transaccion'), true);
+  assert.equal(serverAudits.some((a) => a.accion === 'STORE_PAYOUT_PAID_SERVIDOR' && a.origen === 'backend_transaccion'), true);
+  assert.equal(serverAudits.some((a) => a.accion === 'BUYER_REFUND_PROCESSED_SERVIDOR' && a.origen === 'backend_transaccion'), true);
+});
+
+test('Rules lock unauthorized direct writes, prevent receipt/proof overwrite or delete, and fail-closed checks reject fake admins, missing creds, and weak secrets', () => {
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  const storageRules = fs.readFileSync('storage.rules', 'utf8');
+
+  // Firestore locks on payouts, refunds, audit_logs, despensa, idempotency, identities
+  const payoutBlock = rules.match(/match \/liquidaciones_tiendas\/\{payoutId\}[\s\S]*?\}/);
+  const refundBlock = rules.match(/match \/reembolsos_alexpress\/\{refundId\}[\s\S]*?\}/);
+  assert.ok(payoutBlock && payoutBlock[0].includes('allow create, update, delete: if false;'));
+  assert.ok(refundBlock && refundBlock[0].includes('allow create, update, delete: if false;'));
+
+  const masterBlock = rules.match(/match \/compras_generales\/\{purchaseId\}[\s\S]*?allow delete: if false;/);
+  const subBlock = rules.match(/match \/subpedidos_alexpress\/\{subOrderId\}[\s\S]*?allow delete: if false;/);
+  assert.ok(masterBlock, 'compras_generales block must exist');
+  assert.ok(subBlock, 'subpedidos_alexpress block must exist');
+  const masterUpdate = masterBlock[0].split('allow update:')[1] || '';
+  const subUpdate = subBlock[0].split('allow update:')[1] || '';
+  assert.equal(masterUpdate.includes('isAdmin()'), false, 'compras_generales allow update must not have isAdmin() bypass');
+  assert.equal(subUpdate.includes('isAdmin()'), false, 'subpedidos_alexpress allow update must not have isAdmin() bypass');
+
+  assert.equal(rules.includes('match /idempotencias_despensa/{idemId}'), true);
+  assert.equal(rules.includes('match /audit_logs/{logId}'), true);
+
+  // Storage rules: receipts & delivery proofs cannot be overwritten or deleted
+  const compIdx = storageRules.indexOf('match /comprobantes/');
+  const entIdx = storageRules.indexOf('match /entregas/');
+  assert.ok(compIdx !== -1, 'comprobantes storage block must exist');
+  assert.ok(entIdx !== -1, 'entregas storage block must exist');
+  const compSlice = storageRules.slice(compIdx, compIdx + 700);
+  const entSlice = storageRules.slice(entIdx, entIdx + 700);
+  assert.ok(compSlice.includes('resource == null') && compSlice.includes('allow update, delete: if false;'));
+  assert.ok(entSlice.includes('resource == null') && entSlice.includes('allow update, delete: if false;'));
+
+  // Fake/unverified admin claims MUST be rejected (bootstrap email requires emailVerified: true)
+  assert.equal(isAdminClaimOrBootstrap({ email: 'attacker@example.com' }), false);
+  assert.equal(isAdminClaimOrBootstrap({ email: 'attacker@example.com', admin: 'true' }), false);
+  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: false }), false);
+  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: true }), true);
+
+  // Missing Firebase Admin readiness conditions MUST fail closed
+  const fakeApp = { options: { projectId: 'marketplaceomnicanal' } } as never;
+  const fakeDb = {} as never;
+  const fakeAuth = {} as never;
+  assert.equal(
+    isFirebaseAdminReady({
+      app: fakeApp,
+      configured: false,
+      projectMatched: true,
+      databaseConfigured: true,
+      db: fakeDb,
+      auth: fakeAuth,
+      expectedProjectId: 'marketplaceomnicanal',
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      app: fakeApp,
+      configured: true,
+      projectMatched: false,
+      databaseConfigured: true,
+      db: fakeDb,
+      auth: fakeAuth,
+      expectedProjectId: 'marketplaceomnicanal',
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      app: fakeApp,
+      configured: true,
+      projectMatched: true,
+      databaseConfigured: false,
+      db: fakeDb,
+      auth: fakeAuth,
+      expectedProjectId: 'marketplaceomnicanal',
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      app: fakeApp,
+      configured: true,
+      projectMatched: true,
+      databaseConfigured: true,
+      db: null,
+      auth: fakeAuth,
+      expectedProjectId: 'marketplaceomnicanal',
+    }),
+    false
+  );
+  assert.equal(
+    isFirebaseAdminReady({
+      app: fakeApp,
+      configured: true,
+      projectMatched: true,
+      databaseConfigured: true,
+      db: fakeDb,
+      auth: fakeAuth,
+      expectedProjectId: 'marketplaceomnicanal',
+    }),
+    true
+  );
+
+  // Missing or weak IDENTITY_HMAC_SECRET MUST fail closed
+  assert.equal(validateIdentityHmacSecret('').ok, false);
+  assert.equal(validateIdentityHmacSecret('short-secret').ok, false);
+  assert.equal(validateIdentityHmacSecret('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa').ok, false);
+  assert.equal(validateIdentityHmacSecret('changeme-example-secret-1234567890-abcdef').ok, false);
+});
+
