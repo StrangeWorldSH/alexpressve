@@ -3732,6 +3732,264 @@ export async function executeAdminReviewMerchantVerificationTransaction(
   });
 }
 
+export async function executeAdminSuspendBuyerTransaction(
+  db: Firestore,
+  params: {
+    buyerId: string;
+    reason: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanBuyerId = String(params.buyerId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanBuyerId)) {
+    throw httpError('Identificador de comprador inválido.', 400);
+  }
+  const cleanReason = String(params.reason || '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .trim()
+    .slice(0, 250);
+  if (cleanReason.length < 4) {
+    throw httpError('Indica un motivo válido de suspensión (mínimo 4 caracteres).', 400);
+  }
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+
+  return db.runTransaction(async (tx) => {
+    const buyerRef = db.collection('compradores_alexpress').doc(cleanBuyerId);
+    const buyerSnap = await tx.get(buyerRef);
+    if (!buyerSnap.exists) {
+      throw httpError('El comprador no existe.', 404);
+    }
+    const bd = buyerSnap.data() || {};
+    if (bd.cuenta_suspendida === true) {
+      throw httpError('La cuenta del comprador ya se encuentra suspendida.', 409);
+    }
+    const buyerName = String(bd.nombre_completo || 'Comprador').trim().slice(0, 120);
+
+    tx.update(buyerRef, {
+      cuenta_suspendida: true,
+      suspension_motivo: cleanReason,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    writeServerNotification(tx, db, {
+      targetUid: cleanBuyerId,
+      targetRole: 'comprador',
+      eventKey: 'registro_aprobado_rechazado',
+      title: 'Cuenta de comprador suspendida',
+      body: `Tu cuenta fue suspendida por administración (${cleanReason}). Puedes comunicarte con soporte para solicitar revisión.`,
+      linkModule: 'compradores',
+      referenceId: cleanBuyerId,
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: 'BUYER_SUSPENDED_SERVIDOR',
+      targetType: 'compradores_alexpress',
+      targetId: cleanBuyerId,
+      details: `${buyerName} · ${cleanReason}`,
+    });
+
+    return { ok: true as const, buyerId: cleanBuyerId, suspended: true, reason: cleanReason };
+  });
+}
+
+export async function executeAdminUnsuspendBuyerTransaction(
+  db: Firestore,
+  params: {
+    buyerId: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanBuyerId = String(params.buyerId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanBuyerId)) {
+    throw httpError('Identificador de comprador inválido.', 400);
+  }
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+
+  return db.runTransaction(async (tx) => {
+    const buyerRef = db.collection('compradores_alexpress').doc(cleanBuyerId);
+    const buyerSnap = await tx.get(buyerRef);
+    if (!buyerSnap.exists) {
+      throw httpError('El comprador no existe.', 404);
+    }
+    const bd = buyerSnap.data() || {};
+    if (bd.cuenta_suspendida !== true) {
+      throw httpError('La cuenta del comprador no está suspendida actualmente.', 409);
+    }
+    const buyerName = String(bd.nombre_completo || 'Comprador').trim().slice(0, 120);
+
+    tx.update(buyerRef, {
+      cuenta_suspendida: false,
+      suspension_motivo: '',
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    writeServerNotification(tx, db, {
+      targetUid: cleanBuyerId,
+      targetRole: 'comprador',
+      eventKey: 'registro_aprobado_rechazado',
+      title: 'Cuenta de comprador reactivada',
+      body: 'Administración levantó la suspensión de tu cuenta. Ya puedes comprar nuevamente en AlExpressVE.',
+      linkModule: 'compradores',
+      referenceId: cleanBuyerId,
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: 'BUYER_UNSUSPENDED_SERVIDOR',
+      targetType: 'compradores_alexpress',
+      targetId: cleanBuyerId,
+      details: `${buyerName} reactivado por administración`,
+    });
+
+    return { ok: true as const, buyerId: cleanBuyerId, suspended: false };
+  });
+}
+
+export async function executeAdminReviewBuyerKycTransaction(
+  db: Firestore,
+  params: {
+    buyerId: string;
+    sessionId: string;
+    decision: 'approved' | 'rejected';
+    reason: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const cleanBuyerId = String(params.buyerId || '').trim();
+  const cleanSessionId = String(params.sessionId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanBuyerId) || !/^[a-zA-Z0-9_-]{4,128}$/.test(cleanSessionId)) {
+    throw httpError('Identificador de comprador o sesión KYC inválido.', 400);
+  }
+  if (params.decision !== 'approved' && params.decision !== 'rejected') {
+    throw httpError('decision debe ser approved o rejected.', 400);
+  }
+  const cleanReason = String(params.reason || '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 300);
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+  const nowIso = new Date().toISOString();
+
+  return db.runTransaction(async (tx) => {
+    const sesRef = db.collection('biometria_verificaciones').doc(cleanSessionId);
+    const buyerRef = db.collection('compradores_alexpress').doc(cleanBuyerId);
+    const [sesSnap, buyerSnap] = await Promise.all([tx.get(sesRef), tx.get(buyerRef)]);
+    if (!sesSnap.exists) {
+      throw httpError('La sesión de verificación KYC no existe.', 404);
+    }
+    if (!buyerSnap.exists) {
+      throw httpError('El comprador no existe.', 404);
+    }
+    const sd = sesSnap.data() || {};
+    if (String(sd.comprador_uid || '').trim() !== cleanBuyerId) {
+      throw httpError('La sesión KYC no pertenece al comprador indicado.', 409);
+    }
+
+    tx.update(sesRef, {
+      estado: params.decision,
+      revisado_por_uid: params.actorUid,
+      revisado_por_nombre: actorLabel,
+      nota_revision: cleanReason,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    tx.update(buyerRef, {
+      kyc_estado: params.decision,
+      kyc_resumen:
+        params.decision === 'approved'
+          ? `Aprobado manualmente por ${actorLabel}`.slice(0, 290)
+          : `Rechazado por ${actorLabel}: ${cleanReason}`.slice(0, 290),
+      kyc_motivo_rechazo: params.decision === 'rejected' ? cleanReason : '',
+      kyc_updated_at: nowIso,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    writeServerNotification(tx, db, {
+      targetUid: cleanBuyerId,
+      targetRole: 'comprador',
+      eventKey: 'verificacion_identidad',
+      title: params.decision === 'approved' ? 'Identidad verificada' : 'Verificación KYC rechazada',
+      body:
+        params.decision === 'approved'
+          ? 'Tu identidad fue aprobada. Ya puedes explorar tiendas y comprar en AlExpressVE.'
+          : `Tu verificación necesita correcciones: ${cleanReason || 'Vuelve a intentar.'}`,
+      linkModule: 'compradores',
+      referenceId: cleanSessionId,
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: params.decision === 'approved' ? 'BUYER_KYC_APPROVED_SERVIDOR' : 'BUYER_KYC_REJECTED_SERVIDOR',
+      targetType: 'compradores_alexpress',
+      targetId: cleanBuyerId,
+      details: `${cleanSessionId} · ${cleanReason || params.decision}`,
+    });
+
+    return { ok: true as const, buyerId: cleanBuyerId, sessionId: cleanSessionId, decision: params.decision };
+  });
+}
+
+export async function executeAdminSaveExchangeRateConfigTransaction(
+  db: Firestore,
+  params: {
+    mode: unknown;
+    manualRate: unknown;
+    sourceLabel: unknown;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  if (params.mode !== 'bcv_auto' && params.mode !== 'manual_admin') {
+    throw httpError('Modo de tasa inválido (solo bcv_auto o manual_admin).', 400);
+  }
+  const rateVal = Number(params.manualRate ?? 0);
+  if (params.mode === 'manual_admin' && (!Number.isFinite(rateVal) || rateVal <= 0 || rateVal > 1_000_000)) {
+    throw httpError('Ingresa una tasa manual válida mayor a 0 VES/USD.', 400);
+  }
+  const safeRate = Number.isFinite(rateVal) && rateVal > 0 ? round2(rateVal) : 0;
+  const cleanSource =
+    String(params.sourceLabel || '')
+      .replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .trim()
+      .slice(0, 80) || 'Ajuste Manual AlExpressVE';
+  const actorLabel = params.actorEmail.slice(0, 120) || 'Administración';
+
+  return db.runTransaction(async (tx) => {
+    const cfgRef = db.collection('configuracion_alexpress').doc('tasa_cambio');
+    tx.set(cfgRef, {
+      modo: params.mode,
+      tasa_manual: safeRate,
+      fuente: cleanSource,
+      actualizado_por_uid: params.actorUid,
+      actualizado_por_nombre: actorLabel,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    writeServerAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: actorLabel,
+      actorRole: params.actorRole,
+      action: 'EXCHANGE_RATE_CONFIG_UPDATED_SERVIDOR',
+      targetType: 'configuracion_alexpress',
+      targetId: 'tasa_cambio',
+      details: `modo=${params.mode} · tasa_manual=${safeRate.toFixed(2)} · fuente=${cleanSource}`,
+    });
+
+    return { ok: true as const, mode: params.mode, manualRate: safeRate, sourceLabel: cleanSource };
+  });
+}
+
 export function registerPhase2SecurityRoutes(deps: {
   app: Express;
   requireFirebaseAuth: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void>;
@@ -4606,6 +4864,95 @@ export function registerPhase2SecurityRoutes(deps: {
     } catch (err) {
       const e = err as HttpStatusError;
       res.status(e.status || 500).json({ error: e.message || 'No se pudo revisar la verificación del comercio.' });
+    }
+  });
+
+  // 23) Admin-only suspend buyer
+  app.post('/api/admin/buyers/:buyerId/suspend', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const buyerId = String(req.params.buyerId || '').trim();
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+    try {
+      const outcome = await executeAdminSuspendBuyerTransaction(db, {
+        buyerId,
+        reason,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo suspender la cuenta del comprador.' });
+    }
+  });
+
+  // 24) Admin-only unsuspend buyer
+  app.post('/api/admin/buyers/:buyerId/unsuspend', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const buyerId = String(req.params.buyerId || '').trim();
+    try {
+      const outcome = await executeAdminUnsuspendBuyerTransaction(db, {
+        buyerId,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo reactivar la cuenta del comprador.' });
+    }
+  });
+
+  // 25) Admin-only buyer KYC review
+  app.post('/api/admin/buyers/:buyerId/kyc/review', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const buyerId = String(req.params.buyerId || '').trim();
+    const sessionId = typeof req.body?.sessionId === 'string' ? req.body.sessionId : '';
+    const decision = req.body?.decision;
+    if (decision !== 'approved' && decision !== 'rejected') {
+      res.status(400).json({ error: 'decision debe ser approved o rejected.' });
+      return;
+    }
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+    try {
+      const outcome = await executeAdminReviewBuyerKycTransaction(db, {
+        buyerId,
+        sessionId,
+        decision,
+        reason,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo revisar la verificación KYC del comprador.' });
+    }
+  });
+
+  // 26) Admin-only exchange rate configuration
+  app.post('/api/admin/config/exchange-rate', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    try {
+      const outcome = await executeAdminSaveExchangeRateConfigTransaction(db, {
+        mode: req.body?.mode,
+        manualRate: req.body?.manualRate,
+        sourceLabel: req.body?.sourceLabel,
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo actualizar la configuración de tasa de cambio.' });
     }
   });
 }

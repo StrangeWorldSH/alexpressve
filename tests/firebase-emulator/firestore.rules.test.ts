@@ -307,7 +307,7 @@ test('merchant_b cannot modify merchant_a product; merchant_a cannot manipulate 
   );
 
   // Admin direct client stock/disponible mutations MUST also fail (backend Admin SDK exclusive)
-  const adminDb = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+  const adminDb = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
   await assertFails(
     updateDoc(doc(adminDb, 'productos_alexpress', 'prod_a'), {
       stock: 999,
@@ -419,7 +419,7 @@ test('legacy raffle collections are completely inaccessible from clients via def
   const unauth = testEnv.unauthenticatedContext().firestore();
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
   const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
-  const adminClaim = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+  const adminClaim = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
 
   // Client reads denied across all roles (historical data preserved untouched in Firestore)
   await assertFails(getDoc(doc(unauth, 'rifas_alexpress', 'raffle_a')));
@@ -453,7 +453,7 @@ test('buyer private KYC/banking doc is isolated from other buyers and unauthenti
   const unauth = testEnv.unauthenticatedContext().firestore();
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
   const buyerB = testEnv.authenticatedContext('buyer_b').firestore();
-  const adminClaim = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+  const adminClaim = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
 
   await assertFails(getDoc(doc(unauth, 'compradores_alexpress', 'buyer_a')));
   await assertFails(getDoc(doc(buyerB, 'compradores_alexpress', 'buyer_a')));
@@ -498,9 +498,57 @@ test('admin role spoofing via admins_alexpress doc or es_administrador flag fail
     .firestore();
   await assertSucceeds(getDoc(doc(verifiedBootstrap, 'compradores_alexpress', 'buyer_a')));
 
-  // Admin Custom Claim MUST SUCCEED
-  const claimAdmin = testEnv.authenticatedContext('admin_2', { admin: true }).firestore();
+  // Admin Custom Claim WITHOUT email_verified MUST FAIL (no missing-field error)
+  const claimNoEmailVerified = testEnv.authenticatedContext('admin_no_ev', { admin: true }).firestore();
+  await assertFails(getDoc(doc(claimNoEmailVerified, 'compradores_alexpress', 'buyer_a')));
+
+  // Admin Custom Claim WITH email_verified: false MUST FAIL
+  const claimFalseEmailVerified = testEnv
+    .authenticatedContext('admin_false_ev', { admin: true, email_verified: false })
+    .firestore();
+  await assertFails(getDoc(doc(claimFalseEmailVerified, 'compradores_alexpress', 'buyer_a')));
+
+  // Verified Admin Custom Claim MUST SUCCEED
+  const claimAdmin = testEnv
+    .authenticatedContext('admin_2', { admin: true, email_verified: true })
+    .firestore();
   await assertSucceeds(getDoc(doc(claimAdmin, 'compradores_alexpress', 'buyer_a')));
+
+  // User WITHOUT email property can still perform legitimate owner operations without evaluation errors
+  const noEmailBuyer = testEnv.authenticatedContext('buyer_a', {}).firestore();
+  await assertSucceeds(getDoc(doc(noEmailBuyer, 'compradores_alexpress', 'buyer_a')));
+  await assertSucceeds(
+    updateDoc(doc(noEmailBuyer, 'compradores_alexpress', 'buyer_a'), {
+      telefono: '04129998877',
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // Buyer CANNOT modify own suspension fields
+  await assertFails(
+    updateDoc(doc(noEmailBuyer, 'compradores_alexpress', 'buyer_a'), {
+      cuenta_suspendida: true,
+      suspension_motivo: 'Auto-suspend',
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // Even a verified admin CANNOT directly update compradores_alexpress or tasa_cambio from client
+  await assertFails(
+    updateDoc(doc(claimAdmin, 'compradores_alexpress', 'buyer_a'), {
+      cuenta_suspendida: true,
+      suspension_motivo: 'Directo cliente',
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(claimAdmin, 'configuracion_alexpress', 'tasa_cambio'), {
+      modo: 'manual_admin',
+      tasa_manual: 99,
+      fuente: 'Cliente',
+      updated_at: serverTimestamp(),
+    })
+  );
 });
 
 test('merchant cannot self-approve products via moderado_por_ia gemini or reactivate blocked products', async (t) => {
@@ -591,7 +639,7 @@ test('backend-only collections reject all client writes and enforce strict read 
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
   const buyerB = testEnv.authenticatedContext('buyer_b').firestore();
   const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
   const unauth = testEnv.unauthenticatedContext().firestore();
 
   // Strictly unreadable AND unwritable from any client (including admin claim)
@@ -641,7 +689,7 @@ test('audit_logs blocks ALL client creates (buyer, merchant, admin), updates, de
   const unauth = testEnv.unauthenticatedContext().firestore();
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
   const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true }).firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
 
   const samplePayload = {
     actor_uid: 'buyer_a',

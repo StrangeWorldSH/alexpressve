@@ -8,10 +8,14 @@ import {
   executeAdminProcessRefundTransaction,
   executeAdminResetMerchantStrikesTransaction,
   executeAdminReviewAccountRequestTransaction,
+  executeAdminReviewBuyerKycTransaction,
   executeAdminReviewMerchantVerificationTransaction,
+  executeAdminSaveExchangeRateConfigTransaction,
   executeAdminSetMerchantVerificationTransaction,
   executeAdminStartStorePayoutTransaction,
+  executeAdminSuspendBuyerTransaction,
   executeAdminSuspendMerchantTransaction,
+  executeAdminUnsuspendBuyerTransaction,
   executeAdminUnsuspendMerchantTransaction,
   executeConfirmDespensaStockTransaction,
   executeCreateDespensaSaleTransaction,
@@ -1139,8 +1143,58 @@ test('Final phase: emailVerified admin enforcement, strict Firestore rules locks
   const consoleTxt = fs.readFileSync('console.txt', 'utf8');
   const storageRules = fs.readFileSync('storage.rules', 'utf8');
   assert.equal(rules, consoleTxt, 'firestore.rules and console.txt must match byte-for-byte');
-  assert.ok(rules.includes("request.auth.token.get('admin', false) == true\n          && request.auth.token.email_verified == true"));
-  assert.ok(storageRules.includes("request.auth.token.email_verified == true"));
+  assert.ok(
+    rules.includes(
+      "request.auth.token.get('admin', false) == true\n          && request.auth.token.get('email_verified', false) == true"
+    ),
+    'firestore.rules must safely read email_verified via get()'
+  );
+  assert.ok(
+    rules.includes("request.auth.token.get('email', '') == 'carlosescalonash@gmail.com'"),
+    'firestore.rules must safely read bootstrap email via get()'
+  );
+  assert.equal(
+    rules.includes('request.auth.token.email '),
+    false,
+    'firestore.rules must not access request.auth.token.email directly in rules'
+  );
+  assert.ok(
+    storageRules.includes("request.auth.token.get('email_verified', false) == true"),
+    'storage.rules must safely read email_verified via get()'
+  );
+  assert.ok(
+    storageRules.includes("request.auth.token.get('email', '') == 'carlosescalonash@gmail.com'"),
+    'storage.rules must safely read bootstrap email via get()'
+  );
+  assert.equal(
+    storageRules.includes('request.auth.token.email '),
+    false,
+    'storage.rules must not access request.auth.token.email directly in rules'
+  );
+
+  // Verify buyer, biometric KYC, and exchange rate config collections are locked from direct admin client writes
+  const buyerBlock = rules.match(/match \/compradores_alexpress\/\{buyerId\}[\s\S]*?allow delete: if false;/);
+  assert.ok(buyerBlock, 'compradores_alexpress block must exist');
+  const buyerUpdate = buyerBlock[0].split('allow update:')[1]?.split('allow delete:')[0] || '';
+  assert.equal(buyerUpdate.includes('isAdmin()'), false, 'compradores_alexpress allow update must not have isAdmin() branch');
+  assert.equal(
+    buyerUpdate.includes("incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)"),
+    true,
+    'buyer owner update must preserve cuenta_suspendida'
+  );
+  assert.equal(
+    buyerUpdate.includes("incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')"),
+    true,
+    'buyer owner update must preserve suspension_motivo'
+  );
+
+  const bioBlock = rules.match(/match \/biometria_verificaciones\/\{sessionId\}[\s\S]*?allow delete: if false;/);
+  assert.ok(bioBlock && bioBlock[0].includes('allow update: if false;'), 'biometria_verificaciones updates must be backend-only');
+
+  const cfgBlock = rules.match(/match \/configuracion_alexpress\/\{configId\}[\s\S]*?allow delete: if false;/);
+  assert.ok(cfgBlock, 'configuracion_alexpress block must exist');
+  const cfgWrite = cfgBlock[0].split('allow create, update:')[1]?.split('allow delete:')[0] || '';
+  assert.equal(cfgWrite.includes("'tasa_cambio'"), false, 'tasa_cambio must not be client-writable');
 
   const merchantBlock = rules.match(/match \/comercios_alexpress\/\{merchantId\}[\s\S]*?match \/seguridad/);
   assert.ok(merchantBlock, 'comercios_alexpress block must exist');
@@ -1627,6 +1681,270 @@ test('Final phase: emailVerified admin enforcement, strict Firestore rules locks
     'MERCHANT_RIF_APPROVED_SERVIDOR',
   ]) {
     assert.equal(actions.includes(expectedAction), true, `Missing audit action: ${expectedAction}`);
+  }
+});
+
+test('Fase Final — suspensiones de compradores, KYC y tasa de cambio vía backend atómico', async () => {
+  const db = makeSerializedFirestoreDb();
+  const countByPrefix = (prefix: string) =>
+    Array.from(db.store.keys()).filter((k) => k.startsWith(prefix)).length;
+
+  // 1) Validaciones de entrada y 404
+  await assert.rejects(
+    () =>
+      executeAdminSuspendBuyerTransaction(db as never, {
+        buyerId: 'x',
+        reason: 'Motivo válido',
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /Identificador de comprador inválido/i
+  );
+  await assert.rejects(
+    () =>
+      executeAdminSuspendBuyerTransaction(db as never, {
+        buyerId: 'buyer_tx_1',
+        reason: 'no',
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /motivo válido/i
+  );
+  await assert.rejects(
+    () =>
+      executeAdminSuspendBuyerTransaction(db as never, {
+        buyerId: 'buyer_missing',
+        reason: 'Actividad sospechosa detectada',
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /no existe/i
+  );
+  await assert.rejects(
+    () =>
+      executeAdminUnsuspendBuyerTransaction(db as never, {
+        buyerId: 'buyer_missing',
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /no existe/i
+  );
+
+  // 2) Suspensión normal + rechazo de duplicado + 1 notificación + 1 audit log
+  db.store.set('compradores_alexpress/buyer_tx_1', {
+    nombre_completo: 'María Pérez',
+    cuenta_suspendida: false,
+    suspension_motivo: '',
+  });
+  const suspRes = await executeAdminSuspendBuyerTransaction(db as never, {
+    buyerId: 'buyer_tx_1',
+    reason: 'Contracargos reiterados',
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(suspRes.suspended, true);
+  assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.cuenta_suspendida, true);
+  assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.suspension_motivo, 'Contracargos reiterados');
+  assert.equal(countByPrefix('notificaciones_alexpress/'), 1);
+  assert.equal(countByPrefix('audit_logs/'), 1);
+
+  await assert.rejects(
+    () =>
+      executeAdminSuspendBuyerTransaction(db as never, {
+        buyerId: 'buyer_tx_1',
+        reason: 'Intento duplicado',
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /ya se encuentra suspendida/i
+  );
+  assert.equal(countByPrefix('notificaciones_alexpress/'), 1, 'duplicate suspend must not emit extra notification');
+  assert.equal(countByPrefix('audit_logs/'), 1, 'duplicate suspend must not emit extra audit log');
+
+  // 3) Reactivación normal + rechazo de duplicado
+  const unsuspRes = await executeAdminUnsuspendBuyerTransaction(db as never, {
+    buyerId: 'buyer_tx_1',
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'super_admin',
+  });
+  assert.equal(unsuspRes.suspended, false);
+  assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.cuenta_suspendida, false);
+  assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.suspension_motivo, '');
+  assert.equal(countByPrefix('notificaciones_alexpress/'), 2);
+  assert.equal(countByPrefix('audit_logs/'), 2);
+
+  await assert.rejects(
+    () =>
+      executeAdminUnsuspendBuyerTransaction(db as never, {
+        buyerId: 'buyer_tx_1',
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /no está suspendida/i
+  );
+  assert.equal(countByPrefix('notificaciones_alexpress/'), 2);
+  assert.equal(countByPrefix('audit_logs/'), 2);
+
+  // 4) Concurrencia: dos suspensiones simultáneas -> exactamente 1 gana y 1 falla (409)
+  const concurrentSuspend = await Promise.allSettled([
+    executeAdminSuspendBuyerTransaction(db as never, {
+      buyerId: 'buyer_tx_1',
+      reason: 'Suspensión concurrente A',
+      actorUid: 'adm_1',
+      actorEmail: 'admin1@test.com',
+      actorRole: 'admin',
+    }),
+    executeAdminSuspendBuyerTransaction(db as never, {
+      buyerId: 'buyer_tx_1',
+      reason: 'Suspensión concurrente B',
+      actorUid: 'adm_2',
+      actorEmail: 'admin2@test.com',
+      actorRole: 'admin',
+    }),
+  ]);
+  assert.equal(concurrentSuspend.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(concurrentSuspend.filter((r) => r.status === 'rejected').length, 1);
+  assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.cuenta_suspendida, true);
+  assert.equal(countByPrefix('notificaciones_alexpress/'), 3);
+  assert.equal(countByPrefix('audit_logs/'), 3);
+
+  // 5) Concurrencia: dos reactivaciones simultáneas -> exactamente 1 gana y 1 falla (409)
+  const concurrentUnsuspend = await Promise.allSettled([
+    executeAdminUnsuspendBuyerTransaction(db as never, {
+      buyerId: 'buyer_tx_1',
+      actorUid: 'adm_1',
+      actorEmail: 'admin1@test.com',
+      actorRole: 'admin',
+    }),
+    executeAdminUnsuspendBuyerTransaction(db as never, {
+      buyerId: 'buyer_tx_1',
+      actorUid: 'adm_2',
+      actorEmail: 'admin2@test.com',
+      actorRole: 'admin',
+    }),
+  ]);
+  assert.equal(concurrentUnsuspend.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(concurrentUnsuspend.filter((r) => r.status === 'rejected').length, 1);
+  assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.cuenta_suspendida, false);
+  assert.equal(countByPrefix('notificaciones_alexpress/'), 4);
+  assert.equal(countByPrefix('audit_logs/'), 4);
+
+  // 6) Revisión KYC comprador: mismatch UID rechazado, aprobación y rechazo actualizan ambas colecciones
+  db.store.set('biometria_verificaciones/kyc_sess_1', {
+    comprador_uid: 'other_buyer',
+    estado: 'pending_review',
+  });
+  await assert.rejects(
+    () =>
+      executeAdminReviewBuyerKycTransaction(db as never, {
+        buyerId: 'buyer_tx_1',
+        sessionId: 'kyc_sess_1',
+        decision: 'approved',
+        reason: '',
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /no pertenece al comprador/i
+  );
+
+  db.store.set('biometria_verificaciones/kyc_sess_2', {
+    comprador_uid: 'buyer_tx_1',
+    estado: 'pending_review',
+  });
+  await executeAdminReviewBuyerKycTransaction(db as never, {
+    buyerId: 'buyer_tx_1',
+    sessionId: 'kyc_sess_2',
+    decision: 'approved',
+    reason: '',
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(db.store.get('biometria_verificaciones/kyc_sess_2')?.estado, 'approved');
+  assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.kyc_estado, 'approved');
+  assert.equal(countByPrefix('notificaciones_alexpress/'), 5);
+  assert.equal(countByPrefix('audit_logs/'), 5);
+
+  await executeAdminReviewBuyerKycTransaction(db as never, {
+    buyerId: 'buyer_tx_1',
+    sessionId: 'kyc_sess_2',
+    decision: 'rejected',
+    reason: 'Foto borrosa',
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(db.store.get('biometria_verificaciones/kyc_sess_2')?.estado, 'rejected');
+  assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.kyc_estado, 'rejected');
+  assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.kyc_motivo_rechazo, 'Foto borrosa');
+  assert.equal(countByPrefix('notificaciones_alexpress/'), 6);
+  assert.equal(countByPrefix('audit_logs/'), 6);
+
+  // 7) Configuración de tasa de cambio: valida modo y rango, guarda audit log servidor
+  await assert.rejects(
+    () =>
+      executeAdminSaveExchangeRateConfigTransaction(db as never, {
+        mode: 'invalid_mode',
+        manualRate: 60,
+        sourceLabel: 'Test',
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /Modo de tasa inválido/i
+  );
+  await assert.rejects(
+    () =>
+      executeAdminSaveExchangeRateConfigTransaction(db as never, {
+        mode: 'manual_admin',
+        manualRate: 0,
+        sourceLabel: 'Test',
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /mayor a 0/i
+  );
+  await executeAdminSaveExchangeRateConfigTransaction(db as never, {
+    mode: 'manual_admin',
+    manualRate: 65.456,
+    sourceLabel: 'Ajuste Oficial',
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'admin',
+  });
+  assert.equal(db.store.get('configuracion_alexpress/tasa_cambio')?.modo, 'manual_admin');
+  assert.equal(db.store.get('configuracion_alexpress/tasa_cambio')?.tasa_manual, 65.46);
+  await executeAdminSaveExchangeRateConfigTransaction(db as never, {
+    mode: 'bcv_auto',
+    manualRate: 0,
+    sourceLabel: 'BCV Oficial',
+    actorUid: 'adm_1',
+    actorEmail: 'admin@test.com',
+    actorRole: 'super_admin',
+  });
+  assert.equal(db.store.get('configuracion_alexpress/tasa_cambio')?.modo, 'bcv_auto');
+
+  const finalActions = Array.from(db.store.entries())
+    .filter(([k]) => k.startsWith('audit_logs/'))
+    .map(([, v]) => String(v.accion || ''));
+  for (const expectedAction of [
+    'BUYER_SUSPENDED_SERVIDOR',
+    'BUYER_UNSUSPENDED_SERVIDOR',
+    'BUYER_KYC_APPROVED_SERVIDOR',
+    'BUYER_KYC_REJECTED_SERVIDOR',
+    'EXCHANGE_RATE_CONFIG_UPDATED_SERVIDOR',
+  ]) {
+    assert.equal(finalActions.includes(expectedAction), true, `Missing audit action: ${expectedAction}`);
   }
 });
 

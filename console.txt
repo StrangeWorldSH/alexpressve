@@ -19,8 +19,8 @@ service cloud.firestore {
 
     function isBootstrapSuperAdmin() {
       return isSignedIn()
-        && request.auth.token.email == 'carlosescalonash@gmail.com'
-        && request.auth.token.email_verified == true;
+        && request.auth.token.get('email', '') == 'carlosescalonash@gmail.com'
+        && request.auth.token.get('email_verified', false) == true;
     }
 
     function isAdmin() {
@@ -28,7 +28,7 @@ service cloud.firestore {
         || (
           isSignedIn()
           && request.auth.token.get('admin', false) == true
-          && request.auth.token.email_verified == true
+          && request.auth.token.get('email_verified', false) == true
         );
     }
 
@@ -37,7 +37,7 @@ service cloud.firestore {
         || (
           isSignedIn()
           && request.auth.token.get('admin', false) == true
-          && request.auth.token.email_verified == true
+          && request.auth.token.get('email_verified', false) == true
           && request.auth.token.get('role', '') == 'super_admin'
         );
     }
@@ -1011,7 +1011,7 @@ service cloud.firestore {
         || isAdmin();
       allow list: if isAdmin();
       allow create, update: if isAdmin() && (
-        (configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'soporte_estado', 'aviso_global'] && incoming().updated_at == request.time)
+        (configId in ['metodos_pago', 'plataforma', 'soporte_estado', 'aviso_global'] && incoming().updated_at == request.time)
         || (
           configId == 'ia_local'
           && isValidLocalAiConfigDoc(incoming())
@@ -1108,7 +1108,8 @@ service cloud.firestore {
       allow get: if (isOwner(buyerId) || isAdmin()) && isValidId(buyerId);
       allow list: if isAdmin();
       allow create: if false;
-      allow update: if isValidId(buyerId)
+      allow update: if isOwner(buyerId)
+        && isValidId(buyerId)
         && incoming().uid == existing().uid
         && incoming().rol == existing().rol
         && incoming().cedula == existing().cedula
@@ -1116,33 +1117,19 @@ service cloud.firestore {
         && incoming().get('telefono_verificado', false) == existing().get('telefono_verificado', false)
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
-        && (
-          (
-            isOwner(buyerId)
-            && isValidBuyer(incoming(), buyerId)
-            && (incoming().kyc_estado == existing().kyc_estado || incoming().kyc_estado != 'approved')
-            && incoming().cuenta_suspendida == existing().cuenta_suspendida
-            && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
-            && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'telefono', 'direccion', 'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
-              'pago_movil_reembolso', 'kyc_estado', 'kyc_intentos', 'kyc_proveedor',
-              'kyc_resumen', 'kyc_motivo_rechazo', 'kyc_updated_at',
-              'consentimiento_biometrico', 'consentimiento_fecha', 'biometria_retencion_hasta',
-              'notificaciones_preferencias', 'ultimo_ip', 'updated_at'
-            ])
-          ) || (
-            isAdmin()
-            && incoming().kyc_estado in ['unverified', 'pending_review', 'approved', 'rejected']
-            && incoming().cuenta_suspendida is bool
-            && incoming().get('estado_aprobacion', 'approved') in ['pending_review', 'approved', 'rejected']
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'kyc_estado', 'kyc_resumen', 'kyc_motivo_rechazo', 'kyc_updated_at',
-              'estado_aprobacion', 'aprobado_admin', 'aprobacion_motivo',
-              'cuenta_suspendida', 'suspension_motivo', 'updated_at'
-            ])
-          )
-        );
+        && isValidBuyer(incoming(), buyerId)
+        && (incoming().kyc_estado == existing().kyc_estado || incoming().kyc_estado != 'approved')
+        && incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)
+        && incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')
+        && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
+        && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'telefono', 'direccion', 'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
+          'pago_movil_reembolso', 'kyc_estado', 'kyc_intentos', 'kyc_proveedor',
+          'kyc_resumen', 'kyc_motivo_rechazo', 'kyc_updated_at',
+          'consentimiento_biometrico', 'consentimiento_fecha', 'biometria_retencion_hasta',
+          'notificaciones_preferencias', 'ultimo_ip', 'updated_at'
+        ]);
       allow delete: if false;
     }
 
@@ -1172,15 +1159,7 @@ service cloud.firestore {
         && incoming().estado in ['pending_review', 'rejected']
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
-      allow update: if isAdmin()
-        && isValidId(sessionId)
-        && incoming().comprador_uid == existing().comprador_uid
-        && incoming().created_at == existing().created_at
-        && incoming().estado in ['pending_review', 'approved', 'rejected']
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'estado', 'revisado_por_uid', 'revisado_por_nombre', 'nota_revision', 'updated_at'
-        ])
-        && incoming().updated_at == request.time;
+      allow update: if false;
       allow delete: if isSignedIn() && isValidId(sessionId) && (existing().comprador_uid == request.auth.uid || isAdmin());
     }
 

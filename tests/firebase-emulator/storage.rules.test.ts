@@ -76,7 +76,7 @@ test('private comprobantes/kyc/soporte/entregas readable strictly by owner and a
   if (skipIfNoEmulator(t)) return;
   const owner = testEnv.authenticatedContext('user_a').storage();
   const stranger = testEnv.authenticatedContext('user_b').storage();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true }).storage();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).storage();
   const unauth = testEnv.unauthenticatedContext().storage();
 
   await assertSucceeds(uploadBytes(ref(owner, 'comprobantes/user_a/pago1.jpg'), TINY_JPEG, { contentType: 'image/jpeg' }));
@@ -110,7 +110,7 @@ test('immutable receipts, support, and delivery proofs reject overwrite, metadat
   const owner = testEnv.authenticatedContext('user_a').storage();
   const merchant = testEnv.authenticatedContext('merchant_a').storage();
   const stranger = testEnv.authenticatedContext('user_b').storage();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true }).storage();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).storage();
 
   // Receipts: create succeeds once; overwrite/updateMetadata/delete fail for owner, stranger, merchant, and admin
   const receiptRef = ref(owner, 'comprobantes/user_a/inmutable.pdf');
@@ -156,6 +156,20 @@ test('admin claim role is required in Storage; email without email_verified fail
     .authenticatedContext('boot', { email: 'carlosescalonash@gmail.com', email_verified: false })
     .storage();
   await assertFails(getBytes(ref(unverifiedBootstrap, 'compradores_kyc/user_a/selfie.jpg')));
+
+  const unverifiedClaim = testEnv
+    .authenticatedContext('admin_no_ev', { admin: true })
+    .storage();
+  await assertFails(getBytes(ref(unverifiedClaim, 'compradores_kyc/user_a/selfie.jpg')));
+
+  const falseEvClaim = testEnv
+    .authenticatedContext('admin_false_ev', { admin: true, email_verified: false })
+    .storage();
+  await assertFails(getBytes(ref(falseEvClaim, 'compradores_kyc/user_a/selfie.jpg')));
+
+  // User WITHOUT email property can still access own private Storage objects cleanly
+  const noEmailOwner = testEnv.authenticatedContext('user_a', {}).storage();
+  await assertSucceeds(getBytes(ref(noEmailOwner, 'compradores_kyc/user_a/selfie.jpg')));
 
   const verifiedBootstrap = testEnv
     .authenticatedContext('boot', { email: 'carlosescalonash@gmail.com', email_verified: true })

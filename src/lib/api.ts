@@ -5477,50 +5477,19 @@ export async function adminReviewBuyerKyc(
   session: BuyerKycSession,
   decision: 'approved' | 'rejected',
   reason: string,
-  admin: { uid: string; name: string }
+  _admin: { uid: string; name: string }
 ): Promise<void> {
-  const nowIso = new Date().toISOString();
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.BIOMETRICS, session.id), {
-    estado: decision,
-    revisado_por_uid: admin.uid,
-    revisado_por_nombre: admin.name,
-    nota_revision: reason.trim().slice(0, 300),
-    updated_at: serverTimestamp(),
-  });
-  batch.update(doc(db, COLLECTIONS.BUYERS, session.buyerUid), {
-    kyc_estado: decision,
-    kyc_resumen:
-      decision === 'approved'
-        ? `Aprobado manualmente por ${admin.name}`
-        : `Rechazado por ${admin.name}: ${reason.trim()}`,
-    kyc_motivo_rechazo: decision === 'rejected' ? reason.trim().slice(0, 300) : '',
-    kyc_updated_at: nowIso,
-    updated_at: serverTimestamp(),
-  });
-  await batch.commit();
-
-  await sendNotification({
-    targetUid: session.buyerUid,
-    targetRole: 'comprador',
-    eventKey: 'verificacion_identidad',
-    title: decision === 'approved' ? 'Identidad verificada' : 'Verificación KYC rechazada',
-    body:
-      decision === 'approved'
-        ? 'Tu identidad fue aprobada. Ya puedes explorar tiendas y comprar en AlExpressVE.'
-        : `Tu verificación necesita correcciones: ${reason || 'Vuelve a intentar.'}`,
-    linkModule: 'compradores',
-    referenceId: session.id,
-  });
-
-  await writeAuditLog({
-    actorName: admin.name,
-    actorRole: 'admin',
-    action: decision === 'approved' ? 'BUYER_KYC_APPROVED' : 'BUYER_KYC_REJECTED',
-    targetType: 'comprador',
-    targetId: session.buyerUid,
-    details: reason || decision,
-  });
+  await apiFetch<{ ok: boolean }>(
+    `/api/admin/buyers/${encodeURIComponent(session.buyerUid)}/kyc/review`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        sessionId: session.id,
+        decision,
+        reason: reason.trim().slice(0, 300),
+      }),
+    }
+  );
 }
 
 export function subscribeAccountRequestsForAdmin(
@@ -5995,43 +5964,31 @@ export async function adminSaveExchangeRateConfig(payload: {
   if (payload.mode === 'manual_admin' && (!Number.isFinite(rateVal) || rateVal <= 0)) {
     throw new Error('Ingresa una tasa manual mayor a 0 VES/USD.');
   }
-  await setDoc(doc(db, COLLECTIONS.CONFIG, 'tasa_cambio'), {
-    modo: payload.mode,
-    tasa_manual: Number.isFinite(rateVal) && rateVal > 0 ? rateVal : 0,
-    fuente: payload.sourceLabel.trim().slice(0, 80) || 'Ajuste Manual AlExpressVE',
-    updated_at: serverTimestamp(),
+  await apiFetch<{ ok: boolean }>('/api/admin/config/exchange-rate', {
+    method: 'POST',
+    body: JSON.stringify({
+      mode: payload.mode,
+      manualRate: Number.isFinite(rateVal) && rateVal > 0 ? rateVal : 0,
+      sourceLabel: payload.sourceLabel.trim().slice(0, 80) || 'Ajuste Manual AlExpressVE',
+    }),
   });
 }
 
-export async function adminSuspendBuyer(buyerId: string, reason: string, adminName: string): Promise<void> {
-  await updateDoc(doc(db, COLLECTIONS.BUYERS, buyerId), {
-    cuenta_suspendida: true,
-    suspension_motivo: reason.trim().slice(0, 250) || 'Suspendido por administración.',
-    updated_at: serverTimestamp(),
-  });
-  await writeAuditLog({
-    actorName: adminName,
-    actorRole: 'admin',
-    action: 'BUYER_SUSPENDED',
-    targetType: 'comprador',
-    targetId: buyerId,
-    details: reason,
+export async function adminSuspendBuyer(buyerId: string, reason: string, _adminName: string): Promise<void> {
+  const cleanReason = reason.trim().slice(0, 250);
+  if (cleanReason.length < 4) {
+    throw new Error('Indica el motivo de suspensión (mínimo 4 caracteres).');
+  }
+  await apiFetch<{ ok: boolean }>(`/api/admin/buyers/${encodeURIComponent(buyerId)}/suspend`, {
+    method: 'POST',
+    body: JSON.stringify({ reason: cleanReason }),
   });
 }
 
-export async function adminUnsuspendBuyer(buyerId: string, adminName: string): Promise<void> {
-  await updateDoc(doc(db, COLLECTIONS.BUYERS, buyerId), {
-    cuenta_suspendida: false,
-    suspension_motivo: '',
-    updated_at: serverTimestamp(),
-  });
-  await writeAuditLog({
-    actorName: adminName,
-    actorRole: 'admin',
-    action: 'BUYER_UNSUSPENDED',
-    targetType: 'comprador',
-    targetId: buyerId,
-    details: 'Reactivado',
+export async function adminUnsuspendBuyer(buyerId: string, _adminName: string): Promise<void> {
+  await apiFetch<{ ok: boolean }>(`/api/admin/buyers/${encodeURIComponent(buyerId)}/unsuspend`, {
+    method: 'POST',
+    body: JSON.stringify({}),
   });
 }
 
