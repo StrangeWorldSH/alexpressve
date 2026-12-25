@@ -459,6 +459,44 @@ test('buyer private KYC/banking doc is isolated from other buyers and unauthenti
   await assertFails(getDoc(doc(buyerB, 'compradores_alexpress', 'buyer_a')));
   await assertSucceeds(getDoc(doc(buyerA, 'compradores_alexpress', 'buyer_a')));
   await assertSucceeds(getDoc(doc(adminClaim, 'compradores_alexpress', 'buyer_a')));
+
+  // Buyers may update profile fields, but KYC decisions and review metadata are server-owned.
+  await assertFails(updateDoc(doc(buyerA, 'compradores_alexpress', 'buyer_a'), {
+    kyc_estado: 'pending_review',
+    updated_at: serverTimestamp(),
+  }));
+  await assertFails(updateDoc(doc(buyerA, 'compradores_alexpress', 'buyer_a'), {
+    kyc_intentos: 99,
+    updated_at: serverTimestamp(),
+  }));
+  await assertFails(updateDoc(doc(buyerA, 'compradores_alexpress', 'buyer_a'), {
+    kyc_resumen: 'Manipulado por comprador',
+    updated_at: serverTimestamp(),
+  }));
+
+  // A buyer cannot delete a pending biometric session; terminal sessions remain deletable for privacy.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), 'biometria_verificaciones', 'kyc_pending_a'), {
+      comprador_uid: 'buyer_a',
+      estado: 'pending_review',
+      proveedor: 'test',
+      consentimiento_fecha: new Date().toISOString(),
+      eliminar_despues_de: new Date(Date.now() + 86400000).toISOString(),
+      created_at: Timestamp.now(),
+      updated_at: Timestamp.now(),
+    });
+    await setDoc(doc(ctx.firestore(), 'biometria_verificaciones', 'kyc_rejected_a'), {
+      comprador_uid: 'buyer_a',
+      estado: 'rejected',
+      proveedor: 'test',
+      consentimiento_fecha: new Date().toISOString(),
+      eliminar_despues_de: new Date(Date.now() + 86400000).toISOString(),
+      created_at: Timestamp.now(),
+      updated_at: Timestamp.now(),
+    });
+  });
+  await assertFails(deleteDoc(doc(buyerA, 'biometria_verificaciones', 'kyc_pending_a')));
+  await assertSucceeds(deleteDoc(doc(buyerA, 'biometria_verificaciones', 'kyc_rejected_a')));
 });
 
 test('admin role spoofing via admins_alexpress doc or es_administrador flag fails; Custom Claim and verified bootstrap succeed', async (t) => {
