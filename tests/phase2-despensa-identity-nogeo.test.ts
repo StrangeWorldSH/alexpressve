@@ -1874,16 +1874,40 @@ test('Fase Final — suspensiones de compradores, KYC y tasa de cambio vía back
   assert.equal(countByPrefix('notificaciones_alexpress/'), 5);
   assert.equal(countByPrefix('audit_logs/'), 5);
 
+  // A reviewed session cannot be replayed with a different decision.
+  await assert.rejects(
+    () =>
+      executeAdminReviewBuyerKycTransaction(db as never, {
+        buyerId: 'buyer_tx_1',
+        sessionId: 'kyc_sess_2',
+        decision: 'rejected',
+        reason: 'Foto borrosa',
+        actorUid: 'adm_1',
+        actorEmail: 'admin@test.com',
+        actorRole: 'admin',
+      }),
+    /ya fue revisada|no está pendiente/i
+  );
+  assert.equal(db.store.get('biometria_verificaciones/kyc_sess_2')?.estado, 'approved');
+  assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.kyc_estado, 'approved');
+  assert.equal(countByPrefix('notificaciones_alexpress/'), 5);
+  assert.equal(countByPrefix('audit_logs/'), 5);
+
+  // A separate pending session can still be rejected normally.
+  db.store.set('biometria_verificaciones/kyc_sess_3', {
+    comprador_uid: 'buyer_tx_1',
+    estado: 'pending_review',
+  });
   await executeAdminReviewBuyerKycTransaction(db as never, {
     buyerId: 'buyer_tx_1',
-    sessionId: 'kyc_sess_2',
+    sessionId: 'kyc_sess_3',
     decision: 'rejected',
     reason: 'Foto borrosa',
     actorUid: 'adm_1',
     actorEmail: 'admin@test.com',
     actorRole: 'admin',
   });
-  assert.equal(db.store.get('biometria_verificaciones/kyc_sess_2')?.estado, 'rejected');
+  assert.equal(db.store.get('biometria_verificaciones/kyc_sess_3')?.estado, 'rejected');
   assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.kyc_estado, 'rejected');
   assert.equal(db.store.get('compradores_alexpress/buyer_tx_1')?.kyc_motivo_rechazo, 'Foto borrosa');
   assert.equal(countByPrefix('notificaciones_alexpress/'), 6);
