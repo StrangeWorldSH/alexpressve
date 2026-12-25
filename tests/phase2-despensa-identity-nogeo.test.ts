@@ -1143,11 +1143,21 @@ test('Final phase: emailVerified admin enforcement, strict Firestore rules locks
   const consoleTxt = fs.readFileSync('console.txt', 'utf8');
   const storageRules = fs.readFileSync('storage.rules', 'utf8');
   assert.equal(rules, consoleTxt, 'firestore.rules and console.txt must match byte-for-byte');
+  const bootstrapAdminRule = rules.match(/function isBootstrapSuperAdmin\(\)\s*\{([\s\S]*?)\n\s*\}/);
+  assert.ok(bootstrapAdminRule, 'firestore.rules must define isBootstrapSuperAdmin()');
   assert.ok(
-    rules.includes(
-      "request.auth.token.get('admin', false) == true\n          && request.auth.token.get('email_verified', false) == true"
-    ),
-    'firestore.rules must safely read email_verified via get()'
+    bootstrapAdminRule[1].includes("request.auth.token.get('email', '') == 'carlosescalonash@gmail.com'") &&
+      bootstrapAdminRule[1].includes("request.auth.token.get('email_verified', false) == true"),
+    'Firestore bootstrap super-admin must require the exact email and verified email using safe get() reads'
+  );
+
+  const adminRule = rules.match(/function isAdmin\(\)\s*\{([\s\S]*?)\n\s*\}/);
+  assert.ok(adminRule, 'firestore.rules must define isAdmin()');
+  assert.ok(
+    adminRule[1].includes('isBootstrapSuperAdmin()') &&
+      adminRule[1].includes("request.auth.token.get('admin', false) == true") &&
+      adminRule[1].includes("request.auth.token.get('email_verified', false) == true"),
+    'Firestore admin access must require either the verified bootstrap admin or a true admin claim with verified email'
   );
   assert.ok(
     rules.includes("request.auth.token.get('email', '') == 'carlosescalonash@gmail.com'"),
