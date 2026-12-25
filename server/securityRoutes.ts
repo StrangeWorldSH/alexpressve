@@ -3892,6 +3892,9 @@ export async function executeAdminReviewBuyerKycTransaction(
     if (String(sd.comprador_uid || '').trim() !== cleanBuyerId) {
       throw httpError('La sesión KYC no pertenece al comprador indicado.', 409);
     }
+    if (sd.estado !== 'pending_review') {
+      throw httpError('La sesión KYC ya fue revisada o no está pendiente de revisión.', 409);
+    }
 
     tx.update(sesRef, {
       estado: params.decision,
