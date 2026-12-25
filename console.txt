@@ -1118,15 +1118,13 @@ service cloud.firestore {
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && isValidBuyer(incoming(), buyerId)
-        && (incoming().kyc_estado == existing().kyc_estado || incoming().kyc_estado != 'approved')
         && incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)
         && incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')
         && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
         && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'telefono', 'direccion', 'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
-          'pago_movil_reembolso', 'kyc_estado', 'kyc_intentos', 'kyc_proveedor',
-          'kyc_resumen', 'kyc_motivo_rechazo', 'kyc_updated_at',
+          'pago_movil_reembolso',
           'consentimiento_biometrico', 'consentimiento_fecha', 'biometria_retencion_hasta',
           'notificaciones_preferencias', 'ultimo_ip', 'updated_at'
         ]);
@@ -1160,7 +1158,9 @@ service cloud.firestore {
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
       allow update: if false;
-      allow delete: if isSignedIn() && isValidId(sessionId) && (existing().comprador_uid == request.auth.uid || isAdmin());
+      // Owners may request deletion only after the KYC session is terminal; admins retain controlled cleanup.
+      allow delete: if isSignedIn() && isValidId(sessionId)
+        && (isAdmin() || (existing().comprador_uid == request.auth.uid && existing().estado in ['approved', 'rejected']));
     }
 
     // 2. Private Merchant Document
