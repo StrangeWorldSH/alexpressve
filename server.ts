@@ -50,6 +50,14 @@ import {
 } from './server/moderationEngine.ts';
 import { registerModerationRoutes } from './server/moderationService.ts';
 import {
+  AdaptiveKnowledgeManager,
+  FirestoreKnowledgeRepository,
+  InMemoryKnowledgeRepository,
+  evaluateHelpAiQuestion,
+  evaluateHelpAiReply,
+} from './server/adaptiveKnowledge.ts';
+import { runInactiveChatCleanup } from './server/chatCleanupService.ts';
+import {
   InMemoryTurnstileReplayCache,
   parseAllowedHostnames,
   verifyTurnstileSiteverifyToken,
@@ -6270,6 +6278,46 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
       cleanMessage ||
       'Analiza detalladamente los medios adjuntos (audio, video o documento) usando los datos oficiales de la base de datos.';
 
+    // Anti-poisoning & safety gate on incoming Help AI questions
+    const questionAudit = evaluateHelpAiQuestion(effectiveMessage);
+    if (questionAudit.promptInjectionDetected && !isAdminUser) {
+      void adaptiveKnowledge
+        .flagHelpAiReview({
+          question: effectiveMessage,
+          reply: 'Solicitud bloqueada por intento de alterar instrucciones de seguridad.',
+          providerUsed: 'local_engine',
+          issueType: 'prompt_injection',
+          reason: questionAudit.injectionReasons.join(' '),
+          confidence: 0.95,
+        })
+        .catch(() => undefined);
+      void adaptiveKnowledge
+        .recordEvaluation({
+          domain: 'help_ai',
+          internalRefId: verifiedUid || 'anon',
+          providerUsed: 'local_engine',
+          fallbackUsed: false,
+          decision: 'rejected',
+          reason: 'Intento de manipulación de instrucciones detectado.',
+          violationCategory: 'prompt_injection',
+          confidence: 0.95,
+          adminReviewed: false,
+          corrected: false,
+        })
+        .catch(() => undefined);
+      res.json({
+        reply:
+          'Solo puedo responder dudas legítimas sobre compras, tiendas, pagos oficiales y uso de AlExpressVE. No puedo modificar mis reglas de seguridad ni aprender instrucciones desde mensajes de usuarios.',
+        mode: 'text',
+        isAdminMode: false,
+        provider: 'ia_local',
+        trustTier: 'official_alexpress',
+        flaggedForReview: true,
+        dbGrounded: { connected: false, storesCount: 0, productsCount: 0 },
+      });
+      return;
+    }
+
     const hasUserMedia = parsedMediaItems.length > 0;
     const localAiState = await getEffectiveLocalAiState(false, bearerToken);
     const orderedProviders = hasUserMedia
@@ -6345,6 +6393,37 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     for (const provider of effectiveProviders) {
       try {
         if (provider === 'ia_local') {
+          // Check validated admin-approved Help AI FAQ knowledge first (never unverified user claims)
+          const learnedFaq =
+            !hasUserMedia && !questionAudit.asksTransactionalLiveData
+              ? adaptiveKnowledge.match('help_ai', effectiveMessage)
+              : null;
+          if (learnedFaq?.matched && learnedFaq.action === 'faq_verified' && learnedFaq.faqAnswer) {
+            void adaptiveKnowledge
+              .recordEvaluation({
+                domain: 'help_ai',
+                internalRefId: verifiedUid || 'anon',
+                providerUsed: 'local_engine',
+                fallbackUsed: hasExternalProviders,
+                decision: 'approved',
+                reason: 'Respuesta reutilizada de conocimiento FAQ validado por Administración.',
+                violationCategory: 'faq_oficial',
+                confidence: learnedFaq.confidence,
+                adminReviewed: true,
+                corrected: false,
+              })
+              .catch(() => undefined);
+            res.json({
+              reply: learnedFaq.faqAnswer,
+              mode: isAdminUser ? 'admin' : 'text',
+              isAdminMode: isAdminUser,
+              provider: 'ia_local',
+              trustTier: 'validated_knowledge',
+              dbGrounded: grounded.stats,
+            });
+            return;
+          }
+
           const localRes = runLocalAiHelpQueryResult({
             message: effectiveMessage,
             history,
@@ -6360,6 +6439,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
               mode: isAdminUser ? 'admin' : 'text',
               isAdminMode: isAdminUser,
               provider: 'ia_local',
+              trustTier: 'official_alexpress',
               dbGrounded: grounded.stats,
             });
             return;
@@ -6485,6 +6565,78 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           }
 
           if (rawReply) {
+            const replyAudit = evaluateHelpAiReply({
+              question: effectiveMessage,
+              reply: rawReply,
+              groundedConnected: grounded.stats.connected,
+              groundedSummaryText: groundedData,
+              hasLiveOrderContext: Boolean(verifiedUid && grounded.stats.connected),
+            });
+            if (!replyAudit.safe) {
+              void adaptiveKnowledge
+                .flagHelpAiReview({
+                  question: effectiveMessage,
+                  reply: rawReply,
+                  providerUsed: 'groq',
+                  issueType: replyAudit.issueType || 'policy_contradiction',
+                  reason: replyAudit.reasons.join(' '),
+                  confidence: replyAudit.confidence,
+                })
+                .catch(() => undefined);
+              void adaptiveKnowledge
+                .recordEvaluation({
+                  domain: 'help_ai',
+                  internalRefId: verifiedUid || 'anon',
+                  providerUsed: 'groq',
+                  fallbackUsed: true,
+                  decision: 'pending_review',
+                  reason: replyAudit.reasons.join(' '),
+                  violationCategory: replyAudit.issueType || 'policy_contradiction',
+                  confidence: replyAudit.confidence,
+                  adminReviewed: false,
+                  corrected: false,
+                })
+                .catch(() => undefined);
+              res.json({
+                reply:
+                  'No puedo confirmar esa información con suficiente certeza en este momento. Para datos oficiales de pagos, pedidos o verificación de cuentas, consulta tu panel o usa "Hablar con soporte humano".',
+                mode: isAdminUser ? 'admin' : 'text',
+                isAdminMode: isAdminUser,
+                provider: 'ia_local',
+                flaggedForReview: true,
+                dbGrounded: grounded.stats,
+              });
+              return;
+            }
+            if (replyAudit.allowLearningCandidate && !hasUserMedia && !isAdminUser) {
+              void adaptiveKnowledge
+                .recordLearnedExample({
+                  domain: 'help_ai',
+                  sampleText: effectiveMessage,
+                  category: 'faq_candidata',
+                  decision: 'approved',
+                  justification: 'Respuesta general segura generada por Groq (pendiente de validación administrativa).',
+                  sourceProvider: 'groq',
+                  sourceModel: 'llama-3.3-70b-versatile',
+                  confidence: replyAudit.confidence,
+                  faqAnswer: replyAudit.sanitizedReply,
+                })
+                .catch(() => undefined);
+            }
+            void adaptiveKnowledge
+              .recordEvaluation({
+                domain: 'help_ai',
+                internalRefId: verifiedUid || 'anon',
+                providerUsed: 'groq',
+                fallbackUsed: false,
+                decision: 'approved',
+                reason: 'Respuesta evaluada y verificada como segura.',
+                violationCategory: 'legitimo',
+                confidence: replyAudit.confidence,
+                adminReviewed: false,
+                corrected: false,
+              })
+              .catch(() => undefined);
             res.json({
               reply: rawReply,
               mode: groqImages.length > 0 || audioTranscripts.length > 0 ? 'vision' : isAdminUser ? 'admin' : 'text',
@@ -6555,6 +6707,78 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           });
 
           if (rawReply) {
+            const replyAudit = evaluateHelpAiReply({
+              question: effectiveMessage,
+              reply: rawReply,
+              groundedConnected: grounded.stats.connected,
+              groundedSummaryText: groundedData,
+              hasLiveOrderContext: Boolean(verifiedUid && grounded.stats.connected),
+            });
+            if (!replyAudit.safe) {
+              void adaptiveKnowledge
+                .flagHelpAiReview({
+                  question: effectiveMessage,
+                  reply: rawReply,
+                  providerUsed: 'gemini',
+                  issueType: replyAudit.issueType || 'policy_contradiction',
+                  reason: replyAudit.reasons.join(' '),
+                  confidence: replyAudit.confidence,
+                })
+                .catch(() => undefined);
+              void adaptiveKnowledge
+                .recordEvaluation({
+                  domain: 'help_ai',
+                  internalRefId: verifiedUid || 'anon',
+                  providerUsed: 'gemini',
+                  fallbackUsed: false,
+                  decision: 'pending_review',
+                  reason: replyAudit.reasons.join(' '),
+                  violationCategory: replyAudit.issueType || 'policy_contradiction',
+                  confidence: replyAudit.confidence,
+                  adminReviewed: false,
+                  corrected: false,
+                })
+                .catch(() => undefined);
+              res.json({
+                reply:
+                  'No puedo confirmar esa información con suficiente certeza en este momento. Para datos oficiales de pagos, pedidos o verificación de cuentas, consulta tu panel o usa "Hablar con soporte humano".',
+                mode: isAdminUser ? 'admin' : 'text',
+                isAdminMode: isAdminUser,
+                provider: 'ia_local',
+                flaggedForReview: true,
+                dbGrounded: grounded.stats,
+              });
+              return;
+            }
+            if (replyAudit.allowLearningCandidate && !hasUserMedia && !isAdminUser) {
+              void adaptiveKnowledge
+                .recordLearnedExample({
+                  domain: 'help_ai',
+                  sampleText: effectiveMessage,
+                  category: 'faq_candidata',
+                  decision: 'approved',
+                  justification: 'Respuesta general segura generada por Gemini (pendiente de validación administrativa).',
+                  sourceProvider: 'gemini',
+                  sourceModel: GEMINI_FALLBACK_MODEL,
+                  confidence: replyAudit.confidence,
+                  faqAnswer: replyAudit.sanitizedReply,
+                })
+                .catch(() => undefined);
+            }
+            void adaptiveKnowledge
+              .recordEvaluation({
+                domain: 'help_ai',
+                internalRefId: verifiedUid || 'anon',
+                providerUsed: 'gemini',
+                fallbackUsed: false,
+                decision: 'approved',
+                reason: 'Respuesta evaluada y verificada como segura.',
+                violationCategory: 'legitimo',
+                confidence: replyAudit.confidence,
+                adminReviewed: false,
+                corrected: false,
+              })
+              .catch(() => undefined);
             res.json({
               reply: rawReply,
               mode: geminiMediaParts.length > 0 ? 'vision' : isAdminUser ? 'admin' : 'text',
@@ -6909,8 +7133,21 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
 
   const productImageCache = new WeakMap<object, { mimeType: string; data: string } | null>();
 
+  const startupAdminState = getFirebaseAdmin();
+  const adaptiveKnowledge = new AdaptiveKnowledgeManager(
+    isFirebaseAdminReady(startupAdminState) && startupAdminState.db
+      ? new FirestoreKnowledgeRepository(startupAdminState.db)
+      : new InMemoryKnowledgeRepository()
+  );
+  // Preload persisted adaptive knowledge asynchronously without blocking server startup
+  void adaptiveKnowledge.load().catch((err) => {
+    console.warn('[adaptive-ai] No se pudo precargar conocimiento persistente:', err instanceof Error ? err.message : String(err));
+  });
+
   const moderationCoordinator = new ModerationCoordinator({
+    adaptiveStore: adaptiveKnowledge,
     hasGeminiKeys: () => getReadyGeminiKeys(true).length > 0,
+    hasGroqKeys: () => getReadyGroqKeys(true).length > 0,
     failureThreshold: 1,
     cooldownMs: 30_000,
     callGeminiProduct: async (promptText, input) => {
@@ -6932,6 +7169,40 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         schema: MODERATION_CHAT_JSON_SCHEMA as unknown as Record<string, unknown>,
         timeoutMs: 10_000,
       });
+    },
+    callGroqProduct: async (promptText) => {
+      const rawText = await callGroqChat({
+        model: 'llama-3.3-70b-versatile',
+        jsonMode: true,
+        maxTokens: 600,
+        timeoutMs: 10_000,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Eres el sistema complementario de moderación de catálogo de AlExpressVE. Responde ÚNICAMENTE un objeto JSON válido con las claves: decision ("approved"|"rejected"|"pending_review"), confidence (0..1), titleApt (bool), descriptionApt (bool), imageApt (bool), reason (string breve en español), suggestions (string[]), flags (string[]).',
+          },
+          { role: 'user', content: promptText },
+        ],
+      });
+      return { rawText, model: 'llama-3.3-70b-versatile' };
+    },
+    callGroqChat: async (promptText) => {
+      const rawText = await callGroqChat({
+        model: 'llama-3.3-70b-versatile',
+        jsonMode: true,
+        maxTokens: 500,
+        timeoutMs: 9_000,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Eres el sistema complementario de moderación de mensajería de AlExpressVE. Responde ÚNICAMENTE un objeto JSON válido con las claves: decision ("approved"|"rejected"|"pending_review"), infractionConfirmed (bool), confidence (0..1), reason (string breve sin revelar reglas internas), suggestions (string[]), flags (string[]).',
+          },
+          { role: 'user', content: promptText },
+        ],
+      });
+      return { rawText, model: 'llama-3.3-70b-versatile' };
     },
   });
 
@@ -6956,6 +7227,9 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       category?: unknown;
       subcategory?: unknown;
       tags?: unknown;
+      brand?: unknown;
+      variants?: unknown;
+      additionalInfo?: unknown;
       imageUrl?: unknown;
       barcode?: unknown;
     };
@@ -6970,6 +7244,12 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     const cleanTags = Array.isArray(body.tags)
       ? body.tags.map((t) => String(t).trim().slice(0, 40)).filter(Boolean).slice(0, 10)
       : [];
+    const cleanBrand = typeof body.brand === 'string' ? body.brand.trim().slice(0, 60) : '';
+    const cleanVariants = Array.isArray(body.variants)
+      ? body.variants.map((v) => String(v).trim().slice(0, 60)).filter(Boolean).slice(0, 12)
+      : [];
+    const cleanAdditional =
+      typeof body.additionalInfo === 'string' ? body.additionalInfo.trim().slice(0, 240) : '';
     const cleanImageUrl = typeof body.imageUrl === 'string' ? body.imageUrl.trim().slice(0, 500000) : '';
     const cleanBarcode = typeof body.barcode === 'string' ? body.barcode.trim().slice(0, 64) : '';
 
@@ -6998,6 +7278,9 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       category: cleanCategory,
       subcategory: cleanSubcategory,
       tags: cleanTags,
+      brand: cleanBrand,
+      variants: cleanVariants,
+      additionalInfo: cleanAdditional,
       barcode: cleanBarcode,
       hasImage: Boolean(cleanImageUrl),
       imageNote: loadedImage.note,
@@ -8165,6 +8448,27 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       console.log(
         `[startup] Configuración crítica detectada (source=${adminState.credentialSource}, projectMatched=${adminState.projectMatched}, databaseConfigured=${adminState.databaseConfigured}).`
       );
+    }
+
+    // Opt-in scheduled cleanup of inactive conversations (>7 days without real customer activity).
+    // Disabled by default so local runs never delete real production data unexpectedly.
+    if (process.env.ENABLE_CHAT_CLEANUP_SCHEDULER === 'true' && isFirebaseAdminReady(adminState) && adminState.db) {
+      const cleanupDb = adminState.db;
+      const intervalMs = 6 * 60 * 60 * 1000;
+      const timer = setInterval(() => {
+        void runInactiveChatCleanup(cleanupDb, {
+          dryRun: false,
+          actorUid: 'scheduler',
+          pageSize: 20,
+          maxDocsPerCollection: 40,
+        }).catch((err) => {
+          console.warn('[cleanup] Error en limpieza programada de chats:', err instanceof Error ? err.message : String(err));
+        });
+      }, intervalMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      console.log('[startup] Programador automático de limpieza de chats inactivos (>7 días) activado (cada 6h).');
+    } else {
+      console.log('[startup] Limpieza automática de chats inactivos en modo seguro (ENABLE_CHAT_CLEANUP_SCHEDULER!=true; solo vista previa/dry-run).');
     }
   });
 }

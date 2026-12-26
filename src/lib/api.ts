@@ -7359,6 +7359,7 @@ export async function requestHumanSupportChat(payload: {
     admin_uid: '',
     admin_nombre: '',
     ultimo_mensaje: cleanNote,
+    ultima_interaccion_cliente_at: serverTimestamp(),
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
   });
@@ -7506,6 +7507,9 @@ export async function sendSupportMessage(payload: {
   });
   await updateDoc(doc(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId), {
     ultimo_mensaje: (cleanText || 'Archivo adjunto').slice(0, 380),
+    ...(payload.senderRole === 'comprador' || payload.senderRole === 'merchant'
+      ? { ultima_interaccion_cliente_at: serverTimestamp() }
+      : {}),
     updated_at: serverTimestamp(),
   });
 
@@ -7676,6 +7680,7 @@ export async function createSupportTicket(payload: {
     estado: 'abierto',
     espera_estimada_min: wait.estimatedWaitMinutes,
     ultimo_mensaje: payload.message.trim().slice(0, 320),
+    ultima_interaccion_cliente_at: serverTimestamp(),
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
   };
@@ -7802,6 +7807,9 @@ export async function addTicketReply(payload: {
   await updateDoc(doc(db, COLLECTIONS.TICKETS, payload.ticket.id), {
     ultimo_mensaje: (cleanText || attachmentName).slice(0, 320),
     estado: payload.senderRole === 'admin' ? 'esperando_usuario' : 'en_proceso',
+    ...(payload.senderRole !== 'admin'
+      ? { ultima_interaccion_cliente_at: serverTimestamp() }
+      : {}),
     updated_at: serverTimestamp(),
   });
 
@@ -10440,6 +10448,124 @@ export async function bulkUpdateMerchantProducts(
   });
 
   return updates.length;
+}
+
+export interface ProductStockCheckResult {
+  ok: boolean;
+  productId?: string;
+  stock: number;
+  available: boolean;
+  remainingAllowed?: number;
+  unitPriceUsd?: number;
+  code?: string;
+  error?: string;
+  verifiedByBackend: boolean;
+}
+
+export async function checkProductStockAuthoritative(payload: {
+  productId: string;
+  requestedQty: number;
+  existingCartQty: number;
+}): Promise<ProductStockCheckResult> {
+  if (isStaticNoBackendHost()) {
+    return {
+      ok: true,
+      productId: payload.productId,
+      stock: -1,
+      available: true,
+      verifiedByBackend: false,
+    };
+  }
+  const token = await auth.currentUser?.getIdToken().catch(() => '');
+  try {
+    const resp = await fetch(`${API_BASE_URL}/api/products/check-stock`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(8_000),
+    });
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+    if (resp.status === 503 && data.code === 'ADMIN_SDK_UNAVAILABLE') {
+      return {
+        ok: true,
+        productId: payload.productId,
+        stock: -1,
+        available: true,
+        verifiedByBackend: false,
+      };
+    }
+    return {
+      ok: resp.ok && Boolean(data.ok),
+      productId: payload.productId,
+      stock: Number(data.stock ?? 0),
+      available: Boolean(data.available),
+      remainingAllowed: typeof data.remainingAllowed === 'number' ? data.remainingAllowed : undefined,
+      unitPriceUsd: typeof data.unitPriceUsd === 'number' ? data.unitPriceUsd : undefined,
+      code: typeof data.code === 'string' ? data.code : undefined,
+      error: typeof data.error === 'string' ? data.error : undefined,
+      verifiedByBackend: true,
+    };
+  } catch {
+    return {
+      ok: true,
+      productId: payload.productId,
+      stock: -1,
+      available: true,
+      verifiedByBackend: false,
+    };
+  }
+}
+
+export async function adminFetchAdaptiveAiOverview(): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>('/api/admin/ai/overview', { method: 'GET' });
+}
+
+export async function adminReviewAdaptiveRule(
+  ruleId: string,
+  action: 'approve' | 'reject' | 'revert',
+  reason: string
+): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>(`/api/admin/ai/rules/${encodeURIComponent(ruleId)}/review`, {
+    method: 'POST',
+    body: JSON.stringify({ action, reason }),
+  });
+}
+
+export async function adminReviewAdaptiveExample(
+  exampleId: string,
+  action: 'validate' | 'revert',
+  reason: string
+): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>(`/api/admin/ai/examples/${encodeURIComponent(exampleId)}/review`, {
+    method: 'POST',
+    body: JSON.stringify({ action, reason }),
+  });
+}
+
+export async function adminResolveHelpAiReview(
+  reviewId: string,
+  action: 'approve_faq' | 'reject' | 'resolve',
+  reason: string,
+  correctedAnswer?: string
+): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>(`/api/admin/ai/help-reviews/${encodeURIComponent(reviewId)}/resolve`, {
+    method: 'POST',
+    body: JSON.stringify({ action, reason, ...(correctedAnswer ? { correctedAnswer } : {}) }),
+  });
+}
+
+export async function adminFetchCleanupOverview(): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>('/api/admin/cleanup/overview', { method: 'GET' });
+}
+
+export async function adminRunInactiveChatCleanup(dryRun = true): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>('/api/admin/cleanup/run', {
+    method: 'POST',
+    body: JSON.stringify({ dryRun }),
+  });
 }
 
 

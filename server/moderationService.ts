@@ -9,6 +9,8 @@ import {
 } from './moderationEngine.ts';
 import type { AuthedRequest } from './securityRoutes.ts';
 import { isAdminClaimOrBootstrap } from './firebaseAdmin.ts';
+import { ADAPTIVE_ENGINE_VERSION, type AdaptiveKnowledgeManager } from './adaptiveKnowledge.ts';
+import { getCleanupOverview, runInactiveChatCleanup } from './chatCleanupService.ts';
 
 export const CHAT_INFRACTION_SANCTION_THRESHOLD = 5;
 export const MESSAGING_SANCTION_DURATION_DAYS = 30;
@@ -412,6 +414,7 @@ export async function executeSendModeratedChatMessage(
           ultimo_remitente_rol: 'comprador',
           no_leidos_comercio: 1,
           no_leidos_comprador: 0,
+          ultima_interaccion_cliente_at: FieldValue.serverTimestamp(),
           created_at: FieldValue.serverTimestamp(),
           updated_at: FieldValue.serverTimestamp(),
         });
@@ -430,6 +433,9 @@ export async function executeSendModeratedChatMessage(
             derivedRole === 'comprador' ? Math.min(10000, prevMerchantUnread + 1) : 0,
           no_leidos_comprador:
             derivedRole === 'vendedor' ? Math.min(10000, prevBuyerUnread + 1) : 0,
+          ...(derivedRole === 'comprador'
+            ? { ultima_interaccion_cliente_at: FieldValue.serverTimestamp() }
+            : {}),
           updated_at: FieldValue.serverTimestamp(),
         });
       }
@@ -738,9 +744,13 @@ export async function executeApplyProductModerationTransaction(
     category: String(pd.categoria || '').slice(0, 60),
     subcategory: String(pd.subcategoria || '').slice(0, 80),
     tags: Array.isArray(pd.etiquetas) ? pd.etiquetas.map((t) => String(t)).slice(0, 10) : [],
+    brand: typeof pd.marca === 'string' ? pd.marca.slice(0, 60) : '',
+    variants: Array.isArray(pd.variantes) ? pd.variantes.map((v) => String(v)).slice(0, 12) : [],
+    additionalInfo: typeof pd.info_adicional === 'string' ? pd.info_adicional.slice(0, 240) : '',
     barcode: String(pd.codigo_barras || '').slice(0, 64),
     hasImage: Boolean(imageUrl),
     imageNote,
+    internalRefId: cleanId,
   };
 
   const outcome = await coordinator.moderateProduct(input);
@@ -1526,6 +1536,284 @@ export function registerModerationRoutes(
     } catch (err) {
       const e = err as HttpStatusError;
       res.status(e.status || 500).json({ error: e.message || 'No se pudo resolver la apelación.' });
+    }
+  });
+
+  // 9) Read-only authoritative stock validation before confirming "Añadir al carrito"
+  // NEVER deducts stock — checkout transaction remains the final atomic authority.
+  const stockCheckRateLimit = new Map<string, { count: number; resetAt: number }>();
+  app.post('/api/products/check-stock', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const uid = req.uid || 'anon';
+    const nowMs = Date.now();
+    const bucket = stockCheckRateLimit.get(uid);
+    if (!bucket || nowMs > bucket.resetAt) {
+      stockCheckRateLimit.set(uid, { count: 1, resetAt: nowMs + 60_000 });
+    } else if (bucket.count >= 60) {
+      res.status(429).json({ error: 'Demasiadas verificaciones seguidas. Espera unos segundos.' });
+      return;
+    } else {
+      bucket.count += 1;
+    }
+
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+
+    const productId = typeof req.body?.productId === 'string' ? req.body.productId.trim() : '';
+    const requestedQty = Number(req.body?.requestedQty);
+    const existingCartQty = Math.max(0, Math.floor(Number(req.body?.existingCartQty || 0)));
+
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(productId)) {
+      res.status(400).json({ error: 'Identificador de producto inválido.' });
+      return;
+    }
+    if (!Number.isInteger(requestedQty) || requestedQty < 1 || requestedQty > 9999) {
+      res.status(400).json({ error: 'La cantidad debe ser un número entero positivo.' });
+      return;
+    }
+
+    try {
+      const snap = await db.collection(MODERATION_COLLECTIONS.PRODUCTS).doc(productId).get();
+      if (!snap.exists) {
+        res.status(404).json({ ok: false, error: 'El producto ya no existe en el catálogo.', stock: 0, available: false });
+        return;
+      }
+      const pd = snap.data() || {};
+      const stock = Math.max(0, Math.floor(Number(pd.stock ?? 0)));
+      const approval = String(pd.estado_aprobacion || 'approved');
+      const available = pd.disponible !== false && pd.bloqueado_admin !== true && approval === 'approved' && stock > 0;
+      const basePrice = Number(pd.precio_usd ?? pd.precio ?? 0);
+      const comboPrice = Number(pd.precio_combo_usd ?? 0);
+      const unitPriceUsd = pd.es_combo && comboPrice > 0 ? comboPrice : basePrice;
+      const totalNeeded = existingCartQty + requestedQty;
+
+      if (!available) {
+        res.status(409).json({
+          ok: false,
+          code: 'PRODUCT_UNAVAILABLE',
+          error: 'Este producto no está disponible en este momento.',
+          stock,
+          available: false,
+          unitPriceUsd: Number.isFinite(unitPriceUsd) ? unitPriceUsd : 0,
+        });
+        return;
+      }
+      if (totalNeeded > stock) {
+        const remainingAllowed = Math.max(0, stock - existingCartQty);
+        res.status(409).json({
+          ok: false,
+          code: 'INSUFFICIENT_STOCK',
+          error:
+            remainingAllowed > 0
+              ? `Solo puedes agregar ${remainingAllowed} unidad(es) adicional(es). Inventario disponible: ${stock}.`
+              : `No hay inventario adicional disponible (tienes ${existingCartQty} de ${stock} en tu carrito).`,
+          stock,
+          available: true,
+          remainingAllowed,
+          unitPriceUsd: Number.isFinite(unitPriceUsd) ? unitPriceUsd : 0,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        productId,
+        stock,
+        available: true,
+        remainingAllowed: Math.max(0, stock - existingCartQty),
+        unitPriceUsd: Number.isFinite(unitPriceUsd) ? unitPriceUsd : 0,
+      });
+    } catch {
+      res.status(500).json({ error: 'No se pudo verificar el inventario en este momento.' });
+    }
+  });
+
+  // 10) Unified Adaptive AI Governance Overview (Admin Only)
+  app.get('/api/admin/ai/overview', requireAdminClaimAuth, async (_req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const adaptive: AdaptiveKnowledgeManager | undefined = coordinator.adaptiveStore;
+    try {
+      const snapshot = adaptive
+        ? await adaptive.getSnapshot()
+        : {
+            engineVersion: ADAPTIVE_ENGINE_VERSION,
+            knowledgeVersion: 1,
+            isDeterministicAdaptiveEngine: true,
+            note: 'Motor local adaptativo sin almacén persistente conectado.',
+            counts: {
+              examplesTotal: 0,
+              examplesValidated: 0,
+              examplesContradicted: 0,
+              rulesActive: 0,
+              rulesProposed: 0,
+              rulesReverted: 0,
+              helpReviewsPending: 0,
+            },
+            examples: [],
+            rules: [],
+            contradictions: [],
+            helpReviews: [],
+            evaluationLogs: [],
+            versionHistory: [],
+          };
+      res.json({
+        circuit: coordinator.getStatus(),
+        ...snapshot,
+      });
+    } catch {
+      res.status(500).json({ error: 'No se pudo cargar el estado de la IA local adaptativa.' });
+    }
+  });
+
+  // 11) Admin approve / reject / revert learned rule
+  app.post('/api/admin/ai/rules/:ruleId/review', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const adaptive = coordinator.adaptiveStore;
+    if (!adaptive) {
+      res.status(503).json({ error: 'Almacén de conocimiento adaptativo no disponible.' });
+      return;
+    }
+    const action = req.body?.action;
+    if (action !== 'approve' && action !== 'reject' && action !== 'revert') {
+      res.status(400).json({ error: 'Acción inválida (usa approve, reject o revert).' });
+      return;
+    }
+    try {
+      const rule = await adaptive.reviewRule({
+        ruleId: String(req.params.ruleId || ''),
+        action,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
+        actorUid: req.uid!,
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
+        actor_uid: req.uid!,
+        actor_nombre: req.claims?.email || 'Administración',
+        actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        accion: `IA_REGLA_${action.toUpperCase()}`,
+        detalles: `Regla ${rule.id} (${rule.domain}/${rule.category}) → ${rule.status} (v${rule.version})`,
+        created_at: FieldValue.serverTimestamp(),
+      });
+      res.json({ ok: true, rule });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo actualizar la regla.';
+      res.status(404).json({ error: msg });
+    }
+  });
+
+  // 12) Admin validate / revert learned example
+  app.post('/api/admin/ai/examples/:exampleId/review', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const adaptive = coordinator.adaptiveStore;
+    if (!adaptive) {
+      res.status(503).json({ error: 'Almacén de conocimiento adaptativo no disponible.' });
+      return;
+    }
+    const action = req.body?.action;
+    if (action !== 'validate' && action !== 'revert') {
+      res.status(400).json({ error: 'Acción inválida (usa validate o revert).' });
+      return;
+    }
+    try {
+      const example = await adaptive.reviewExample({
+        exampleId: String(req.params.exampleId || ''),
+        action,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
+        actorUid: req.uid!,
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
+        actor_uid: req.uid!,
+        actor_nombre: req.claims?.email || 'Administración',
+        actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        accion: `IA_EJEMPLO_${action.toUpperCase()}`,
+        detalles: `Ejemplo ${example.id} (${example.domain}/${example.category}) → ${example.status} (v${example.version})`,
+        created_at: FieldValue.serverTimestamp(),
+      });
+      res.json({ ok: true, example });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo actualizar el ejemplo.';
+      res.status(404).json({ error: msg });
+    }
+  });
+
+  // 13) Admin resolve flagged Help AI Q&A review
+  app.post('/api/admin/ai/help-reviews/:reviewId/resolve', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const adaptive = coordinator.adaptiveStore;
+    if (!adaptive) {
+      res.status(503).json({ error: 'Almacén de conocimiento adaptativo no disponible.' });
+      return;
+    }
+    const action = req.body?.action;
+    if (action !== 'approve_faq' && action !== 'reject' && action !== 'resolve') {
+      res.status(400).json({ error: 'Acción inválida (usa approve_faq, reject o resolve).' });
+      return;
+    }
+    try {
+      const item = await adaptive.resolveHelpReview({
+        reviewId: String(req.params.reviewId || ''),
+        action,
+        correctedAnswer: typeof req.body?.correctedAnswer === 'string' ? req.body.correctedAnswer : undefined,
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
+        actorUid: req.uid!,
+        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+      });
+      await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
+        actor_uid: req.uid!,
+        actor_nombre: req.claims?.email || 'Administración',
+        actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        accion: `IA_AYUDA_${action.toUpperCase()}`,
+        detalles: `Revisión ayuda ${item.id} (${item.issueType}) → ${item.status}`,
+        created_at: FieldValue.serverTimestamp(),
+      });
+      res.json({ ok: true, item });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo resolver la revisión de IA de ayuda.';
+      res.status(404).json({ error: msg });
+    }
+  });
+
+  // 14) 7-day inactive conversation cleanup overview (dry-run preview + history)
+  app.get('/api/admin/cleanup/overview', requireAdminClaimAuth, async (_req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    try {
+      const overview = await getCleanupOverview(db);
+      res.json(overview);
+    } catch {
+      res.status(500).json({ error: 'No se pudo consultar la programación de limpieza de chats.' });
+    }
+  });
+
+  // 15) Admin manual trigger for inactive conversation cleanup (defaults to dryRun: true)
+  app.post('/api/admin/cleanup/run', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const dryRun = req.body?.dryRun !== false;
+    try {
+      const result = await runInactiveChatCleanup(db, {
+        dryRun,
+        actorUid: req.uid!,
+        pageSize: 20,
+        maxDocsPerCollection: 40,
+      });
+      if (!dryRun) {
+        await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
+          actor_uid: req.uid!,
+          actor_nombre: req.claims?.email || 'Administración',
+          actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+          accion: 'LIMPIEZA_CHATS_EJECUTADA',
+          detalles: `Ejecución ${result.runId}: eliminadas=${result.deletedCount}, mensajes=${result.deletedMessagesCount}, protegidas=${result.skippedProtectedCount}, errores=${result.errorCount}`,
+          created_at: FieldValue.serverTimestamp(),
+        });
+      }
+      res.json(result);
+    } catch {
+      res.status(500).json({ error: 'No se pudo ejecutar la limpieza de conversaciones.' });
     }
   });
 }

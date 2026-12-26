@@ -706,6 +706,7 @@ service cloud.firestore {
           'slug_tienda', 'nombre_tienda', 'logo_tienda', 'ultimo_mensaje',
           'ultimo_remitente_uid', 'ultimo_remitente_rol',
           'no_leidos_comercio', 'no_leidos_comprador',
+          'ultima_interaccion_cliente_at', 'en_investigacion', 'retencion_legal', 'revision_administrativa',
           'created_at', 'updated_at'
         ])
         && data.chat_id == chatId
@@ -1676,7 +1677,7 @@ service cloud.firestore {
             && incoming().get('vendedor_uid', '') == existing().get('vendedor_uid', '')
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'ultimo_mensaje', 'ultimo_remitente_rol', 'no_leidos_admin', 'no_leidos_usuario',
-              'estado', 'cerrado_por', 'cerrado_at', 'updated_at'
+              'ultima_interaccion_cliente_at', 'estado', 'cerrado_por', 'cerrado_at', 'updated_at'
             ])
             && (incoming().estado == existing().estado || incoming().estado == 'closed')
           )
@@ -1739,7 +1740,7 @@ service cloud.firestore {
             existing().owner_uid == request.auth.uid
             && incoming().estado == existing().estado
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'ultimo_mensaje', 'no_leidos_admin', 'no_leidos_usuario', 'updated_at'
+              'ultimo_mensaje', 'no_leidos_admin', 'no_leidos_usuario', 'ultima_interaccion_cliente_at', 'updated_at'
             ])
           )
         );
@@ -1965,6 +1966,47 @@ service cloud.firestore {
       );
       allow list: if isSignedIn() && (existing().usuario_uid == request.auth.uid || isAdmin());
       allow create, update, delete: if false;
+    }
+
+    // 18h. Unified Adaptive Local AI Knowledge Base (100% backend Admin SDK writes; admin read-only)
+    match /ia_conocimiento_ejemplos/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_reglas_aprendidas/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_evaluaciones_log/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_conocimiento_versiones/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_ayuda_revisiones/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18i. Inactive Chat Cleanup Logs, Tombstones & Lock (100% backend Admin SDK)
+    match /limpieza_chats_ejecuciones/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /limpieza_chats_registro/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /sistema_mantenimiento/{docId} {
+      allow read, write: if false;
     }
 
     // 19. Mandatory Delivery Evidence Proofs (Sellers -> Admin Console)

@@ -72,6 +72,7 @@ import {
   subscribeCategories,
   subscribeStoreReviews,
   syncCurrentUserIp,
+  checkProductStockAuthoritative,
   toggleBuyerFavorite,
   updateBuyerProfile,
 } from '../lib/api';
@@ -118,6 +119,7 @@ import type {
 import { AccountSecurityPanel } from './AccountSecurityPanel';
 import { BuyerInvoicesPanel } from './FiscalPanels';
 import { loadPublicPaymentMethods, type PaymentMethodsConfig } from './PaymentSettingsPanel';
+import { QuantityAddModal } from './QuantityAddModal';
 import { StoreChatModal, type StoreChatTarget } from './StoreChatModal';
 import { TermsModal } from './TermsModal';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
@@ -285,6 +287,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       return [];
     }
   });
+  const [qtyModalProductId, setQtyModalProductId] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -812,36 +815,93 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       showToast('Este producto no tiene un precio USD calculable.');
       return;
     }
+    setQtyModalProductId(product.id);
+  };
+
+  const confirmAddToCartWithQuantity = async (
+    productSnapshot: Product,
+    requestedQty: number
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const qty = Math.floor(Number(requestedQty));
+    if (!Number.isInteger(qty) || qty < 1 || qty > 9999) {
+      return { ok: false, error: 'La cantidad debe ser un número entero positivo.' };
+    }
+    const liveProduct = products.find((p) => p.id === productSnapshot.id) || productSnapshot;
+    const storeMeta =
+      storeByMerchantMap.get(liveProduct.merchantId) ||
+      (activeStore && activeStore.merchantId === liveProduct.merchantId ? activeStore : undefined);
+    if (!storeMeta || !isStoreDeliveryAvailable(storeMeta.deliveryEnabled, storeMeta.deliveryConfig)) {
+      return { ok: false, error: 'Esta tienda ya no tiene delivery activo.' };
+    }
+    if (!isStoreOpenNow(storeMeta.schedule).isOpen) {
+      return { ok: false, error: `${storeMeta.storeName} se encuentra cerrada en este momento.` };
+    }
+    const existingQty = cart.find((it) => it.productId === liveProduct.id)?.quantity || 0;
+    const liveStock = Math.max(0, Math.floor(Number(liveProduct.stock ?? 0)));
+    if (!liveProduct.available || liveStock <= 0) {
+      return { ok: false, error: 'Este producto se quedó sin inventario disponible.' };
+    }
+    if (existingQty + qty > liveStock) {
+      const rem = Math.max(0, liveStock - existingQty);
+      return {
+        ok: false,
+        error:
+          rem > 0
+            ? `Solo puedes agregar ${rem} unidad(es) adicional(es) (inventario actual: ${liveStock}).`
+            : `Ya tienes el inventario máximo (${liveStock} und.) en tu carrito.`,
+      };
+    }
+
+    // Re-validate authoritative stock against backend (never deducts stock here!)
+    const serverCheck = await checkProductStockAuthoritative({
+      productId: liveProduct.id,
+      requestedQty: qty,
+      existingCartQty: existingQty,
+    });
+    if (!serverCheck.ok) {
+      return { ok: false, error: serverCheck.error || 'No hay inventario suficiente en este momento.' };
+    }
+
+    const effectiveMaxStock =
+      serverCheck.verifiedByBackend && serverCheck.stock >= 0 ? serverCheck.stock : liveStock;
+    const unitPrice =
+      serverCheck.verifiedByBackend && serverCheck.unitPriceUsd && serverCheck.unitPriceUsd > 0
+        ? serverCheck.unitPriceUsd
+        : effectiveUnitPriceUsd(liveProduct);
+    if (unitPrice <= 0) {
+      return { ok: false, error: 'Este producto no tiene un precio USD válido.' };
+    }
+
     setCart((prev) => {
-      const existing = prev.find((it) => it.productId === product.id);
+      const existing = prev.find((it) => it.productId === liveProduct.id);
       if (existing) {
-        if (existing.quantity >= product.stock) {
-          showToast(`Stock máximo alcanzado (${product.stock} und).`);
-          return prev;
-        }
+        const nextQty = Math.min(effectiveMaxStock, existing.quantity + qty);
         return prev.map((it) =>
-          it.productId === product.id ? { ...it, quantity: it.quantity + 1 } : it
+          it.productId === liveProduct.id
+            ? { ...it, quantity: nextQty, maxStock: effectiveMaxStock, unitPriceUsd: unitPrice }
+            : it
         );
       }
       return [
         ...prev,
         {
-          productId: product.id,
-          merchantId: product.merchantId,
-          storeSlug: product.storeSlug || storeMeta?.slug || product.merchantId,
-          storeName: product.storeName || storeMeta?.storeName || 'Tienda',
-          productName: product.name,
-          imageUrl: product.imageUrl,
+          productId: liveProduct.id,
+          merchantId: liveProduct.merchantId,
+          storeSlug: liveProduct.storeSlug || storeMeta?.slug || liveProduct.merchantId,
+          storeName: liveProduct.storeName || storeMeta?.storeName || 'Tienda',
+          productName: liveProduct.name,
+          imageUrl: liveProduct.imageUrl,
           unitPriceUsd: unitPrice,
-          quantity: 1,
-          maxStock: product.stock,
-          comboSummary: product.comboSummary,
-          bulkDiscountMinQty: product.bulkDiscountMinQty ?? null,
-          bulkDiscountPercent: product.bulkDiscountPercent ?? null,
+          quantity: Math.min(effectiveMaxStock, qty),
+          maxStock: effectiveMaxStock,
+          comboSummary: liveProduct.comboSummary,
+          bulkDiscountMinQty: liveProduct.bulkDiscountMinQty ?? null,
+          bulkDiscountPercent: liveProduct.bulkDiscountPercent ?? null,
         },
       ];
     });
-    showToast(`"${product.name}" agregado al carrito.`);
+    showToast(`${qty} × "${liveProduct.name}" añadido al carrito.`);
+    return { ok: true };
   };
 
   const handleReorderSubOrder = (so: SubOrder) => {
@@ -5290,6 +5350,30 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
           onOpenStore={(slug) => void openStoreDetail(slug)}
         />
       )}
+
+      {(() => {
+        const activeQtyProduct = qtyModalProductId
+          ? products.find((p) => p.id === qtyModalProductId) || null
+          : null;
+        const activeQtyStore = activeQtyProduct
+          ? storeByMerchantMap.get(activeQtyProduct.merchantId) ||
+            (activeStore && activeStore.merchantId === activeQtyProduct.merchantId ? activeStore : undefined)
+          : undefined;
+        return (
+          <QuantityAddModal
+            open={Boolean(activeQtyProduct)}
+            product={activeQtyProduct}
+            storeName={activeQtyProduct?.storeName || activeQtyStore?.storeName || 'Tienda AlExpressVE'}
+            unitPriceUsd={activeQtyProduct ? effectiveUnitPriceUsd(activeQtyProduct) : 0}
+            exchangeRate={rateNum}
+            existingQtyInCart={
+              activeQtyProduct ? cart.find((it) => it.productId === activeQtyProduct.id)?.quantity || 0 : 0
+            }
+            onCancel={() => setQtyModalProductId(null)}
+            onConfirm={confirmAddToCartWithQuantity}
+          />
+        );
+      })()}
     </div>
   );
 };

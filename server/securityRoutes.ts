@@ -629,8 +629,8 @@ export async function executeCreateOrderTransaction(
           throw httpError('Producto inválido o no pertenece a la tienda.', 400);
         }
         const approval = String(pData.estado_aprobacion || 'approved');
-        if (pData.bloqueado_admin === true || approval !== 'approved') {
-          throw httpError(`"${String(pData.nombre || 'Producto')}" no está aprobado para venta.`, 400);
+        if (pData.bloqueado_admin === true || pData.disponible === false || approval !== 'approved') {
+          throw httpError(`"${String(pData.nombre || 'Producto')}" no está disponible ni aprobado para venta.`, 400);
         }
         const nextTotalQty = (totalRequestedQty.get(it.productId) || 0) + it.qty;
         const availStock = Number(pData.stock ?? 0);

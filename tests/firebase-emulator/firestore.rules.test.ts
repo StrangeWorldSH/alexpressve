@@ -1027,3 +1027,81 @@ test('mensajes_tiendas blocks direct client writes, allows participant reads and
     })
   );
 });
+
+test('adaptive AI, Help AI review, and cleanup collections are backend-exclusive; support chats allow ultima_interaccion_cliente_at', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    for (const col of [
+      'ia_conocimiento_ejemplos',
+      'ia_reglas_aprendidas',
+      'ia_evaluaciones_log',
+      'ia_conocimiento_versiones',
+      'ia_ayuda_revisiones',
+      'limpieza_chats_ejecuciones',
+      'limpieza_chats_registro',
+    ]) {
+      await setDoc(doc(db, col, 'doc_1'), { seeded: true });
+    }
+    await setDoc(doc(db, 'sistema_mantenimiento', 'limpieza_chats_lock'), { run_id: 'srv_1' });
+    await setDoc(doc(db, 'soporte_chats', 'sup_ts_a'), {
+      user_uid: 'buyer_a',
+      estado: 'waiting_admin',
+      created_at: Timestamp.now(),
+      updated_at: Timestamp.now(),
+    });
+    await setDoc(doc(db, 'tickets_soporte', 'tkt_ts_a'), {
+      owner_uid: 'buyer_a',
+      asunto: 'Consulta',
+      estado: 'abierto',
+      created_at: Timestamp.now(),
+      updated_at: Timestamp.now(),
+    });
+  });
+
+  const unauth = testEnv.unauthenticatedContext().firestore();
+  const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
+  const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+
+  // Admin read-only, ZERO client writes (including admin)
+  for (const col of [
+    'ia_conocimiento_ejemplos',
+    'ia_reglas_aprendidas',
+    'ia_evaluaciones_log',
+    'ia_conocimiento_versiones',
+    'ia_ayuda_revisiones',
+    'limpieza_chats_ejecuciones',
+    'limpieza_chats_registro',
+  ]) {
+    await assertSucceeds(getDoc(doc(admin, col, 'doc_1')));
+    await assertFails(getDoc(doc(buyerA, col, 'doc_1')));
+    await assertFails(getDoc(doc(merchantA, col, 'doc_1')));
+    await assertFails(getDoc(doc(unauth, col, 'doc_1')));
+    await assertFails(setDoc(doc(admin, col, 'forged'), { forged: true }));
+    await assertFails(updateDoc(doc(admin, col, 'doc_1'), { forged: true }));
+    await assertFails(deleteDoc(doc(admin, col, 'doc_1')));
+  }
+
+  // sistema_mantenimiento denies read & write for ALL clients including admin
+  for (const ctx of [unauth, buyerA, merchantA, admin]) {
+    await assertFails(getDoc(doc(ctx, 'sistema_mantenimiento', 'limpieza_chats_lock')));
+    await assertFails(setDoc(doc(ctx, 'sistema_mantenimiento', 'forged'), { locked: false }));
+  }
+
+  // Owner updates on soporte_chats & tickets_soporte allow ultima_interaccion_cliente_at
+  await assertSucceeds(
+    updateDoc(doc(buyerA, 'soporte_chats', 'sup_ts_a'), {
+      ultima_interaccion_cliente_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    updateDoc(doc(buyerA, 'tickets_soporte', 'tkt_ts_a'), {
+      ultima_interaccion_cliente_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+});
+

@@ -168,6 +168,7 @@ import type {
 } from '../types';
 import { ApiKeysSettingsPanel } from './ApiKeysSettingsPanel';
 import { AdminModerationPanel, type ModerationSubTab } from './AdminModerationPanel';
+import { AdminAdaptiveAiPanel } from './AdminAdaptiveAiPanel';
 import { AdminFiscalPanel } from './FiscalPanels';
 import { LocalAiConsolePanel } from './LocalAiConsolePanel';
 import { PaymentSettingsPanel } from './PaymentSettingsPanel';
@@ -258,7 +259,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [verifFilter, setVerifFilter] = useState<'all' | 'cuentas' | 'rif' | 'kyc'>('all');
   const [productFilter, setProductFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
-  const [moderationSubView, setModerationSubView] = useState<'catalog' | ModerationSubTab>('catalog');
+  const [moderationSubView, setModerationSubView] = useState<
+    'catalog' | ModerationSubTab | 'adaptive_ai' | 'help_ai_reviews' | 'chat_cleanup'
+  >('catalog');
   const [moderationCounts, setModerationCounts] = useState({
     pendingHeld: 0,
     activeSanctions: 0,
@@ -2040,6 +2043,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     { id: 'held', label: `Mensajes retenidos (${moderationCounts.pendingHeld})` },
                     { id: 'infractions', label: `Infracciones y sanciones (${moderationCounts.activeSanctions} act.)` },
                     { id: 'appeals', label: `Apelaciones (${moderationCounts.pendingAppeals})` },
+                    { id: 'adaptive_ai', label: 'IA Adaptativa' },
+                    { id: 'help_ai_reviews', label: 'IA de Ayuda' },
+                    { id: 'chat_cleanup', label: 'Limpieza 7 días' },
                   ] as const
                 ).map((tab) => (
                   <button
@@ -2057,7 +2063,19 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 ))}
               </div>
 
-              {moderationSubView !== 'catalog' ? (
+              {moderationSubView === 'adaptive_ai' ||
+              moderationSubView === 'help_ai_reviews' ||
+              moderationSubView === 'chat_cleanup' ? (
+                <AdminAdaptiveAiPanel
+                  initialTab={
+                    moderationSubView === 'help_ai_reviews'
+                      ? 'help'
+                      : moderationSubView === 'chat_cleanup'
+                        ? 'cleanup'
+                        : 'rules'
+                  }
+                />
+              ) : moderationSubView !== 'catalog' ? (
                 <AdminModerationPanel
                   activeTab={moderationSubView}
                   showToast={showToast}
