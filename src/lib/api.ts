@@ -7507,6 +7507,7 @@ export async function sendSupportMessage(payload: {
   });
   await updateDoc(doc(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId), {
     ultimo_mensaje: (cleanText || 'Archivo adjunto').slice(0, 380),
+    ultimo_remitente_rol: payload.senderRole,
     ...(payload.senderRole === 'comprador' || payload.senderRole === 'merchant'
       ? { ultima_interaccion_cliente_at: serverTimestamp() }
       : {}),

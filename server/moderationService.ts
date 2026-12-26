@@ -10,7 +10,8 @@ import {
 import type { AuthedRequest } from './securityRoutes.ts';
 import { isAdminClaimOrBootstrap } from './firebaseAdmin.ts';
 import { ADAPTIVE_ENGINE_VERSION, type AdaptiveKnowledgeManager } from './adaptiveKnowledge.ts';
-import { getCleanupOverview, runInactiveChatCleanup } from './chatCleanupService.ts';
+import { getCleanupOverview, isCleanupLeaseActive, runInactiveChatCleanup } from './chatCleanupService.ts';
+import { createSafeAttachmentCleanupHandler, retryPendingAttachmentCleanups } from './cleanupAttachments.ts';
 
 export const CHAT_INFRACTION_SANCTION_THRESHOLD = 5;
 export const MESSAGING_SANCTION_DURATION_DAYS = 30;
@@ -364,6 +365,14 @@ export async function executeSendModeratedChatMessage(
       if (saved) {
         return { ...saved, replayed: true };
       }
+    }
+
+    // Guard against racing with an active inactive-chat cleanup lease
+    if (chatSnap.exists && isCleanupLeaseActive(chatSnap.data() as Record<string, unknown>, nowMs)) {
+      throw httpError(
+        'Esta conversación se está archivando temporalmente. Intenta enviar tu mensaje nuevamente en unos segundos.',
+        409
+      );
     }
 
     const txSanction = isSanctionCurrentlyActive(
@@ -1795,23 +1804,28 @@ export function registerModerationRoutes(
     if (!db) return;
     const dryRun = req.body?.dryRun !== false;
     try {
+      const attachmentHandler = createSafeAttachmentCleanupHandler(db);
       const result = await runInactiveChatCleanup(db, {
         dryRun,
         actorUid: req.uid!,
         pageSize: 20,
         maxDocsPerCollection: 40,
+        usePersistentCursor: true,
+        attachments: attachmentHandler,
       });
+      let pendingRetry: { attempted: number; deleted: number; deferred: number; skipped: number } | undefined;
       if (!dryRun) {
+        pendingRetry = await retryPendingAttachmentCleanups(db, attachmentHandler, { maxItems: 15 });
         await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
           actor_uid: req.uid!,
           actor_nombre: req.claims?.email || 'Administración',
           actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
           accion: 'LIMPIEZA_CHATS_EJECUTADA',
-          detalles: `Ejecución ${result.runId}: eliminadas=${result.deletedCount}, mensajes=${result.deletedMessagesCount}, protegidas=${result.skippedProtectedCount}, errores=${result.errorCount}`,
+          detalles: `Ejecución ${result.runId}: eliminadas=${result.deletedCount}, mensajes=${result.deletedMessagesCount}, adj_elim=${result.cleanedAttachmentsCount}, adj_pend=${result.deferredExternalAttachmentsCount}, adj_comp=${result.skippedSharedAttachmentsCount}, protegidas=${result.skippedProtectedCount}, errores=${result.errorCount}`,
           created_at: FieldValue.serverTimestamp(),
         });
       }
-      res.json(result);
+      res.json({ ...result, ...(pendingRetry ? { pendingAttachmentRetries: pendingRetry } : {}) });
     } catch {
       res.status(500).json({ error: 'No se pudo ejecutar la limpieza de conversaciones.' });
     }

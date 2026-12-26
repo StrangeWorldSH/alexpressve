@@ -56,6 +56,7 @@ interface CleanupOverview {
   retentionDays?: number;
   schedulerEnabled?: boolean;
   lockActive?: boolean;
+  pendingAttachmentsCount?: number;
   preview?: {
     scannedCount?: number;
     eligibleCount?: number;
@@ -593,6 +594,8 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
                       <strong>{cleanupData?.schedulerEnabled ? 'ACTIVO' : 'MODO SEGURO (solo vista previa)'}</strong>
                       {' · '}
                       Candado concurrente: <strong>{cleanupData?.lockActive ? 'En ejecución' : 'Libre'}</strong>
+                      {' · '}
+                      Adjuntos pendientes: <strong>{cleanupData?.pendingAttachmentsCount ?? 0}</strong>
                     </p>
                   </div>
                   <div className="flex gap-2">

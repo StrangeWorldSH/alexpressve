@@ -19,7 +19,6 @@ import { AlExpressLogoMark } from './components/AlExpressLogoMark';
 import { AppPermissionsModal } from './components/AppPermissionsModal';
 import { HelpAssistant } from './components/HelpAssistant';
 import { NotificationsPanel } from './components/NotificationsPanel';
-import { OfflineOverlay } from './components/OfflineOverlay';
 import { PasswordInput } from './components/PasswordInput';
 import { PasswordRecoveryPanel } from './components/PasswordRecoveryPanel';
 import { PinRecoveryChatModal } from './components/PinRecoveryChatModal';
@@ -74,7 +73,6 @@ import {
 } from './lib/api';
 import { defaultNotificationPreferences } from './lib/commission';
 import { useKeyboardViewportAdapter } from './lib/keyboardViewport';
-import { OFFLINE_OVERLAY_DELAY_MS, useDelayedOfflineStatus } from './lib/networkStatus';
 import { detectDeviceContext, registerNativePushNotificationsIfAvailable } from './lib/device';
 import { auth } from './lib/firebase';
 import {
@@ -170,13 +168,6 @@ export default function App() {
 
   const [exchangeRate, setExchangeRate] = useState<ExchangeRateInfo | null>(null);
   const [quotaExceeded, setQuotaExceeded] = useState(false);
-
-  const healthProbeUrl = useMemo(() => resolveApiUrl('/api/health'), []);
-  const {
-    isOfflineTooLong,
-    retrying: retryingConnection,
-    retryConnectionNow,
-  } = useDelayedOfflineStatus(healthProbeUrl, OFFLINE_OVERLAY_DELAY_MS);
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
@@ -718,11 +709,6 @@ export default function App() {
   ) {
     return (
       <>
-        <OfflineOverlay
-          visible={isOfflineTooLong}
-          retrying={retryingConnection}
-          onRetry={() => void retryConnectionNow()}
-        />
         <Suspense fallback={loadingFallback}>
           <PublicStorefront
             slug={publicStoreSlug}
@@ -764,11 +750,6 @@ export default function App() {
 
     return (
       <>
-        <OfflineOverlay
-          visible={isOfflineTooLong}
-          retrying={retryingConnection}
-          onRetry={() => void retryConnectionNow()}
-        />
         <div className="min-h-screen bg-slate-950 text-slate-900 flex items-center justify-center p-4 sm:p-6">
           <div className="w-full max-w-2xl bg-white rounded-3xl border-2 border-rose-300 shadow-2xl overflow-hidden">
             <header className="bg-rose-600 text-white px-6 py-5 flex items-center justify-between gap-3">
@@ -1030,11 +1011,6 @@ export default function App() {
 
   return (
     <>
-      <OfflineOverlay
-        visible={isOfflineTooLong}
-        retrying={retryingConnection}
-        onRetry={() => void retryConnectionNow()}
-      />
       {showGlobalBanner && globalBanner && (
         <div
           role="status"

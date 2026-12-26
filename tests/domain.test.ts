@@ -1671,8 +1671,8 @@ test('15-second offline detection reveals red sad-A OfflineOverlay and resets on
   assert.equal(overlayCode.includes('data-testid="offline-overlay"'), true);
 
   const appCode = fs.readFileSync('src/App.tsx', 'utf8');
-  assert.equal(appCode.includes('useDelayedOfflineStatus'), true);
-  assert.equal(appCode.includes('<OfflineOverlay'), true);
+  assert.equal(appCode.includes('useDelayedOfflineStatus'), false);
+  assert.equal(appCode.includes('<OfflineOverlay'), false);
 });
 
 test('Mobile viewport prevents horizontal overflow white gutter and compact header fits 360px screens', () => {

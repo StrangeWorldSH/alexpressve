@@ -14,10 +14,18 @@ import {
   evaluateProductLocally,
 } from '../server/moderationEngine.ts';
 import {
+  CLEANUP_CHAT_LEASE_TTL_MS,
   INACTIVE_CHAT_MAX_AGE_MS,
+  isCleanupLeaseActive,
   resolveLastClientActivityMs,
   runInactiveChatCleanup,
 } from '../server/chatCleanupService.ts';
+import {
+  PENDING_ATTACHMENTS_COLLECTION,
+  createSafeAttachmentCleanupHandler,
+  parseAndVerifyAttachmentUrl,
+  retryPendingAttachmentCleanups,
+} from '../server/cleanupAttachments.ts';
 import { parseStrictPositiveInt } from '../src/components/QuantityAddModal.tsx';
 import { executeCreateOrderTransaction } from '../server/securityRoutes.ts';
 
@@ -87,7 +95,7 @@ function createFakeFirestore(seed: Record<string, DocMap> = {}) {
         return queryObj;
       },
       startAfter(snap: any) {
-        afterId = snap?.id ?? null;
+        afterId = typeof snap === 'string' ? snap : (snap?.id ?? null);
         return queryObj;
       },
       async get() {
@@ -100,6 +108,7 @@ function createFakeFirestore(seed: Record<string, DocMap> = {}) {
           let match = true;
           for (const f of filters) {
             if (f.op === '==' && v[f.field] !== f.value) match = false;
+            if (f.op === 'array-contains' && (!Array.isArray(v[f.field]) || !v[f.field].includes(f.value))) match = false;
           }
           if (match) entries.push({ id: rest, path: k, data: v });
         }
@@ -705,4 +714,177 @@ test('executeCreateOrderTransaction rejects unavailable (disponible: false) and 
     ),
     /Stock insuficiente/i
   );
+});
+
+// ===========================================================================
+// 5. Post-push fixes: Safe attachment cleanup, >100 persistent cursor, race safety
+// ===========================================================================
+
+test('attachment cleanup deletes exclusive Cloudinary/Storage chat files, refuses shared/business assets, and retries pending queue', async () => {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const sharedUrl = 'https://res.cloudinary.com/llrgc17y/image/upload/v1/soporte/shared_receipt.jpg';
+  const productUrl = 'https://res.cloudinary.com/llrgc17y/image/upload/v1/productos/item1.jpg';
+  const foreignUrl = 'https://res.cloudinary.com/othercloud/image/upload/v1/soporte/file.jpg';
+  const chatCloudUrl = 'https://res.cloudinary.com/llrgc17y/image/upload/v1/chat/msg_abc.jpg';
+  const storageSupportUrl =
+    'https://firebasestorage.googleapis.com/v0/b/marketplaceomnicanal.firebasestorage.app/o/soporte%2Fticket_1%2Fadjunto.jpg?alt=media';
+
+  assert.equal(parseAndVerifyAttachmentUrl(chatCloudUrl, 'llrgc17y').exclusiveChatPath, true);
+  assert.equal(parseAndVerifyAttachmentUrl(productUrl, 'llrgc17y').exclusiveChatPath, false);
+  assert.equal(parseAndVerifyAttachmentUrl(foreignUrl, 'llrgc17y').exclusiveChatPath, false);
+  assert.equal(
+    parseAndVerifyAttachmentUrl(storageSupportUrl, 'llrgc17y', 'marketplaceomnicanal.firebasestorage.app').exclusiveChatPath,
+    true
+  );
+
+  const db = createFakeFirestore({
+    'productos_alexpress/prod_shared': {
+      foto_url: sharedUrl,
+    },
+  });
+
+  const destroyed: string[] = [];
+  const storageDeleted: string[] = [];
+
+  // Phase A: Missing Cloudinary credentials -> queues chatCloudUrl as pending (NEVER fakes delete)
+  const noCredHandler = createSafeAttachmentCleanupHandler(db as any, {
+    expectedCloudName: 'llrgc17y',
+    expectedBucket: 'marketplaceomnicanal.firebasestorage.app',
+    cloudinaryApiKey: '',
+    cloudinaryApiSecret: '',
+    deleteFirebaseStorageObject: async (p) => {
+      storageDeleted.push(p.objectPath || '');
+      return 'deleted';
+    },
+    nowMs: () => nowMs,
+  });
+
+  assert.equal(await noCredHandler.deleteAttachmentUrl!(chatCloudUrl, 'mensajes_tiendas', 'c1'), 'deferred_external');
+  assert.equal(await noCredHandler.deleteAttachmentUrl!(productUrl, 'mensajes_tiendas', 'c1'), 'skipped');
+  assert.equal(await noCredHandler.deleteAttachmentUrl!(sharedUrl, 'soporte_chats', 's1'), 'skipped');
+  assert.equal(await noCredHandler.deleteAttachmentUrl!(foreignUrl, 'soporte_chats', 's1'), 'skipped');
+  assert.equal(await noCredHandler.deleteAttachmentUrl!(storageSupportUrl, 'soporte_chats', 's1'), 'deleted');
+  assert.deepEqual(storageDeleted, ['soporte/ticket_1/adjunto.jpg']);
+
+  // Verify pending retry entry exists for chatCloudUrl
+  const pendingDocs = Array.from(db._store.entries()).filter(([k]) =>
+    k.startsWith(`${PENDING_ATTACHMENTS_COLLECTION}/`) && db._store.get(k)?.status === 'pending'
+  );
+  assert.equal(pendingDocs.length, 1);
+
+  // Phase B: After backoff, retry with working Cloudinary adapter deletes the pending asset
+  const workingHandler = createSafeAttachmentCleanupHandler(db as any, {
+    expectedCloudName: 'llrgc17y',
+    expectedBucket: 'marketplaceomnicanal.firebasestorage.app',
+    cloudinaryApiKey: 'test-key',
+    cloudinaryApiSecret: 'test-secret',
+    destroyCloudinaryAsset: async (p) => {
+      destroyed.push(p.publicId || '');
+      return 'deleted';
+    },
+    nowMs: () => nowMs + 7 * 60 * 60 * 1000,
+  });
+  const retryRes = await retryPendingAttachmentCleanups(db as any, workingHandler, {
+    nowMs: nowMs + 7 * 60 * 60 * 1000,
+  });
+  assert.equal(retryRes.attempted, 1);
+  assert.equal(retryRes.deleted, 1);
+  assert.deepEqual(destroyed, ['chat/msg_abc']);
+});
+
+test('persistent cursor scans >100 conversations without starving older inactive chats', async () => {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const oldIso = new Date(nowMs - INACTIVE_CHAT_MAX_AGE_MS - 2 * 24 * 3600_000).toISOString();
+  const recentIso = new Date(nowMs - 24 * 3600_000).toISOString();
+
+  const seed: Record<string, DocMap> = {};
+  let expectedDeleted = 0;
+  let expectedKept = 0;
+  for (let i = 0; i < 115; i += 1) {
+    const id = `chat_${String(i).padStart(3, '0')}`;
+    const isInactive = i >= 85 || i % 3 === 0; // Heavy inactive cluster near the END (past doc #40!)
+    if (isInactive) expectedDeleted += 1;
+    else expectedKept += 1;
+    seed[`mensajes_tiendas/${id}`] = {
+      ultima_interaccion_cliente_at: isInactive ? oldIso : recentIso,
+      updated_at: recentIso,
+    };
+  }
+
+  const db = createFakeFirestore(seed);
+
+  // Run 1: bounded to 40 docs -> should save cursor and NOT reach chat_114 yet
+  const r1 = await runInactiveChatCleanup(db as any, {
+    dryRun: false,
+    nowMs,
+    pageSize: 20,
+    maxDocsPerCollection: 40,
+    usePersistentCursor: true,
+  });
+  assert.equal(r1.scannedCount, 40);
+  assert.ok(r1.cursorsNext.mensajes_tiendas, 'cursor must persist after hitting page budget');
+
+  // Run 2: resumes from cursor past chat_039
+  const r2 = await runInactiveChatCleanup(db as any, {
+    dryRun: false,
+    nowMs,
+    pageSize: 20,
+    maxDocsPerCollection: 40,
+    usePersistentCursor: true,
+  });
+  assert.equal(r2.scannedCount, 40);
+  assert.equal(r2.cursorsUsed.mensajes_tiendas, r1.cursorsNext.mensajes_tiendas);
+
+  // Run 3: finishes remaining 35 chats (chat_080..chat_114) and wraps cursor back to null
+  const r3 = await runInactiveChatCleanup(db as any, {
+    dryRun: false,
+    nowMs,
+    pageSize: 20,
+    maxDocsPerCollection: 40,
+    usePersistentCursor: true,
+  });
+  assert.equal(r3.scannedCount, 35);
+  assert.equal(r3.cursorsNext.mensajes_tiendas, null);
+
+  assert.equal(r1.deletedCount + r2.deletedCount + r3.deletedCount, expectedDeleted);
+  const remainingChats = Array.from(db._store.keys()).filter((k) => k.startsWith('mensajes_tiendas/'));
+  assert.equal(remainingChats.length, expectedKept);
+});
+
+test('cleanup lease blocks concurrent sends, future timestamp is clamped, and active chat survives', async () => {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const futureIso = new Date(nowMs + 365 * 24 * 3600_000).toISOString();
+  const oldIso = new Date(nowMs - INACTIVE_CHAT_MAX_AGE_MS - 3600_000).toISOString();
+
+  // Future timestamp clamped to nowMs (never negative age)
+  assert.equal(resolveLastClientActivityMs({ ultima_interaccion_cliente_at: futureIso }, nowMs), nowMs);
+
+  // Active lease check coordinates with sendModeratedStoreChatMessage
+  assert.equal(
+    isCleanupLeaseActive({ limpieza_en_progreso: true, limpieza_lease_expires_ms: nowMs + CLEANUP_CHAT_LEASE_TTL_MS }, nowMs),
+    true
+  );
+  assert.equal(
+    isCleanupLeaseActive({ limpieza_en_progreso: true, limpieza_lease_expires_ms: nowMs - 1000 }, nowMs),
+    false
+  );
+
+  // Chat with active lease held by another worker is skipped without deletion
+  const db = createFakeFirestore({
+    'mensajes_tiendas/chat_leased': {
+      ultima_interaccion_cliente_at: oldIso,
+      limpieza_en_progreso: true,
+      limpieza_run_id: 'other_run',
+      limpieza_lease_expires_ms: nowMs + 60_000,
+    },
+    'mensajes_tiendas/chat_future': {
+      ultima_interaccion_cliente_at: futureIso,
+    },
+  });
+
+  const res = await runInactiveChatCleanup(db as any, { dryRun: false, nowMs });
+  assert.equal(res.deletedCount, 0);
+  assert.equal(res.skippedRaceCount, 1);
+  assert.ok(db._store.has('mensajes_tiendas/chat_leased'));
+  assert.ok(db._store.has('mensajes_tiendas/chat_future'));
 });

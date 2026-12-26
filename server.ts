@@ -57,6 +57,7 @@ import {
   evaluateHelpAiReply,
 } from './server/adaptiveKnowledge.ts';
 import { runInactiveChatCleanup } from './server/chatCleanupService.ts';
+import { createSafeAttachmentCleanupHandler, retryPendingAttachmentCleanups } from './server/cleanupAttachments.ts';
 import {
   InMemoryTurnstileReplayCache,
   parseAllowedHostnames,
@@ -8456,12 +8457,18 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       const cleanupDb = adminState.db;
       const intervalMs = 6 * 60 * 60 * 1000;
       const timer = setInterval(() => {
-        void runInactiveChatCleanup(cleanupDb, {
-          dryRun: false,
-          actorUid: 'scheduler',
-          pageSize: 20,
-          maxDocsPerCollection: 40,
-        }).catch((err) => {
+        const attachmentHandler = createSafeAttachmentCleanupHandler(cleanupDb);
+        void (async () => {
+          await runInactiveChatCleanup(cleanupDb, {
+            dryRun: false,
+            actorUid: 'scheduler',
+            pageSize: 20,
+            maxDocsPerCollection: 40,
+            usePersistentCursor: true,
+            attachments: attachmentHandler,
+          });
+          await retryPendingAttachmentCleanups(cleanupDb, attachmentHandler, { maxItems: 15 });
+        })().catch((err) => {
           console.warn('[cleanup] Error en limpieza programada de chats:', err instanceof Error ? err.message : String(err));
         });
       }, intervalMs);

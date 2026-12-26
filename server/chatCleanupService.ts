@@ -1,10 +1,18 @@
 /**
- * Safe, paginated, idempotent, concurrency-locked 7-day inactive conversation cleanup service.
+ * Safe, paginated (persistent cursor), idempotent, concurrency-locked 7-day inactive conversation cleanup service.
  *
  * Cleans ONLY inactive messaging threads and their message subcollections:
  *   - mensajes_tiendas (+ subcollection mensajes)
  *   - soporte_chats (+ subcollection mensajes)
  *   - tickets_soporte (+ subcollection respuestas) — only when closed/resolved & no legal hold
+ *
+ * Concurrency safety:
+ *   - Global run lock (`sistema_mantenimiento/limpieza_chats_lock`) prevents simultaneous cleanup workers.
+ *   - Per-conversation transactional lease (`limpieza_en_progreso`, `limpieza_run_id`, `limpieza_lease_expires_ms`)
+ *     coordinates directly with message-sending endpoints (`sendModeratedStoreChatMessage`) so a thread
+ *     cannot be deleted while a new message is being sent.
+ *   - Final transactional verification right before thread deletion releases the lease and aborts
+ *     safely if any new client message or hold flag appeared during subcollection cleanup.
  *
  * NEVER deletes: orders (compras_generales / subpedidos_alexpress), receipts/payments,
  * delivery proofs, refunds, infractions, sanctions, appeals, or audit_logs.
@@ -17,6 +25,8 @@ import { FieldValue } from 'firebase-admin/firestore';
 export const INACTIVE_CHAT_DAYS = 7;
 export const INACTIVE_CHAT_MAX_AGE_MS = INACTIVE_CHAT_DAYS * 24 * 60 * 60 * 1000;
 export const CLEANUP_LOCK_TTL_MS = 10 * 60 * 1000;
+export const CLEANUP_CHAT_LEASE_TTL_MS = 2 * 60 * 1000;
+const FUTURE_CLOCK_SKEW_MS = 60 * 1000;
 
 export const CLEANUP_COLLECTIONS = {
   STORE_CHATS: 'mensajes_tiendas',
@@ -31,11 +41,19 @@ export const CLEANUP_COLLECTIONS = {
   REFUNDS: 'reembolsos_alexpress',
   RUN_LOGS: 'limpieza_chats_ejecuciones',
   TOMBSTONES: 'limpieza_chats_registro',
+  PENDING_ATTACHMENTS: 'limpieza_archivos_pendientes',
   LOCK_DOC: 'sistema_mantenimiento',
   LOCK_ID: 'limpieza_chats_lock',
+  CURSOR_ID: 'limpieza_chats_cursor',
 } as const;
 
 export type CleanupCollectionKind = 'mensajes_tiendas' | 'soporte_chats' | 'tickets_soporte';
+
+export interface CleanupCursorState {
+  cursors: Partial<Record<CleanupCollectionKind, string | null>>;
+  wrappedCount: number;
+  updatedAt?: string;
+}
 
 export interface CleanupCandidate {
   collection: CleanupCollectionKind;
@@ -58,8 +76,12 @@ export interface CleanupRunResult {
   deletedMessagesCount: number;
   cleanedAttachmentsCount: number;
   deferredExternalAttachmentsCount: number;
+  skippedSharedAttachmentsCount: number;
   skippedProtectedCount: number;
+  skippedRaceCount: number;
   errorCount: number;
+  cursorsUsed: Partial<Record<CleanupCollectionKind, string | null>>;
+  cursorsNext: Partial<Record<CleanupCollectionKind, string | null>>;
   candidates: CleanupCandidate[];
   errors: Array<{ collection: string; chatId: string; error: string }>;
 }
@@ -91,12 +113,17 @@ function toEpochMs(val: unknown): number | null {
  * Determine last REAL client interaction timestamp.
  * Explicitly prefers `ultima_interaccion_cliente_at` so internal maintenance
  * or admin-only updates do NOT artificially reset the 7-day inactivity clock.
+ * Guards against spoofed future timestamps by clamping to `nowMs` when >60s ahead.
  */
-export function resolveLastClientActivityMs(data: DocumentData): number | null {
+export function resolveLastClientActivityMs(data: DocumentData, nowMs?: number): number | null {
   const clientTs = toEpochMs(data?.ultima_interaccion_cliente_at);
-  if (clientTs !== null) return clientTs;
-  const fallback = toEpochMs(data?.updated_at) ?? toEpochMs(data?.created_at);
-  return fallback;
+  const raw = clientTs !== null ? clientTs : (toEpochMs(data?.updated_at) ?? toEpochMs(data?.created_at));
+  if (raw === null) return null;
+  if (typeof nowMs === 'number' && raw > nowMs + FUTURE_CLOCK_SKEW_MS) {
+    // Reject spoofed future timestamps from skewing age math: treat as "now" (protected, never negative days)
+    return nowMs;
+  }
+  return raw;
 }
 
 function hasExplicitHoldFlag(data: DocumentData): string | null {
@@ -105,6 +132,12 @@ function hasExplicitHoldFlag(data: DocumentData): string | null {
   if (data?.revision_administrativa === true) return 'revision_administrativa';
   if (data?.disputa_pago === true || data?.en_disputa === true) return 'disputa_pago';
   return null;
+}
+
+export function isCleanupLeaseActive(data: DocumentData | undefined, nowMs: number): boolean {
+  if (!data || data.limpieza_en_progreso !== true) return false;
+  const expiresAt = toEpochMs(data.limpieza_lease_expires_ms) ?? 0;
+  return expiresAt > nowMs;
 }
 
 async function isConversationProtected(
@@ -121,7 +154,6 @@ async function isConversationProtected(
     if (estado !== 'cerrado' && estado !== 'resuelto') {
       return 'ticket_abierto';
     }
-    // Never delete a ticket tied to an open payment dispute / refund
     const relatedOrderId = String(data?.subpedido_id || '').trim();
     if (relatedOrderId) {
       const refundSnap = await db
@@ -141,7 +173,6 @@ async function isConversationProtected(
   }
 
   if (collection === CLEANUP_COLLECTIONS.STORE_CHATS) {
-    // Check held messages pending review
     const heldSnap = await db
       .collection(CLEANUP_COLLECTIONS.HELD_MESSAGES)
       .where('chat_id', '==', chatId)
@@ -153,7 +184,6 @@ async function isConversationProtected(
       return 'mensaje_retenido_pendiente';
     }
 
-    // Check open appeals referencing this chat
     const appealSnap = await db
       .collection(CLEANUP_COLLECTIONS.APPEALS)
       .where('chat_id', '==', chatId)
@@ -178,6 +208,52 @@ function collectAttachmentUrlsFromMessage(data: DocumentData): string[] {
     }
   }
   return urls;
+}
+
+async function loadCleanupCursors(db: Firestore): Promise<CleanupCursorState> {
+  try {
+    const snap = await db
+      .collection(CLEANUP_COLLECTIONS.LOCK_DOC)
+      .doc(CLEANUP_COLLECTIONS.CURSOR_ID)
+      .get();
+    if (!snap.exists) {
+      return { cursors: {}, wrappedCount: 0 };
+    }
+    const d = snap.data() || {};
+    const raw = (d.cursors && typeof d.cursors === 'object') ? (d.cursors as Record<string, unknown>) : {};
+    const cursors: Partial<Record<CleanupCollectionKind, string | null>> = {};
+    for (const k of ['mensajes_tiendas', 'soporte_chats', 'tickets_soporte'] as CleanupCollectionKind[]) {
+      cursors[k] = typeof raw[k] === 'string' && raw[k] ? String(raw[k]) : null;
+    }
+    return {
+      cursors,
+      wrappedCount: Math.max(0, Math.floor(Number(d.wrapped_count || 0))),
+      updatedAt: typeof d.updated_at_iso === 'string' ? d.updated_at_iso : undefined,
+    };
+  } catch {
+    return { cursors: {}, wrappedCount: 0 };
+  }
+}
+
+async function saveCleanupCursors(
+  db: Firestore,
+  state: CleanupCursorState,
+  nowMs: number
+): Promise<void> {
+  await db
+    .collection(CLEANUP_COLLECTIONS.LOCK_DOC)
+    .doc(CLEANUP_COLLECTIONS.CURSOR_ID)
+    .set({
+      cursors: {
+        mensajes_tiendas: state.cursors.mensajes_tiendas ?? null,
+        soporte_chats: state.cursors.soporte_chats ?? null,
+        tickets_soporte: state.cursors.tickets_soporte ?? null,
+      },
+      wrapped_count: state.wrappedCount,
+      updated_at_iso: new Date(nowMs).toISOString(),
+      updated_at: FieldValue.serverTimestamp(),
+    })
+    .catch(() => undefined);
 }
 
 async function acquireCleanupLock(db: Firestore, runId: string, nowMs: number): Promise<boolean> {
@@ -218,7 +294,66 @@ async function releaseCleanupLock(db: Firestore, runId: string): Promise<void> {
 }
 
 /**
- * Execute paginated, safe inactive-chat cleanup.
+ * Phase 1: Atomically claim a short-lived lease on a conversation thread inside a Firestore transaction.
+ * Rejects claiming if the doc disappeared, became active, acquired a hold flag, or has another active lease.
+ */
+async function claimConversationForCleanup(
+  db: Firestore,
+  collection: CleanupCollectionKind,
+  chatId: string,
+  runId: string,
+  cutoffMs: number,
+  nowMs: number
+): Promise<{ ok: true; data: DocumentData; lastMs: number } | { ok: false; reason: 'missing' | 'active_or_recent' | 'hold' | 'leased' }> {
+  const docRef = db.collection(collection).doc(chatId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(docRef);
+    if (!snap.exists) return { ok: false, reason: 'missing' };
+    const d = snap.data() || {};
+    const lastMs = resolveLastClientActivityMs(d, nowMs);
+    if (lastMs === null || lastMs >= cutoffMs) {
+      return { ok: false, reason: 'active_or_recent' };
+    }
+    if (hasExplicitHoldFlag(d)) {
+      return { ok: false, reason: 'hold' };
+    }
+    if (isCleanupLeaseActive(d, nowMs) && d.limpieza_run_id !== runId) {
+      return { ok: false, reason: 'leased' };
+    }
+    tx.update(docRef, {
+      limpieza_en_progreso: true,
+      limpieza_run_id: runId,
+      limpieza_lease_expires_ms: nowMs + CLEANUP_CHAT_LEASE_TTL_MS,
+    });
+    return { ok: true, data: d, lastMs };
+  });
+}
+
+async function releaseConversationLease(
+  db: Firestore,
+  collection: CleanupCollectionKind,
+  chatId: string,
+  runId: string
+): Promise<void> {
+  const docRef = db.collection(collection).doc(chatId);
+  await db
+    .runTransaction(async (tx) => {
+      const snap = await tx.get(docRef);
+      if (!snap.exists) return;
+      const d = snap.data() || {};
+      if (d.limpieza_run_id === runId) {
+        tx.update(docRef, {
+          limpieza_en_progreso: false,
+          limpieza_run_id: '',
+          limpieza_lease_expires_ms: 0,
+        });
+      }
+    })
+    .catch(() => undefined);
+}
+
+/**
+ * Execute paginated (with persistent cursor), safe, race-coordinated inactive-chat cleanup.
  * Default `dryRun` is `true` so callers never accidentally wipe real conversations.
  */
 export async function runInactiveChatCleanup(
@@ -228,6 +363,8 @@ export async function runInactiveChatCleanup(
     nowMs?: number;
     pageSize?: number;
     maxDocsPerCollection?: number;
+    usePersistentCursor?: boolean;
+    resetCursors?: boolean;
     actorUid?: string;
     attachments?: CleanupAttachmentHandler;
   } = {}
@@ -236,7 +373,8 @@ export async function runInactiveChatCleanup(
   const nowMs = opts.nowMs ?? Date.now();
   const cutoffMs = nowMs - INACTIVE_CHAT_MAX_AGE_MS;
   const pageSize = Math.max(1, Math.min(25, opts.pageSize ?? 20));
-  const maxPerCol = Math.max(1, Math.min(100, opts.maxDocsPerCollection ?? 50));
+  const maxPerCol = Math.max(1, Math.min(100, opts.maxDocsPerCollection ?? 40));
+  const usePersistentCursor = opts.usePersistentCursor ?? !dryRun;
   const runId = `cleanup_${crypto.randomBytes(6).toString('hex')}`;
   const startedAt = new Date(nowMs).toISOString();
 
@@ -252,8 +390,12 @@ export async function runInactiveChatCleanup(
     deletedMessagesCount: 0,
     cleanedAttachmentsCount: 0,
     deferredExternalAttachmentsCount: 0,
+    skippedSharedAttachmentsCount: 0,
     skippedProtectedCount: 0,
+    skippedRaceCount: 0,
     errorCount: 0,
+    cursorsUsed: {},
+    cursorsNext: {},
     candidates: [],
     errors: [],
   };
@@ -267,6 +409,13 @@ export async function runInactiveChatCleanup(
     }
   }
 
+  const cursorState: CleanupCursorState =
+    opts.resetCursors
+      ? { cursors: {}, wrappedCount: 0 }
+      : usePersistentCursor
+        ? await loadCleanupCursors(db)
+        : { cursors: {}, wrappedCount: 0 };
+
   const targets: Array<{
     collection: CleanupCollectionKind;
     subcollection: string;
@@ -279,29 +428,38 @@ export async function runInactiveChatCleanup(
   try {
     for (const target of targets) {
       let processedInCol = 0;
-      let cursor: QueryDocumentSnapshot | null = null;
+      const startCursorId = usePersistentCursor ? (cursorState.cursors[target.collection] ?? null) : null;
+      result.cursorsUsed[target.collection] = startCursorId;
+      let cursorToken: QueryDocumentSnapshot | string | null = startCursorId;
+      let lastScannedDocId: string | null = null;
+      let reachedEnd = false;
 
       while (processedInCol < maxPerCol) {
         const remaining = maxPerCol - processedInCol;
+        const pageLimit = Math.min(pageSize, remaining);
         let queryRef = db
           .collection(target.collection)
           .orderBy('__name__')
-          .limit(Math.min(pageSize, remaining));
-        if (cursor) {
-          queryRef = queryRef.startAfter(cursor);
+          .limit(pageLimit);
+        if (cursorToken) {
+          queryRef = queryRef.startAfter(cursorToken);
         }
 
         const pageSnap = await queryRef.get();
-        if (pageSnap.empty) break;
+        if (pageSnap.empty) {
+          reachedEnd = true;
+          break;
+        }
 
         for (const docSnap of pageSnap.docs) {
           processedInCol += 1;
           result.scannedCount += 1;
           const chatId = docSnap.id;
+          lastScannedDocId = chatId;
 
           try {
             const data = docSnap.data() || {};
-            const lastMs = resolveLastClientActivityMs(data);
+            const lastMs = resolveLastClientActivityMs(data, nowMs);
             if (lastMs === null || lastMs >= cutoffMs) {
               continue; // Still active or missing reliable timestamp — NEVER delete
             }
@@ -336,74 +494,119 @@ export async function runInactiveChatCleanup(
 
             if (dryRun) continue;
 
-            // RE-VERIFY right before deletion to prevent racing with a new client message
-            const freshSnap = await db.collection(target.collection).doc(chatId).get();
-            if (!freshSnap.exists) continue; // Idempotent: already deleted by another worker
-            const freshData = freshSnap.data() || {};
-            const freshLastMs = resolveLastClientActivityMs(freshData);
-            if (freshLastMs === null || freshLastMs >= cutoffMs) {
-              result.skippedProtectedCount += 1;
-              continue;
-            }
-            const freshHold = await isConversationProtected(db, target.collection, chatId, freshData);
-            if (freshHold) {
-              result.skippedProtectedCount += 1;
+            // PHASE 1: Transactional per-conversation lease (prevents concurrent message writes)
+            const claim = await claimConversationForCleanup(
+              db,
+              target.collection,
+              chatId,
+              runId,
+              cutoffMs,
+              nowMs
+            );
+            if (!claim.ok) {
+              if (claim.reason === 'active_or_recent' || claim.reason === 'leased') {
+                result.skippedRaceCount += 1;
+              } else if (claim.reason === 'hold') {
+                result.skippedProtectedCount += 1;
+              }
               continue;
             }
 
-            // Delete subcollection messages in bounded pages & collect/clean attachments
-            const deferredAttachmentUrls: string[] = [];
-            while (true) {
-              const msgSnap = await freshSnap.ref
-                .collection(target.subcollection)
-                .limit(25)
-                .get();
-              if (msgSnap.empty) break;
+            let leaseReleasedOrDeleted = false;
+            try {
+              // Secondary check for external protections (held messages, appeals, refunds)
+              const freshHold = await isConversationProtected(db, target.collection, chatId, claim.data);
+              if (freshHold) {
+                result.skippedProtectedCount += 1;
+                await releaseConversationLease(db, target.collection, chatId, runId);
+                leaseReleasedOrDeleted = true;
+                continue;
+              }
 
-              const batch = db.batch();
-              for (const msgDoc of msgSnap.docs) {
-                const msgData = msgDoc.data() || {};
-                const urls = collectAttachmentUrlsFromMessage(msgData);
-                for (const url of urls) {
-                  if (opts.attachments?.deleteAttachmentUrl) {
-                    const attRes = await opts.attachments
-                      .deleteAttachmentUrl(url, target.collection, chatId)
-                      .catch(() => 'deferred_external' as const);
-                    if (attRes === 'deleted') {
-                      result.cleanedAttachmentsCount += 1;
-                    } else if (attRes === 'deferred_external') {
+              // Delete subcollection messages in bounded pages & safely process attachments
+              const deferredAttachmentUrls: string[] = [];
+              const threadRef = db.collection(target.collection).doc(chatId);
+              while (true) {
+                const msgSnap = await threadRef
+                  .collection(target.subcollection)
+                  .limit(25)
+                  .get();
+                if (msgSnap.empty) break;
+
+                const batch = db.batch();
+                for (const msgDoc of msgSnap.docs) {
+                  const msgData = msgDoc.data() || {};
+                  const urls = collectAttachmentUrlsFromMessage(msgData);
+                  for (const url of urls) {
+                    if (opts.attachments?.deleteAttachmentUrl) {
+                      const attRes = await opts.attachments
+                        .deleteAttachmentUrl(url, target.collection, chatId)
+                        .catch(() => 'deferred_external' as const);
+                      if (attRes === 'deleted') {
+                        result.cleanedAttachmentsCount += 1;
+                      } else if (attRes === 'skipped') {
+                        result.skippedSharedAttachmentsCount += 1;
+                      } else {
+                        result.deferredExternalAttachmentsCount += 1;
+                        deferredAttachmentUrls.push(url);
+                      }
+                    } else {
                       result.deferredExternalAttachmentsCount += 1;
                       deferredAttachmentUrls.push(url);
                     }
-                  } else {
-                    result.deferredExternalAttachmentsCount += 1;
-                    deferredAttachmentUrls.push(url);
                   }
+                  batch.delete(msgDoc.ref);
+                  result.deletedMessagesCount += 1;
                 }
-                batch.delete(msgDoc.ref);
-                result.deletedMessagesCount += 1;
+                await batch.commit();
               }
-              await batch.commit();
-            }
 
-            // Save minimal non-content tombstone metadata BEFORE deleting thread
-            const tombstoneId = `${target.collection}__${chatId}`.slice(0, 128);
-            await db
-              .collection(CLEANUP_COLLECTIONS.TOMBSTONES)
-              .doc(tombstoneId)
-              .set({
-                run_id: runId,
-                collection: target.collection,
-                chat_id: chatId,
-                last_client_activity_iso: new Date(freshLastMs).toISOString(),
-                inactive_days: inactiveDays,
-                reason: 'inactividad_mayor_7_dias',
-                deferred_external_attachments: deferredAttachmentUrls.length,
-                deleted_at: FieldValue.serverTimestamp(),
+              // Save minimal non-content tombstone metadata
+              const tombstoneId = `${target.collection}__${chatId}`.slice(0, 128);
+              await db
+                .collection(CLEANUP_COLLECTIONS.TOMBSTONES)
+                .doc(tombstoneId)
+                .set({
+                  run_id: runId,
+                  collection: target.collection,
+                  chat_id: chatId,
+                  last_client_activity_iso: new Date(claim.lastMs).toISOString(),
+                  inactive_days: inactiveDays,
+                  reason: 'inactividad_mayor_7_dias',
+                  deferred_external_attachments: deferredAttachmentUrls.length,
+                  deleted_at: FieldValue.serverTimestamp(),
+                });
+
+              // PHASE 2: Final transactional delete verifying lease ownership & inactivity
+              const deleted = await db.runTransaction(async (tx) => {
+                const finalSnap = await tx.get(threadRef);
+                if (!finalSnap.exists) return false;
+                const fd = finalSnap.data() || {};
+                if (fd.limpieza_run_id !== runId) return false;
+                const finalLastMs = resolveLastClientActivityMs(fd, nowMs);
+                if (finalLastMs === null || finalLastMs >= cutoffMs || hasExplicitHoldFlag(fd)) {
+                  tx.update(threadRef, {
+                    limpieza_en_progreso: false,
+                    limpieza_run_id: '',
+                    limpieza_lease_expires_ms: 0,
+                  });
+                  return false;
+                }
+                tx.delete(threadRef);
+                return true;
               });
 
-            await freshSnap.ref.delete();
-            result.deletedCount += 1;
+              leaseReleasedOrDeleted = true;
+              if (deleted) {
+                result.deletedCount += 1;
+              } else {
+                result.skippedRaceCount += 1;
+              }
+            } finally {
+              if (!leaseReleasedOrDeleted) {
+                await releaseConversationLease(db, target.collection, chatId, runId);
+              }
+            }
           } catch (err) {
             result.errorCount += 1;
             result.errors.push({
@@ -414,9 +617,26 @@ export async function runInactiveChatCleanup(
           }
         }
 
-        cursor = pageSnap.docs[pageSnap.docs.length - 1];
-        if (pageSnap.docs.length < pageSize) break;
+        cursorToken = pageSnap.docs[pageSnap.docs.length - 1];
+        if (pageSnap.docs.length < pageLimit) {
+          reachedEnd = true;
+          break;
+        }
       }
+
+      if (usePersistentCursor) {
+        if (reachedEnd) {
+          cursorState.cursors[target.collection] = null;
+          cursorState.wrappedCount += 1;
+        } else if (lastScannedDocId) {
+          cursorState.cursors[target.collection] = lastScannedDocId;
+        }
+        result.cursorsNext[target.collection] = cursorState.cursors[target.collection] ?? null;
+      }
+    }
+
+    if (usePersistentCursor) {
+      await saveCleanupCursors(db, cursorState, nowMs);
     }
 
     result.finishedAt = new Date(Date.now()).toISOString();
@@ -436,8 +656,11 @@ export async function runInactiveChatCleanup(
         deleted_messages_count: result.deletedMessagesCount,
         cleaned_attachments_count: result.cleanedAttachmentsCount,
         deferred_external_attachments_count: result.deferredExternalAttachmentsCount,
+        skipped_shared_attachments_count: result.skippedSharedAttachmentsCount,
         skipped_protected_count: result.skippedProtectedCount,
+        skipped_race_count: result.skippedRaceCount,
         error_count: result.errorCount,
+        cursors_next: result.cursorsNext,
         created_at: FieldValue.serverTimestamp(),
       })
       .catch(() => undefined);
@@ -451,8 +674,13 @@ export async function runInactiveChatCleanup(
 }
 
 export async function getCleanupOverview(db: Firestore) {
-  const [preview, logsSnap, lockSnap] = await Promise.all([
-    runInactiveChatCleanup(db, { dryRun: true, maxDocsPerCollection: 40, pageSize: 20 }),
+  const [preview, logsSnap, lockSnap, cursorState, pendingAttSnap] = await Promise.all([
+    runInactiveChatCleanup(db, {
+      dryRun: true,
+      usePersistentCursor: true,
+      maxDocsPerCollection: 40,
+      pageSize: 20,
+    }),
     db
       .collection(CLEANUP_COLLECTIONS.RUN_LOGS)
       .orderBy('created_at', 'desc')
@@ -462,6 +690,13 @@ export async function getCleanupOverview(db: Firestore) {
     db
       .collection(CLEANUP_COLLECTIONS.LOCK_DOC)
       .doc(CLEANUP_COLLECTIONS.LOCK_ID)
+      .get()
+      .catch(() => null),
+    loadCleanupCursors(db),
+    db
+      .collection(CLEANUP_COLLECTIONS.PENDING_ATTACHMENTS)
+      .where('status', '==', 'pending')
+      .limit(50)
       .get()
       .catch(() => null),
   ]);
@@ -474,6 +709,9 @@ export async function getCleanupOverview(db: Firestore) {
     retentionDays: INACTIVE_CHAT_DAYS,
     schedulerEnabled: process.env.ENABLE_CHAT_CLEANUP_SCHEDULER === 'true',
     lockActive,
+    cursors: cursorState.cursors,
+    cursorWrappedCount: cursorState.wrappedCount,
+    pendingAttachmentsCount: pendingAttSnap?.size ?? 0,
     preview,
     recentRuns: (logsSnap?.docs || []).map((d) => ({
       id: d.id,

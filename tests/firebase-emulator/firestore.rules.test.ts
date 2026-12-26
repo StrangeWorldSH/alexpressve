@@ -1090,18 +1090,93 @@ test('adaptive AI, Help AI review, and cleanup collections are backend-exclusive
     await assertFails(setDoc(doc(ctx, 'sistema_mantenimiento', 'forged'), { locked: false }));
   }
 
-  // Owner updates on soporte_chats & tickets_soporte allow ultima_interaccion_cliente_at
+  // Owner updates on soporte_chats & tickets_soporte allow ultima_interaccion_cliente_at ONLY with serverTimestamp() + real message fields
+  const futureDate = Timestamp.fromMillis(Date.now() + 30 * 24 * 3600 * 1000);
+
+  // Future timestamp MUST fail on update (both owner AND admin!)
+  await assertFails(
+    updateDoc(doc(buyerA, 'soporte_chats', 'sup_ts_a'), {
+      ultimo_mensaje: 'Intento fecha futura',
+      ultimo_remitente_rol: 'comprador',
+      ultima_interaccion_cliente_at: futureDate,
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(admin, 'soporte_chats', 'sup_ts_a'), {
+      ultima_interaccion_cliente_at: futureDate,
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(buyerA, 'tickets_soporte', 'tkt_ts_a'), {
+      ultimo_mensaje: 'Intento fecha futura ticket',
+      ultima_interaccion_cliente_at: futureDate,
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // Updating ultima_interaccion_cliente_at WITHOUT ultimo_mensaje MUST fail for owner
+  await assertFails(
+    updateDoc(doc(buyerA, 'soporte_chats', 'sup_ts_a'), {
+      ultima_interaccion_cliente_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(buyerA, 'tickets_soporte', 'tkt_ts_a'), {
+      ultima_interaccion_cliente_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // Future timestamp on create MUST fail
+  await assertFails(
+    setDoc(doc(buyerA, 'soporte_chats', 'sup_future_c'), {
+      user_uid: 'buyer_a',
+      estado: 'waiting_admin',
+      ultima_interaccion_cliente_at: futureDate,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(buyerA, 'tickets_soporte', 'tkt_future_c'), {
+      owner_uid: 'buyer_a',
+      asunto: 'Ticket futuro',
+      estado: 'abierto',
+      ultima_interaccion_cliente_at: futureDate,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // Legitimate owner message update with serverTimestamp() MUST succeed
   await assertSucceeds(
     updateDoc(doc(buyerA, 'soporte_chats', 'sup_ts_a'), {
+      ultimo_mensaje: 'Hola soporte',
+      ultimo_remitente_rol: 'comprador',
       ultima_interaccion_cliente_at: serverTimestamp(),
       updated_at: serverTimestamp(),
     })
   );
   await assertSucceeds(
     updateDoc(doc(buyerA, 'tickets_soporte', 'tkt_ts_a'), {
+      ultimo_mensaje: 'Seguimiento real',
       ultima_interaccion_cliente_at: serverTimestamp(),
       updated_at: serverTimestamp(),
     })
   );
+
+  // limpieza_archivos_pendientes is admin read-only, ZERO client writes
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), 'limpieza_archivos_pendientes', 'att_1'), {
+      status: 'pending',
+    });
+  });
+  await assertSucceeds(getDoc(doc(admin, 'limpieza_archivos_pendientes', 'att_1')));
+  await assertFails(getDoc(doc(buyerA, 'limpieza_archivos_pendientes', 'att_1')));
+  await assertFails(setDoc(doc(admin, 'limpieza_archivos_pendientes', 'att_forged'), { status: 'deleted' }));
+  await assertFails(deleteDoc(doc(admin, 'limpieza_archivos_pendientes', 'att_1')));
 });
 

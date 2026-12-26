@@ -707,6 +707,7 @@ service cloud.firestore {
           'ultimo_remitente_uid', 'ultimo_remitente_rol',
           'no_leidos_comercio', 'no_leidos_comprador',
           'ultima_interaccion_cliente_at', 'en_investigacion', 'retencion_legal', 'revision_administrativa',
+          'limpieza_en_progreso', 'limpieza_run_id', 'limpieza_lease_expires_ms',
           'created_at', 'updated_at'
         ])
         && data.chat_id == chatId
@@ -1661,11 +1662,16 @@ service cloud.firestore {
           || incoming().get('vendedor_uid', '') == request.auth.uid
         )
         && incoming().estado == 'waiting_admin'
+        && (!('ultima_interaccion_cliente_at' in incoming()) || incoming().ultima_interaccion_cliente_at == request.time)
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
       allow update: if isSignedIn()
         && isValidId(chatId)
         && incoming().updated_at == request.time
+        && (
+          !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+          || incoming().ultima_interaccion_cliente_at == request.time
+        )
         && (
           isAdmin()
           || (
@@ -1679,6 +1685,13 @@ service cloud.firestore {
               'ultimo_mensaje', 'ultimo_remitente_rol', 'no_leidos_admin', 'no_leidos_usuario',
               'ultima_interaccion_cliente_at', 'estado', 'cerrado_por', 'cerrado_at', 'updated_at'
             ])
+            && (
+              !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+              || (
+                incoming().diff(existing()).affectedKeys().hasAny(['ultimo_mensaje'])
+                && incoming().get('ultimo_remitente_rol', '') in ['comprador', 'merchant']
+              )
+            )
             && (incoming().estado == existing().estado || incoming().estado == 'closed')
           )
         );
@@ -1727,6 +1740,7 @@ service cloud.firestore {
         && incoming().owner_uid == request.auth.uid
         && incoming().asunto is string && incoming().asunto.size() >= 3 && incoming().asunto.size() <= 160
         && incoming().estado == 'abierto'
+        && (!('ultima_interaccion_cliente_at' in incoming()) || incoming().ultima_interaccion_cliente_at == request.time)
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
       allow update: if isSignedIn()
@@ -1735,6 +1749,10 @@ service cloud.firestore {
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && (
+          !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+          || incoming().ultima_interaccion_cliente_at == request.time
+        )
+        && (
           isAdmin()
           || (
             existing().owner_uid == request.auth.uid
@@ -1742,6 +1760,10 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'ultimo_mensaje', 'no_leidos_admin', 'no_leidos_usuario', 'ultima_interaccion_cliente_at', 'updated_at'
             ])
+            && (
+              !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+              || incoming().diff(existing()).affectedKeys().hasAny(['ultimo_mensaje'])
+            )
           )
         );
       allow delete: if false;
@@ -2001,6 +2023,11 @@ service cloud.firestore {
     }
 
     match /limpieza_chats_registro/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /limpieza_archivos_pendientes/{docId} {
       allow get, list: if isAdmin();
       allow create, update, delete: if false;
     }
