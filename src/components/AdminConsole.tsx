@@ -167,6 +167,7 @@ import type {
   TicketStatus,
 } from '../types';
 import { ApiKeysSettingsPanel } from './ApiKeysSettingsPanel';
+import { AdminModerationPanel, type ModerationSubTab } from './AdminModerationPanel';
 import { AdminFiscalPanel } from './FiscalPanels';
 import { LocalAiConsolePanel } from './LocalAiConsolePanel';
 import { PaymentSettingsPanel } from './PaymentSettingsPanel';
@@ -257,6 +258,12 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [verifFilter, setVerifFilter] = useState<'all' | 'cuentas' | 'rif' | 'kyc'>('all');
   const [productFilter, setProductFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('all');
+  const [moderationSubView, setModerationSubView] = useState<'catalog' | ModerationSubTab>('catalog');
+  const [moderationCounts, setModerationCounts] = useState({
+    pendingHeld: 0,
+    activeSanctions: 0,
+    pendingAppeals: 0,
+  });
   const [accountRejectNotes, setAccountRejectNotes] = useState<Record<string, string>>({});
   const [rifRejectNotes, setRifRejectNotes] = useState<Record<string, string>>({});
   const [kycRejectNotes, setKycRejectNotes] = useState<Record<string, string>>({});
@@ -726,7 +733,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'compradores', label: '2. Compradores', icon: <Users className="w-4 h-4 shrink-0" />, badge: buyers.length },
     { id: 'comercios', label: '3. Comercios', icon: <Store className="w-4 h-4 shrink-0" />, badge: merchants.length },
     { id: 'verificaciones', label: '4. Verificaciones', icon: <IdCard className="w-4 h-4 shrink-0" />, badge: pendingVerificationsTotal },
-    { id: 'productos', label: '5. Productos', icon: <ShoppingBag className="w-4 h-4 shrink-0" />, badge: pendingProductsCount },
+    { id: 'productos', label: '5. Productos y Moderación', icon: <ShoppingBag className="w-4 h-4 shrink-0" />, badge: pendingProductsCount + moderationCounts.pendingHeld + moderationCounts.pendingAppeals },
     { id: 'categorias', label: '6. Categorías', icon: <FolderTree className="w-4 h-4 shrink-0" /> },
     { id: 'pedidos', label: '7. Pedidos', icon: <Package className="w-4 h-4 shrink-0" /> },
     { id: 'evidencias', label: '7b. Evidencias Entrega', icon: <Camera className="w-4 h-4 shrink-0" />, badge: pendingDeliveryProofsCount },
@@ -2003,27 +2010,67 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
             </section>
           )}
 
-          {/* 5. PRODUCTOS */}
+          {/* 5. PRODUCTOS Y MODERACIÓN */}
           {section === 'productos' && (
             <section className="aev-card p-6 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="font-display text-lg font-extrabold text-slate-950">
-                    Validación y catálogo global de productos ({products.length})
+                    Moderación inteligente y catálogo global ({products.length})
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Revisa manualmente título, descripción, código de barras e imagen antes de aprobar productos nuevos o editados.
+                    Supervisa productos (Gemini → motor local → revisión humana), mensajes retenidos, infracciones, sanciones de 30 días y apelaciones.
                   </p>
                 </div>
-                <input
-                  type="search"
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Filtrar producto, tienda o código de barras..."
-                  className="w-full sm:w-80 px-3 py-2 text-xs border border-slate-300 rounded-xl"
-                />
+                {moderationSubView === 'catalog' && (
+                  <input
+                    type="search"
+                    value={searchTerm}
+                    onChange={(e) => setSearchTerm(e.target.value)}
+                    placeholder="Filtrar producto, tienda o código de barras..."
+                    className="w-full sm:w-80 px-3 py-2 text-xs border border-slate-300 rounded-xl"
+                  />
+                )}
               </div>
 
+              <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
+                {(
+                  [
+                    { id: 'catalog', label: `Productos (${pendingProductsCount} pend.)` },
+                    { id: 'held', label: `Mensajes retenidos (${moderationCounts.pendingHeld})` },
+                    { id: 'infractions', label: `Infracciones y sanciones (${moderationCounts.activeSanctions} act.)` },
+                    { id: 'appeals', label: `Apelaciones (${moderationCounts.pendingAppeals})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setModerationSubView(tab.id)}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-extrabold cursor-pointer transition-colors ${
+                      moderationSubView === tab.id
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {moderationSubView !== 'catalog' ? (
+                <AdminModerationPanel
+                  activeTab={moderationSubView}
+                  showToast={showToast}
+                  onCountsChange={(c) =>
+                    setModerationCounts({
+                      pendingHeld: c.pendingHeld,
+                      activeSanctions: c.activeSanctions,
+                      pendingAppeals: c.pendingAppeals,
+                    })
+                  }
+                />
+              ) : (
+              <>
               <div className="flex flex-wrap gap-1.5">
                 {(
                   [
@@ -2119,6 +2166,22 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           {p.description && (
                             <p className="text-[11px] text-slate-600 line-clamp-2 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
                               {p.description}
+                            </p>
+                          )}
+
+                          {(p.moderatedByAi || p.moderationSummary) && (
+                            <p className="text-[11px] text-slate-700 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
+                              <strong className="text-slate-900">
+                                {p.moderatedByAi === 'gemini'
+                                  ? 'Gemini'
+                                  : p.moderatedByAi === 'local_engine'
+                                    ? 'Motor local'
+                                    : p.moderatedByAi === 'admin_fallback'
+                                      ? 'Respaldo admin'
+                                      : 'Revisión humana'}
+                                :
+                              </strong>{' '}
+                              {p.moderationSummary || 'Sin observación registrada.'}
                             </p>
                           )}
 
@@ -2248,6 +2311,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     );
                   })}
               </div>
+              </>
+              )}
             </section>
           )}
 

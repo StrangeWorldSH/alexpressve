@@ -139,6 +139,7 @@ import type {
   MerchantStrikeEntry,
   MerchantVerificationRequest,
   MerchantVerificationStatus,
+  ModerationOverviewPayload,
   NotificationEventKey,
   NotificationItem,
   NotificationPreferences,
@@ -157,6 +158,7 @@ import type {
   PublicStoreDirectoryItem,
   PublicStorePreview,
   RefundRecord,
+  SendModeratedChatResponse,
   SeniatVerificationResult,
   StoreChatMessage,
   StoreChatThread,
@@ -647,9 +649,13 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     ? 22_000
     : url.startsWith('/api/auth/register-')
       ? 25_000
-      : url.includes('probe=1')
-        ? 10_000
-        : 8_000;
+      : url.startsWith('/api/products/moderate') ||
+          url.startsWith('/api/chats/') ||
+          url.includes('/apply-moderation')
+        ? 16_000
+        : url.includes('probe=1')
+          ? 10_000
+          : 8_000;
 
   let resp: Response | null = null;
   let fetchErr: unknown = null;
@@ -3686,8 +3692,17 @@ function mapProductDoc(id: string, p: Record<string, unknown>, fallbackUid = '')
     imageSource: p.image_source === 'google_preset' ? 'google_preset' : 'upload',
     googleSourceUrl: typeof p.google_source_url === 'string' && p.google_source_url ? p.google_source_url : undefined,
     moderatedBlocked: Boolean(p.bloqueado_admin),
-    moderatedByAi: p.moderado_por_ia === 'gemini' ? 'gemini' : p.moderado_por_ia === 'human_admin' ? 'human_admin' : undefined,
+    moderatedByAi:
+      p.moderado_por_ia === 'gemini' ||
+      p.moderado_por_ia === 'local_engine' ||
+      p.moderado_por_ia === 'human_admin' ||
+      p.moderado_por_ia === 'admin_fallback'
+        ? p.moderado_por_ia
+        : undefined,
     moderationSummary: typeof p.moderacion_resumen === 'string' && p.moderacion_resumen ? p.moderacion_resumen : undefined,
+    ...(typeof p.moderacion_modelo === 'string' && p.moderacion_modelo ? { moderationModel: p.moderacion_modelo } : {}),
+    ...(typeof p.moderacion_fallback_usado === 'boolean' ? { moderationFallbackUsed: p.moderacion_fallback_usado } : {}),
+    ...(typeof p.moderacion_confianza === 'number' ? { moderationConfidence: p.moderacion_confianza } : {}),
     ...(rawApproval ? { approvalStatus: rawApproval } : {}),
     ...(adminApproved !== undefined ? { adminApproved } : {}),
     ...(typeof p.revisado_por_uid === 'string' && p.revisado_por_uid ? { reviewedByUid: p.revisado_por_uid } : {}),
@@ -3957,14 +3972,15 @@ export async function moderateProductContent(payload: {
   }
 
   return {
-    approved: true,
+    approved: false,
     decision: 'pending_review',
     requiresHumanReview: true,
-    provider: 'human_admin',
+    provider: 'admin_fallback',
+    fallbackUsed: true,
     titleApt: true,
     descriptionApt: true,
     imageApt: true,
-    reason: 'APIs de Gemini no disponibles; producto enviado automáticamente a revisión humana de Administración.',
+    reason: 'Los sistemas automáticos de moderación no están disponibles; el producto pasó a revisión humana de Administración.',
     suggestions: [],
     evaluatedWithAi: false,
     skippedAi: true,
@@ -4123,7 +4139,7 @@ export async function createProduct(payload: {
     imageUrl: finalImageUrl,
     barcode: cleanBarcode,
   });
-  if (!moderation.approved) throw new ProductModerationBlockedError(moderation);
+  if (moderation.decision === 'rejected') throw new ProductModerationBlockedError(moderation);
 
   // Phase 2: Client AI moderation is advisory pre-screening only; Admin approves publication.
   const rate = payload.exchangeRate && payload.exchangeRate > 0 ? payload.exchangeRate : null;
@@ -4196,26 +4212,99 @@ export async function createProduct(payload: {
     throw err;
   }
 
+  // Authoritative backend moderation (Gemini -> local deterministic engine -> pending_review)
+  let effectiveModeration: ProductModerationResult = moderation;
+  let effectiveApproval: ProductApprovalStatus = 'pending_review';
+  let effectiveAdminApproved = false;
+  let effectiveAvailable = false;
+  let effectiveBlocked = false;
+  let effectiveProvider: Product['moderatedByAi'] = 'human_admin';
+
+  if (!isStaticNoBackendHost()) {
+    try {
+      const serverApply = await apiFetch<{
+        decision: 'approved' | 'rejected' | 'pending_review';
+        approved: boolean;
+        requiresHumanReview: boolean;
+        provider: 'gemini' | 'local_engine' | 'admin_fallback';
+        model?: string;
+        fallbackUsed?: boolean;
+        confidence?: number;
+        disponible: boolean;
+        reason: string;
+        suggestions?: string[];
+        flags?: string[];
+        circuitState?: 'closed' | 'open' | 'half_open';
+      }>(`/api/merchant/products/${encodeURIComponent(ref.id)}/apply-moderation`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (serverApply && serverApply.decision) {
+        effectiveApproval = serverApply.decision;
+        effectiveAdminApproved = serverApply.decision === 'approved';
+        effectiveAvailable = Boolean(serverApply.disponible);
+        effectiveBlocked = serverApply.decision === 'rejected';
+        effectiveProvider = serverApply.provider;
+        effectiveModeration = {
+          approved: serverApply.decision === 'approved',
+          decision: serverApply.decision,
+          requiresHumanReview: Boolean(serverApply.requiresHumanReview),
+          provider: serverApply.provider,
+          model: serverApply.model,
+          fallbackUsed: serverApply.fallbackUsed,
+          confidence: serverApply.confidence,
+          flags: serverApply.flags,
+          circuitState: serverApply.circuitState,
+          titleApt: serverApply.decision !== 'rejected',
+          descriptionApt: serverApply.decision !== 'rejected',
+          imageApt: true,
+          reason: serverApply.reason,
+          suggestions: serverApply.suggestions || [],
+          evaluatedWithAi: serverApply.provider === 'gemini',
+          skippedAi: serverApply.provider !== 'gemini',
+        };
+      }
+    } catch {
+      // Fail closed: keep pending_review if backend apply-moderation is unreachable
+    }
+  }
+
   await writeAuditLog({
     actorName: payload.merchant.storeName,
     actorRole: 'vendedor',
     action: 'UI_PRODUCT_DRAFT_SUBMITTED',
     targetType: 'producto',
     targetId: ref.id,
-    details: `${cleanName} · Cód. ${cleanBarcode} · Pendiente revisión humana admin`,
+    details: `${cleanName} · Cód. ${cleanBarcode} · estado=${effectiveApproval} · proveedor=${effectiveProvider}`,
   });
 
-  void notifyAdminsBroadcast({
-    eventKey: 'soporte_tickets',
-    title: `Producto para revisión humana: ${cleanName}`,
-    body: `${payload.merchant.storeName} publicó "${cleanName}". Requiere aprobación en Consola Admin antes de mostrarse al público.`,
-    referenceId: ref.id,
-  });
+  if (effectiveApproval === 'pending_review') {
+    void notifyAdminsBroadcast({
+      eventKey: 'soporte_tickets',
+      title: `Producto para revisión humana: ${cleanName}`,
+      body: `${payload.merchant.storeName} publicó "${cleanName}". Requiere aprobación en Consola Admin antes de mostrarse al público.`,
+      referenceId: ref.id,
+    });
+  }
 
   return {
     photoWarning,
-    moderation,
-    product: mapProductDoc(ref.id, { ...docData, created_at: new Date(), updated_at: new Date() }, user.uid),
+    moderation: effectiveModeration,
+    product: mapProductDoc(
+      ref.id,
+      {
+        ...docData,
+        estado_aprobacion: effectiveApproval,
+        aprobado_admin: effectiveAdminApproved,
+        bloqueado_admin: effectiveBlocked,
+        disponible: effectiveAvailable,
+        moderado_por_ia: effectiveProvider,
+        moderacion_resumen: (effectiveModeration.reason || '').slice(0, 260),
+        created_at: new Date(),
+        updated_at: new Date(),
+      },
+      user.uid
+    ),
   };
 }
 
@@ -4287,7 +4376,7 @@ export async function updateProduct(payload: {
     imageUrl: payload.product.imageUrl,
     barcode: cleanBarcode,
   });
-  if (!moderation.approved) throw new ProductModerationBlockedError(moderation);
+  if (moderation.decision === 'rejected') throw new ProductModerationBlockedError(moderation);
 
   const rate = payload.exchangeRate || payload.product.exchangeRate || 0;
   const priceUsd = payload.currency === 'USD' ? payload.price : rate > 0 ? round2(payload.price / rate) : 0;
@@ -4381,10 +4470,20 @@ export async function updateProduct(payload: {
   }
 
   if (nextApprovalStatus === 'pending_review') {
+    if (!isStaticNoBackendHost()) {
+      try {
+        await apiFetch(`/api/merchant/products/${encodeURIComponent(payload.product.id)}/apply-moderation`, {
+          method: 'POST',
+          body: JSON.stringify({}),
+        });
+      } catch {
+        // Keep pending_review safely on error
+      }
+    }
     void notifyAdminsBroadcast({
       eventKey: 'soporte_tickets',
       title: `Edición de producto para revisión humana: ${cleanName}`,
-      body: `${payload.product.storeName} actualizó "${cleanName}". Gemini no estuvo disponible; requiere aprobación admin.`,
+      body: `${payload.product.storeName} actualizó "${cleanName}". Se re-evaluó automáticamente tras la edición.`,
       referenceId: payload.product.id,
     });
   }
@@ -8955,7 +9054,8 @@ export async function sendStoreChatMessage(payload: {
   senderRole: 'comprador' | 'vendedor';
   senderName: string;
   text: string;
-}): Promise<{ chatId: string }> {
+  idempotencyKey?: string;
+}): Promise<SendModeratedChatResponse> {
   const user = auth.currentUser;
   if (!user) throw new Error('Debes iniciar sesión para enviar mensajes.');
   const expectedSender = payload.senderRole === 'comprador' ? payload.buyerUid : payload.merchantId;
@@ -8971,100 +9071,135 @@ export async function sendStoreChatMessage(payload: {
   if (!cleanSlug) {
     throw new Error('No pudimos identificar la tienda destinataria.');
   }
-
-  const chatId = buildStoreChatId(payload.buyerUid, payload.merchantId);
-  const chatRef = doc(db, COLLECTIONS.STORE_CHATS, chatId);
-  const msgRef = doc(collection(db, COLLECTIONS.STORE_CHATS, chatId, COLLECTIONS.STORE_CHAT_MESSAGES));
-
-  const safeBuyerName = (payload.buyerName || 'Cliente').trim().slice(0, 120) || 'Cliente';
-  const safeStoreName = (payload.storeName || 'Tienda').trim().slice(0, 120) || 'Tienda';
-  const safeSenderName = (payload.senderName || safeBuyerName).trim().slice(0, 120) || 'Usuario';
-  const safeLogo =
-    typeof payload.storeLogoUrl === 'string' &&
-    payload.storeLogoUrl.trim().length > 0 &&
-    payload.storeLogoUrl.trim().length <= 500000
-      ? payload.storeLogoUrl.trim()
-      : undefined;
-  const previewText = cleanText.slice(0, 400);
-
-  try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(chatRef);
-      if (!snap.exists()) {
-        if (payload.senderRole !== 'comprador') {
-          throw new Error('Solo el comprador puede iniciar un nuevo chat con la tienda.');
-        }
-        tx.set(chatRef, {
-          chat_id: chatId,
-          comprador_uid: payload.buyerUid,
-          comprador_nombre: safeBuyerName,
-          vendedor_uid: payload.merchantId,
-          slug_tienda: cleanSlug,
-          nombre_tienda: safeStoreName,
-          ...(safeLogo ? { logo_tienda: safeLogo } : {}),
-          ultimo_mensaje: previewText,
-          ultimo_remitente_uid: user.uid,
-          ultimo_remitente_rol: 'comprador',
-          no_leidos_comercio: 1,
-          no_leidos_comprador: 0,
-          created_at: serverTimestamp(),
-          updated_at: serverTimestamp(),
-        });
-      } else {
-        const existing = snap.data() as Record<string, unknown>;
-        const prevMerchantUnread = Math.max(0, Math.floor(Number(existing.no_leidos_comercio || 0)));
-        const prevBuyerUnread = Math.max(0, Math.floor(Number(existing.no_leidos_comprador || 0)));
-        tx.update(chatRef, {
-          comprador_nombre: safeBuyerName,
-          nombre_tienda: safeStoreName,
-          ...(safeLogo ? { logo_tienda: safeLogo } : {}),
-          ultimo_mensaje: previewText,
-          ultimo_remitente_uid: user.uid,
-          ultimo_remitente_rol: payload.senderRole,
-          no_leidos_comercio:
-            payload.senderRole === 'comprador' ? Math.min(10000, prevMerchantUnread + 1) : 0,
-          no_leidos_comprador:
-            payload.senderRole === 'vendedor' ? Math.min(10000, prevBuyerUnread + 1) : 0,
-          updated_at: serverTimestamp(),
-        });
-      }
-
-      tx.set(msgRef, {
-        chat_id: chatId,
-        comprador_uid: payload.buyerUid,
-        vendedor_uid: payload.merchantId,
-        remitente_uid: user.uid,
-        remitente_rol: payload.senderRole,
-        remitente_nombre: safeSenderName,
-        texto: cleanText,
-        created_at: serverTimestamp(),
-      });
-    });
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.WRITE, `${COLLECTIONS.STORE_CHATS}/${chatId}`);
-    }
-    throw new Error(mapFirebaseError(err));
+  if (isStaticNoBackendHost()) {
+    throw new Error('El envío de mensajes moderados requiere conexión con el backend seguro de AlExpressVE.');
   }
 
-  // Non-blocking notification to recipient
-  const targetUid = payload.senderRole === 'comprador' ? payload.merchantId : payload.buyerUid;
-  const targetRole = payload.senderRole === 'comprador' ? 'vendedor' : 'comprador';
-  const linkModule = payload.senderRole === 'comprador' ? 'comercios' : 'compradores';
-  void sendNotification({
-    targetUid,
-    targetRole,
-    eventKey: 'soporte_tickets',
-    title:
-      payload.senderRole === 'comprador'
-        ? `Nuevo mensaje de ${safeBuyerName}`
-        : `Respuesta de ${safeStoreName}`,
-    body: previewText,
-    linkModule,
-    referenceId: chatId,
-  });
+  const chatId = buildStoreChatId(payload.buyerUid, payload.merchantId);
+  const idempotencyKey =
+    payload.idempotencyKey && payload.idempotencyKey.length >= 8
+      ? payload.idempotencyKey
+      : `msg_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
 
-  return { chatId };
+  const idToken = await user.getIdToken();
+  const sig = buildTimeoutSignal(undefined, 16_000);
+  try {
+    const resp = await fetch(resolveApiUrl(`/api/chats/${encodeURIComponent(chatId)}/messages`), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        text: cleanText,
+        idempotencyKey,
+        storeSlug: cleanSlug,
+        storeName: payload.storeName,
+        storeLogoUrl: payload.storeLogoUrl,
+        buyerName: payload.buyerName,
+      }),
+      signal: sig.signal,
+    });
+    const data = (await resp.json().catch(() => ({}))) as Partial<SendModeratedChatResponse> & {
+      error?: string;
+    };
+    if (data.status === 'approved' || data.status === 'pending_review' || data.status === 'rejected' || data.status === 'sanctioned') {
+      return {
+        ok: Boolean(data.ok),
+        replayed: Boolean(data.replayed),
+        chatId,
+        status: data.status,
+        messageId: data.messageId,
+        heldMessageId: data.heldMessageId,
+        infractionId: data.infractionId,
+        infractionRecorded: Boolean(data.infractionRecorded),
+        infractionCount: Number(data.infractionCount || 0),
+        infractionThreshold: Number(data.infractionThreshold || 5),
+        sanctionApplied: Boolean(data.sanctionApplied),
+        sanctionActive: Boolean(data.sanctionActive),
+        sanctionUntil: data.sanctionUntil || null,
+        provider: data.provider,
+        fallbackUsed: Boolean(data.fallbackUsed),
+        reason: String(data.reason || data.error || ''),
+      };
+    }
+    throw new Error(data.error || `No se pudo enviar el mensaje (${resp.status}).`);
+  } finally {
+    sig.cleanup();
+  }
+}
+
+export async function fetchMyMessagingStatus(): Promise<{
+  sanctioned: boolean;
+  sanctionUntil: string | null;
+  reason: string;
+  appeals: Array<{
+    id: string;
+    type: string;
+    referenceId: string;
+    status: string;
+    adminResponse: string;
+    createdAt: string;
+  }>;
+}> {
+  return apiFetch('/api/chats/my-status', { method: 'GET' });
+}
+
+export async function submitModerationAppeal(payload: {
+  targetType: 'sanction' | 'infraction' | 'held_message' | 'product';
+  targetId: string;
+  message: string;
+}): Promise<{ ok: boolean; appealId: string; estado: string }> {
+  return apiFetch('/api/moderation/appeals', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function adminFetchModerationOverview(): Promise<ModerationOverviewPayload> {
+  return apiFetch('/api/admin/moderation/overview', { method: 'GET' });
+}
+
+export async function adminReviewHeldChatMessage(payload: {
+  heldId: string;
+  decision: 'approved' | 'rejected';
+  reason: string;
+  confirmInfraction?: boolean;
+}): Promise<{ ok: boolean; heldId: string; decision: string }> {
+  return apiFetch(`/api/admin/moderation/held-messages/${encodeURIComponent(payload.heldId)}/review`, {
+    method: 'POST',
+    body: JSON.stringify({
+      decision: payload.decision,
+      reason: payload.reason,
+      confirmInfraction: Boolean(payload.confirmInfraction),
+    }),
+  });
+}
+
+export async function adminLiftMessagingSanction(payload: {
+  targetUid: string;
+  reason: string;
+}): Promise<{ ok: boolean; targetUid: string; activa: boolean }> {
+  return apiFetch(`/api/admin/moderation/sanctions/${encodeURIComponent(payload.targetUid)}/lift`, {
+    method: 'POST',
+    body: JSON.stringify({ reason: payload.reason }),
+  });
+}
+
+export async function adminResolveModerationAppeal(payload: {
+  appealId: string;
+  decision: 'approved' | 'rejected';
+  response: string;
+  liftSanction?: boolean;
+}): Promise<{ ok: boolean; appealId: string; decision: string; sanctionLifted: boolean }> {
+  return apiFetch(`/api/admin/moderation/appeals/${encodeURIComponent(payload.appealId)}/resolve`, {
+    method: 'POST',
+    body: JSON.stringify({
+      decision: payload.decision,
+      response: payload.response,
+      liftSanction: Boolean(payload.liftSanction),
+    }),
+  });
 }
 
 export async function checkUserPinConfigured(uid: string): Promise<boolean> {

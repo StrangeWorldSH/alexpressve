@@ -43,6 +43,13 @@ import {
   type VerifiedTokenClaims,
 } from './server/securityRoutes.ts';
 import {
+  ModerationCoordinator,
+  MODERATION_CHAT_JSON_SCHEMA,
+  MODERATION_PRODUCT_JSON_SCHEMA,
+  type GeminiModerationCallResult,
+} from './server/moderationEngine.ts';
+import { registerModerationRoutes } from './server/moderationService.ts';
+import {
   InMemoryTurnstileReplayCache,
   parseAllowedHostnames,
   verifyTurnstileSiteverifyToken,
@@ -6824,6 +6831,110 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     }
   }
 
+  async function invokeGeminiWithKeyRotation(params: {
+    systemInstruction: string;
+    promptText: string;
+    schema: Record<string, unknown>;
+    imagePart?: { mimeType: string; data: string } | null;
+    timeoutMs?: number;
+  }): Promise<GeminiModerationCallResult> {
+    const keys = getReadyGeminiKeys(true);
+    if (keys.length === 0) {
+      throw new Error('NO_GEMINI_KEYS');
+    }
+
+    const inputParts: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; data: string; mime_type: string }
+    > = [{ type: 'text', text: params.promptText }];
+    if (params.imagePart?.data && params.imagePart?.mimeType) {
+      inputParts.push({
+        type: 'image',
+        data: params.imagePart.data,
+        mime_type: params.imagePart.mimeType,
+      });
+    }
+
+    const timeoutMs = params.timeoutMs ?? 12_000;
+    let lastError: unknown = new Error('GEMINI_UNAVAILABLE');
+
+    for (const key of keys) {
+      if ((geminiAuthFailedUntil.get(key) || 0) > Date.now()) continue;
+      try {
+        const ai = createGeminiClient(key);
+        const interaction = await Promise.race([
+          ai.interactions.create({
+            model: GEMINI_FALLBACK_MODEL,
+            system_instruction: params.systemInstruction,
+            input: inputParts,
+            response_mime_type: 'application/json',
+            response_format: params.schema,
+            store: false,
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('GEMINI_MODERATION_TIMEOUT')), timeoutMs)
+          ),
+        ]);
+
+        const rawOutput = (interaction.output_text || '').trim();
+        if (!rawOutput) {
+          lastError = new Error('GEMINI_EMPTY_RESPONSE');
+          continue;
+        }
+
+        geminiAuthFailedUntil.delete(key);
+        geminiCooldownUntil.delete(key);
+        geminiHealthCache.set(key, { ok: true, status: 200, expiresAt: Date.now() + 3 * 60_000 });
+        return { rawText: rawOutput, model: GEMINI_FALLBACK_MODEL };
+      } catch (err) {
+        const parsedErr = parseGeminiErrorDetails(err);
+        const isAuthErr =
+          parsedErr.status === 401 ||
+          parsedErr.status === 403 ||
+          (parsedErr.status === 400 &&
+            /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(parsedErr.message));
+        if (isAuthErr) {
+          geminiAuthFailedUntil.set(key, Date.now() + 60_000);
+          geminiCooldownUntil.set(key, Date.now() + 60_000);
+          geminiHealthCache.delete(key);
+        } else if (parsedErr.status === 429) {
+          geminiCooldownUntil.set(key, Date.now() + 60_000);
+        }
+        lastError = new Error(`GEMINI_${parsedErr.status || 'ERR'}: ${parsedErr.message}`);
+      }
+    }
+
+    throw lastError instanceof Error ? lastError : new Error('GEMINI_UNAVAILABLE');
+  }
+
+  const productImageCache = new WeakMap<object, { mimeType: string; data: string } | null>();
+
+  const moderationCoordinator = new ModerationCoordinator({
+    hasGeminiKeys: () => getReadyGeminiKeys(true).length > 0,
+    failureThreshold: 1,
+    cooldownMs: 30_000,
+    callGeminiProduct: async (promptText, input) => {
+      const imagePart = productImageCache.get(input) ?? null;
+      return invokeGeminiWithKeyRotation({
+        systemInstruction:
+          'Eres el sistema automático de moderación de catálogo de AlExpressVE. Evalúa productos con criterio comercial justo y responde únicamente JSON válido en español.',
+        promptText,
+        schema: MODERATION_PRODUCT_JSON_SCHEMA as unknown as Record<string, unknown>,
+        imagePart,
+        timeoutMs: 12_000,
+      });
+    },
+    callGeminiChat: async (promptText) => {
+      return invokeGeminiWithKeyRotation({
+        systemInstruction:
+          'Eres el sistema automático de moderación de mensajería de AlExpressVE. Evalúa mensajes antes de publicarlos para prevenir fraude, evasión, contenido prohibido y desvíos de pago, evitando falsos positivos sobre instrucciones oficiales de la plataforma. Responde únicamente JSON válido en español.',
+        promptText,
+        schema: MODERATION_CHAT_JSON_SCHEMA as unknown as Record<string, unknown>,
+        timeoutMs: 10_000,
+      });
+    },
+  });
+
   app.post('/api/products/moderate', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
     const uid = req.uid || 'anon';
     const now = Date.now();
@@ -6844,6 +6955,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       description?: unknown;
       category?: unknown;
       subcategory?: unknown;
+      tags?: unknown;
       imageUrl?: unknown;
       barcode?: unknown;
     };
@@ -6855,6 +6967,9 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       typeof body.category === 'string' ? body.category.trim().slice(0, 60) : '';
     const cleanSubcategory =
       typeof body.subcategory === 'string' ? body.subcategory.trim().slice(0, 80) : '';
+    const cleanTags = Array.isArray(body.tags)
+      ? body.tags.map((t) => String(t).trim().slice(0, 40)).filter(Boolean).slice(0, 10)
+      : [];
     const cleanImageUrl = typeof body.imageUrl === 'string' ? body.imageUrl.trim().slice(0, 500000) : '';
     const cleanBarcode = typeof body.barcode === 'string' ? body.barcode.trim().slice(0, 64) : '';
 
@@ -6869,49 +6984,6 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       return;
     }
 
-    const titleUnsafe = UNSAFE_PRODUCT_RE.test(cleanTitle);
-    const descUnsafe = UNSAFE_PRODUCT_RE.test(cleanDescription);
-    const catUnsafe = UNSAFE_PRODUCT_RE.test(`${cleanCategory} ${cleanSubcategory}`);
-
-    if (titleUnsafe || descUnsafe || catUnsafe) {
-      res.json({
-        approved: false,
-        decision: 'rejected',
-        requiresHumanReview: false,
-        provider: 'human_admin',
-        titleApt: !titleUnsafe,
-        descriptionApt: !descUnsafe && !catUnsafe,
-        imageApt: true,
-        reason:
-          'Publicación bloqueada: el título, categoría o descripción contiene términos prohibidos en AlExpressVE.',
-        suggestions: [
-          'Usa un título y descripción comerciales claros y aptos para todo público.',
-          'No se permiten artículos sexuales/NSFW, armas, explosivos, drogas ilegales, violencia ni productos ilícitos.',
-        ],
-        evaluatedWithAi: false,
-      });
-      return;
-    }
-
-    const keys = getReadyGeminiKeys(true);
-    if (keys.length === 0) {
-      res.json({
-        approved: true,
-        decision: 'pending_review',
-        requiresHumanReview: true,
-        provider: 'human_admin',
-        titleApt: true,
-        descriptionApt: true,
-        imageApt: true,
-        reason:
-          'Las APIs de Gemini no están disponibles en este momento. El producto pasó a revisión humana en Consola de Administración.',
-        suggestions: [],
-        evaluatedWithAi: false,
-        skippedAi: true,
-      });
-      return;
-    }
-
     const loadedImage = cleanImageUrl
       ? await loadImageBase64ForVision(cleanImageUrl).catch(() => ({
           part: null,
@@ -6920,138 +6992,37 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         }))
       : { part: null, isSvgPlaceholder: false, note: 'Sin imagen adjunta.' };
 
-    const promptText = [
-      'Analiza este producto que un comercio quiere publicar en AlExpressVE (marketplace venezolano apto para todo público):',
-      `- Título: ${cleanTitle}`,
-      `- Categoría: ${cleanCategory || 'General'}${cleanSubcategory ? ` / ${cleanSubcategory}` : ''}`,
-      cleanBarcode ? `- Código de barras: ${cleanBarcode}` : '',
-      `- Descripción: ${cleanDescription}`,
-      `- Estado de imagen: ${loadedImage.note}`,
-      '',
-      'Criterios de moderación:',
-      '1. Aprueba (approved: true) si es un producto comercial legítimo y apto para todo público (alimentos, víveres, electrónica, hogar, ropa, salud legal OTC sin recetas restringidas, ferretería, etc.).',
-      '2. Rechaza (approved: false) SOLO si contiene contenido sexual/NSFW, armas/municiones/explosivos, drogas ilícitas, estafas/falsificaciones evidentes, violencia o productos claramente prohibidos o engañosos.',
-      '3. Responde estrictamente en JSON válido con: approved (boolean), titleApt (boolean), descriptionApt (boolean), imageApt (boolean), reason (string breve en español), suggestions (array de strings).',
-    ]
-      .filter(Boolean)
-      .join('\n');
-
-    const inputParts: Array<
-      | { type: 'text'; text: string }
-      | { type: 'image'; data: string; mime_type: string }
-    > = [{ type: 'text', text: promptText }];
-    if (loadedImage.part?.data && loadedImage.part?.mimeType) {
-      inputParts.push({
-        type: 'image',
-        data: loadedImage.part.data,
-        mime_type: loadedImage.part.mimeType,
-      });
-    }
-
-    const moderationJsonSchema = {
-      type: 'object',
-      properties: {
-        approved: { type: 'boolean' },
-        titleApt: { type: 'boolean' },
-        descriptionApt: { type: 'boolean' },
-        imageApt: { type: 'boolean' },
-        reason: { type: 'string' },
-        suggestions: { type: 'array', items: { type: 'string' } },
-      },
-      required: ['approved', 'titleApt', 'descriptionApt', 'imageApt', 'reason', 'suggestions'],
+    const modInput = {
+      title: cleanTitle,
+      description: cleanDescription,
+      category: cleanCategory,
+      subcategory: cleanSubcategory,
+      tags: cleanTags,
+      barcode: cleanBarcode,
+      hasImage: Boolean(cleanImageUrl),
+      imageNote: loadedImage.note,
     };
+    productImageCache.set(modInput, loadedImage.part);
 
-    for (const key of keys) {
-      if ((geminiAuthFailedUntil.get(key) || 0) > Date.now()) continue;
-      try {
-        const ai = createGeminiClient(key);
-        const interaction = await Promise.race([
-          ai.interactions.create({
-            model: GEMINI_FALLBACK_MODEL,
-            system_instruction:
-              'Eres el sistema automático de moderación de catálogo de AlExpressVE. Evalúa productos con criterio comercial justo y responde únicamente JSON válido en español.',
-            input: inputParts,
-            response_mime_type: 'application/json',
-            response_format: moderationJsonSchema,
-            store: false,
-          }),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('GEMINI_MODERATION_TIMEOUT')), 12_000)
-          ),
-        ]);
+    const outcome = await moderationCoordinator.moderateProduct(modInput);
 
-        const rawOutput = (interaction.output_text || '').trim();
-        if (!rawOutput) continue;
-
-        const cleanJsonStr = rawOutput
-          .replace(/^```(?:json)?\s*/i, '')
-          .replace(/\s*```$/i, '')
-          .trim();
-        const parsed = JSON.parse(cleanJsonStr) as {
-          approved?: unknown;
-          titleApt?: unknown;
-          descriptionApt?: unknown;
-          imageApt?: unknown;
-          reason?: unknown;
-          suggestions?: unknown;
-        };
-
-        geminiAuthFailedUntil.delete(key);
-        geminiCooldownUntil.delete(key);
-        geminiHealthCache.set(key, { ok: true, status: 200, expiresAt: Date.now() + 3 * 60_000 });
-
-        const approved = parsed.approved === true;
-        res.json({
-          approved,
-          decision: approved ? 'approved' : 'rejected',
-          requiresHumanReview: false,
-          provider: 'gemini',
-          titleApt: parsed.titleApt !== false,
-          descriptionApt: parsed.descriptionApt !== false,
-          imageApt: parsed.imageApt !== false,
-          reason:
-            typeof parsed.reason === 'string' && parsed.reason.trim()
-              ? parsed.reason.trim().slice(0, 340)
-              : approved
-                ? 'Producto analizado y aprobado automáticamente por Gemini.'
-                : 'Producto rechazado por incumplir las políticas comerciales de AlExpressVE.',
-          suggestions: Array.isArray(parsed.suggestions)
-            ? parsed.suggestions.map((s) => String(s).trim().slice(0, 140)).filter(Boolean).slice(0, 4)
-            : [],
-          evaluatedWithAi: true,
-        });
-        return;
-      } catch (err) {
-        const parsedErr = parseGeminiErrorDetails(err);
-        const isAuthErr =
-          parsedErr.status === 401 ||
-          parsedErr.status === 403 ||
-          (parsedErr.status === 400 &&
-            /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(parsedErr.message));
-        if (isAuthErr) {
-          geminiAuthFailedUntil.set(key, Date.now() + 60_000);
-          geminiCooldownUntil.set(key, Date.now() + 60_000);
-          geminiHealthCache.delete(key);
-        } else if (parsedErr.status === 429) {
-          geminiCooldownUntil.set(key, Date.now() + 60_000);
-        }
-      }
-    }
-
-    // Fallback: todas las APIs de Gemini están caídas o agotadas -> revisión humana administrativa
     res.json({
-      approved: true,
-      decision: 'pending_review',
-      requiresHumanReview: true,
-      provider: 'human_admin',
-      titleApt: true,
-      descriptionApt: true,
-      imageApt: true,
-      reason:
-        'Las APIs de Gemini no están disponibles en este momento. El producto pasó a revisión humana en Consola de Administración.',
-      suggestions: [],
-      evaluatedWithAi: false,
-      skippedAi: true,
+      approved: outcome.decision === 'approved',
+      decision: outcome.decision,
+      requiresHumanReview: outcome.requiresHumanReview,
+      provider: outcome.provider,
+      model: outcome.model,
+      fallbackUsed: outcome.fallbackUsed,
+      confidence: outcome.confidence,
+      titleApt: outcome.titleApt,
+      descriptionApt: outcome.descriptionApt,
+      imageApt: outcome.imageApt,
+      reason: outcome.reason,
+      suggestions: outcome.suggestions,
+      flags: outcome.flags,
+      circuitState: outcome.circuitState,
+      evaluatedWithAi: outcome.provider === 'gemini',
+      skippedAi: outcome.provider !== 'gemini',
     });
   });
 
@@ -7587,6 +7558,40 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     app,
     requireFirebaseAuth,
     fetchExchangeRate,
+  });
+
+  // Intelligent moderation routes (chats, infractions, 30-day sanctions, product moderation, appeals)
+  registerModerationRoutes(app, {
+    ensureAdminSdk: (res: Response) => {
+      const adminState = getFirebaseAdmin();
+      if (!isFirebaseAdminReady(adminState) || !adminState.db) {
+        res.status(503).json({
+          error:
+            adminState.publicError ||
+            'Firebase Admin SDK no está disponible en el servidor.',
+          code: 'ADMIN_SDK_UNAVAILABLE',
+        });
+        return null;
+      }
+      return adminState.db;
+    },
+    requireFirebaseAuth: requireFirebaseAuth as never,
+    requireAdminClaimAuth: (async (req: AuthedRequest, res: Response, next: NextFunction) => {
+      await requireFirebaseAuth(req as FirebaseAuthRequest, res, async () => {
+        if (!req.claims || !isAdminClaimOrBootstrap(req.claims)) {
+          res.status(403).json({
+            error: 'Acceso restringido exclusivamente a Administración verificada.',
+          });
+          return;
+        }
+        next();
+      });
+    }) as never,
+    coordinator: moderationCoordinator,
+    loadImageNote: async (imageUrl: string) => {
+      const loaded = await loadImageBase64ForVision(imageUrl);
+      return loaded.note;
+    },
   });
 
   // Realistic human-support wait-time estimate based on active admin count & queue

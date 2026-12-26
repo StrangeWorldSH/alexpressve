@@ -1,0 +1,777 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  ModerationCoordinator,
+  buildSanitizedChatModerationPrompt,
+  buildSanitizedProductModerationPrompt,
+  evaluateChatMessageLocally,
+  evaluateProductLocally,
+  normalizeTextForModeration,
+  sanitizeTextForGemini,
+} from '../server/moderationEngine.ts';
+import {
+  CHAT_INFRACTION_SANCTION_THRESHOLD,
+  MESSAGING_SANCTION_DURATION_MS,
+  MODERATION_COLLECTIONS,
+  executeAdminLiftMessagingSanctionTransaction,
+  executeAdminResolveModerationAppealTransaction,
+  executeAdminReviewHeldMessageTransaction,
+  executeApplyProductModerationTransaction,
+  executeSendModeratedChatMessage,
+  executeSubmitModerationAppealTransaction,
+} from '../server/moderationService.ts';
+
+// ---------------------------------------------------------------------------
+// Minimal in-memory Firestore mock supporting doc(), collection(), runTransaction()
+// ---------------------------------------------------------------------------
+
+type DocData = Record<string, unknown>;
+
+class MockDocRef {
+  constructor(
+    private db: MockFirestore,
+    public readonly path: string
+  ) {}
+
+  get id(): string {
+    return this.path.split('/').pop() || '';
+  }
+
+  collection(name: string): MockCollectionRef {
+    return new MockCollectionRef(this.db, `${this.path}/${name}`);
+  }
+
+  async get() {
+    const d = this.db.store.get(this.path);
+    return {
+      exists: d !== undefined,
+      id: this.id,
+      data: () => (d ? structuredClone(d) : undefined),
+    };
+  }
+}
+
+class MockCollectionRef {
+  constructor(
+    private db: MockFirestore,
+    public readonly path: string
+  ) {}
+
+  doc(id?: string): MockDocRef {
+    const docId = id || `auto_${++this.db.seq}`;
+    return new MockDocRef(this.db, `${this.path}/${docId}`);
+  }
+
+  orderBy(_field: string, _dir?: 'asc' | 'desc') {
+    return this;
+  }
+
+  limit(n: number) {
+    const self = this;
+    return {
+      async get() {
+        const prefix = `${self.path}/`;
+        const docs = Array.from(self.db.store.entries())
+          .filter(([k]) => k.startsWith(prefix) && !k.slice(prefix.length).includes('/'))
+          .slice(-n)
+          .map(([k, v]) => ({
+            id: k.slice(prefix.length),
+            data: () => structuredClone(v),
+          }));
+        return { docs };
+      },
+    };
+  }
+
+  async get() {
+    const prefix = `${this.path}/`;
+    const docs = Array.from(this.db.store.entries())
+      .filter(([k]) => k.startsWith(prefix) && !k.slice(prefix.length).includes('/'))
+      .map(([k, v]) => ({
+        id: k.slice(prefix.length),
+        data: () => structuredClone(v),
+      }));
+    return { docs };
+  }
+}
+
+class MockFirestore {
+  store = new Map<string, DocData>();
+  seq = 0;
+
+  collection(name: string): MockCollectionRef {
+    return new MockCollectionRef(this, name);
+  }
+
+  seed(path: string, data: DocData): void {
+    this.store.set(path, structuredClone(data));
+  }
+
+  async runTransaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+    const ops: Array<() => void> = [];
+    const tx = {
+      get: async (ref: MockDocRef) => ref.get(),
+      set: (ref: MockDocRef, data: DocData, opts?: { merge?: boolean }) => {
+        ops.push(() => {
+          if (opts?.merge && this.store.has(ref.path)) {
+            this.store.set(ref.path, { ...this.store.get(ref.path)!, ...structuredClone(data) });
+          } else {
+            this.store.set(ref.path, structuredClone(data));
+          }
+        });
+      },
+      update: (ref: MockDocRef, data: DocData) => {
+        ops.push(() => {
+          const cur = this.store.get(ref.path);
+          if (!cur) throw new Error(`Doc not found: ${ref.path}`);
+          this.store.set(ref.path, { ...cur, ...structuredClone(data) });
+        });
+      },
+      delete: (ref: MockDocRef) => {
+        ops.push(() => {
+          this.store.delete(ref.path);
+        });
+      },
+    };
+    const res = await fn(tx);
+    for (const op of ops) op();
+    return res;
+  }
+}
+
+function seedChatParticipants(db: MockFirestore, buyerUid = 'buyer_01', merchantUid = 'merch_01') {
+  db.seed(`compradores_alexpress/${buyerUid}`, {
+    uid: buyerUid,
+    nombre_completo: 'Ana Pérez',
+    cuenta_suspendida: false,
+  });
+  db.seed(`comercios_alexpress/${merchantUid}`, {
+    uid: merchantUid,
+    nombre_tienda: 'Bodega Central',
+    slug: 'bodega-central',
+    cuenta_suspendida: false,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 1. PRODUCT MODERATION TESTS
+// ---------------------------------------------------------------------------
+
+test('Product moderation: Gemini primary approves legitimate product and rejects prohibited product', async () => {
+  const approveCoord = new ModerationCoordinator({
+    hasGeminiKeys: () => true,
+    callGeminiProduct: async () => ({
+      model: 'gemini-4-hydrogen',
+      rawText: JSON.stringify({
+        decision: 'approved',
+        confidence: 0.96,
+        titleApt: true,
+        descriptionApt: true,
+        imageApt: true,
+        reason: 'Producto alimenticio legítimo.',
+        suggestions: [],
+      }),
+    }),
+  });
+  const okRes = await approveCoord.moderateProduct({
+    title: 'Harina PAN 1kg',
+    description: 'Harina de maíz blanco precocida empaque original.',
+    category: 'Alimentos',
+  });
+  assert.equal(okRes.decision, 'approved');
+  assert.equal(okRes.approved, true);
+  assert.equal(okRes.provider, 'gemini');
+  assert.equal(okRes.fallbackUsed, false);
+
+  const rejectCoord = new ModerationCoordinator({
+    hasGeminiKeys: () => true,
+    callGeminiProduct: async () => ({
+      model: 'gemini-4-hydrogen',
+      rawText: JSON.stringify({
+        decision: 'rejected',
+        confidence: 0.98,
+        titleApt: false,
+        descriptionApt: false,
+        imageApt: true,
+        reason: 'Venta de sustancias ilícitas prohibida.',
+        suggestions: ['No publiques sustancias controladas.'],
+      }),
+    }),
+  });
+  const badRes = await rejectCoord.moderateProduct({
+    title: 'Producto especial',
+    description: 'Entrega discreta en la esquina.',
+  });
+  assert.equal(badRes.decision, 'rejected');
+  assert.equal(badRes.approved, false);
+  assert.equal(badRes.provider, 'gemini');
+  assert.equal(badRes.fallbackUsed, false);
+});
+
+test('Product moderation: Gemini failover to local engine and automatic circuit-breaker recovery', async () => {
+  let fakeNow = 1_000_000;
+  let geminiShouldFail = true;
+  let geminiCalls = 0;
+
+  const coord = new ModerationCoordinator({
+    hasGeminiKeys: () => true,
+    failureThreshold: 1,
+    cooldownMs: 30_000,
+    now: () => fakeNow,
+    callGeminiProduct: async () => {
+      geminiCalls += 1;
+      if (geminiShouldFail) {
+        throw new Error('GEMINI_429: quota exceeded');
+      }
+      return {
+        model: 'gemini-4-hydrogen',
+        rawText: JSON.stringify({
+          decision: 'approved',
+          confidence: 0.95,
+          titleApt: true,
+          descriptionApt: true,
+          imageApt: true,
+          reason: 'Aprobado tras recuperación automática de Gemini.',
+          suggestions: [],
+        }),
+      };
+    },
+  });
+
+  // 1st call: Gemini fails -> circuit opens -> local engine handles it
+  const r1 = await coord.moderateProduct({
+    title: 'Arroz blanco 1kg',
+    description: 'Arroz tipo 1 empaque sellado de buena calidad.',
+  });
+  assert.equal(geminiCalls, 1);
+  assert.equal(r1.provider, 'local_engine');
+  assert.equal(r1.fallbackUsed, true);
+  assert.equal(r1.decision, 'approved');
+  assert.equal(coord.getStatus().state, 'open');
+
+  // 2nd call during cooldown: skips Gemini (fast fallback to local engine)
+  fakeNow += 5_000;
+  const r2 = await coord.moderateProduct({
+    title: 'dr0g4s ilegales',
+    description: 'entrega inmediata por paquete sellado',
+  });
+  assert.equal(geminiCalls, 1);
+  assert.equal(r2.provider, 'local_engine');
+  assert.equal(r2.decision, 'rejected');
+
+  // Advance past cooldown -> half_open probe succeeds -> auto-recovers to closed/gemini!
+  fakeNow += 30_000;
+  assert.equal(coord.getStatus().state, 'half_open');
+  geminiShouldFail = false;
+
+  const r3 = await coord.moderateProduct({
+    title: 'Café molido 500g',
+    description: 'Café tostado y molido tradicional venezolano.',
+  });
+  assert.equal(geminiCalls, 2);
+  assert.equal(r3.provider, 'gemini');
+  assert.equal(r3.fallbackUsed, false);
+  assert.equal(coord.getStatus().state, 'closed');
+});
+
+test('Product moderation: invalid JSON from Gemini fails over to local engine', async () => {
+  const coord = new ModerationCoordinator({
+    hasGeminiKeys: () => true,
+    callGeminiProduct: async () => ({
+      model: 'gemini-4-hydrogen',
+      rawText: 'NOT_VALID_JSON{{{',
+    }),
+  });
+  const res = await coord.moderateProduct({
+    title: 'd r o g a s premium',
+    description: 'venta directa al mayor y detal',
+  });
+  assert.equal(res.provider, 'local_engine');
+  assert.equal(res.fallbackUsed, true);
+  assert.equal(res.decision, 'rejected');
+});
+
+test('Product moderation: both Gemini and local engine fail -> pending_review (never auto-approved)', async () => {
+  const coord = new ModerationCoordinator({
+    hasGeminiKeys: () => true,
+    callGeminiProduct: async () => {
+      throw new Error('GEMINI_TIMEOUT');
+    },
+  });
+  const res = await coord.moderateProduct(
+    { title: 'Producto X', description: 'Descripción válida para prueba.' },
+    () => {
+      throw new Error('LOCAL_ENGINE_CRASH');
+    }
+  );
+  assert.equal(res.decision, 'pending_review');
+  assert.equal(res.approved, false);
+  assert.equal(res.requiresHumanReview, true);
+  assert.equal(res.provider, 'admin_fallback');
+});
+
+test('Product moderation: detects obfuscation, Unicode homoglyphs, ambiguous items, and avoids tool false positives', () => {
+  assert.equal(
+    evaluateProductLocally({ title: 'dr0g4s', description: 'venta rapida' }).decision,
+    'rejected'
+  );
+  assert.equal(
+    evaluateProductLocally({ title: 'd r o g a s', description: 'entrega segura' }).decision,
+    'rejected'
+  );
+  assert.equal(
+    evaluateProductLocally({ title: 'c.o.c.a.i.n.a', description: 'pura calidad' }).decision,
+    'rejected'
+  );
+  // Cyrillic lookalike homoglyphs ("с" U+0441, "о" U+043E, "а" U+0430)
+  assert.equal(
+    evaluateProductLocally({ title: 'drоgаs', description: 'venta сonfidenсial' }).decision,
+    'rejected'
+  );
+  // Zero-width chars injected
+  assert.equal(
+    evaluateProductLocally({ title: 'm\u200Ba\u200Br\u200Bi\u200Bh\u200Bu\u200Ba\u200Bn\u200Ba', description: 'fresca' }).decision,
+    'rejected'
+  );
+  // Ambiguous regulated product -> pending_review
+  assert.equal(
+    evaluateProductLocally({ title: 'Antibiótico inyectable', description: 'Solo con receta médica controlada.' }).decision,
+    'pending_review'
+  );
+  assert.equal(
+    evaluateProductLocally({ title: 'Réplica AAA+ reloj lujo', description: 'Imitación exacta de marca.' }).decision,
+    'pending_review'
+  );
+  // Legitimate tool with word "pistola" -> approved (no false positive!)
+  assert.equal(
+    evaluateProductLocally({ title: 'Pistola de silicona caliente', description: 'Herramienta para manualidades con barras de silicón.' }).decision,
+    'approved'
+  );
+  assert.equal(
+    evaluateProductLocally({ title: 'Coca-Cola 2L', description: 'Refresco carbonatado en botella retornable.' }).decision,
+    'approved'
+  );
+  // Mixed Unicode script without prohibited words -> pending_review
+  assert.equal(
+    normalizeTextForModeration('Zаpatоs').hasMixedScriptConfusables,
+    true
+  );
+  assert.equal(
+    evaluateProductLocally({ title: 'Zаpatоs deportivos', description: 'Talla 42 en caja original.' }).decision,
+    'pending_review'
+  );
+});
+
+test('Product authoritative moderation keeps pending/rejected hidden (disponible=false) and approves valid edits', async () => {
+  const db = new MockFirestore();
+  db.seed('productos_alexpress/prod_1', {
+    vendedor_uid: 'merch_01',
+    nombre: 'Zapatos',
+    descripcion: 'Producto ambiguo replica aaa+ sin especificar',
+    categoria: 'Ropa',
+    stock: 10,
+    disponible: false,
+    estado_aprobacion: 'pending_review',
+    aprobado_admin: false,
+    bloqueado_admin: false,
+  });
+
+  const localOnlyCoord = new ModerationCoordinator({ hasGeminiKeys: () => false });
+  const r1 = await executeApplyProductModerationTransaction(db as never, localOnlyCoord, {
+    productId: 'prod_1',
+    actorUid: 'merch_01',
+    isAdmin: false,
+  });
+  assert.equal(r1.decision, 'pending_review');
+  assert.equal(r1.disponible, false);
+  assert.equal(db.store.get('productos_alexpress/prod_1')?.disponible, false);
+  assert.equal(db.store.get('productos_alexpress/prod_1')?.estado_aprobacion, 'pending_review');
+
+  // Merchant edits description to legitimate item -> re-evaluation approves & enables availability
+  db.seed('productos_alexpress/prod_1', {
+    ...db.store.get('productos_alexpress/prod_1')!,
+    nombre: 'Zapatos deportivos de lona',
+    descripcion: 'Calzado cómodo talla 42 marca nacional original.',
+  });
+  const r2 = await executeApplyProductModerationTransaction(db as never, localOnlyCoord, {
+    productId: 'prod_1',
+    actorUid: 'merch_01',
+    isAdmin: false,
+  });
+  assert.equal(r2.decision, 'approved');
+  assert.equal(r2.disponible, true);
+  assert.equal(db.store.get('productos_alexpress/prod_1')?.moderado_por_ia, 'local_engine');
+});
+
+test('Privacy sanitizer redacts IDs, emails, long bank accounts, and API keys before Gemini calls', () => {
+  const clean = sanitizeTextForGemini(
+    'Mi cédula es V-12345678, correo test@example.com, cuenta 01020123456789012345 y clave: miSecret123'
+  );
+  assert.equal(clean.includes('12345678'), false);
+  assert.equal(clean.includes('test@example.com'), false);
+  assert.equal(clean.includes('01020123456789012345'), false);
+  assert.equal(clean.includes('miSecret123'), false);
+
+  const pPrompt = buildSanitizedProductModerationPrompt({
+    title: 'Producto test V-19876543',
+    description: 'Contactar user@correo.com',
+  });
+  assert.equal(pPrompt.includes('19876543'), false);
+  assert.equal(pPrompt.includes('user@correo.com'), false);
+
+  const cPrompt = buildSanitizedChatModerationPrompt({
+    senderRole: 'comprador',
+    text: 'Mi rif J-40123456-7',
+  });
+  assert.equal(cPrompt.includes('40123456'), false);
+});
+
+// ---------------------------------------------------------------------------
+// 2. CHAT MODERATION, INFRACTIONS, 30-DAY SANCTION & IDEMPOTENCY TESTS
+// ---------------------------------------------------------------------------
+
+test('Chat moderation: allows official AlExpressVE payment instructions (no false positive)', async () => {
+  const db = new MockFirestore();
+  seedChatParticipants(db);
+  const coord = new ModerationCoordinator({ hasGeminiKeys: () => false });
+
+  const r1 = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    storeSlug: 'bodega-central',
+    storeName: 'Bodega Central',
+    text: 'Hola, ya realicé el pago móvil oficial de AlExpressVE para el pedido #ORD9845 y subí el comprobante en la app.',
+    idempotencyKey: 'idem_official_001',
+  });
+  assert.equal(r1.status, 'approved');
+  assert.equal(r1.infractionRecorded, false);
+  assert.equal(r1.infractionCount, 0);
+  assert.ok(r1.messageId);
+});
+
+test('Chat moderation: detects obfuscation, links, scams, off-platform contact, and split-message evasion', () => {
+  // Obfuscated contact
+  assert.equal(
+    evaluateChatMessageLocally({ senderRole: 'comprador', text: 'Escríbeme al w.h.a.t.s.a.p.p 0414-123-4567' }).decision,
+    'rejected'
+  );
+  // Cyrillic homoglyph in prohibited word
+  assert.equal(
+    evaluateChatMessageLocally({ senderRole: 'comprador', text: 'Vendo cоcаínа barata' }).decision,
+    'rejected'
+  );
+  // Suspicious shortened link
+  assert.equal(
+    evaluateChatMessageLocally({ senderRole: 'vendedor', text: 'Abre este link https://bit.ly/pago-rapido' }).decision,
+    'rejected'
+  );
+  // Scam / impersonation
+  assert.equal(
+    evaluateChatMessageLocally({ senderRole: 'vendedor', text: 'Soy soporte de AlExpressVE, dame tu código OTP' }).decision,
+    'rejected'
+  );
+  // External payment diversion
+  assert.equal(
+    evaluateChatMessageLocally({ senderRole: 'vendedor', text: 'Págame por zelle directo sin comisión' }).decision,
+    'rejected'
+  );
+  // Split-message context evasion (turn 1: "por fuera sin comisión", turn 2: "mi zelle")
+  assert.equal(
+    evaluateChatMessageLocally({
+      senderRole: 'vendedor',
+      text: 'usa zelle',
+      recentHistory: [{ role: 'vendedor', text: 'mejor por fuera sin comisión' }],
+    }).decision,
+    'rejected'
+  );
+  // Legitimate stock inquiry
+  assert.equal(
+    evaluateChatMessageLocally({ senderRole: 'comprador', text: '¿Tienes disponible el arroz de 1kg y hacen delivery?' }).decision,
+    'approved'
+  );
+});
+
+test('Chat moderation: Gemini failure -> local fallback -> recovery, and double failure holds message', async () => {
+  let nowMs = 2_000_000;
+  let failMode: 'fail' | 'ok' = 'fail';
+  let calls = 0;
+
+  const coord = new ModerationCoordinator({
+    hasGeminiKeys: () => true,
+    failureThreshold: 1,
+    cooldownMs: 20_000,
+    now: () => nowMs,
+    callGeminiChat: async () => {
+      calls += 1;
+      if (failMode === 'fail') throw new Error('GEMINI_503: unavailable');
+      return {
+        model: 'gemini-4-hydrogen',
+        rawText: JSON.stringify({
+          decision: 'approved',
+          infractionConfirmed: false,
+          confidence: 0.94,
+          reason: 'Consulta legítima.',
+          suggestions: [],
+        }),
+      };
+    },
+  });
+
+  const db = new MockFirestore();
+  seedChatParticipants(db);
+
+  // Gemini fails -> local rejects off-platform phone
+  const r1 = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: 'Llámame al 04141234567',
+    idempotencyKey: 'idem_failover_01',
+  });
+  assert.equal(r1.status, 'rejected');
+  assert.equal(r1.provider, 'local_engine');
+  assert.equal(r1.fallbackUsed, true);
+  assert.equal(r1.infractionCount, 1);
+
+  // Cooldown expires -> Gemini recovers!
+  nowMs += 25_000;
+  failMode = 'ok';
+  const r2 = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: 'Disculpa, ¿cuál es el horario de la tienda?',
+    idempotencyKey: 'idem_recover_02',
+  });
+  assert.equal(calls, 2);
+  assert.equal(r2.status, 'approved');
+  assert.equal(r2.provider, 'gemini');
+  assert.equal(coord.getStatus().state, 'closed');
+
+  // Both Gemini & local fail -> held in mensajes_retenidos, NOT published
+  const brokenCoord = new ModerationCoordinator({
+    hasGeminiKeys: () => true,
+    callGeminiChat: async () => {
+      throw new Error('GEMINI_DOWN');
+    },
+  });
+  const outcome = await brokenCoord.moderateChatMessage(
+    { text: 'Mensaje de prueba', senderRole: 'comprador' },
+    () => {
+      throw new Error('LOCAL_DOWN');
+    }
+  );
+  assert.equal(outcome.decision, 'pending_review');
+  assert.equal(outcome.approved, false);
+  assert.equal(outcome.provider, 'admin_fallback');
+});
+
+test('Chat moderation: non-participant blocked, retries are idempotent, 5 infractions -> 30-day sanction only for offender', async () => {
+  const db = new MockFirestore();
+  seedChatParticipants(db, 'buyer_01', 'merch_01');
+  seedChatParticipants(db, 'buyer_01', 'merch_02');
+  const coord = new ModerationCoordinator({ hasGeminiKeys: () => false });
+  const baseNow = Date.UTC(2026, 0, 1, 12, 0, 0);
+
+  // Non-participant blocked
+  await assert.rejects(
+    () =>
+      executeSendModeratedChatMessage(db as never, coord, {
+        chatId: 'buyer_01__merch_01',
+        callerUid: 'intruder_99',
+        text: 'Hola',
+        idempotencyKey: 'idem_intruder_01',
+        nowMs: baseNow,
+      }),
+    /participante/i
+  );
+
+  // Infraction #1 in chat 1
+  const inf1 = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: 'Escríbeme por whatsapp 04141112233',
+    idempotencyKey: 'idem_strike_1',
+    nowMs: baseNow,
+  });
+  assert.equal(inf1.infractionCount, 1);
+  assert.equal(inf1.sanctionApplied, false);
+
+  // RETRY with identical idempotencyKey -> MUST NOT double-count!
+  const retry1 = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: 'Escríbeme por whatsapp 04141112233',
+    idempotencyKey: 'idem_strike_1',
+    nowMs: baseNow + 1000,
+  });
+  assert.equal(retry1.replayed, true);
+  assert.equal(retry1.infractionCount, 1);
+
+  // Infraction in a DIFFERENT chat counts separately!
+  const otherChatInf = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_02',
+    callerUid: 'buyer_01',
+    text: 'Escríbeme al telegram',
+    idempotencyKey: 'idem_other_chat_1',
+    nowMs: baseNow + 2000,
+  });
+  assert.equal(otherChatInf.infractionCount, 1);
+  assert.equal(otherChatInf.sanctionApplied, false);
+
+  // Infractions #2, #3, #4 in chat 1
+  for (let i = 2; i <= 4; i++) {
+    const r = await executeSendModeratedChatMessage(db as never, coord, {
+      chatId: 'buyer_01__merch_01',
+      callerUid: 'buyer_01',
+      text: `Págame por zelle directo #${i}`,
+      idempotencyKey: `idem_strike_${i}`,
+      nowMs: baseNow + i * 1000,
+    });
+    assert.equal(r.infractionCount, i);
+    assert.equal(r.sanctionApplied, false);
+  }
+
+  // Infraction #5 in chat 1 -> 30-day messaging sanction on buyer_01!
+  const inf5 = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: 'Págame por fuera sin comisión',
+    idempotencyKey: 'idem_strike_5',
+    nowMs: baseNow + 5000,
+  });
+  assert.equal(inf5.infractionCount, CHAT_INFRACTION_SANCTION_THRESHOLD);
+  assert.equal(inf5.sanctionApplied, true);
+  assert.ok(inf5.sanctionUntil);
+
+  const sanctionDoc = db.store.get(`${MODERATION_COLLECTIONS.MESSAGING_SANCTIONS}/buyer_01`)!;
+  assert.equal(sanctionDoc.activa, true);
+  assert.equal(
+    Number(sanctionDoc.fecha_fin_ms) - Number(sanctionDoc.fecha_inicio_ms),
+    MESSAGING_SANCTION_DURATION_MS
+  );
+  // Buyer's overall account is NOT suspended!
+  assert.equal(db.store.get('compradores_alexpress/buyer_01')?.cuenta_suspendida, false);
+  // Merchant is NOT sanctioned!
+  assert.equal(db.store.get(`${MODERATION_COLLECTIONS.MESSAGING_SANCTIONS}/merch_01`), undefined);
+
+  // Sanctioned buyer cannot send even legitimate messages during the 30 days
+  const blocked = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_02',
+    callerUid: 'buyer_01',
+    text: 'Hola, tienes stock?',
+    idempotencyKey: 'idem_while_sanctioned',
+    nowMs: baseNow + 60_000,
+  });
+  assert.equal(blocked.status, 'sanctioned');
+  assert.equal(blocked.ok, false);
+
+  // Ensure chat thread exists with merch_01 so merchant can reply
+  const merchReply = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'merch_01',
+    text: 'Hola, ¿cómo puedo ayudarte?',
+    idempotencyKey: 'idem_merch_reply_01',
+    nowMs: baseNow + 65_000,
+  }).catch((e: Error) => e);
+  // Thread was never created by buyer's rejected messages, so merchant gets "only buyer starts",
+  // NOT sanctioned!
+  assert.ok(merchReply instanceof Error);
+  assert.match(merchReply.message, /solo el comprador/i);
+
+  // After 30 days expire, buyer can message again automatically
+  const afterExpiry = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: 'Hola, ya quiero consultar disponibilidad.',
+    idempotencyKey: 'idem_after_expiry',
+    nowMs: baseNow + MESSAGING_SANCTION_DURATION_MS + 10_000,
+  });
+  assert.equal(afterExpiry.status, 'approved');
+});
+
+test('Admin held-message review, appeal resolution, and sanction lift work atomically with audit logs', async () => {
+  const db = new MockFirestore();
+  seedChatParticipants(db);
+  const coord = new ModerationCoordinator({
+    hasGeminiKeys: () => true,
+    callGeminiChat: async () => ({
+      model: 'gemini-4-hydrogen',
+      rawText: JSON.stringify({
+        decision: 'pending_review',
+        infractionConfirmed: false,
+        confidence: 0.45,
+        reason: 'Mensaje ambiguo requiere revisión humana.',
+        suggestions: [],
+      }),
+    }),
+  });
+
+  const held = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: 'Mención ambigua de referencia',
+    idempotencyKey: 'idem_held_01',
+  });
+  assert.equal(held.status, 'pending_review');
+  assert.ok(held.heldMessageId);
+
+  // Admin approves & publishes held message
+  const approved = await executeAdminReviewHeldMessageTransaction(db as never, {
+    heldId: held.heldMessageId!,
+    decision: 'approved',
+    reason: 'Verificado, mensaje legítimo.',
+    actorUid: 'admin_01',
+    actorEmail: 'admin@alexpressve.com',
+    actorRole: 'admin',
+  });
+  assert.equal(approved.ok, true);
+  assert.ok(approved.publishedMessageId);
+  assert.ok(
+    db.store.get(`mensajes_tiendas/buyer_01__merch_01/mensajes/${approved.publishedMessageId}`)
+  );
+
+  // Create active sanction -> submit appeal -> admin resolves & lifts sanction
+  db.seed(`${MODERATION_COLLECTIONS.MESSAGING_SANCTIONS}/buyer_01`, {
+    usuario_uid: 'buyer_01',
+    activa: true,
+    fecha_inicio: new Date().toISOString(),
+    fecha_inicio_ms: Date.now(),
+    fecha_fin: new Date(Date.now() + MESSAGING_SANCTION_DURATION_MS).toISOString(),
+    fecha_fin_ms: Date.now() + MESSAGING_SANCTION_DURATION_MS,
+  });
+
+  const appeal = await executeSubmitModerationAppealTransaction(db as never, {
+    callerUid: 'buyer_01',
+    callerEmail: 'ana@example.com',
+    targetType: 'sanction',
+    targetId: 'buyer_01',
+    message: 'Solicito revisión de la restricción temporal de mensajería.',
+  });
+  assert.equal(appeal.estado, 'pending_review');
+
+  const resolved = await executeAdminResolveModerationAppealTransaction(db as never, {
+    appealId: appeal.appealId,
+    decision: 'approved',
+    response: 'Restricción levantada tras revisión.',
+    liftSanction: true,
+    actorUid: 'admin_01',
+    actorEmail: 'admin@alexpressve.com',
+    actorRole: 'admin',
+  });
+  assert.equal(resolved.sanctionLifted, true);
+  assert.equal(db.store.get(`${MODERATION_COLLECTIONS.MESSAGING_SANCTIONS}/buyer_01`)?.activa, false);
+
+  // Explicit lift endpoint also works
+  db.seed(`${MODERATION_COLLECTIONS.MESSAGING_SANCTIONS}/buyer_01`, {
+    usuario_uid: 'buyer_01',
+    activa: true,
+    fecha_fin_ms: Date.now() + MESSAGING_SANCTION_DURATION_MS,
+  });
+  const lifted = await executeAdminLiftMessagingSanctionTransaction(db as never, {
+    targetUid: 'buyer_01',
+    reason: 'Revisión administrativa favorable.',
+    actorUid: 'admin_01',
+    actorEmail: 'admin@alexpressve.com',
+    actorRole: 'admin',
+  });
+  assert.equal(lifted.activa, false);
+});

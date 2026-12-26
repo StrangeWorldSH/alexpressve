@@ -1182,14 +1182,20 @@ test('Store-buyer messaging schema, rules, API helpers, and UI components are wi
   assert.equal(Boolean(blueprint.firestore?.['/mensajes_tiendas/{chatId}']), true);
   assert.equal(Boolean(blueprint.firestore?.['/mensajes_tiendas/{chatId}/mensajes/{msgId}']), true);
 
-  // Security rules for mensajes_tiendas and subcollection mensajes
+  // Security rules for mensajes_tiendas and subcollection mensajes (server-side moderation only)
   assert.equal(rules.includes('function isValidStoreChat('), true);
   assert.equal(rules.includes('function isStoreChatParticipantId('), true);
-  assert.equal(rules.includes('function isValidStoreChatMessage('), true);
   assert.equal(rules.includes('match /mensajes_tiendas/{chatId}'), true);
   assert.equal(rules.includes('match /mensajes/{msgId}'), true);
   assert.equal(rules.includes('isStoreChatParticipantId(chatId, request.auth.uid)'), true);
-  assert.equal(rules.includes('existsAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId))'), true);
+  assert.equal(rules.includes('allow create: if false;'), true);
+  assert.equal(rules.includes('allow create, update, delete: if false;'), true);
+  assert.equal(rules.includes('match /mensajes_retenidos/{heldId}'), true);
+  assert.equal(rules.includes('match /infracciones_chat/{infId}'), true);
+  assert.equal(rules.includes('match /infracciones_chat_contadores/{cntId}'), true);
+  assert.equal(rules.includes('match /sanciones_mensajeria/{uid}'), true);
+  assert.equal(rules.includes('match /idempotencias_chat/{idemId}'), true);
+  assert.equal(rules.includes('match /apelaciones_moderacion/{appealId}'), true);
 
   // API functions, structured permission diagnostics & transactional send
   const firebaseCode = fs.readFileSync('src/lib/firebase.ts', 'utf8');
@@ -1748,8 +1754,10 @@ test('Brand AlExpressLogoMark notifications, keyboard viewport shift, Gemini pro
   assert.equal(apiCode.includes('moderateProductContent'), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
+  const modEngineCode = fs.readFileSync('server/moderationEngine.ts', 'utf8');
   assert.equal(serverCode.includes('ai.interactions.create'), true);
-  assert.equal(serverCode.includes("decision: 'pending_review'"), true);
+  assert.equal(serverCode.includes('moderationCoordinator.moderateProduct'), true);
+  assert.equal(modEngineCode.includes("decision: 'pending_review'"), true);
 
   const rules = fs.readFileSync('firestore.rules', 'utf8');
   assert.equal(rules.includes('strikes'), true);

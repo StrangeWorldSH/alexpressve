@@ -376,8 +376,11 @@ export interface Product {
   imageSource: 'upload' | 'google_preset';
   googleSourceUrl?: string;
   moderatedBlocked?: boolean;
-  moderatedByAi?: 'gemini' | 'human_admin';
+  moderatedByAi?: 'gemini' | 'local_engine' | 'human_admin' | 'admin_fallback';
   moderationSummary?: string;
+  moderationModel?: string;
+  moderationFallbackUsed?: boolean;
+  moderationConfidence?: number;
   approvalStatus?: ProductApprovalStatus;
   adminApproved?: boolean;
   reviewedByUid?: string;
@@ -813,7 +816,12 @@ export interface ProductModerationResult {
   approved: boolean;
   decision?: 'approved' | 'rejected' | 'pending_review';
   requiresHumanReview?: boolean;
-  provider?: 'gemini' | 'human_admin';
+  provider?: 'gemini' | 'local_engine' | 'human_admin' | 'admin_fallback';
+  model?: string;
+  fallbackUsed?: boolean;
+  confidence?: number;
+  flags?: string[];
+  circuitState?: 'closed' | 'open' | 'half_open';
   titleApt: boolean;
   descriptionApt: boolean;
   imageApt: boolean;
@@ -1156,6 +1164,105 @@ export interface StoreChatMessage {
   senderName: string;
   text: string;
   createdAt: string;
+}
+
+export interface SendModeratedChatResponse {
+  ok: boolean;
+  replayed?: boolean;
+  chatId: string;
+  status: 'approved' | 'rejected' | 'pending_review' | 'sanctioned';
+  messageId?: string;
+  heldMessageId?: string;
+  infractionId?: string;
+  infractionRecorded: boolean;
+  infractionCount: number;
+  infractionThreshold: number;
+  sanctionApplied: boolean;
+  sanctionActive: boolean;
+  sanctionUntil?: string | null;
+  provider?: string;
+  fallbackUsed?: boolean;
+  reason: string;
+}
+
+export interface HeldChatMessageRecord {
+  id: string;
+  chatId: string;
+  buyerUid: string;
+  buyerName: string;
+  merchantUid: string;
+  storeName: string;
+  senderUid: string;
+  senderRole: 'comprador' | 'vendedor';
+  senderName: string;
+  text: string;
+  status: 'pending_review' | 'approved' | 'rejected' | string;
+  provider: string;
+  fallbackUsed: boolean;
+  reason: string;
+  flags: string[];
+  reviewReason: string;
+  reviewedBy: string;
+  createdAt: string;
+}
+
+export interface ChatInfractionRecord {
+  id: string;
+  chatId: string;
+  userUid: string;
+  userRole: 'comprador' | 'vendedor';
+  userName: string;
+  storeName: string;
+  excerpt: string;
+  reason: string;
+  provider: string;
+  fallbackUsed: boolean;
+  chatInfractionNumber: number;
+  createdAt: string;
+}
+
+export interface MessagingSanctionRecord {
+  userUid: string;
+  userRole: 'comprador' | 'vendedor';
+  userName: string;
+  active: boolean;
+  storedActiveFlag: boolean;
+  sourceChatId: string;
+  totalInfractions: number;
+  reason: string;
+  startDate: string;
+  endDate: string;
+  liftedBy: string;
+  liftReason: string;
+}
+
+export interface ModerationAppealRecord {
+  id: string;
+  userUid: string;
+  userEmail: string;
+  type: string;
+  referenceId: string;
+  message: string;
+  status: 'pending_review' | 'approved' | 'rejected' | string;
+  adminResponse: string;
+  reviewedBy: string;
+  createdAt: string;
+}
+
+export interface ModerationOverviewPayload {
+  circuit: {
+    state: 'closed' | 'open' | 'half_open';
+    consecutiveFailures: number;
+    openedAt: number | null;
+    nextProbeAt: number | null;
+    lastFailureReason: string | null;
+    lastSuccessAt: number | null;
+    lastProviderUsed: string | null;
+  };
+  heldMessages: HeldChatMessageRecord[];
+  infractions: ChatInfractionRecord[];
+  sanctions: MessagingSanctionRecord[];
+  appeals: ModerationAppealRecord[];
 }
 
 export type PinRecoveryStatus =

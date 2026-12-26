@@ -50,6 +50,9 @@ export const MerchantMessagingPanel: React.FC<MerchantMessagingPanelProps> = ({
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [sanctionUntil, setSanctionUntil] = useState<string | null>(null);
+  const attemptKeyRef = useRef<{ text: string; key: string } | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const filteredThreads = useMemo(() => {
@@ -124,8 +127,15 @@ export const MerchantMessagingPanel: React.FC<MerchantMessagingPanelProps> = ({
 
     setSending(true);
     setErrorMsg(null);
+    setNoticeMsg(null);
     try {
-      await sendStoreChatMessage({
+      if (!attemptKeyRef.current || attemptKeyRef.current.text !== text) {
+        attemptKeyRef.current = {
+          text,
+          key: `mchat_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`,
+        };
+      }
+      const res = await sendStoreChatMessage({
         buyerUid: selectedThread.buyerUid,
         buyerName: selectedThread.buyerName,
         merchantId: merchant.id,
@@ -135,8 +145,25 @@ export const MerchantMessagingPanel: React.FC<MerchantMessagingPanelProps> = ({
         senderRole: 'vendedor',
         senderName: merchant.storeName,
         text,
+        idempotencyKey: attemptKeyRef.current.key,
       });
-      setReplyText('');
+      attemptKeyRef.current = null;
+      if (res.status === 'approved') {
+        setReplyText('');
+      } else if (res.status === 'pending_review') {
+        setReplyText('');
+        setNoticeMsg(
+          res.reason || 'Tu respuesta quedó retenida para revisión administrativa antes de publicarse.'
+        );
+      } else if (res.status === 'sanctioned') {
+        setSanctionUntil(res.sanctionUntil || null);
+        setErrorMsg(res.reason || 'Tu mensajería está restringida temporalmente.');
+      } else {
+        if (res.sanctionApplied && res.sanctionUntil) {
+          setSanctionUntil(res.sanctionUntil);
+        }
+        setErrorMsg(res.reason || 'Tu mensaje infringe las normas de seguridad del chat.');
+      }
     } catch (err) {
       setErrorMsg(mapFirebaseError(err));
     } finally {
@@ -340,6 +367,16 @@ export const MerchantMessagingPanel: React.FC<MerchantMessagingPanelProps> = ({
                   )}
                 </div>
 
+                {noticeMsg && (
+                  <div className="mx-4 mt-2 p-2.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-950 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-amber-600" />
+                    <span className="flex-1">{noticeMsg}</span>
+                    <button type="button" onClick={() => setNoticeMsg(null)} className="cursor-pointer">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+
                 {errorMsg && (
                   <div className="mx-4 mt-2 p-2.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-900 flex items-center gap-2">
                     <AlertCircle className="w-4 h-4 shrink-0 text-red-600" />
@@ -347,6 +384,12 @@ export const MerchantMessagingPanel: React.FC<MerchantMessagingPanelProps> = ({
                     <button type="button" onClick={() => setErrorMsg(null)} className="cursor-pointer">
                       <X className="w-3.5 h-3.5" />
                     </button>
+                  </div>
+                )}
+
+                {sanctionUntil && (
+                  <div className="mx-4 mt-2 px-3 py-2 rounded-xl bg-slate-900 text-amber-300 text-[11px] font-semibold">
+                    Mensajería restringida hasta {sanctionUntil.slice(0, 10)}. Tu tienda y ventas siguen activas.
                   </div>
                 )}
 

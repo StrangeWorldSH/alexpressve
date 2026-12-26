@@ -533,8 +533,13 @@ service cloud.firestore {
         && (!('costo_unitario' in data) || ((data.costo_unitario is int || data.costo_unitario is float) && data.costo_unitario >= 0 && data.costo_unitario <= 1000000))
         && (!('porcentaje_ganancia' in data) || ((data.porcentaje_ganancia is int || data.porcentaje_ganancia is float) && data.porcentaje_ganancia >= 0 && data.porcentaje_ganancia <= 10000))
         && (!('comision_tienda_pct' in data) || ((data.comision_tienda_pct is int || data.comision_tienda_pct is float) && data.comision_tienda_pct >= 0 && data.comision_tienda_pct <= 100))
-        && (!('moderado_por_ia' in data) || data.moderado_por_ia in ['gemini', 'human_admin'])
+        && (!('moderado_por_ia' in data) || data.moderado_por_ia in ['gemini', 'local_engine', 'human_admin', 'admin_fallback'])
         && (!('moderacion_resumen' in data) || (data.moderacion_resumen is string && data.moderacion_resumen.size() <= 400))
+        && (!('moderacion_modelo' in data) || (data.moderacion_modelo is string && data.moderacion_modelo.size() <= 80))
+        && (!('moderacion_fallback_usado' in data) || data.moderacion_fallback_usado is bool)
+        && (!('moderacion_confianza' in data) || ((data.moderacion_confianza is int || data.moderacion_confianza is float) && data.moderacion_confianza >= 0 && data.moderacion_confianza <= 1))
+        && (!('moderacion_flags' in data) || (data.moderacion_flags is list && data.moderacion_flags.size() <= 12))
+        && (!('moderacion_evaluado_at' in data) || (data.moderacion_evaluado_at is string && data.moderacion_evaluado_at.size() <= 60))
         && (!('alerta_stock_minimo' in data) || (data.alerta_stock_minimo is int && data.alerta_stock_minimo >= 0 && data.alerta_stock_minimo <= 100000))
         && (!('combo_resumen' in data) || (data.combo_resumen is string && data.combo_resumen.size() <= 200))
         && (!('descuento_cantidad_min' in data) || data.descuento_cantidad_min == null || (data.descuento_cantidad_min is int && data.descuento_cantidad_min >= 2 && data.descuento_cantidad_min <= 1000))
@@ -1856,6 +1861,9 @@ service cloud.firestore {
     }
 
     // 18. Store <-> Buyer Direct Messaging (mensajes_tiendas)
+    // Message publication and thread creation run EXCLUSIVELY through backend Admin SDK
+    // (/api/chats/:chatId/messages) after moderation (Gemini -> local engine -> admin review).
+    // Direct client writes to mensajes or unmoderated thread previews are strictly forbidden.
     match /mensajes_tiendas/{chatId} {
       allow get: if isSignedIn() && isValidId(chatId) && (
         isStoreChatParticipantId(chatId, request.auth.uid)
@@ -1873,28 +1881,7 @@ service cloud.firestore {
         || existing().vendedor_uid == request.auth.uid
         || isAdmin()
       );
-      allow create: if isSignedIn()
-        && isValidId(chatId)
-        && isValidStoreChat(incoming(), chatId)
-        && chatId == request.auth.uid + '__' + incoming().vendedor_uid
-        && incoming().comprador_uid == request.auth.uid
-        && incoming().ultimo_remitente_uid == request.auth.uid
-        && incoming().ultimo_remitente_rol == 'comprador'
-        && incoming().no_leidos_comercio == 1
-        && incoming().no_leidos_comprador == 0
-        && isNotSuspendedBuyer(request.auth.uid)
-        && (
-          (
-            exists(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda))
-            && isPublicStoreActiveForChatData(get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data, incoming().vendedor_uid)
-          )
-          || (
-            exists(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid))
-            && get(/databases/$(database)/documents/comercios_alexpress/$(incoming().vendedor_uid)).data.get('cuenta_suspendida', false) != true
-          )
-        )
-        && incoming().created_at == request.time
-        && incoming().updated_at == request.time;
+      allow create: if false;
       allow update: if isSignedIn()
         && isValidId(chatId)
         && isValidStoreChat(incoming(), chatId)
@@ -1915,34 +1902,6 @@ service cloud.firestore {
             && incoming().no_leidos_comercio == 0
             && incoming().diff(existing()).affectedKeys().hasOnly(['no_leidos_comercio', 'updated_at'])
           )
-          || (
-            (
-              (
-                existing().comprador_uid == request.auth.uid
-                && incoming().ultimo_remitente_rol == 'comprador'
-                && incoming().no_leidos_comprador == 0
-                && incoming().no_leidos_comercio >= 1
-              )
-              || (
-                existing().vendedor_uid == request.auth.uid
-                && incoming().ultimo_remitente_rol == 'vendedor'
-                && incoming().no_leidos_comercio == 0
-                && incoming().no_leidos_comprador >= 1
-              )
-            )
-            && incoming().ultimo_remitente_uid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'comprador_nombre',
-              'nombre_tienda',
-              'logo_tienda',
-              'ultimo_mensaje',
-              'ultimo_remitente_uid',
-              'ultimo_remitente_rol',
-              'no_leidos_comercio',
-              'no_leidos_comprador',
-              'updated_at'
-            ])
-          )
         );
       allow delete: if false;
 
@@ -1958,26 +1917,54 @@ service cloud.firestore {
           )
           || isAdmin()
         );
-        allow create: if isSignedIn()
-          && isValidId(chatId)
-          && isValidId(msgId)
-          && isValidStoreChatMessage(incoming(), chatId)
-          && chatId == incoming().comprador_uid + '__' + incoming().vendedor_uid
-          && incoming().remitente_uid == request.auth.uid
-          && incoming().created_at == request.time
-          && existsAfter(/databases/$(database)/documents/mensajes_tiendas/$(chatId))
-          && (
-            (
-              incoming().comprador_uid == request.auth.uid
-              && incoming().remitente_rol == 'comprador'
-            )
-            || (
-              incoming().vendedor_uid == request.auth.uid
-              && incoming().remitente_rol == 'vendedor'
-            )
-          );
-        allow update, delete: if false;
+        // Strictly backend Admin SDK only: prevents bypassing moderation, infractions, and sanctions.
+        allow create, update, delete: if false;
       }
+    }
+
+    // 18b. Held Chat Messages pending human admin review (backend Admin SDK exclusive writes)
+    match /mensajes_retenidos/{heldId} {
+      allow get: if isSignedIn() && isValidId(heldId) && (
+        isAdmin() || (resource != null && existing().remitente_uid == request.auth.uid)
+      );
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18c. Per-(user, chat) Confirmed Chat Infractions (backend Admin SDK exclusive writes)
+    match /infracciones_chat/{infId} {
+      allow get: if isSignedIn() && isValidId(infId) && (
+        isAdmin() || (resource != null && existing().usuario_uid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (existing().usuario_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 18d. Per-(user, chat) Atomic Infraction Counters (backend Admin SDK exclusive writes)
+    match /infracciones_chat_contadores/{cntId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18e. 30-Day Messaging Sanctions per offending user (backend Admin SDK exclusive writes)
+    match /sanciones_mensajeria/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18f. Chat moderation idempotency locks (100% backend Admin SDK exclusive)
+    match /idempotencias_chat/{idemId} {
+      allow read, write: if false;
+    }
+
+    // 18g. Moderation Appeals (submitted & resolved via backend Admin SDK only)
+    match /apelaciones_moderacion/{appealId} {
+      allow get: if isSignedIn() && isValidId(appealId) && (
+        isAdmin() || (resource != null && existing().usuario_uid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (existing().usuario_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
     }
 
     // 19. Mandatory Delivery Evidence Proofs (Sellers -> Admin Console)

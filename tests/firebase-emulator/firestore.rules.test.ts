@@ -765,3 +765,265 @@ test('audit_logs blocks ALL client creates (buyer, merchant, admin), updates, de
   await assertFails(deleteDoc(doc(admin, 'audit_logs', 'log_server')));
 });
 
+test('mensajes_tiendas blocks direct client writes, allows participant reads and own unread reset, and keeps soporte_chats/tickets_soporte intact', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const chatId = 'buyer_a__merchant_a';
+  const nowTs = Timestamp.now();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'mensajes_tiendas', chatId), {
+      chat_id: chatId,
+      comprador_uid: 'buyer_a',
+      comprador_nombre: 'Comprador A',
+      vendedor_uid: 'merchant_a',
+      slug_tienda: 'tienda-a',
+      nombre_tienda: 'Tienda A',
+      ultimo_mensaje: 'Hola, ¿está disponible?',
+      ultimo_remitente_uid: 'buyer_a',
+      ultimo_remitente_rol: 'comprador',
+      no_leidos_comercio: 2,
+      no_leidos_comprador: 1,
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+    await setDoc(doc(db, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1'), {
+      chat_id: chatId,
+      comprador_uid: 'buyer_a',
+      vendedor_uid: 'merchant_a',
+      remitente_uid: 'buyer_a',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador A',
+      texto: 'Hola, ¿está disponible?',
+      created_at: nowTs,
+    });
+    await setDoc(doc(db, 'mensajes_retenidos', 'held_1'), {
+      chat_id: chatId,
+      remitente_uid: 'buyer_a',
+      texto: 'Mensaje en revisión',
+      estado: 'pending_review',
+    });
+    await setDoc(doc(db, 'infracciones_chat', 'inf_1'), {
+      chat_id: chatId,
+      usuario_uid: 'buyer_a',
+      motivo: 'evasion',
+    });
+    await setDoc(doc(db, 'infracciones_chat_contadores', 'buyer_a__chat'), {
+      usuario_uid: 'buyer_a',
+      chat_id: chatId,
+      total: 1,
+    });
+    await setDoc(doc(db, 'sanciones_mensajeria', 'buyer_a'), {
+      usuario_uid: 'buyer_a',
+      activa: true,
+    });
+    await setDoc(doc(db, 'idempotencias_chat', 'idem_1'), {
+      key: 'idem_1',
+    });
+    await setDoc(doc(db, 'apelaciones_moderacion', 'app_1'), {
+      usuario_uid: 'buyer_a',
+      estado: 'pending_review',
+    });
+  });
+
+  const unauth = testEnv.unauthenticatedContext().firestore();
+  const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
+  const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
+  const outsider = testEnv.authenticatedContext('buyer_b').firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+
+  // Direct client creates into mensajes_tiendas or mensajes subcollection MUST fail (moderation bypass protection)
+  await assertFails(
+    setDoc(doc(buyerA, 'mensajes_tiendas', 'buyer_a__merchant_b'), {
+      chat_id: 'buyer_a__merchant_b',
+      comprador_uid: 'buyer_a',
+      comprador_nombre: 'Comprador A',
+      vendedor_uid: 'merchant_b',
+      slug_tienda: 'tienda-b',
+      nombre_tienda: 'Tienda B',
+      ultimo_mensaje: 'escribeme por whatsapp',
+      ultimo_remitente_uid: 'buyer_a',
+      ultimo_remitente_rol: 'comprador',
+      no_leidos_comercio: 1,
+      no_leidos_comprador: 0,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(merchantA, 'mensajes_tiendas', 'buyer_b__merchant_a'), {
+      chat_id: 'buyer_b__merchant_a',
+      comprador_uid: 'buyer_b',
+      comprador_nombre: 'Comprador B',
+      vendedor_uid: 'merchant_a',
+      slug_tienda: 'tienda-a',
+      nombre_tienda: 'Tienda A',
+      ultimo_mensaje: 'bypass',
+      ultimo_remitente_uid: 'merchant_a',
+      ultimo_remitente_rol: 'vendedor',
+      no_leidos_comercio: 0,
+      no_leidos_comprador: 1,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(buyerA, 'mensajes_tiendas', chatId, 'mensajes', 'msg_bypass'), {
+      chat_id: chatId,
+      comprador_uid: 'buyer_a',
+      vendedor_uid: 'merchant_a',
+      remitente_uid: 'buyer_a',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador A',
+      texto: 'direct client bypass',
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(merchantA, 'mensajes_tiendas', chatId, 'mensajes', 'msg_bypass_m'), {
+      chat_id: chatId,
+      comprador_uid: 'buyer_a',
+      vendedor_uid: 'merchant_a',
+      remitente_uid: 'merchant_a',
+      remitente_rol: 'vendedor',
+      remitente_nombre: 'Tienda A',
+      texto: 'merchant direct bypass',
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(outsider, 'mensajes_tiendas', chatId, 'mensajes', 'msg_bypass_o'), {
+      chat_id: chatId,
+      comprador_uid: 'buyer_a',
+      vendedor_uid: 'merchant_a',
+      remitente_uid: 'buyer_b',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Outsider',
+      texto: 'outsider bypass',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // Even admin client cannot bypass server-side moderation writes
+  await assertFails(
+    setDoc(doc(admin, 'mensajes_tiendas', chatId, 'mensajes', 'msg_bypass_a'), {
+      chat_id: chatId,
+      comprador_uid: 'buyer_a',
+      vendedor_uid: 'merchant_a',
+      remitente_uid: 'admin_1',
+      remitente_rol: 'vendedor',
+      remitente_nombre: 'Admin',
+      texto: 'admin direct bypass',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // Updating ultimo_mensaje or other participant's unread counter MUST fail
+  await assertFails(
+    updateDoc(doc(buyerA, 'mensajes_tiendas', chatId), {
+      ultimo_mensaje: 'mensaje alterado sin moderacion',
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(buyerA, 'mensajes_tiendas', chatId), {
+      no_leidos_comercio: 0,
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(merchantA, 'mensajes_tiendas', chatId), {
+      no_leidos_comprador: 0,
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(deleteDoc(doc(buyerA, 'mensajes_tiendas', chatId)));
+  await assertFails(deleteDoc(doc(buyerA, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
+
+  // Participants & admin CAN read thread and messages; outsider & unauth CANNOT
+  await assertSucceeds(getDoc(doc(buyerA, 'mensajes_tiendas', chatId)));
+  await assertSucceeds(getDoc(doc(merchantA, 'mensajes_tiendas', chatId)));
+  await assertSucceeds(getDoc(doc(admin, 'mensajes_tiendas', chatId)));
+  await assertFails(getDoc(doc(outsider, 'mensajes_tiendas', chatId)));
+  await assertFails(getDoc(doc(unauth, 'mensajes_tiendas', chatId)));
+
+  await assertSucceeds(getDoc(doc(buyerA, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
+  await assertSucceeds(getDoc(doc(merchantA, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
+  await assertSucceeds(getDoc(doc(admin, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
+  await assertFails(getDoc(doc(outsider, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
+  await assertFails(getDoc(doc(unauth, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
+
+  // Participants CAN reset ONLY their own unread counter to 0
+  await assertSucceeds(
+    updateDoc(doc(buyerA, 'mensajes_tiendas', chatId), {
+      no_leidos_comprador: 0,
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    updateDoc(doc(merchantA, 'mensajes_tiendas', chatId), {
+      no_leidos_comercio: 0,
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // Moderation collections: ALL client writes blocked (even admin); read scopes enforced
+  await assertFails(setDoc(doc(buyerA, 'mensajes_retenidos', 'held_x'), { estado: 'approved' }));
+  await assertFails(updateDoc(doc(admin, 'mensajes_retenidos', 'held_1'), { estado: 'approved' }));
+  await assertSucceeds(getDoc(doc(buyerA, 'mensajes_retenidos', 'held_1')));
+  await assertSucceeds(getDoc(doc(admin, 'mensajes_retenidos', 'held_1')));
+  await assertFails(getDoc(doc(outsider, 'mensajes_retenidos', 'held_1')));
+
+  await assertFails(setDoc(doc(buyerA, 'infracciones_chat', 'inf_x'), { usuario_uid: 'buyer_a' }));
+  await assertFails(deleteDoc(doc(admin, 'infracciones_chat', 'inf_1')));
+  await assertSucceeds(getDoc(doc(buyerA, 'infracciones_chat', 'inf_1')));
+  await assertSucceeds(getDoc(doc(admin, 'infracciones_chat', 'inf_1')));
+  await assertFails(getDoc(doc(outsider, 'infracciones_chat', 'inf_1')));
+
+  await assertFails(setDoc(doc(buyerA, 'infracciones_chat_contadores', 'buyer_a__x'), { total: 0 }));
+  await assertFails(getDoc(doc(buyerA, 'infracciones_chat_contadores', 'buyer_a__chat')));
+  await assertSucceeds(getDoc(doc(admin, 'infracciones_chat_contadores', 'buyer_a__chat')));
+
+  await assertFails(updateDoc(doc(buyerA, 'sanciones_mensajeria', 'buyer_a'), { activa: false }));
+  await assertFails(updateDoc(doc(admin, 'sanciones_mensajeria', 'buyer_a'), { activa: false }));
+  await assertSucceeds(getDoc(doc(buyerA, 'sanciones_mensajeria', 'buyer_a')));
+  await assertSucceeds(getDoc(doc(admin, 'sanciones_mensajeria', 'buyer_a')));
+  await assertFails(getDoc(doc(outsider, 'sanciones_mensajeria', 'buyer_a')));
+
+  await assertFails(getDoc(doc(admin, 'idempotencias_chat', 'idem_1')));
+  await assertFails(setDoc(doc(admin, 'idempotencias_chat', 'idem_2'), { key: 'idem_2' }));
+
+  await assertFails(setDoc(doc(buyerA, 'apelaciones_moderacion', 'app_x'), { estado: 'approved' }));
+  await assertFails(updateDoc(doc(admin, 'apelaciones_moderacion', 'app_1'), { estado: 'approved' }));
+  await assertSucceeds(getDoc(doc(buyerA, 'apelaciones_moderacion', 'app_1')));
+  await assertSucceeds(getDoc(doc(admin, 'apelaciones_moderacion', 'app_1')));
+  await assertFails(getDoc(doc(outsider, 'apelaciones_moderacion', 'app_1')));
+
+  // Separate support system (soporte_chats & tickets_soporte) stays fully functional
+  await assertSucceeds(
+    setDoc(doc(buyerA, 'soporte_chats', 'sup_buyer_a'), {
+      user_uid: 'buyer_a',
+      estado: 'waiting_admin',
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(buyerA, 'soporte_chats', 'sup_buyer_a', 'mensajes', 'sm_1'), {
+      remitente_uid: 'buyer_a',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador A',
+      texto: 'Necesito ayuda con mi pedido.',
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(buyerA, 'tickets_soporte', 'tkt_buyer_a'), {
+      owner_uid: 'buyer_a',
+      asunto: 'Consulta sobre envío',
+      estado: 'abierto',
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+});
