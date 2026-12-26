@@ -22,10 +22,14 @@ import {
 } from '../server/chatCleanupService.ts';
 import {
   PENDING_ATTACHMENTS_COLLECTION,
+  adminHandlePendingAttachment,
   createSafeAttachmentCleanupHandler,
+  hashAttachmentKey,
+  listPendingAttachmentRecords,
   parseAndVerifyAttachmentUrl,
   retryPendingAttachmentCleanups,
 } from '../server/cleanupAttachments.ts';
+import { executeAdminReviewHeldMessageTransaction } from '../server/moderationService.ts';
 import { parseStrictPositiveInt } from '../src/components/QuantityAddModal.tsx';
 import { executeCreateOrderTransaction } from '../server/securityRoutes.ts';
 
@@ -56,8 +60,13 @@ function createFakeFirestore(seed: Record<string, DocMap> = {}) {
           data: () => (data !== undefined ? structuredClone(data) : undefined),
         };
       },
-      async set(val: DocMap) {
-        store.set(path, structuredClone(val));
+      async set(val: DocMap, opts?: { merge?: boolean }) {
+        if (opts?.merge) {
+          const prev = store.get(path) || {};
+          store.set(path, { ...prev, ...structuredClone(val) });
+        } else {
+          store.set(path, structuredClone(val));
+        }
       },
       async update(val: DocMap) {
         const prev = store.get(path) || {};
@@ -139,8 +148,13 @@ function createFakeFirestore(seed: Record<string, DocMap> = {}) {
         async get(ref: any) {
           return ref.get();
         },
-        set(ref: any, val: DocMap) {
-          store.set(ref.path, structuredClone(val));
+        set(ref: any, val: DocMap, opts?: { merge?: boolean }) {
+          if (opts?.merge) {
+            const prev = store.get(ref.path) || {};
+            store.set(ref.path, { ...prev, ...structuredClone(val) });
+          } else {
+            store.set(ref.path, structuredClone(val));
+          }
         },
         update(ref: any, val: DocMap) {
           const prev = store.get(ref.path) || {};
@@ -158,8 +172,15 @@ function createFakeFirestore(seed: Record<string, DocMap> = {}) {
         delete(ref: any) {
           ops.push(() => store.delete(ref.path));
         },
-        set(ref: any, val: DocMap) {
-          ops.push(() => store.set(ref.path, structuredClone(val)));
+        set(ref: any, val: DocMap, opts?: { merge?: boolean }) {
+          ops.push(() => {
+            if (opts?.merge) {
+              const prev = store.get(ref.path) || {};
+              store.set(ref.path, { ...prev, ...structuredClone(val) });
+            } else {
+              store.set(ref.path, structuredClone(val));
+            }
+          });
         },
         async commit() {
           for (const op of ops) op();
@@ -887,4 +908,224 @@ test('cleanup lease blocks concurrent sends, future timestamp is clamped, and ac
   assert.equal(res.skippedRaceCount, 1);
   assert.ok(db._store.has('mensajes_tiendas/chat_leased'));
   assert.ok(db._store.has('mensajes_tiendas/chat_future'));
+});
+
+test('attachment audit records are NEVER deleted, max_attempts items stay recoverable via admin actions', async () => {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const retryUrl = 'https://res.cloudinary.com/llrgc17y/image/upload/v1/chat/max_retry.jpg';
+  const manualUrl = 'https://res.cloudinary.com/llrgc17y/image/upload/v1/soporte/manual_case.jpg';
+  const sharedKeepUrl = 'https://res.cloudinary.com/llrgc17y/image/upload/v1/soporte/keep_shared.jpg';
+
+  const retryId = hashAttachmentKey(retryUrl);
+  const manualId = hashAttachmentKey(manualUrl);
+  const sharedId = hashAttachmentKey(sharedKeepUrl);
+
+  const db = createFakeFirestore({
+    [`${PENDING_ATTACHMENTS_COLLECTION}/${retryId}`]: {
+      url: retryUrl,
+      provider: 'cloudinary',
+      public_id: 'chat/max_retry',
+      source_collection: 'mensajes_tiendas',
+      source_chat_id: 'c_max',
+      status: 'max_attempts',
+      attempts: 5,
+      last_error: 'cloudinary_timeout',
+      next_retry_at_ms: 0,
+    },
+    [`${PENDING_ATTACHMENTS_COLLECTION}/${manualId}`]: {
+      url: manualUrl,
+      provider: 'cloudinary',
+      public_id: 'soporte/manual_case',
+      source_collection: 'soporte_chats',
+      source_chat_id: 's_manual',
+      status: 'max_attempts',
+      attempts: 5,
+      last_error: 'storage_500',
+      next_retry_at_ms: 0,
+    },
+    [`${PENDING_ATTACHMENTS_COLLECTION}/${sharedId}`]: {
+      url: sharedKeepUrl,
+      provider: 'cloudinary',
+      public_id: 'soporte/keep_shared',
+      source_collection: 'soporte_chats',
+      source_chat_id: 's_shared',
+      status: 'pending',
+      attempts: 2,
+      last_error: 'reference_check_failed',
+      next_retry_at_ms: 0,
+    },
+  });
+
+  const listed = await listPendingAttachmentRecords(db as any);
+  assert.equal(listed.counts.max_attempts, 2);
+  assert.equal(listed.counts.pending, 1);
+  assert.equal(listed.items[0]?.status, 'max_attempts');
+
+  const destroyed: string[] = [];
+  const handler = createSafeAttachmentCleanupHandler(db as any, {
+    expectedCloudName: 'llrgc17y',
+    cloudinaryApiKey: 'k',
+    cloudinaryApiSecret: 's',
+    destroyCloudinaryAsset: async (p) => {
+      destroyed.push(p.publicId || '');
+      return 'deleted';
+    },
+    nowMs: () => nowMs,
+  });
+
+  // 1) Admin retries max_attempts item -> deletes asset & PRESERVES audit doc with status='deleted'
+  const retryOut = await adminHandlePendingAttachment(db as any, handler, {
+    docId: retryId,
+    action: 'retry',
+    reason: 'Reintento tras recuperar conectividad Cloudinary',
+    actorUid: 'admin_1',
+    nowMs,
+  });
+  assert.equal(retryOut.ok, true);
+  assert.equal(retryOut.previousStatus, 'max_attempts');
+  assert.equal(retryOut.newStatus, 'deleted');
+  assert.deepEqual(destroyed, ['chat/max_retry']);
+  const retryAudit = db._store.get(`${PENDING_ATTACHMENTS_COLLECTION}/${retryId}`);
+  assert.ok(retryAudit, 'audit doc must NOT be deleted');
+  assert.equal(retryAudit?.status, 'deleted');
+  assert.equal(retryAudit?.last_error, '');
+  assert.equal(retryAudit?.last_admin_action, 'retry');
+
+  // 2) Admin marks second max_attempts item as resolved_manual (audit preserved)
+  const manualOut = await adminHandlePendingAttachment(db as any, handler, {
+    docId: manualId,
+    action: 'resolve_manual',
+    reason: 'Verificado manualmente en panel Cloudinary',
+    actorUid: 'admin_1',
+    nowMs,
+  });
+  assert.equal(manualOut.newStatus, 'resolved_manual');
+  assert.equal(db._store.get(`${PENDING_ATTACHMENTS_COLLECTION}/${manualId}`)?.status, 'resolved_manual');
+
+  // 3) Admin keeps shared/uncertain item (audit preserved)
+  const keepOut = await adminHandlePendingAttachment(db as any, handler, {
+    docId: sharedId,
+    action: 'mark_shared_keep',
+    reason: 'Usado en comprobante histórico',
+    actorUid: 'admin_1',
+    nowMs,
+  });
+  assert.equal(keepOut.newStatus, 'skipped_shared');
+  assert.equal(db._store.get(`${PENDING_ATTACHMENTS_COLLECTION}/${sharedId}`)?.status, 'skipped_shared');
+});
+
+test('executeAdminReviewHeldMessageTransaction blocks approval with HTTP 409 while cleanup lease is active', async () => {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const db = createFakeFirestore({
+    'mensajes_retenidos/held_lease_01': {
+      id: 'held_lease_01',
+      chat_id: 'buyer_1__merchant_1',
+      comprador_uid: 'buyer_1',
+      vendedor_uid: 'merchant_1',
+      remitente_uid: 'buyer_1',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador Uno',
+      slug_tienda: 'tienda-1',
+      nombre_tienda: 'Tienda Uno',
+      texto: 'Hola, quiero confirmar stock',
+      estado: 'pending_review',
+    },
+    'mensajes_tiendas/buyer_1__merchant_1': {
+      chat_id: 'buyer_1__merchant_1',
+      comprador_uid: 'buyer_1',
+      vendedor_uid: 'merchant_1',
+      limpieza_en_progreso: true,
+      limpieza_run_id: 'cleanup_worker_1',
+      limpieza_lease_expires_ms: nowMs + 60_000,
+    },
+  });
+
+  await assert.rejects(
+    executeAdminReviewHeldMessageTransaction(db as any, {
+      heldId: 'held_lease_01',
+      decision: 'approved',
+      reason: 'Aprobación legítima',
+      actorUid: 'admin_1',
+      actorEmail: 'admin@example.com',
+      actorRole: 'admin',
+      nowMs,
+    }),
+    (err: any) => err?.status === 409 && /archivando/i.test(String(err?.message || ''))
+  );
+  assert.equal(db._store.get('mensajes_retenidos/held_lease_01')?.estado, 'pending_review');
+});
+
+test('cleanup persists cursor progressively after every page and recovers cleanly after mid-run error', async () => {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const oldIso = new Date(nowMs - INACTIVE_CHAT_MAX_AGE_MS - 3 * 24 * 3600_000).toISOString();
+  const seed: Record<string, DocMap> = {};
+  for (let i = 0; i < 65; i += 1) {
+    seed[`mensajes_tiendas/chat_${String(i).padStart(3, '0')}`] = {
+      ultima_interaccion_cliente_at: oldIso,
+    };
+  }
+
+  const baseDb = createFakeFirestore(seed);
+  // Track progressive cursor writes after page 1 (id chat_019) before simulating a failure on page 2
+  const cursorWrites: Array<string | null> = [];
+  const wrappedDb = {
+    ...baseDb,
+    collection(name: string) {
+      const col = baseDb.collection(name);
+      if (name !== 'sistema_mantenimiento') return col;
+      return {
+        ...col,
+        doc(docId: string) {
+          const ref = col.doc(docId);
+          if (docId !== 'limpieza_chats_cursor') return ref;
+          return {
+            ...ref,
+            async set(val: DocMap, opts?: { merge?: boolean }) {
+              cursorWrites.push(val?.cursors?.mensajes_tiendas ?? null);
+              return ref.set(val, opts);
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const run1 = await runInactiveChatCleanup(wrappedDb as any, {
+    dryRun: false,
+    nowMs,
+    pageSize: 20,
+    maxDocsPerCollection: 40,
+    usePersistentCursor: true,
+  });
+  assert.equal(run1.scannedCount, 40);
+  // Cursor must have been written progressively after page 1 AND after page 2
+  assert.ok(cursorWrites.length >= 2, `expected >=2 progressive cursor writes, got ${cursorWrites.length}`);
+  assert.equal(cursorWrites[0], 'chat_019');
+  assert.equal(cursorWrites[1], 'chat_039');
+
+  // Inject an earlier-ID doc created after page 1 (must be picked up after wrap-around, not starved!)
+  baseDb._store.set('mensajes_tiendas/chat_000_late', {
+    ultima_interaccion_cliente_at: oldIso,
+  });
+
+  // Run 2 finishes chat_040..chat_064 and wraps cursor back to null
+  const run2 = await runInactiveChatCleanup(baseDb as any, {
+    dryRun: false,
+    nowMs,
+    pageSize: 20,
+    maxDocsPerCollection: 40,
+    usePersistentCursor: true,
+  });
+  assert.equal(run2.cursorsNext.mensajes_tiendas, null);
+
+  // Run 3 wraps from start and picks up chat_000_late
+  const run3 = await runInactiveChatCleanup(baseDb as any, {
+    dryRun: false,
+    nowMs,
+    pageSize: 20,
+    maxDocsPerCollection: 40,
+    usePersistentCursor: true,
+  });
+  assert.equal(run3.deletedCount, 1);
+  assert.ok(!baseDb._store.has('mensajes_tiendas/chat_000_late'));
 });

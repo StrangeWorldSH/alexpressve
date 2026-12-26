@@ -1180,3 +1180,165 @@ test('adaptive AI, Help AI review, and cleanup collections are backend-exclusive
   await assertFails(deleteDoc(doc(admin, 'limpieza_archivos_pendientes', 'att_1')));
 });
 
+test('active cleanup lease blocks concurrent writes on soporte_chats, tickets_soporte, their subcollections, and mensajes_tiendas', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const futureLeaseMs = Date.now() + 120_000;
+  const expiredLeaseMs = Date.now() - 60_000;
+  const nowTs = Timestamp.now();
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'soporte_chats', 'sup_leased'), {
+      user_uid: 'buyer_a',
+      estado: 'waiting_admin',
+      limpieza_en_progreso: true,
+      limpieza_run_id: 'run_1',
+      limpieza_lease_expires_ms: futureLeaseMs,
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+    await setDoc(doc(db, 'soporte_chats', 'sup_expired_lease'), {
+      user_uid: 'buyer_a',
+      estado: 'waiting_admin',
+      limpieza_en_progreso: true,
+      limpieza_run_id: 'run_old',
+      limpieza_lease_expires_ms: expiredLeaseMs,
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+    await setDoc(doc(db, 'tickets_soporte', 'tkt_leased'), {
+      owner_uid: 'buyer_a',
+      asunto: 'En limpieza',
+      estado: 'resuelto',
+      limpieza_en_progreso: true,
+      limpieza_run_id: 'run_1',
+      limpieza_lease_expires_ms: futureLeaseMs,
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+    await setDoc(doc(db, 'tickets_soporte', 'tkt_expired_lease'), {
+      owner_uid: 'buyer_a',
+      asunto: 'Lease expirado',
+      estado: 'abierto',
+      limpieza_en_progreso: true,
+      limpieza_run_id: 'run_old',
+      limpieza_lease_expires_ms: expiredLeaseMs,
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+    await setDoc(doc(db, 'mensajes_tiendas', 'buyer_a__merchant_a'), {
+      chat_id: 'buyer_a__merchant_a',
+      comprador_uid: 'buyer_a',
+      comprador_nombre: 'Comprador A',
+      vendedor_uid: 'merchant_a',
+      slug_tienda: 'tienda-a',
+      nombre_tienda: 'Tienda A',
+      ultimo_mensaje: 'Hola',
+      ultimo_remitente_uid: 'buyer_a',
+      ultimo_remitente_rol: 'comprador',
+      no_leidos_comercio: 1,
+      no_leidos_comprador: 1,
+      limpieza_en_progreso: true,
+      limpieza_run_id: 'run_1',
+      limpieza_lease_expires_ms: futureLeaseMs,
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+  });
+
+  const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+
+  // Active lease MUST reject owner & admin updates and new message/reply creates
+  await assertFails(
+    updateDoc(doc(buyerA, 'soporte_chats', 'sup_leased'), {
+      ultimo_mensaje: 'Hola',
+      ultimo_remitente_rol: 'comprador',
+      ultima_interaccion_cliente_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(admin, 'soporte_chats', 'sup_leased'), {
+      estado: 'active',
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(buyerA, 'soporte_chats', 'sup_leased', 'mensajes', 'm_blocked'), {
+      remitente_uid: 'buyer_a',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador A',
+      texto: 'Mensaje bloqueado por lease',
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(admin, 'soporte_chats', 'sup_leased', 'mensajes', 'm_blocked_admin'), {
+      remitente_uid: 'admin_1',
+      remitente_rol: 'admin',
+      remitente_nombre: 'Soporte',
+      texto: 'Admin bloqueado por lease',
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(buyerA, 'tickets_soporte', 'tkt_leased'), {
+      ultimo_mensaje: 'Bloqueado',
+      ultima_interaccion_cliente_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(buyerA, 'tickets_soporte', 'tkt_leased', 'respuestas', 'r_blocked'), {
+      remitente_uid: 'buyer_a',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador A',
+      texto: 'Respuesta bloqueada por lease',
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(buyerA, 'mensajes_tiendas', 'buyer_a__merchant_a'), {
+      no_leidos_comprador: 0,
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // Expired lease MUST allow normal writes again
+  await assertSucceeds(
+    updateDoc(doc(buyerA, 'soporte_chats', 'sup_expired_lease'), {
+      ultimo_mensaje: 'Permitido tras expirar lease',
+      ultimo_remitente_rol: 'comprador',
+      ultima_interaccion_cliente_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(buyerA, 'soporte_chats', 'sup_expired_lease', 'mensajes', 'm_ok'), {
+      remitente_uid: 'buyer_a',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador A',
+      texto: 'Permitido tras expirar lease',
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    updateDoc(doc(buyerA, 'tickets_soporte', 'tkt_expired_lease'), {
+      ultimo_mensaje: 'Permitido',
+      ultima_interaccion_cliente_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(buyerA, 'tickets_soporte', 'tkt_expired_lease', 'respuestas', 'r_ok'), {
+      remitente_uid: 'buyer_a',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador A',
+      texto: 'Permitido tras expirar lease',
+      created_at: serverTimestamp(),
+    })
+  );
+});
+
+

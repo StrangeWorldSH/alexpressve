@@ -12,8 +12,10 @@ import {
   XCircle,
 } from 'lucide-react';
 import {
+  adminActOnPendingAttachment,
   adminFetchAdaptiveAiOverview,
   adminFetchCleanupOverview,
+  adminFetchPendingAttachments,
   adminResolveHelpAiReview,
   adminReviewAdaptiveExample,
   adminReviewAdaptiveRule,
@@ -66,6 +68,26 @@ interface CleanupOverview {
   recentRuns?: Array<Record<string, unknown>>;
 }
 
+interface PendingAttachmentItem {
+  id?: string;
+  url?: string;
+  provider?: string;
+  publicId?: string;
+  objectPath?: string;
+  sourceCollection?: string;
+  sourceChatId?: string;
+  status?: string;
+  attempts?: number;
+  lastError?: string;
+  lastAdminAction?: string;
+  lastAdminReason?: string;
+}
+
+interface PendingAttachmentsState {
+  counts?: Record<string, number>;
+  items?: PendingAttachmentItem[];
+}
+
 export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = ({
   initialTab = 'rules',
 }) => {
@@ -76,6 +98,7 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
   const [noticeMsg, setNoticeMsg] = useState('');
   const [aiData, setAiData] = useState<AdaptiveOverview | null>(null);
   const [cleanupData, setCleanupData] = useState<CleanupOverview | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingAttachmentsState | null>(null);
   const [reasonDrafts, setReasonDrafts] = useState<Record<string, string>>({});
   const [faqAnswerDrafts, setFaqAnswerDrafts] = useState<Record<string, string>>({});
 
@@ -87,12 +110,14 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
     setLoading(true);
     setErrorMsg('');
     try {
-      const [aiRes, cleanRes] = await Promise.all([
+      const [aiRes, cleanRes, attachRes] = await Promise.all([
         adminFetchAdaptiveAiOverview(),
         adminFetchCleanupOverview(),
+        adminFetchPendingAttachments().catch(() => ({ counts: {}, items: [] })),
       ]);
       setAiData(aiRes as unknown as AdaptiveOverview);
       setCleanupData(cleanRes as unknown as CleanupOverview);
+      setPendingAttachments(attachRes as unknown as PendingAttachmentsState);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'No se pudo cargar el estado de la IA adaptativa.');
     } finally {
@@ -170,6 +195,35 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
     } finally {
       setBusyId(null);
     }
+  };
+
+  const handlePendingAttachmentAction = async (
+    docId: string,
+    action: 'retry' | 'resolve_manual' | 'mark_shared_keep'
+  ) => {
+    setBusyId(`att_${docId}`);
+    setErrorMsg('');
+    setNoticeMsg('');
+    try {
+      const reason = (reasonDrafts[`att_${docId}`] || `Acción administrativa: ${action}`).trim();
+      const res = await adminActOnPendingAttachment(docId, action, reason);
+      const nextStatus = String(res.newStatus || action);
+      setNoticeMsg(`Adjunto ${docId.slice(0, 10)}… actualizado a estado "${nextStatus}".`);
+      await loadAll();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo actualizar el adjunto pendiente.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const attachmentStatusBadge = (status?: string) => {
+    const s = String(status || 'pending');
+    if (s === 'max_attempts') return 'bg-rose-100 text-rose-800 border-rose-200';
+    if (s === 'pending') return 'bg-amber-100 text-amber-800 border-amber-200';
+    if (s === 'skipped_shared') return 'bg-sky-100 text-sky-800 border-sky-200';
+    if (s === 'deleted') return 'bg-emerald-100 text-emerald-800 border-emerald-200';
+    return 'bg-slate-100 text-slate-700 border-slate-200';
   };
 
   const stateBadge = (state?: string) => {
@@ -649,6 +703,114 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
                         </span>
                       </div>
                     ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-extrabold text-slate-900">
+                      Adjuntos pendientes y recuperables (incluye max_attempts)
+                    </h4>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      Los registros de auditoría nunca se eliminan; puedes reintentar o resolver manualmente.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 text-[10px] font-bold">
+                    <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200">
+                      max_attempts: {Number(pendingAttachments?.counts?.max_attempts ?? 0)}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">
+                      pending: {Number(pendingAttachments?.counts?.pending ?? 0)}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-sky-100 text-sky-800 border border-sky-200">
+                      compartidos: {Number(pendingAttachments?.counts?.skipped_shared ?? 0)}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                      eliminados: {Number(pendingAttachments?.counts?.deleted ?? 0)}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                      resueltos: {Number(pendingAttachments?.counts?.resolved_manual ?? 0)}
+                    </span>
+                  </div>
+                </div>
+
+                {(pendingAttachments?.items || []).length === 0 ? (
+                  <p className="text-xs text-slate-400">No hay adjuntos registrados en la cola de auditoría.</p>
+                ) : (
+                  <div className="space-y-2 max-h-80 overflow-y-auto">
+                    {(pendingAttachments?.items || []).map((item) => {
+                      const docId = String(item.id || '');
+                      const status = String(item.status || 'pending');
+                      const isTerminalDeleted = status === 'deleted';
+                      const draftKey = `att_${docId}`;
+                      return (
+                        <div key={docId} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className={`px-2 py-0.5 rounded border text-[10px] font-bold ${attachmentStatusBadge(status)}`}>
+                                {status}
+                              </span>
+                              <span className="font-bold text-slate-800 truncate">
+                                {String(item.provider || 'unknown')} · {String(item.sourceCollection || '')}/{String(item.sourceChatId || '')}
+                              </span>
+                            </div>
+                            <span className="text-[10px] text-slate-500">
+                              intentos: {Number(item.attempts ?? 0)}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-700 break-all">
+                            {String(item.publicId || item.objectPath || item.url || '')}
+                          </p>
+                          {item.lastError && (
+                            <p className="text-[10px] text-rose-700">Último error: {String(item.lastError)}</p>
+                          )}
+                          {item.lastAdminAction && (
+                            <p className="text-[10px] text-slate-500">
+                              Última acción admin: {String(item.lastAdminAction)} — {String(item.lastAdminReason || '')}
+                            </p>
+                          )}
+                          {!isTerminalDeleted && (
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <input
+                                type="text"
+                                placeholder="Motivo administrativo (opcional)"
+                                value={reasonDrafts[draftKey] || ''}
+                                onChange={(e) =>
+                                  setReasonDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
+                                }
+                                className="flex-1 min-w-[160px] px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-[11px]"
+                              />
+                              <button
+                                type="button"
+                                disabled={busyId === draftKey}
+                                onClick={() => void handlePendingAttachmentAction(docId, 'retry')}
+                                className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-[11px] font-bold cursor-pointer disabled:opacity-40"
+                              >
+                                Reintentar ahora
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === draftKey}
+                                onClick={() => void handlePendingAttachmentAction(docId, 'mark_shared_keep')}
+                                className="px-2.5 py-1 rounded-lg bg-sky-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-40"
+                              >
+                                Conservar (compartido)
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyId === draftKey}
+                                onClick={() => void handlePendingAttachmentAction(docId, 'resolve_manual')}
+                                className="px-2.5 py-1 rounded-lg bg-slate-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-40"
+                              >
+                                Marcar resuelto
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

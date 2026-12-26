@@ -10,8 +10,9 @@
  *     chat/support folder (never products, receipts, KYC, delivery proofs, logos, etc.).
  *   - NEVER delete a file if any reference check finds it in products, orders,
  *     delivery proofs, refunds, or if ownership/reference check cannot be verified.
- *   - NEVER fabricate success when server credentials are missing — record in
- *     `limpieza_archivos_pendientes` for safe idempotent retry.
+ *   - NEVER erase audit trail documents in `limpieza_archivos_pendientes`; transition
+ *     completed items to `status: 'deleted'` / `'resolved_manual'` / `'skipped_shared'`.
+ *   - Items in `status: 'max_attempts'` remain recoverable via explicit admin retry.
  */
 
 import crypto from 'node:crypto';
@@ -25,6 +26,12 @@ export const MAX_ATTACHMENT_CLEANUP_ATTEMPTS = 5;
 const RETRY_BASE_BACKOFF_MS = 6 * 60 * 60 * 1000; // 6 hours
 
 export type AttachmentProvider = 'cloudinary' | 'firebase_storage' | 'unknown';
+export type PendingAttachmentStatus =
+  | 'pending'
+  | 'max_attempts'
+  | 'skipped_shared'
+  | 'deleted'
+  | 'resolved_manual';
 
 export interface ParsedAttachment {
   provider: AttachmentProvider;
@@ -37,13 +44,6 @@ export interface ParsedAttachment {
   exclusiveChatPath: boolean;
   rejectReason?: string;
 }
-
-export type AttachmentDeletionResult =
-  | 'deleted'
-  | 'deferred_external'
-  | 'skipped_shared'
-  | 'skipped_unowned'
-  | 'skipped';
 
 const ALLOWED_CHAT_FOLDER_SEGMENTS = [
   'chat',
@@ -80,6 +80,14 @@ const FORBIDDEN_SHARED_FOLDER_SEGMENTS = [
   'comercios',
 ];
 
+function decodeURIComponentSafe(val: string): string {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
 function isPathExclusiveToChat(rawPath: string): { ok: boolean; reason?: string } {
   const clean = decodeURIComponentSafe(rawPath)
     .replace(/^\/+/, '')
@@ -92,7 +100,6 @@ function isPathExclusiveToChat(rawPath: string): { ok: boolean; reason?: string 
 
   const segments = clean.split('/').filter(Boolean);
   if (segments.length < 2) {
-    // Must live inside an explicit subfolder, never at bucket/cloud root
     return { ok: false, reason: 'root_level_asset' };
   }
 
@@ -111,14 +118,6 @@ function isPathExclusiveToChat(rawPath: string): { ok: boolean; reason?: string 
   }
 
   return { ok: true };
-}
-
-function decodeURIComponentSafe(val: string): string {
-  try {
-    return decodeURIComponent(val);
-  } catch {
-    return val;
-  }
 }
 
 export function hashAttachmentKey(url: string): string {
@@ -151,7 +150,6 @@ export function parseAndVerifyAttachmentUrl(
   // 1) Cloudinary (primary)
   if (host === 'res.cloudinary.com') {
     const parts = parsed.pathname.split('/').filter(Boolean);
-    // Expected: /<cloudName>/<resourceType>/upload/(v1234/)?<publicId>.<ext>
     if (parts.length < 4 || parts[2] !== 'upload') {
       return { provider: 'cloudinary', url: urlStr, exclusiveChatPath: false, rejectReason: 'unrecognized_cloudinary_url' };
     }
@@ -161,7 +159,6 @@ export function parseAndVerifyAttachmentUrl(
     }
     const rType = parts[1] === 'video' ? 'video' : parts[1] === 'raw' ? 'raw' : 'image';
     let idx = 3;
-    // Skip transformations before version marker if present (conservatively reject transformed-only unknown paths)
     while (idx < parts.length && !/^v\d+$/.test(parts[idx]) && parts[idx].includes(',')) {
       idx += 1;
     }
@@ -184,7 +181,6 @@ export function parseAndVerifyAttachmentUrl(
 
   // 2) Firebase Storage (alternative)
   if (host === 'firebasestorage.googleapis.com') {
-    // Expected: /v0/b/<bucket>/o/<encodedPath>
     const m = parsed.pathname.match(/^\/v0\/b\/([^/]+)\/o\/(.+)$/);
     if (!m) {
       return { provider: 'firebase_storage', url: urlStr, exclusiveChatPath: false, rejectReason: 'unrecognized_storage_url' };
@@ -316,14 +312,14 @@ export async function recordPendingAttachmentCleanup(
     chatId: string;
     reason: string;
     nowMs: number;
-    status?: 'pending' | 'skipped_shared' | 'deleted' | 'max_attempts';
+    status?: PendingAttachmentStatus;
     attempts?: number;
   }
 ): Promise<void> {
   const docId = hashAttachmentKey(params.url);
   const ref = db.collection(PENDING_ATTACHMENTS_COLLECTION).doc(docId);
   const attempts = params.attempts ?? 1;
-  const status =
+  const status: PendingAttachmentStatus =
     params.status ?? (attempts >= MAX_ATTACHMENT_CLEANUP_ATTEMPTS ? 'max_attempts' : 'pending');
 
   await ref.set(
@@ -339,8 +335,9 @@ export async function recordPendingAttachmentCleanup(
       source_chat_id: params.chatId,
       status,
       attempts,
-      last_error: String(params.reason || '').slice(0, 200),
+      last_error: status === 'deleted' ? '' : String(params.reason || '').slice(0, 200),
       next_retry_at_ms: status === 'pending' ? params.nowMs + RETRY_BASE_BACKOFF_MS : 0,
+      ...(status === 'deleted' ? { deleted_at: FieldValue.serverTimestamp() } : {}),
       updated_at: FieldValue.serverTimestamp(),
     },
     { merge: true }
@@ -349,7 +346,7 @@ export async function recordPendingAttachmentCleanup(
 
 /**
  * Create a production-safe attachment cleanup handler wired to Cloudinary (primary)
- * and Firebase Storage (alternative), with shared-asset protection and retry logging.
+ * and Firebase Storage (alternative), with shared-asset protection and persistent audit log.
  */
 export function createSafeAttachmentCleanupHandler(
   db: Firestore,
@@ -429,7 +426,6 @@ export function createSafeAttachmentCleanupHandler(
       // 3) Cloudinary (primary)
       if (parsed.provider === 'cloudinary') {
         if (!destroyCloudinary) {
-          // Honest fail-safe: credentials not configured -> queue for retry, do NOT fake deletion
           await recordPendingAttachmentCleanup(db, {
             url,
             parsed,
@@ -444,7 +440,16 @@ export function createSafeAttachmentCleanupHandler(
         try {
           const outcome = await destroyCloudinary(parsed);
           if (outcome === 'deleted' || outcome === 'not_found') {
-            await db.collection(PENDING_ATTACHMENTS_COLLECTION).doc(hashAttachmentKey(url)).delete().catch(() => undefined);
+            // Preserve audit trail: mark status='deleted' instead of deleting record
+            await recordPendingAttachmentCleanup(db, {
+              url,
+              parsed,
+              collection,
+              chatId,
+              reason: outcome === 'not_found' ? 'already_absent_in_cloudinary' : '',
+              nowMs,
+              status: 'deleted',
+            });
             return 'deleted';
           }
           await recordPendingAttachmentCleanup(db, {
@@ -488,7 +493,16 @@ export function createSafeAttachmentCleanupHandler(
         try {
           const outcome = await deleteStorage(parsed);
           if (outcome === 'deleted' || outcome === 'not_found') {
-            await db.collection(PENDING_ATTACHMENTS_COLLECTION).doc(hashAttachmentKey(url)).delete().catch(() => undefined);
+            // Preserve audit trail: mark status='deleted' instead of deleting record
+            await recordPendingAttachmentCleanup(db, {
+              url,
+              parsed,
+              collection,
+              chatId,
+              reason: outcome === 'not_found' ? 'already_absent_in_storage' : '',
+              nowMs,
+              status: 'deleted',
+            });
             return 'deleted';
           }
           await recordPendingAttachmentCleanup(db, {
@@ -521,7 +535,8 @@ export function createSafeAttachmentCleanupHandler(
 }
 
 /**
- * Safely retry queued attachment cleanups (`limpieza_archivos_pendientes`).
+ * Safely retry queued attachment cleanups (`status == 'pending'`).
+ * Never deletes audit records — updates status to `deleted`, `skipped_shared`, or `max_attempts`.
  */
 export async function retryPendingAttachmentCleanups(
   db: Firestore,
@@ -558,12 +573,23 @@ export async function retryPendingAttachmentCleanups(
     const res = await handler.deleteAttachmentUrl(url, col, chatId).catch(() => 'deferred_external' as const);
     if (res === 'deleted') {
       out.deleted += 1;
-      await docSnap.ref.delete().catch(() => undefined);
+      await docSnap.ref.set(
+        {
+          attempts,
+          status: 'deleted',
+          last_error: '',
+          next_retry_at_ms: 0,
+          deleted_at: FieldValue.serverTimestamp(),
+          updated_at: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      ).catch(() => undefined);
     } else if (res === 'skipped') {
       out.skipped += 1;
     } else {
       out.deferred += 1;
-      const nextStatus = attempts >= MAX_ATTACHMENT_CLEANUP_ATTEMPTS ? 'max_attempts' : 'pending';
+      const nextStatus: PendingAttachmentStatus =
+        attempts >= MAX_ATTACHMENT_CLEANUP_ATTEMPTS ? 'max_attempts' : 'pending';
       await docSnap.ref.set(
         {
           attempts,
@@ -577,4 +603,168 @@ export async function retryPendingAttachmentCleanups(
   }
 
   return out;
+}
+
+/**
+ * List attachment cleanup audit records for AdminConsole, including recoverable `max_attempts` items.
+ */
+export async function listPendingAttachmentRecords(
+  db: Firestore,
+  opts: { limit?: number } = {}
+): Promise<{
+  counts: Record<PendingAttachmentStatus, number>;
+  items: Array<Record<string, unknown>>;
+}> {
+  const limitCount = Math.max(1, Math.min(100, opts.limit ?? 60));
+  const snap = await db
+    .collection(PENDING_ATTACHMENTS_COLLECTION)
+    .limit(limitCount)
+    .get()
+    .catch(() => null);
+
+  const counts: Record<PendingAttachmentStatus, number> = {
+    pending: 0,
+    max_attempts: 0,
+    skipped_shared: 0,
+    deleted: 0,
+    resolved_manual: 0,
+  };
+
+  const items: Array<Record<string, unknown>> = [];
+  for (const d of snap?.docs || []) {
+    const data = d.data() || {};
+    const status = String(data.status || 'pending') as PendingAttachmentStatus;
+    if (status in counts) counts[status] += 1;
+    items.push({
+      id: d.id,
+      url: String(data.url || ''),
+      provider: String(data.provider || 'unknown'),
+      publicId: data.public_id ? String(data.public_id) : undefined,
+      objectPath: data.object_path ? String(data.object_path) : undefined,
+      sourceCollection: String(data.source_collection || ''),
+      sourceChatId: String(data.source_chat_id || ''),
+      status,
+      attempts: Number(data.attempts ?? 0),
+      lastError: String(data.last_error || ''),
+      lastAdminAction: data.last_admin_action ? String(data.last_admin_action) : undefined,
+      lastAdminReason: data.last_admin_reason ? String(data.last_admin_reason) : undefined,
+    });
+  }
+
+  // Prioritize recoverable items first (max_attempts, pending)
+  const priority: Record<string, number> = {
+    max_attempts: 0,
+    pending: 1,
+    skipped_shared: 2,
+    resolved_manual: 3,
+    deleted: 4,
+  };
+  items.sort((a, b) => (priority[String(a.status)] ?? 9) - (priority[String(b.status)] ?? 9));
+
+  return { counts, items };
+}
+
+/**
+ * Administrative recovery/resolution action for pending or `max_attempts` attachment records.
+ * Preserves the full audit document (never deletes audit history).
+ */
+export async function adminHandlePendingAttachment(
+  db: Firestore,
+  handler: CleanupAttachmentHandler,
+  params: {
+    docId: string;
+    action: 'retry' | 'resolve_manual' | 'mark_shared_keep';
+    reason: string;
+    actorUid: string;
+    nowMs?: number;
+  }
+): Promise<{
+  ok: boolean;
+  docId: string;
+  previousStatus: string;
+  newStatus: PendingAttachmentStatus;
+  retryOutcome?: 'deleted' | 'deferred_external' | 'skipped';
+}> {
+  const cleanId = String(params.docId || '').trim();
+  if (!/^[a-f0-9]{16,64}$/i.test(cleanId)) {
+    throw new Error('Identificador de archivo pendiente inválido.');
+  }
+  const nowMs = params.nowMs ?? Date.now();
+  const safeReason = String(params.reason || '').trim().slice(0, 260) || `Acción administrativa: ${params.action}`;
+  const ref = db.collection(PENDING_ATTACHMENTS_COLLECTION).doc(cleanId);
+  const snap = await ref.get();
+  if (!snap.exists) {
+    throw new Error('Registro de archivo pendiente no encontrado.');
+  }
+  const data = snap.data() || {};
+  const previousStatus = String(data.status || 'pending');
+
+  if (params.action === 'resolve_manual') {
+    await ref.set(
+      {
+        status: 'resolved_manual',
+        next_retry_at_ms: 0,
+        last_admin_action: 'resolve_manual',
+        last_admin_uid: params.actorUid,
+        last_admin_reason: safeReason,
+        updated_at: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return { ok: true, docId: cleanId, previousStatus, newStatus: 'resolved_manual' };
+  }
+
+  if (params.action === 'mark_shared_keep') {
+    await ref.set(
+      {
+        status: 'skipped_shared',
+        next_retry_at_ms: 0,
+        last_admin_action: 'mark_shared_keep',
+        last_admin_uid: params.actorUid,
+        last_admin_reason: safeReason,
+        updated_at: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return { ok: true, docId: cleanId, previousStatus, newStatus: 'skipped_shared' };
+  }
+
+  // action === 'retry' (recovers both `pending` and `max_attempts`, bypassing backoff while keeping ALL safety checks!)
+  if (previousStatus === 'deleted') {
+    return { ok: true, docId: cleanId, previousStatus, newStatus: 'deleted' };
+  }
+  const url = String(data.url || '').trim();
+  const col = String(data.source_collection || 'soporte_chats') as CleanupCollectionKind;
+  const chatId = String(data.source_chat_id || '');
+  const attempts = Math.max(0, Math.floor(Number(data.attempts ?? 0))) + 1;
+
+  if (!handler.deleteAttachmentUrl || !url) {
+    throw new Error('No hay manejador o URL válida para reintentar este archivo.');
+  }
+
+  const retryOutcome = await handler.deleteAttachmentUrl(url, col, chatId).catch(() => 'deferred_external' as const);
+  const newStatus: PendingAttachmentStatus =
+    retryOutcome === 'deleted'
+      ? 'deleted'
+      : retryOutcome === 'skipped'
+        ? 'skipped_shared'
+        : attempts >= MAX_ATTACHMENT_CLEANUP_ATTEMPTS
+          ? 'max_attempts'
+          : 'pending';
+
+  await ref.set(
+    {
+      status: newStatus,
+      attempts,
+      next_retry_at_ms: newStatus === 'pending' ? nowMs + RETRY_BASE_BACKOFF_MS : 0,
+      last_admin_action: 'retry',
+      last_admin_uid: params.actorUid,
+      last_admin_reason: safeReason,
+      ...(newStatus === 'deleted' ? { deleted_at: FieldValue.serverTimestamp(), last_error: '' } : {}),
+      updated_at: FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  return { ok: true, docId: cleanId, previousStatus, newStatus, retryOutcome };
 }

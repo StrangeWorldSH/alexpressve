@@ -10569,6 +10569,30 @@ export async function adminRunInactiveChatCleanup(dryRun = true): Promise<Record
   });
 }
 
+export async function adminFetchPendingAttachments(): Promise<{
+  counts: Record<string, number>;
+  items: Array<Record<string, unknown>>;
+}> {
+  return apiFetch<{
+    counts: Record<string, number>;
+    items: Array<Record<string, unknown>>;
+  }>('/api/admin/cleanup/pending-attachments', { method: 'GET' });
+}
+
+export async function adminActOnPendingAttachment(
+  docId: string,
+  action: 'retry' | 'resolve_manual' | 'mark_shared_keep',
+  reason: string
+): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>(
+    `/api/admin/cleanup/pending-attachments/${encodeURIComponent(docId)}/action`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ action, reason }),
+    }
+  );
+}
+
 
 
 

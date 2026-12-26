@@ -50,6 +50,15 @@ service cloud.firestore {
       return resource.data;
     }
 
+    function isNotUnderCleanupLease(docData) {
+      return docData.get('limpieza_en_progreso', false) != true
+        || (
+          (docData.get('limpieza_lease_expires_ms', 0) is int
+            || docData.get('limpieza_lease_expires_ms', 0) is float)
+          && docData.get('limpieza_lease_expires_ms', 0) <= request.time.toMillis()
+        );
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -1667,6 +1676,7 @@ service cloud.firestore {
         && incoming().updated_at == request.time;
       allow update: if isSignedIn()
         && isValidId(chatId)
+        && isNotUnderCleanupLease(existing())
         && incoming().updated_at == request.time
         && (
           !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
@@ -1716,6 +1726,7 @@ service cloud.firestore {
           && incoming().remitente_nombre is string && incoming().remitente_nombre.size() >= 1 && incoming().remitente_nombre.size() <= 120
           && incoming().created_at == request.time
           && exists(/databases/$(database)/documents/soporte_chats/$(chatId))
+          && isNotUnderCleanupLease(get(/databases/$(database)/documents/soporte_chats/$(chatId)).data)
           && (
             (
               (
@@ -1745,6 +1756,7 @@ service cloud.firestore {
         && incoming().updated_at == request.time;
       allow update: if isSignedIn()
         && isValidId(ticketId)
+        && isNotUnderCleanupLease(existing())
         && incoming().owner_uid == existing().owner_uid
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
@@ -1784,6 +1796,7 @@ service cloud.firestore {
           && incoming().remitente_nombre is string && incoming().remitente_nombre.size() >= 1 && incoming().remitente_nombre.size() <= 120
           && incoming().created_at == request.time
           && exists(/databases/$(database)/documents/tickets_soporte/$(ticketId))
+          && isNotUnderCleanupLease(get(/databases/$(database)/documents/tickets_soporte/$(ticketId)).data)
           && (
             (
               get(/databases/$(database)/documents/tickets_soporte/$(ticketId)).data.owner_uid == request.auth.uid
@@ -1907,6 +1920,7 @@ service cloud.firestore {
       allow create: if false;
       allow update: if isSignedIn()
         && isValidId(chatId)
+        && isNotUnderCleanupLease(existing())
         && isValidStoreChat(incoming(), chatId)
         && incoming().chat_id == existing().chat_id
         && incoming().comprador_uid == existing().comprador_uid

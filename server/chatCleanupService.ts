@@ -618,18 +618,22 @@ export async function runInactiveChatCleanup(
         }
 
         cursorToken = pageSnap.docs[pageSnap.docs.length - 1];
-        if (pageSnap.docs.length < pageLimit) {
+        const hitEnd = pageSnap.docs.length < pageLimit;
+        if (usePersistentCursor) {
+          cursorState.cursors[target.collection] = hitEnd ? null : lastScannedDocId;
+          if (hitEnd) cursorState.wrappedCount += 1;
+          await saveCleanupCursors(db, cursorState, nowMs);
+        }
+        if (hitEnd) {
           reachedEnd = true;
           break;
         }
       }
 
       if (usePersistentCursor) {
-        if (reachedEnd) {
-          cursorState.cursors[target.collection] = null;
-          cursorState.wrappedCount += 1;
-        } else if (lastScannedDocId) {
+        if (!reachedEnd && lastScannedDocId) {
           cursorState.cursors[target.collection] = lastScannedDocId;
+          await saveCleanupCursors(db, cursorState, nowMs);
         }
         result.cursorsNext[target.collection] = cursorState.cursors[target.collection] ?? null;
       }

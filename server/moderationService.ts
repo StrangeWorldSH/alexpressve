@@ -11,7 +11,12 @@ import type { AuthedRequest } from './securityRoutes.ts';
 import { isAdminClaimOrBootstrap } from './firebaseAdmin.ts';
 import { ADAPTIVE_ENGINE_VERSION, type AdaptiveKnowledgeManager } from './adaptiveKnowledge.ts';
 import { getCleanupOverview, isCleanupLeaseActive, runInactiveChatCleanup } from './chatCleanupService.ts';
-import { createSafeAttachmentCleanupHandler, retryPendingAttachmentCleanups } from './cleanupAttachments.ts';
+import {
+  adminHandlePendingAttachment,
+  createSafeAttachmentCleanupHandler,
+  listPendingAttachmentRecords,
+  retryPendingAttachmentCleanups,
+} from './cleanupAttachments.ts';
 
 export const CHAT_INFRACTION_SANCTION_THRESHOLD = 5;
 export const MESSAGING_SANCTION_DURATION_DAYS = 30;
@@ -894,6 +899,12 @@ export async function executeAdminReviewHeldMessageTransaction(
     ]);
 
     if (params.decision === 'approved') {
+      if (chatSnap.exists && isCleanupLeaseActive(chatSnap.data() as Record<string, unknown>, nowMs)) {
+        throw httpError(
+          'Esta conversación se está archivando temporalmente. Reintenta aprobar el mensaje en unos segundos.',
+          409
+        );
+      }
       const msgRef = chatRef.collection(MODERATION_COLLECTIONS.STORE_CHAT_MESSAGES).doc();
       const preview = text.slice(0, 400);
       if (!chatSnap.exists) {
@@ -909,6 +920,9 @@ export async function executeAdminReviewHeldMessageTransaction(
           ultimo_remitente_rol: senderRole,
           no_leidos_comercio: senderRole === 'comprador' ? 1 : 0,
           no_leidos_comprador: senderRole === 'vendedor' ? 1 : 0,
+          ...(senderRole === 'comprador'
+            ? { ultima_interaccion_cliente_at: FieldValue.serverTimestamp() }
+            : {}),
           created_at: FieldValue.serverTimestamp(),
           updated_at: FieldValue.serverTimestamp(),
         });
@@ -926,6 +940,9 @@ export async function executeAdminReviewHeldMessageTransaction(
             senderRole === 'vendedor'
               ? Math.min(10000, Math.floor(Number(cur.no_leidos_comprador || 0)) + 1)
               : Math.max(0, Math.floor(Number(cur.no_leidos_comprador || 0))),
+          ...(senderRole === 'comprador'
+            ? { ultima_interaccion_cliente_at: FieldValue.serverTimestamp() }
+            : {}),
           updated_at: FieldValue.serverTimestamp(),
         });
       }
@@ -1828,6 +1845,51 @@ export function registerModerationRoutes(
       res.json({ ...result, ...(pendingRetry ? { pendingAttachmentRetries: pendingRetry } : {}) });
     } catch {
       res.status(500).json({ error: 'No se pudo ejecutar la limpieza de conversaciones.' });
+    }
+  });
+
+  // 16) List pending / max_attempts / audit attachment cleanup records
+  app.get('/api/admin/cleanup/pending-attachments', requireAdminClaimAuth, async (_req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    try {
+      const data = await listPendingAttachmentRecords(db, { limit: 60 });
+      res.json(data);
+    } catch {
+      res.status(500).json({ error: 'No se pudieron consultar los adjuntos pendientes de limpieza.' });
+    }
+  });
+
+  // 17) Recover/retry or resolve pending/max_attempts attachment cleanup records (keeps audit trail)
+  app.post('/api/admin/cleanup/pending-attachments/:docId/action', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const action = String(req.body?.action || '');
+    const reason = String(req.body?.reason || '').trim().slice(0, 260);
+    if (action !== 'retry' && action !== 'resolve_manual' && action !== 'mark_shared_keep') {
+      res.status(400).json({ error: 'Acción inválida (retry, resolve_manual o mark_shared_keep).' });
+      return;
+    }
+    try {
+      const handler = createSafeAttachmentCleanupHandler(db);
+      const outcome = await adminHandlePendingAttachment(db, handler, {
+        docId: String(req.params.docId || ''),
+        action,
+        reason,
+        actorUid: req.uid!,
+      });
+      await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
+        actor_uid: req.uid!,
+        actor_nombre: req.claims?.email || 'Administración',
+        actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        accion: `LIMPIEZA_ADJUNTO_${action.toUpperCase()}`,
+        detalles: `Adjunto ${outcome.docId}: ${outcome.previousStatus} → ${outcome.newStatus}. Motivo: ${reason || action}`,
+        created_at: FieldValue.serverTimestamp(),
+      });
+      res.json(outcome);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'No se pudo procesar el archivo pendiente.';
+      res.status(404).json({ error: msg });
     }
   });
 }
