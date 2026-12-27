@@ -103,7 +103,7 @@ class StrictMockFirestore {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const readVersions = new Map<string, number>();
       const queryReadSets = new Map<string, string[]>();
-      const stagedWrites: Array<{ path: string; type: 'set' | 'update'; data: DocData }> = [];
+      const stagedWrites: Array<{ path: string; type: 'set' | 'create' | 'update'; data: DocData }> = [];
       let hasWritten = false;
 
       const assertCanRead = (targetDesc: string) => {
@@ -164,6 +164,10 @@ class StrictMockFirestore {
           hasWritten = true;
           stagedWrites.push({ path: ref.path, type: 'set', data: structuredClone(data) });
         },
+        create: (ref: { path: string }, data: DocData) => {
+          hasWritten = true;
+          stagedWrites.push({ path: ref.path, type: 'create', data: structuredClone(data) });
+        },
         update: (ref: { path: string }, data: DocData) => {
           hasWritten = true;
           stagedWrites.push({ path: ref.path, type: 'update', data: structuredClone(data) });
@@ -207,6 +211,11 @@ class StrictMockFirestore {
         const prev = this.store.get(w.path);
         const nextVersion = (prev?.version || 0) + 1;
         if (w.type === 'set') {
+          this.store.set(w.path, { data: structuredClone(w.data), version: nextVersion });
+        } else if (w.type === 'create') {
+          if (prev) {
+            throw new Error(`ALREADY_EXISTS: Document ${w.path} already exists`);
+          }
           this.store.set(w.path, { data: structuredClone(w.data), version: nextVersion });
         } else {
           if (!prev) {
@@ -968,4 +977,111 @@ test('Scenario 12: Firestore rules & console.txt completely remove client gemini
   assert.equal(rules.includes("incoming().get('disponible', false) == existing().get('disponible', false)"), true);
   assert.equal(apiCode.includes("revisado_por_uid: 'gemini-ia'"), false);
   assert.equal(apiCode.includes('PRODUCT_APPROVED_BY_GEMINI_AI'), false);
+});
+
+test('Scenario 14: concurrent/duplicate payment references & receipts are blocked (409) and confirmed orders reject cancellation (409)', async () => {
+  const mock = new StrictMockFirestore();
+  mock.seed('compradores_alexpress/buyerU1', { nombre_completo: 'Buyer U1', kyc_estado: 'approved', cuenta_suspendida: false });
+  mock.seed('compradores_alexpress/buyerU2', { nombre_completo: 'Buyer U2', kyc_estado: 'approved', cuenta_suspendida: false });
+  mock.seed('tiendas_publicas/tienda-u', {
+    vendedor_uid: 'sellerU',
+    slug: 'tienda-u',
+    nombre_tienda: 'Tienda U',
+    cuenta_suspendida: false,
+    delivery_habilitado: true,
+    delivery_modo: 'free',
+    ubicacion_lat: 10.48,
+    ubicacion_lng: -66.9,
+  });
+  mock.seed('productos_alexpress/prodU1', {
+    vendedor_uid: 'sellerU',
+    nombre: 'Cafe U',
+    precio_usd: 10,
+    stock: 10,
+    disponible: true,
+    bloqueado_admin: false,
+    estado_aprobacion: 'approved',
+    ventas_totales: 0,
+  });
+
+  const sharedRef = '88442200';
+  const sharedProof = 'https://res.cloudinary.com/llrgc17y/image/upload/v1/comprobantes/shared_tx.jpg';
+  const results = await Promise.allSettled([
+    executeCreateOrderTransaction(mock.asFirestore(), {
+      uid: 'buyerU1',
+      idempotencyKey: 'idem_u1_unique_01',
+      cleanAddress: 'Caracas Centro',
+      lat: 10.48,
+      lng: -66.9,
+      paymentMethod: 'pago_movil',
+      paymentBankOrigin: 'Banesco',
+      cleanRef: sharedRef,
+      paymentDateTime: '2026-12-27T10:00',
+      cleanProofUrl: sharedProof,
+      rate: 50,
+      rateSource: 'bcv_auto',
+      groups: [{ merchantId: 'sellerU', storeSlug: 'tienda-u', items: [{ productId: 'prodU1', quantity: 1 }] }],
+    }),
+    executeCreateOrderTransaction(mock.asFirestore(), {
+      uid: 'buyerU2',
+      idempotencyKey: 'idem_u2_unique_02',
+      cleanAddress: 'Caracas Este',
+      lat: 10.48,
+      lng: -66.9,
+      paymentMethod: 'pago_movil',
+      paymentBankOrigin: 'Banesco',
+      cleanRef: '8844-2200',
+      paymentDateTime: '2026-12-27T10:01',
+      cleanProofUrl: 'https://res.cloudinary.com/llrgc17y/image/upload/v1/comprobantes/other_tx.jpg',
+      rate: 50,
+      rateSource: 'bcv_auto',
+      groups: [{ merchantId: 'sellerU', storeSlug: 'tienda-u', items: [{ productId: 'prodU1', quantity: 1 }] }],
+    }),
+  ]);
+  const fulfilled = results.filter((r) => r.status === 'fulfilled');
+  const rejected = results.filter((r) => r.status === 'rejected');
+  assert.equal(fulfilled.length, 1);
+  assert.equal(rejected.length, 1);
+  assert.equal(mock.getDocData('productos_alexpress/prodU1')?.stock, 9);
+
+  // Reusing the same proof URL with a different reference must also fail with 409
+  await assert.rejects(
+    executeCreateOrderTransaction(mock.asFirestore(), {
+      uid: 'buyerU2',
+      idempotencyKey: 'idem_u2_unique_03',
+      cleanAddress: 'Caracas Este',
+      lat: 10.48,
+      lng: -66.9,
+      paymentMethod: 'pago_movil',
+      paymentBankOrigin: 'Mercantil',
+      cleanRef: '99110022',
+      paymentDateTime: '2026-12-27T10:02',
+      cleanProofUrl: sharedProof,
+      rate: 50,
+      rateSource: 'bcv_auto',
+      groups: [{ merchantId: 'sellerU', storeSlug: 'tienda-u', items: [{ productId: 'prodU1', quantity: 1 }] }],
+    }),
+    /ya fue utilizado/i
+  );
+
+  // Already confirmed suborder cannot be cancelled/restored even by admin
+  mock.seed('subpedidos_alexpress/sub_confirmed_u', {
+    comprador_uid: 'buyerU1',
+    vendedor_uid: 'sellerU',
+    estado: 'Recepción confirmada',
+    estado_pago: 'approved',
+    stock_restaurado: false,
+    productos: [{ producto_id: 'prodU1', cantidad: 1 }],
+  });
+  await assert.rejects(
+    executeCancelSubOrderTransaction(mock.asFirestore(), {
+      subOrderId: 'sub_confirmed_u',
+      reason: 'Intento cancelar confirmado',
+      actorUid: 'adminU',
+      actorEmail: 'admin@alexpressve.com',
+      isAdmin: true,
+    }),
+    /recepción ya confirmada/i
+  );
+  assert.equal(mock.getDocData('productos_alexpress/prodU1')?.stock, 9);
 });

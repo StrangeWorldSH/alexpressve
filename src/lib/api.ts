@@ -1217,7 +1217,81 @@ export async function uploadImageCloudinary(
   return data.secure_url;
 }
 
-const SAFE_ATTACHMENT_MIME_RE = /^(image\/(jpeg|jpg|png|webp|gif)|application\/pdf|text\/plain|text\/csv)$/i;
+const SAFE_ATTACHMENT_MIME_RE = /^(image\/(jpeg|jpg|png|webp|gif|bmp|avif|heic|heif)|application\/pdf|text\/plain|text\/csv)$/i;
+const SAFE_IMAGE_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|avif|jfif|heic|heif)$/i;
+const SAFE_DOC_EXT_RE = /\.(pdf|txt|csv)$/i;
+const SAFE_VIDEO_EXT_RE = /\.(mp4|mov|webm|m4v|3gp)$/i;
+
+async function validateUploadMagicBytes(
+  file: File,
+  kind: 'image' | 'pdf' | 'video' | 'text'
+): Promise<void> {
+  const headBuf = await file.slice(0, 64).arrayBuffer();
+  const bytes = new Uint8Array(headBuf);
+  if (bytes.length < 4 && kind !== 'text') {
+    throw new Error('El archivo está vacío o dañado.');
+  }
+
+  // Block executable binaries unconditionally
+  const isExeMZ = bytes[0] === 0x4d && bytes[1] === 0x5a;
+  const isElf = bytes[0] === 0x7f && bytes[1] === 0x45 && bytes[2] === 0x4c && bytes[3] === 0x46;
+  const isShebang = bytes[0] === 0x23 && bytes[1] === 0x21;
+  if (isExeMZ || isElf || isShebang) {
+    throw new Error('Archivo ejecutable bloqueado por seguridad.');
+  }
+
+  const headText = new TextDecoder('latin1').decode(bytes).trimStart().toLowerCase();
+  if (kind !== 'text') {
+    if (
+      headText.startsWith('<svg') ||
+      headText.startsWith('<!doctype html') ||
+      headText.startsWith('<html') ||
+      headText.startsWith('<script') ||
+      (headText.startsWith('<?xml') && headText.includes('<svg'))
+    ) {
+      throw new Error('No se permiten archivos SVG, HTML o scripts por seguridad.');
+    }
+  }
+
+  if (kind === 'image') {
+    const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+    const isGif = bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38;
+    const isBmp = bytes[0] === 0x42 && bytes[1] === 0x4d;
+    const isWebp =
+      bytes.length >= 12 &&
+      bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+    const isFtyp =
+      bytes.length >= 12 &&
+      bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70;
+    if (!isJpeg && !isPng && !isGif && !isBmp && !isWebp && !isFtyp) {
+      throw new Error('El contenido real del archivo no corresponde a una imagen válida.');
+    }
+    return;
+  }
+
+  if (kind === 'pdf') {
+    const isPdf =
+      bytes.length >= 5 &&
+      bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d;
+    if (!isPdf) {
+      throw new Error('El contenido real del archivo no corresponde a un PDF válido.');
+    }
+    return;
+  }
+
+  if (kind === 'video') {
+    const isFtyp =
+      bytes.length >= 12 &&
+      bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70;
+    const isWebm =
+      bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3;
+    if (!isFtyp && !isWebm) {
+      throw new Error('El contenido real del archivo no corresponde a un video MP4/MOV/WEBM válido.');
+    }
+  }
+}
 
 export async function uploadAsset(
   file: File,
@@ -1228,18 +1302,26 @@ export async function uploadAsset(
     throw new Error('El archivo excede el tamaño máximo permitido de 14 MB.');
   }
   const mime = (file.type || '').toLowerCase();
-  const isImageFolder = folder !== 'soporte';
-  const looksLikeImageByName = /\.(jpe?g|png|webp|gif|bmp|avif|jfif|heic|heif)$/i.test(file.name);
-  const isImage =
-    mime.startsWith('image/') ||
-    looksLikeImageByName ||
-    (!mime && isImageFolder && !/\.(pdf|txt|csv|doc|docx|zip)$/i.test(file.name));
+  const isImageExt = SAFE_IMAGE_EXT_RE.test(file.name);
+  const isDocExt = SAFE_DOC_EXT_RE.test(file.name);
+  const isImage = isImageExt && (!mime || mime.startsWith('image/'));
 
-  if (mime && !SAFE_ATTACHMENT_MIME_RE.test(mime) && !isImage) {
+  if (!isImage && !(folder === 'soporte' || folder === 'comprobante')) {
+    throw new Error('Formato de archivo no permitido. Usa una imagen JPG, PNG, WEBP, GIF, BMP, AVIF o HEIC.');
+  }
+  if (!isImage && (!isDocExt || (mime && !SAFE_ATTACHMENT_MIME_RE.test(mime)))) {
     throw new Error('Formato de archivo no permitido. Usa imágenes (JPG, PNG, WEBP), PDF o texto plano.');
   }
   if (!isImage && file.size > 6 * 1024 * 1024) {
     throw new Error('El archivo adjunto no puede superar los 6 MB.');
+  }
+
+  if (isImage) {
+    await validateUploadMagicBytes(file, 'image');
+  } else if (/\.pdf$/i.test(file.name) || mime === 'application/pdf') {
+    await validateUploadMagicBytes(file, 'pdf');
+  } else {
+    await validateUploadMagicBytes(file, 'text');
   }
 
   let fileToUpload = file;
@@ -1293,16 +1375,17 @@ export async function uploadDeliveryProofAsset(
 ): Promise<{ url: string; mediaType: DeliveryProofMediaType }> {
   const mime = (file.type || '').toLowerCase();
   const isVideo =
-    mime.startsWith('video/') ||
-    /\.(mp4|mov|webm|m4v|3gp|mkv|avi)$/i.test(file.name);
+    SAFE_VIDEO_EXT_RE.test(file.name) && (!mime || mime.startsWith('video/'));
   const isImage =
     !isVideo &&
-    (mime.startsWith('image/') ||
-      /\.(jpe?g|png|webp|gif|bmp|avif|jfif|heic|heif)$/i.test(file.name));
+    SAFE_IMAGE_EXT_RE.test(file.name) &&
+    (!mime || mime.startsWith('image/'));
 
   if (!isVideo && !isImage) {
     throw new Error('Selecciona una imagen (JPG, PNG, WEBP) o un video (MP4, MOV, WEBM) válido.');
   }
+
+  await validateUploadMagicBytes(file, isVideo ? 'video' : 'image');
 
   const maxBytes = isVideo ? 20 * 1024 * 1024 : 16 * 1024 * 1024;
   if (file.size > maxBytes) {

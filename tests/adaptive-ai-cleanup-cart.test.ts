@@ -156,6 +156,12 @@ function createFakeFirestore(seed: Record<string, DocMap> = {}) {
             store.set(ref.path, structuredClone(val));
           }
         },
+        create(ref: any, val: DocMap) {
+          if (store.has(ref.path)) {
+            throw new Error(`ALREADY_EXISTS: ${ref.path}`);
+          }
+          store.set(ref.path, structuredClone(val));
+        },
         update(ref: any, val: DocMap) {
           const prev = store.get(ref.path) || {};
           store.set(ref.path, { ...prev, ...structuredClone(val) });

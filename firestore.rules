@@ -1492,8 +1492,16 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 5b. Server-side checkout idempotency keys (Admin SDK exclusive)
+    // 5b. Server-side checkout idempotency & payment uniqueness keys (Admin SDK exclusive)
     match /idempotencias_checkout/{idemId} {
+      allow read, write: if false;
+    }
+
+    match /referencias_pago_usadas/{refKey} {
+      allow read, write: if false;
+    }
+
+    match /comprobantes_pago_usados/{proofKey} {
       allow read, write: if false;
     }
 

@@ -3019,6 +3019,23 @@ async function createApp() {
       return;
     }
 
+    if (result.firstBinding) {
+      const adminState = getFirebaseAdmin();
+      if (isFirebaseAdminReady(adminState) && adminState.db) {
+        await adminState.db.collection('audit_logs').add({
+          actor_uid: uid,
+          actor_name: result.boundAdminEmail || uid,
+          actor_role: role.isSuperAdmin ? 'super_admin' : 'admin',
+          action: 'ADMIN_DEVICE_BOUND',
+          target_type: 'administradores',
+          target_id: uid,
+          details: `Dispositivo autorizado vinculado (${result.usedDevices}/${result.maxDevices}). ID: ${rawDeviceId.slice(0, 24)}`,
+          timestamp: new Date().toISOString(),
+          created_at: FieldValue.serverTimestamp(),
+        }).catch(() => undefined);
+      }
+    }
+
     res.json(result);
   });
 
@@ -3113,6 +3130,21 @@ async function createApp() {
     const prevMem = adminDeviceMemoryFallback.get(targetAdminUid);
     if (prevMem) {
       adminDeviceMemoryFallback.set(targetAdminUid, { ...prevMem, devices: nextList });
+    }
+
+    const adminState = getFirebaseAdmin();
+    if (isFirebaseAdminReady(adminState) && adminState.db) {
+      await adminState.db.collection('audit_logs').add({
+        actor_uid: uid,
+        actor_name: callerAccess.boundAdminEmail || targetDoc?.adminEmail || uid,
+        actor_role: role.isSuperAdmin ? 'super_admin' : 'admin',
+        action: 'ADMIN_DEVICE_REVOKED',
+        target_type: 'administradores',
+        target_id: targetAdminUid,
+        details: `Dispositivo revocado (${targetDeviceId.slice(0, 24)}). Dispositivos restantes: ${nextList.length}/${MAX_ADMIN_DEVICES}.`,
+        timestamp: nowIso,
+        created_at: FieldValue.serverTimestamp(),
+      }).catch(() => undefined);
     }
 
     res.json({

@@ -563,6 +563,22 @@ export interface CheckoutGroupInput {
   items?: Array<{ productId?: string; quantity?: number }>;
 }
 
+export function computePaymentReferenceKey(
+  paymentMethod: string,
+  paymentBankOrigin: string,
+  cleanRef: string
+): string {
+  const normMethod = String(paymentMethod || '').trim().toLowerCase();
+  const normBank = String(paymentBankOrigin || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  const normRef = String(cleanRef || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return `pref_${crypto.createHash('sha256').update(`${normMethod}|${normBank}|${normRef}`).digest('hex')}`;
+}
+
+export function computeProofUrlKey(cleanProofUrl: string): string {
+  const normUrl = String(cleanProofUrl || '').trim();
+  return `purl_${crypto.createHash('sha256').update(normUrl).digest('hex')}`;
+}
+
 export async function executeCreateOrderTransaction(
   db: Firestore,
   params: {
@@ -582,6 +598,8 @@ export async function executeCreateOrderTransaction(
   }
 ) {
   const buyerLocation: StoreLocation = { lat: params.lat, lng: params.lng, country: 'VE', source: 'map_click' };
+  const refUsageKey = computePaymentReferenceKey(params.paymentMethod, params.paymentBankOrigin, params.cleanRef);
+  const proofUsageKey = computeProofUrlKey(params.cleanProofUrl);
 
   return db.runTransaction(async (tx) => {
     // --- PHASE 1: ALL READS ---
@@ -599,6 +617,19 @@ export async function executeCreateOrderTransaction(
         }),
         idempotentReplay: true,
       };
+    }
+
+    const refUsageRef = db.collection('referencias_pago_usadas').doc(refUsageKey);
+    const proofUsageRef = db.collection('comprobantes_pago_usados').doc(proofUsageKey);
+    const [refUsageSnap, proofUsageSnap] = await Promise.all([
+      tx.get(refUsageRef),
+      tx.get(proofUsageRef),
+    ]);
+    if (refUsageSnap.exists || proofUsageSnap.exists) {
+      throw httpError(
+        'Esta referencia bancaria o comprobante ya fue utilizado en otro pedido.',
+        409
+      );
     }
 
     const buyerRef = db.collection('compradores_alexpress').doc(params.uid);
@@ -859,6 +890,17 @@ export async function executeCreateOrderTransaction(
     tx.set(idemRef, {
       ...summary,
       buyer_uid: params.uid,
+      created_at: FieldValue.serverTimestamp(),
+    });
+
+    tx.create(refUsageRef, {
+      master_purchase_id: masterRef.id,
+      metodo_pago: params.paymentMethod,
+      created_at: FieldValue.serverTimestamp(),
+    });
+
+    tx.create(proofUsageRef, {
+      master_purchase_id: masterRef.id,
       created_at: FieldValue.serverTimestamp(),
     });
 
@@ -1408,6 +1450,12 @@ export async function executeCancelSubOrderTransaction(
 
     if (sd.estado === 'Cancelado' || sd.estado === 'Rechazado por tienda') {
       return { ok: true, idempotentReplay: true, status: String(sd.estado) };
+    }
+    if (sd.estado === 'Recepción confirmada') {
+      throw httpError(
+        'No se puede cancelar ni restaurar inventario de un pedido con recepción ya confirmada.',
+        409
+      );
     }
 
     const isBuyer = sd.comprador_uid === params.actorUid;
