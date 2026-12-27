@@ -2435,6 +2435,7 @@ async function commitAdminDevicesToFirestore(params: {
       stringValue: (params.adminNombre.trim().length >= 2 ? params.adminNombre.trim() : 'Administrador').slice(0, 100),
     },
     dispositivos_autorizados: encodeFirestoreDeviceArray(params.devices),
+    max_dispositivos: { integerValue: String(MAX_ADMIN_DEVICES) },
     ultimo_ping_at: { stringValue: params.nowIso.slice(0, 50) },
     ultimo_acceso_ip: { stringValue: params.currentIp.slice(0, 80) },
   };
@@ -2442,14 +2443,14 @@ async function commitAdminDevicesToFirestore(params: {
     'admin_email',
     'admin_nombre',
     'dispositivos_autorizados',
+    'max_dispositivos',
     'ultimo_ping_at',
     'ultimo_acceso_ip',
   ];
 
   if (params.createDoc) {
     fields.admin_uid = { stringValue: params.adminUid.slice(0, 128) };
-    fields.max_dispositivos = { integerValue: String(MAX_ADMIN_DEVICES) };
-    fieldPaths.push('admin_uid', 'max_dispositivos');
+    fieldPaths.push('admin_uid');
   }
 
   const updateTransforms: Array<{ fieldPath: string; setToServerValue: 'REQUEST_TIME' }> = [
