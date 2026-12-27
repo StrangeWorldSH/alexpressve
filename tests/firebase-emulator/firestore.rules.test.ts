@@ -587,6 +587,24 @@ test('admin role spoofing via admins_alexpress doc or es_administrador flag fail
     email: 'strangeworldsh@gmail.com', email_verified: true,
   }).firestore();
   await assertSucceeds(getDoc(doc(verifiedSecondDefaultAdmin, 'compradores_alexpress', 'buyer_a')));
+  await assertSucceeds(setDoc(doc(verifiedSecondDefaultAdmin, 'admins_alexpress', 'default_admin_verified'), {
+    uid: 'default_admin_verified',
+    email: 'strangeworldsh@gmail.com',
+    nombre: 'Administrador',
+    rol: 'admin',
+    activo: true,
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  }));
+  await assertFails(setDoc(doc(unverifiedSecondDefaultAdmin, 'admins_alexpress', 'default_admin_unverified'), {
+    uid: 'default_admin_unverified',
+    email: 'strangeworldsh@gmail.com',
+    nombre: 'Administrador',
+    rol: 'admin',
+    activo: true,
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  }));
 
   // Admin Custom Claim WITHOUT email_verified MUST FAIL (no missing-field error)
   const claimNoEmailVerified = testEnv.authenticatedContext('admin_no_ev', { admin: true }).firestore();
