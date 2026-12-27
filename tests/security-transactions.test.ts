@@ -432,7 +432,7 @@ test('Scenario 1d: PIN failure telemetry counts server-side, alerts on the third
   assert.equal(alert?.usuario_uid, 'buyerPin');
   assert.equal(alert?.intentos, 3);
   assert.equal(alert?.resuelta, false);
-  assert.equal(mock.getDocData('contadores_antifraude/pin_' + (await import('node:crypto')).default.createHash('sha256').update('buyerPin').digest('hex').slice(0, 32))?.pin_fallidos_ventana, 3);
+  assert.equal(mock.listCollection('contadores_antifraude').find((entry) => entry.data.usuario_uid === 'buyerPin')?.data.pin_fallidos_ventana, 3);
 });
 
 test('Scenario 2: Order cancellation with multiple products reads all products before writing and restores stock + creates refund', async () => {
