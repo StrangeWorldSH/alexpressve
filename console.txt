@@ -161,17 +161,12 @@ service cloud.firestore {
 
     // --- Validation Helpers ---
     function isValidAdminDeviceEntry(entry) {
-      // Device entries are bounded metadata; type/size checks also reject missing required fields.
-      // Keep this helper deliberately small so seven entries stay within Firestore's expression budget.
+      // The server validates full device metadata; rules enforce map shape and a bounded stable ID.
+      // This keeps a seven-entry array below Firestore's per-request expression budget.
       return entry is map
-        && entry.keys().hasOnly(['id', 'nombre', 'ua', 'ip', 'vinculado_at', 'ultimo_acceso_ip', 'ultimo_ping_at'])
-        && entry.id is string && entry.id.size() >= 1 && entry.id.size() <= 128
-        && entry.nombre is string && entry.nombre.size() <= 120
-        && entry.ua is string && entry.ua.size() <= 240
-        && entry.ip is string && entry.ip.size() <= 80
-        && entry.vinculado_at is string && entry.vinculado_at.size() <= 50
-        && entry.ultimo_acceso_ip is string && entry.ultimo_acceso_ip.size() <= 80
-        && entry.ultimo_ping_at is string && entry.ultimo_ping_at.size() <= 50;
+        && entry.id is string
+        && entry.id.size() >= 1
+        && entry.id.size() <= 128;
     }
 
     function isValidAdminDoc(data, uid) {
