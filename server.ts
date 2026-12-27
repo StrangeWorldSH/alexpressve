@@ -13,10 +13,12 @@ import { createServer as createViteServer } from 'vite';
 import { FieldValue } from 'firebase-admin/firestore';
 import {
   BOOTSTRAP_SUPER_ADMIN_EMAIL,
+  diagnoseOfficialSuperAdmin,
+  getAuthorizedSuperAdminUids,
   getFirebaseAdmin,
   isAdminClaimOrBootstrap,
-  isDefaultSuperAdminEmail,
   isFirebaseAdminReady,
+  isOfficialSuperAdminIdentity,
   isSuperAdminClaimOrBootstrap,
 } from './server/firebaseAdmin.ts';
 import {
@@ -1604,6 +1606,7 @@ async function getFirebaseTokenClaims(idToken: string): Promise<VerifiedTokenCla
       email_verified?: boolean;
       admin?: boolean;
       role?: string;
+      official_super_admin?: boolean;
     };
     return {
       uid,
@@ -1611,6 +1614,7 @@ async function getFirebaseTokenClaims(idToken: string): Promise<VerifiedTokenCla
       emailVerified: payload.email_verified === true,
       admin: payload.admin === true,
       role: typeof payload.role === 'string' ? payload.role.trim() : undefined,
+      officialSuperAdmin: payload.official_super_admin === true,
     };
   } catch {
     return { uid };
@@ -2137,19 +2141,49 @@ async function verifyAdminAndRole(
   }
 
   const normalizedEmail = (claims.email || '').trim().toLowerCase();
-  const isDefaultSuper = isDefaultSuperAdminEmail(normalizedEmail);
   const emailVerified = claims.emailVerified === true;
+  const officialDiag = diagnoseOfficialSuperAdmin(uid, normalizedEmail);
 
-  if (isDefaultSuper && !emailVerified) {
+  if (officialDiag === 'matched') {
+    // Official permanent UID + exact email: super_admin permanently regardless of emailVerified.
+    return {
+      isAdmin: true,
+      isSuperAdmin: true,
+      email: normalizedEmail,
+      emailVerified,
+    };
+  }
+  if (officialDiag === 'uid_not_configured') {
     return {
       isAdmin: false,
       isSuperAdmin: false,
-      errorCode: 'ADMIN_EMAIL_UNVERIFIED',
+      errorCode: 'ADMIN_UID_NOT_CONFIGURED',
       email: normalizedEmail,
-      emailVerified: false,
+      emailVerified,
+    };
+  }
+  if (officialDiag === 'uid_mismatch') {
+    return {
+      isAdmin: false,
+      isSuperAdmin: false,
+      errorCode: 'ADMIN_UID_MISMATCH',
+      email: normalizedEmail,
+      emailVerified,
     };
   }
 
+  // Reject any unexpected identity carrying official_super_admin claim.
+  if (claims.officialSuperAdmin === true) {
+    return {
+      isAdmin: false,
+      isSuperAdmin: false,
+      errorCode: 'ADMIN_UID_MISMATCH',
+      email: normalizedEmail,
+      emailVerified,
+    };
+  }
+
+  // Regular (non-official) administrators keep their existing emailVerified requirement.
   if (claims.admin === true && !emailVerified) {
     return {
       isAdmin: false,
@@ -2959,7 +2993,7 @@ async function verifyAdminDeviceAccess(params: {
     };
   }
 
-  const isDefaultSuper = isDefaultSuperAdminEmail(claims?.email) && Boolean(claims?.emailVerified);
+  const isDefaultSuper = isOfficialSuperAdminIdentity(params.uid, claims?.email);
   const defaultRole: 'admin' | 'super_admin' = isDefaultSuper
     ? 'super_admin'
     : adminRoleDoc?.exists
@@ -5644,9 +5678,12 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
               email: decoded.email,
               emailVerified: decoded.email_verified === true,
               admin: decoded.admin,
+              role: (decoded as { role?: unknown }).role,
+              officialSuperAdmin: (decoded as { official_super_admin?: unknown }).official_super_admin,
             },
             bootstrapSuperAdminEmail: BOOTSTRAP_SUPER_ADMIN_EMAIL,
             isFirestoreSuperAdmin,
+            authorizedSuperAdminUids: getAuthorizedSuperAdminUids(),
           });
         },
         merchantUid: String(body.merchantUid || ''),

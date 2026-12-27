@@ -2137,16 +2137,20 @@ test('RedTeam security hardening invariants across Firestore rules, Storage rule
 });
 
 test('Phase 2 hardening: unified admin claims, raffles fully removed, backend-only order writes, and Storage MIME coherence', async () => {
-  // 1) Unit test: isAdminClaimOrBootstrap strictly rejects spoofed/unverified claims
+  // 1) Unit test: isAdminClaimOrBootstrap strictly enforces UID-bound official super admins (no emailVerified needed) and emailVerified for regular admins
   const { isAdminClaimOrBootstrap } = await import('../server/firebaseAdmin.ts');
-  assert.equal(isAdminClaimOrBootstrap({ admin: true }), false);
-  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: false }), false);
-  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: true }), true);
-  assert.equal(isAdminClaimOrBootstrap({ admin: false, email: 'user@example.com', emailVerified: true }), false);
-  assert.equal(isAdminClaimOrBootstrap({ admin: 'true', emailVerified: true }), false);
-  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: false }), false);
-  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: true }), true);
-  assert.equal(isAdminClaimOrBootstrap({ email: 'CARLOSESCALONASH@GMAIL.COM', emailVerified: true }), true);
+  const testEnv = { SUPER_ADMIN_UID_CARLOS: 'uid_carlos_dom_1' };
+  assert.equal(isAdminClaimOrBootstrap({ admin: true }, testEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: false }, testEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: true }, testEnv), true);
+  assert.equal(isAdminClaimOrBootstrap({ admin: false, email: 'user@example.com', emailVerified: true }, testEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ admin: 'true', emailVerified: true }, testEnv), false);
+  // Email alone without configured/matching UID MUST fail closed even when emailVerified=true
+  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: true }, {}), false);
+  assert.equal(isAdminClaimOrBootstrap({ uid: 'wrong_uid', email: 'carlosescalonash@gmail.com', emailVerified: true }, testEnv), false);
+  // Exact permanent UID + exact email succeeds regardless of emailVerified
+  assert.equal(isAdminClaimOrBootstrap({ uid: 'uid_carlos_dom_1', email: 'carlosescalonash@gmail.com', emailVerified: false }, testEnv), true);
+  assert.equal(isAdminClaimOrBootstrap({ uid: 'uid_carlos_dom_1', email: 'CARLOSESCALONASH@GMAIL.COM', emailVerified: true }, testEnv), true);
 
   // 2) Static contract: Firestore & Storage share unified Custom Claim isAdmin()
   const rules = fs.readFileSync('firestore.rules', 'utf8');

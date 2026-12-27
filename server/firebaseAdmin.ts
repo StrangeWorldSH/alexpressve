@@ -502,6 +502,17 @@ export function getFirebaseAdmin(): {
   };
 }
 
+const FIREBASE_UID_RE = /^[a-zA-Z0-9_-]{6,128}$/;
+
+export const OFFICIAL_SUPER_ADMIN_ENV_MAP = Object.freeze({
+  'carlosescalonash@gmail.com': 'SUPER_ADMIN_UID_CARLOS',
+  'strangeworldsh@gmail.com': 'SUPER_ADMIN_UID_STRANGE',
+} as const);
+
+export function isValidFirebaseUid(uid: unknown): uid is string {
+  return typeof uid === 'string' && FIREBASE_UID_RE.test(uid.trim());
+}
+
 export function isDefaultSuperAdminEmail(email: string | null | undefined): boolean {
   if (typeof email !== 'string') return false;
   return DEFAULT_SUPER_ADMIN_EMAILS.includes(
@@ -509,33 +520,130 @@ export function isDefaultSuperAdminEmail(email: string | null | undefined): bool
   );
 }
 
-export function isAdminClaimOrBootstrap(claims: {
-  admin?: unknown;
-  email?: string;
-  emailVerified?: boolean;
-}): boolean {
-  if (claims.admin === true && claims.emailVerified === true) return true;
-  if (isDefaultSuperAdminEmail(claims.email) && claims.emailVerified === true) {
-    return true;
+/**
+ * Reads the server-configured permanent Firebase Auth UIDs for the two official
+ * super-admin accounts. Missing, empty, or malformed values resolve to null
+ * (fail-closed: email alone NEVER grants privileges).
+ */
+export function getAuthorizedSuperAdminUids(
+  env: Record<string, string | undefined> = process.env
+): Record<(typeof DEFAULT_SUPER_ADMIN_EMAILS)[number], string | null> {
+  const result = {} as Record<(typeof DEFAULT_SUPER_ADMIN_EMAILS)[number], string | null>;
+  for (const email of DEFAULT_SUPER_ADMIN_EMAILS) {
+    const envName = OFFICIAL_SUPER_ADMIN_ENV_MAP[email];
+    const raw = env[envName];
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    result[email] = isValidFirebaseUid(trimmed) ? trimmed : null;
   }
-  return false;
+  return result;
 }
 
-export function isSuperAdminClaimOrBootstrap(claims: {
-  admin?: unknown;
-  role?: unknown;
-  email?: string;
-  emailVerified?: boolean;
-}): boolean {
-  if (isDefaultSuperAdminEmail(claims.email) && claims.emailVerified === true) {
+export type OfficialSuperAdminCheckResult =
+  | 'matched'
+  | 'uid_not_configured'
+  | 'uid_mismatch'
+  | 'not_official';
+
+/**
+ * Strictly validates an official super-admin identity by pairing the exact
+ * email with its server-configured permanent Firebase Auth UID.
+ * Does NOT require `emailVerified`.
+ */
+export function diagnoseOfficialSuperAdmin(
+  uid: string | null | undefined,
+  email: string | null | undefined,
+  env: Record<string, string | undefined> = process.env
+): OfficialSuperAdminCheckResult {
+  const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const cleanUid = typeof uid === 'string' ? uid.trim() : '';
+  const configured = getAuthorizedSuperAdminUids(env);
+
+  if (isDefaultSuperAdminEmail(normalizedEmail)) {
+    const expectedUid = configured[normalizedEmail as (typeof DEFAULT_SUPER_ADMIN_EMAILS)[number]];
+    if (!expectedUid) return 'uid_not_configured';
+    if (!cleanUid || cleanUid !== expectedUid) return 'uid_mismatch';
+    return 'matched';
+  }
+
+  // Reverse check: reject if a caller uses a configured official UID with an unexpected email.
+  if (cleanUid) {
+    for (const officialEmail of DEFAULT_SUPER_ADMIN_EMAILS) {
+      if (configured[officialEmail] && configured[officialEmail] === cleanUid) {
+        return 'uid_mismatch';
+      }
+    }
+  }
+
+  return 'not_official';
+}
+
+export function isOfficialSuperAdminIdentity(
+  uid: string | null | undefined,
+  email: string | null | undefined,
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  return diagnoseOfficialSuperAdmin(uid, email, env) === 'matched';
+}
+
+export function isAdminClaimOrBootstrap(
+  claims: {
+    uid?: string;
+    admin?: unknown;
+    role?: unknown;
+    email?: string;
+    emailVerified?: boolean;
+    officialSuperAdmin?: unknown;
+    official_super_admin?: unknown;
+  },
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const diag = diagnoseOfficialSuperAdmin(claims.uid, claims.email, env);
+  if (diag === 'matched') {
+    // Official permanent UID + exact email: authorized as super_admin regardless of emailVerified.
     return true;
   }
-  if (
+  if (diag === 'uid_not_configured' || diag === 'uid_mismatch') {
+    // Fail closed: never allow email-only fallback or mismatched UID for official accounts.
+    return false;
+  }
+
+  // Block any forged or misassigned official_super_admin claim on a non-matching UID/email.
+  if (claims.officialSuperAdmin === true || claims.official_super_admin === true) {
+    return false;
+  }
+
+  // Regular administrators keep their existing authorization rule (verified email + admin claim).
+  return claims.admin === true && claims.emailVerified === true;
+}
+
+export function isSuperAdminClaimOrBootstrap(
+  claims: {
+    uid?: string;
+    admin?: unknown;
+    role?: unknown;
+    email?: string;
+    emailVerified?: boolean;
+    officialSuperAdmin?: unknown;
+    official_super_admin?: unknown;
+  },
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  const diag = diagnoseOfficialSuperAdmin(claims.uid, claims.email, env);
+  if (diag === 'matched') {
+    // Official permanent UID + exact email: permanent super_admin regardless of emailVerified.
+    return true;
+  }
+  if (diag === 'uid_not_configured' || diag === 'uid_mismatch') {
+    return false;
+  }
+
+  if (claims.officialSuperAdmin === true || claims.official_super_admin === true) {
+    return false;
+  }
+
+  return (
     claims.admin === true &&
     claims.emailVerified === true &&
     claims.role === 'super_admin'
-  ) {
-    return true;
-  }
-  return false;
+  );
 }

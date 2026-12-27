@@ -12,7 +12,12 @@ import {
 } from '../src/lib/commission.ts';
 import { isInsideVenezuela } from '../src/lib/venezuela.ts';
 import type { DeliveryConfig, DeliveryZoneTariff, StoreLocation } from '../src/types.ts';
-import { getFirebaseAdmin, isAdminClaimOrBootstrap, isFirebaseAdminReady } from './firebaseAdmin.ts';
+import {
+  getFirebaseAdmin,
+  isAdminClaimOrBootstrap,
+  isFirebaseAdminReady,
+  isSuperAdminClaimOrBootstrap,
+} from './firebaseAdmin.ts';
 
 export interface VerifiedTokenClaims {
   uid: string;
@@ -20,6 +25,7 @@ export interface VerifiedTokenClaims {
   emailVerified?: boolean;
   admin?: boolean;
   role?: string;
+  officialSuperAdmin?: boolean;
 }
 
 export interface AuthedRequest extends Request {
@@ -4725,7 +4731,7 @@ export function registerPhase2SecurityRoutes(deps: {
 
     try {
       if (isAdmin) {
-        verifiedRole = claims.role === 'super_admin' ? 'super_admin' : 'admin';
+        verifiedRole = isSuperAdminClaimOrBootstrap(claims) ? 'super_admin' : 'admin';
       } else {
         const merchantSnap = await db.collection('comercios_alexpress').doc(uid).get();
         if (merchantSnap.exists) {

@@ -2117,7 +2117,13 @@ export async function markAllNotificationsRead(ids: string[]): Promise<void> {
   await batch.commit().catch(() => undefined);
 }
 
-export type AdminAuthIssue = 'none' | 'unauthorized' | 'email_unverified' | 'claims_outdated';
+export type AdminAuthIssue =
+  | 'none'
+  | 'unauthorized'
+  | 'email_unverified'
+  | 'claims_outdated'
+  | 'uid_not_configured'
+  | 'uid_mismatch';
 
 export interface DetectedUserContext {
   uid: string;
@@ -2134,7 +2140,7 @@ export interface DetectedUserContext {
 export async function detectUserContext(user: User): Promise<DetectedUserContext> {
   const email = (user.email || '').trim().toLowerCase();
   const emailVerified = user.emailVerified === true;
-  const isDefaultSuperAdmin = isDefaultAdminEmail(email);
+  const isOfficialEmail = isDefaultAdminEmail(email);
 
   const [buyerSnap, merchantSnap, adminSnap, idTokenResult] = await withPromiseTimeout(
     Promise.all([
@@ -2160,7 +2166,9 @@ export async function detectUserContext(user: User): Promise<DetectedUserContext
 
   const claims = (idTokenResult?.claims || {}) as Record<string, unknown>;
   const claimAdmin = claims.admin === true;
-  const claimRole = claims.role === 'super_admin' ? 'super_admin' : claims.role === 'admin' ? 'admin' : null;
+  const claimRole =
+    claims.role === 'super_admin' ? 'super_admin' : claims.role === 'admin' ? 'admin' : null;
+  const claimOfficialSuperAdmin = claims.official_super_admin === true;
   const docData = adminSnap?.exists() ? (adminSnap.data() as Record<string, unknown>) : null;
   const docActiveAdmin =
     docData?.activo === true && (docData.rol === 'admin' || docData.rol === 'super_admin');
@@ -2171,21 +2179,24 @@ export async function detectUserContext(user: User): Promise<DetectedUserContext
   let adminAuthIssue: AdminAuthIssue = 'unauthorized';
   const adminName = docName || user.displayName || merchant?.sellerName || buyer?.fullName || email;
 
-  if (isDefaultSuperAdmin && emailVerified) {
+  if (claimAdmin && claimRole === 'super_admin' && claimOfficialSuperAdmin) {
+    // Official super admin verified by Admin-SDK-signed Custom Claim bound to permanent UID.
+    // Does NOT require emailVerified. Backend still re-verifies UID + email match on every request.
     isAdmin = true;
     adminRole = 'super_admin';
     adminAuthIssue = 'none';
-  } else if (claimAdmin && emailVerified) {
+  } else if (claimAdmin && !isOfficialEmail && emailVerified) {
+    // Regular administrators keep their existing authorization rule (verified email + admin claim).
     isAdmin = true;
     adminRole = claimRole || (docData?.rol === 'super_admin' ? 'super_admin' : 'admin');
     adminAuthIssue = 'none';
-  } else if ((isDefaultSuperAdmin || claimAdmin || docActiveAdmin) && !emailVerified) {
+  } else if (claimAdmin && !isOfficialEmail && !emailVerified) {
     isAdmin = false;
     adminRole = null;
     adminAuthIssue = 'email_unverified';
-  } else if (docActiveAdmin && !claimAdmin) {
-    // Do NOT grant admin privileges from a mutable Firestore doc alone.
-    // Surface an explicit diagnostic so the operator knows Custom Claims need syncing.
+  } else if (isOfficialEmail || docActiveAdmin) {
+    // Never grant privileges from email string or mutable Firestore doc alone.
+    // Backend verifies permanent UID and reports exact diagnostic if claims aren't synced yet.
     isAdmin = false;
     adminRole = null;
     adminAuthIssue = 'claims_outdated';
@@ -6433,6 +6444,8 @@ export async function verifyOrBindAdminDevice(params: {
         'ADMIN_UNAUTHORIZED',
         'ADMIN_EMAIL_UNVERIFIED',
         'ADMIN_CLAIMS_OUTDATED',
+        'ADMIN_UID_NOT_CONFIGURED',
+        'ADMIN_UID_MISMATCH',
         'TEMPORARY_FIREBASE_ERROR',
       ]);
       if (payloadCode && structuredCodes.has(payloadCode)) {
@@ -6502,13 +6515,8 @@ export async function verifyOrBindAdminDevice(params: {
     handleFirestoreError(err, OperationType.GET, lockPath);
   }
   const nowIso = new Date().toISOString().slice(0, 50);
-  const isDefaultSuper = isDefaultAdminEmail(params.email);
   const resolvedName = (
-    params.name && params.name.trim().length >= 2
-      ? params.name.trim()
-      : isDefaultSuper
-        ? 'Super Admin'
-        : 'Administrador'
+    params.name && params.name.trim().length >= 2 ? params.name.trim() : 'Administrador'
   ).slice(0, 100);
   const resolvedEmail = params.email.toLowerCase().slice(0, 150) || 'admin@alexpressve.com';
 
@@ -6540,8 +6548,8 @@ export async function verifyOrBindAdminDevice(params: {
         usedDevices: existingDevices.length,
         devices: existingDevices,
         revokedDevices,
-        canRecover: isDefaultSuper,
-        isSuperAdmin: isDefaultSuper,
+        canRecover: false,
+        isSuperAdmin: false,
         boundAdminEmail: storedEmail,
         boundDeviceId: deviceId,
         boundDeviceName: cleanDeviceName,
@@ -6813,26 +6821,15 @@ export async function recoverRevokeAdminDevice(params: {
   });
 }
 
-export async function pingAdminOnline(uid: string, email: string, name: string): Promise<void> {
+export async function pingAdminOnline(uid: string, _email: string, _name: string): Promise<void> {
   try {
     const ref = doc(db, COLLECTIONS.ADMINS, uid);
     const snap = await getDoc(ref);
     const nowIso = new Date().toISOString();
+    // Never attempt to self-create admins_alexpress/{uid} from the client; only update heartbeat on existing docs.
     if (snap.exists()) {
       await updateDoc(ref, {
         ultimo_ping_at: nowIso,
-        updated_at: serverTimestamp(),
-      });
-    } else if (isDefaultAdminEmail(email)) {
-      const isSuperAdmin = isDefaultAdminEmail(email);
-      await setDoc(ref, {
-        uid,
-        email,
-        nombre: name || (isSuperAdmin ? 'Super Admin' : 'Administrador'),
-        rol: isSuperAdmin ? 'super_admin' : 'admin',
-        activo: true,
-        ultimo_ping_at: nowIso,
-        created_at: serverTimestamp(),
         updated_at: serverTimestamp(),
       });
     }

@@ -560,44 +560,65 @@ test('admin role spoofing via admins_alexpress doc or es_administrador flag fail
   await assertFails(getDoc(doc(spoofDb, 'compradores_alexpress', 'buyer_a')));
   await assertFails(deleteDoc(doc(spoofDb, 'rifas_alexpress', 'raffle_a')));
 
-  // Unverified bootstrap email must FAIL
-  const unverifiedBootstrap = testEnv
-    .authenticatedContext('boot_1', {
-      email: 'carlosescalonash@gmail.com',
-      email_verified: false,
-    })
-    .firestore();
-  await assertFails(getDoc(doc(unverifiedBootstrap, 'compradores_alexpress', 'buyer_a')));
-
-  // Verified bootstrap email MUST SUCCEED
-  const verifiedBootstrap = testEnv
+  // Email-only tokens MUST FAIL even when email_verified is true (no email-based bypass)
+  const emailOnlyCarlos = testEnv
     .authenticatedContext('boot_1', {
       email: 'carlosescalonash@gmail.com',
       email_verified: true,
     })
     .firestore();
-  await assertSucceeds(getDoc(doc(verifiedBootstrap, 'compradores_alexpress', 'buyer_a')));
-
-  // Second default administrator is allowed only with a verified email.
-  const unverifiedSecondDefaultAdmin = testEnv.authenticatedContext('default_admin_unverified', {
-    email: 'strangeworldsh@gmail.com', email_verified: false,
-  }).firestore();
-  await assertFails(getDoc(doc(unverifiedSecondDefaultAdmin, 'compradores_alexpress', 'buyer_a')));
-  const verifiedSecondDefaultAdmin = testEnv.authenticatedContext('default_admin_verified', {
-    email: 'strangeworldsh@gmail.com', email_verified: true,
-  }).firestore();
-  await assertSucceeds(getDoc(doc(verifiedSecondDefaultAdmin, 'compradores_alexpress', 'buyer_a')));
-  await assertSucceeds(setDoc(doc(verifiedSecondDefaultAdmin, 'admins_alexpress', 'default_admin_verified'), {
-    uid: 'default_admin_verified',
-    email: 'strangeworldsh@gmail.com',
-    nombre: 'Super Administrador',
+  await assertFails(getDoc(doc(emailOnlyCarlos, 'compradores_alexpress', 'buyer_a')));
+  await assertFails(setDoc(doc(emailOnlyCarlos, 'admins_alexpress', 'boot_1'), {
+    uid: 'boot_1',
+    email: 'carlosescalonash@gmail.com',
+    nombre: 'Intento Email',
     rol: 'super_admin',
     activo: true,
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
   }));
-  await assertFails(setDoc(doc(unverifiedSecondDefaultAdmin, 'admins_alexpress', 'default_admin_unverified'), {
-    uid: 'default_admin_unverified',
+
+  const emailOnlyStrange = testEnv
+    .authenticatedContext('default_admin_email_only', {
+      email: 'strangeworldsh@gmail.com',
+      email_verified: true,
+    })
+    .firestore();
+  await assertFails(getDoc(doc(emailOnlyStrange, 'compradores_alexpress', 'buyer_a')));
+  await assertFails(setDoc(doc(emailOnlyStrange, 'admins_alexpress', 'default_admin_email_only'), {
+    uid: 'default_admin_email_only',
+    email: 'strangeworldsh@gmail.com',
+    nombre: 'Intento Email',
+    rol: 'super_admin',
+    activo: true,
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  }));
+
+  // Signed official_super_admin Custom Claim SUCCEEDS even with email_verified: false
+  const officialCarlosUnverified = testEnv
+    .authenticatedContext('official_carlos_uid', {
+      email: 'carlosescalonash@gmail.com',
+      email_verified: false,
+      admin: true,
+      role: 'super_admin',
+      official_super_admin: true,
+    })
+    .firestore();
+  await assertSucceeds(getDoc(doc(officialCarlosUnverified, 'compradores_alexpress', 'buyer_a')));
+
+  const officialStrangeUnverified = testEnv
+    .authenticatedContext('official_strange_uid', {
+      email: 'strangeworldsh@gmail.com',
+      email_verified: false,
+      admin: true,
+      role: 'super_admin',
+      official_super_admin: true,
+    })
+    .firestore();
+  await assertSucceeds(getDoc(doc(officialStrangeUnverified, 'compradores_alexpress', 'buyer_a')));
+  await assertSucceeds(setDoc(doc(officialStrangeUnverified, 'admins_alexpress', 'official_strange_uid'), {
+    uid: 'official_strange_uid',
     email: 'strangeworldsh@gmail.com',
     nombre: 'Super Administrador',
     rol: 'super_admin',
@@ -1414,12 +1435,15 @@ test('active cleanup lease blocks concurrent writes on soporte_chats, tickets_so
 
 
  
-test('verified default admin can bind up to seven console devices, but not eight', async (t) => {
+test('official super admin can bind up to seven console devices without email_verified, but not eight', async (t) => {
   if (skipIfNoEmulator(t)) return;
   const adminUid = 'default_admin_device_limit';
   const adminDb = testEnv.authenticatedContext(adminUid, {
     email: 'strangeworldsh@gmail.com',
-    email_verified: true,
+    email_verified: false,
+    admin: true,
+    role: 'super_admin',
+    official_super_admin: true,
   }).firestore();
   const ref = doc(adminDb, 'administradores', adminUid);
   const device = (n: number) => ({

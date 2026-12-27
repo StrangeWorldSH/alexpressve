@@ -776,6 +776,9 @@ function makeTokenAuthorizer(
       },
       bootstrapSuperAdminEmail: TEST_BOOTSTRAP_ADMIN_EMAIL,
       isFirestoreSuperAdmin: Boolean(claims.isFirestoreSuperAdmin),
+      authorizedSuperAdminUids: {
+        [TEST_BOOTSTRAP_ADMIN_EMAIL]: 'super_1',
+      },
     });
   };
 }

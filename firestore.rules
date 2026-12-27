@@ -17,21 +17,18 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    function isBootstrapSuperAdmin() {
+    // Official super administrators authorized strictly by Admin-SDK-signed Custom Claims
+    // (bound to permanent Firebase Auth UIDs via sync-admin-claims.mjs). Never depends on email_verified
+    // or mutable client/Firestore fields.
+    function isOfficialSuperAdmin() {
       return isSignedIn()
-        && request.auth.token.get('email', '') == 'carlosescalonash@gmail.com'
-        && request.auth.token.get('email_verified', false) == true;
-    }
-
-    function isDefaultAdminEmail() {
-      return isSignedIn()
-        && request.auth.token.get('email_verified', false) == true
-        && request.auth.token.get('email', '') in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com'];
+        && request.auth.token.get('admin', false) == true
+        && request.auth.token.get('role', '') == 'super_admin'
+        && request.auth.token.get('official_super_admin', false) == true;
     }
 
     function isAdmin() {
-      return isBootstrapSuperAdmin()
-        || isDefaultAdminEmail()
+      return isOfficialSuperAdmin()
         || (
           isSignedIn()
           && request.auth.token.get('admin', false) == true
@@ -40,8 +37,7 @@ service cloud.firestore {
     }
 
     function isSuperAdmin() {
-      return isBootstrapSuperAdmin()
-        || isDefaultAdminEmail()
+      return isOfficialSuperAdmin()
         || (
           isSignedIn()
           && request.auth.token.get('admin', false) == true
@@ -1015,15 +1011,7 @@ service cloud.firestore {
     match /admins_alexpress/{uid} {
       allow get: if isOwner(uid) || isAdmin();
       allow list: if isAdmin();
-      allow create: if (
-          isSuperAdmin()
-          || (
-            isOwner(uid)
-            && isDefaultAdminEmail()
-            && request.auth.token.get('email', '') == incoming().email
-            && incoming().rol in ['admin', 'super_admin']
-          )
-        )
+      allow create: if isSuperAdmin()
         && isValidId(uid)
         && isValidAdminDoc(incoming(), uid)
         && incoming().created_at == request.time

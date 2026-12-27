@@ -1011,11 +1011,14 @@ test('Rules lock unauthorized direct writes, prevent receipt/proof overwrite or 
   assert.ok(compSlice.includes('resource == null') && compSlice.includes('allow update, delete: if false;'));
   assert.ok(entSlice.includes('resource == null') && entSlice.includes('allow update, delete: if false;'));
 
-  // Fake/unverified admin claims MUST be rejected (bootstrap email requires emailVerified: true)
-  assert.equal(isAdminClaimOrBootstrap({ email: 'attacker@example.com' }), false);
-  assert.equal(isAdminClaimOrBootstrap({ email: 'attacker@example.com', admin: 'true' }), false);
-  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: false }), false);
-  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: true }), true);
+  // Fake/unverified/email-only admin claims MUST be rejected; official super-admin requires matching permanent UID (no emailVerified needed)
+  const testSuperEnv = { SUPER_ADMIN_UID_CARLOS: 'uid_carlos_phase2' };
+  assert.equal(isAdminClaimOrBootstrap({ email: 'attacker@example.com' }, testSuperEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ email: 'attacker@example.com', admin: 'true' }, testSuperEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: true }, {}), false);
+  assert.equal(isAdminClaimOrBootstrap({ uid: 'wrong_uid', email: 'carlosescalonash@gmail.com', emailVerified: true }, testSuperEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ uid: 'uid_carlos_phase2', email: 'carlosescalonash@gmail.com', emailVerified: false }, testSuperEnv), true);
+  assert.equal(isAdminClaimOrBootstrap({ uid: 'uid_carlos_phase2', email: 'carlosescalonash@gmail.com', emailVerified: true }, testSuperEnv), true);
 
   // Missing Firebase Admin readiness conditions MUST fail closed
   const fakeApp = { options: { projectId: 'marketplaceomnicanal' } } as never;
@@ -1092,18 +1095,22 @@ test('Rules lock unauthorized direct writes, prevent receipt/proof overwrite or 
 test('Final phase: emailVerified admin enforcement, strict Firestore rules locks, strict currency/date/linkage financial checks, concurrent refunds, and atomic merchant admin endpoints', async () => {
   const VALID_RECEIPT_URL = 'https://firebasestorage.googleapis.com/v0/b/marketplaceomnicanal.appspot.com/o/comprobantes%2Freceipt.png?alt=media';
 
-  // 1) Admin claim verification strictly requires emailVerified === true everywhere
-  assert.equal(isAdminClaimOrBootstrap({ admin: true }), false);
-  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: false }), false);
-  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: true }), true);
-  assert.equal(isAdminClaimOrBootstrap({ admin: 'true', emailVerified: true }), false);
-  assert.equal(isAdminClaimOrBootstrap({ role: 'admin', emailVerified: true } as never), false);
-  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: false }), false);
-  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: true }), true);
+  // 1) Regular admin claim verification still requires emailVerified === true; official super admins require permanent UID (no emailVerified needed)
+  const testSuperEnv = { SUPER_ADMIN_UID_CARLOS: 'admin_u5' };
+  const testUidMap = { 'carlosescalonash@gmail.com': 'admin_u5' };
+  assert.equal(isAdminClaimOrBootstrap({ admin: true }, testSuperEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: false }, testSuperEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: true }, testSuperEnv), true);
+  assert.equal(isAdminClaimOrBootstrap({ admin: 'true', emailVerified: true }, testSuperEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ role: 'admin', emailVerified: true } as never, testSuperEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ uid: 'wrong_uid', email: 'carlosescalonash@gmail.com', emailVerified: true }, testSuperEnv), false);
+  assert.equal(isAdminClaimOrBootstrap({ uid: 'admin_u5', email: 'carlosescalonash@gmail.com', emailVerified: false }, testSuperEnv), true);
+  assert.equal(isAdminClaimOrBootstrap({ uid: 'admin_u5', email: 'carlosescalonash@gmail.com', emailVerified: true }, testSuperEnv), true);
 
   const rUnverifiedAdmin = resolveVerifiedAdminFromClaims({
     claims: { uid: 'admin_u1', email: 'admin@test.com', emailVerified: false, admin: true },
     bootstrapSuperAdminEmail: 'carlosescalonash@gmail.com',
+    authorizedSuperAdminUids: testUidMap,
   });
   assert.equal(rUnverifiedAdmin.ok, false);
   if (!rUnverifiedAdmin.ok) assert.equal(rUnverifiedAdmin.httpStatus, 403);
@@ -1112,6 +1119,7 @@ test('Final phase: emailVerified admin enforcement, strict Firestore rules locks
     resolveVerifiedAdminFromClaims({
       claims: { uid: 'admin_u2', email: 'admin@test.com', emailVerified: true, admin: true },
       bootstrapSuperAdminEmail: 'carlosescalonash@gmail.com',
+      authorizedSuperAdminUids: testUidMap,
     }).ok,
     true
   );
@@ -1119,49 +1127,49 @@ test('Final phase: emailVerified admin enforcement, strict Firestore rules locks
   const rStringAdmin = resolveVerifiedAdminFromClaims({
     claims: { uid: 'admin_u3', email: 'admin@test.com', emailVerified: true, admin: 'true' },
     bootstrapSuperAdminEmail: 'carlosescalonash@gmail.com',
+    authorizedSuperAdminUids: testUidMap,
   });
   assert.equal(rStringAdmin.ok, false);
   if (!rStringAdmin.ok) assert.equal(rStringAdmin.httpStatus, 403);
 
-  const rUnverifiedBootstrap = resolveVerifiedAdminFromClaims({
-    claims: { uid: 'admin_u4', email: 'carlosescalonash@gmail.com', emailVerified: false },
+  const rMismatchedOfficialUid = resolveVerifiedAdminFromClaims({
+    claims: { uid: 'admin_u4', email: 'carlosescalonash@gmail.com', emailVerified: true },
     bootstrapSuperAdminEmail: 'carlosescalonash@gmail.com',
+    authorizedSuperAdminUids: testUidMap,
   });
-  assert.equal(rUnverifiedBootstrap.ok, false);
-  if (!rUnverifiedBootstrap.ok) assert.equal(rUnverifiedBootstrap.httpStatus, 403);
+  assert.equal(rMismatchedOfficialUid.ok, false);
+  if (!rMismatchedOfficialUid.ok) assert.equal(rMismatchedOfficialUid.httpStatus, 403);
 
   assert.equal(
     resolveVerifiedAdminFromClaims({
-      claims: { uid: 'admin_u5', email: 'carlosescalonash@gmail.com', emailVerified: true },
+      claims: { uid: 'admin_u5', email: 'carlosescalonash@gmail.com', emailVerified: false },
       bootstrapSuperAdminEmail: 'carlosescalonash@gmail.com',
+      authorizedSuperAdminUids: testUidMap,
     }).ok,
     true
   );
 
-  // 2) Rules contract: email_verified required, NO isAdmin() update on comercios_alexpress/tiendas_publicas/solicitudes_cuentas/verificaciones_rif_comercios, console.txt synced
+  // 2) Rules contract: signed official_super_admin claim (no email_verified required), email_verified required for regular admins, NO email-only bypass, console.txt synced
   const rules = fs.readFileSync('firestore.rules', 'utf8');
   const consoleTxt = fs.readFileSync('console.txt', 'utf8');
   const storageRules = fs.readFileSync('storage.rules', 'utf8');
   assert.equal(rules, consoleTxt, 'firestore.rules and console.txt must match byte-for-byte');
-  const bootstrapAdminRule = rules.match(/function isBootstrapSuperAdmin\(\)\s*\{([\s\S]*?)\n\s*\}/);
-  assert.ok(bootstrapAdminRule, 'firestore.rules must define isBootstrapSuperAdmin()');
+  const officialAdminRule = rules.match(/function isOfficialSuperAdmin\(\)\s*\{([\s\S]*?)\n\s*\}/);
+  assert.ok(officialAdminRule, 'firestore.rules must define isOfficialSuperAdmin()');
   assert.ok(
-    bootstrapAdminRule[1].includes("request.auth.token.get('email', '') == 'carlosescalonash@gmail.com'") &&
-      bootstrapAdminRule[1].includes("request.auth.token.get('email_verified', false) == true"),
-    'Firestore bootstrap super-admin must require the exact email and verified email using safe get() reads'
+    officialAdminRule[1].includes("request.auth.token.get('admin', false) == true") &&
+      officialAdminRule[1].includes("request.auth.token.get('role', '') == 'super_admin'") &&
+      officialAdminRule[1].includes("request.auth.token.get('official_super_admin', false) == true"),
+    'Firestore official super-admin must require signed admin + super_admin + official_super_admin claims'
   );
 
   const adminRule = rules.match(/function isAdmin\(\)\s*\{([\s\S]*?)\n\s*\}/);
   assert.ok(adminRule, 'firestore.rules must define isAdmin()');
   assert.ok(
-    adminRule[1].includes('isBootstrapSuperAdmin()') &&
+    adminRule[1].includes('isOfficialSuperAdmin()') &&
       adminRule[1].includes("request.auth.token.get('admin', false) == true") &&
       adminRule[1].includes("request.auth.token.get('email_verified', false) == true"),
-    'Firestore admin access must require either the verified bootstrap admin or a true admin claim with verified email'
-  );
-  assert.ok(
-    rules.includes("request.auth.token.get('email', '') == 'carlosescalonash@gmail.com'"),
-    'firestore.rules must safely read bootstrap email via get()'
+    'Firestore admin access must require either signed official super-admin claim or a true admin claim with verified email'
   );
   assert.equal(
     rules.includes('request.auth.token.email '),

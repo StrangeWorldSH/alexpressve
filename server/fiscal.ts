@@ -651,9 +651,13 @@ export function resolveVerifiedAdminFromClaims(params: {
     email?: string;
     emailVerified?: boolean;
     admin?: unknown;
+    role?: unknown;
+    officialSuperAdmin?: unknown;
+    official_super_admin?: unknown;
   } | null;
   bootstrapSuperAdminEmail: string;
   isFirestoreSuperAdmin?: boolean;
+  authorizedSuperAdminUids?: Record<string, string | null | undefined>;
 }): AdminAuthResult {
   const claims = params.claims;
   const uid = String(claims?.uid || '').trim();
@@ -666,13 +670,65 @@ export function resolveVerifiedAdminFromClaims(params: {
   }
   const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : '';
   const isEmailVerified = claims.emailVerified === true;
-  const isBootstrapSuperAdmin =
-    Boolean(email) &&
-    email === params.bootstrapSuperAdminEmail.trim().toLowerCase() &&
-    isEmailVerified;
-  const hasAdminClaim = claims.admin === true && isEmailVerified;
+  const officialEmails = new Set([
+    params.bootstrapSuperAdminEmail.trim().toLowerCase(),
+    'carlosescalonash@gmail.com',
+    'strangeworldsh@gmail.com',
+  ]);
+  const isOfficialEmail = Boolean(email) && officialEmails.has(email);
+  const authorizedMap = params.authorizedSuperAdminUids || {};
+  const expectedUidRaw = isOfficialEmail ? authorizedMap[email] : undefined;
+  const expectedUid = typeof expectedUidRaw === 'string' ? expectedUidRaw.trim() : '';
 
-  if (!hasAdminClaim && !isBootstrapSuperAdmin) {
+  if (isOfficialEmail) {
+    if (!expectedUid) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        reason:
+          'El UID permanente de la cuenta Super Admin oficial no está configurado en el servidor (acceso bloqueado por seguridad).',
+      };
+    }
+    if (uid !== expectedUid) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        reason: 'El UID de la sesión no coincide con el UID permanente autorizado para esta cuenta Super Admin.',
+      };
+    }
+    // Official permanent UID + exact email: authorized as super_admin regardless of emailVerified.
+    return {
+      ok: true,
+      uid,
+      email: email || `${uid}@admin.local`,
+      role: 'super_admin',
+      verifiedBy: 'firebase_id_token_bootstrap_email',
+    };
+  }
+
+  // Reverse check: reject any unexpected email trying to use a configured official UID.
+  for (const officialEmail of officialEmails) {
+    const mapped = typeof authorizedMap[officialEmail] === 'string' ? authorizedMap[officialEmail]!.trim() : '';
+    if (mapped && mapped === uid) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        reason: 'El correo del token no coincide con el correo asociado a este UID Super Admin autorizado.',
+      };
+    }
+  }
+
+  // Reject spoofed/unmatched official_super_admin claim on non-official identities.
+  if (claims.officialSuperAdmin === true || claims.official_super_admin === true) {
+    return {
+      ok: false,
+      httpStatus: 403,
+      reason: 'Claim official_super_admin no válido para esta identidad.',
+    };
+  }
+
+  const hasAdminClaim = claims.admin === true && isEmailVerified;
+  if (!hasAdminClaim) {
     return {
       ok: false,
       httpStatus: 403,
@@ -687,10 +743,8 @@ export function resolveVerifiedAdminFromClaims(params: {
     ok: true,
     uid,
     email: email || undefined,
-    role: isBootstrapSuperAdmin || params.isFirestoreSuperAdmin ? 'super_admin' : 'admin',
-    verifiedBy: isBootstrapSuperAdmin
-      ? 'firebase_id_token_bootstrap_email'
-      : 'firebase_id_token_custom_claim',
+    role: params.isFirestoreSuperAdmin || claims.role === 'super_admin' ? 'super_admin' : 'admin',
+    verifiedBy: 'firebase_id_token_custom_claim',
   };
 }
 
