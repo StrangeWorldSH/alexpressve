@@ -6350,7 +6350,7 @@ export async function verifyOrBindAdminDevice(params: {
         devices: existingDevices,
         boundAdminEmail: storedEmail,
         boundDeviceId: first?.id || '',
-        boundDeviceName: first?.name || 'Dispositivos autorizados (3/3)',
+        boundDeviceName: first?.name || 'Dispositivos autorizados (7/7)',
         boundIp: first?.ip || 'static-client',
         currentIp: 'static-client',
         boundAt: first?.boundAt || '',
