@@ -480,9 +480,10 @@ export async function executeRecordPinFailureTransaction(
 
     let alertCreated = false;
     if (alertRef && alertSnap && !alertSnap.exists) {
-      const details = 'Se registraron ' + nextCount + ' intentos fallidos de PIN en una ventana de 10 minutos.';
+      const details = 'El cliente autenticado reportó ' + nextCount + ' fallos de PIN en 10 minutos; el reporte no se verifica de forma independiente.';
       tx.set(alertRef, {
         tipo: 'pin_fallido',
+        origen_evento: 'reporte_cliente_autenticado_no_verificado',
         usuario_uid: uid,
         usuario_email: String(params.email || '').slice(0, 150),
         usuario_nombre: 'Usuario',
@@ -501,11 +502,11 @@ export async function executeRecordPinFailureTransaction(
         action: 'ALERTA_ANTIFRAUDE_GENERADA',
         targetType: 'alertas_antifraude',
         targetId: alertRef.id,
-        details: 'Alerta automática por intentos fallidos de PIN del usuario ' + uid + '.',
+        details: 'Alerta basada en reportes de fallos de PIN no verificados independientemente para el usuario ' + uid + '.',
       });
       alertCreated = true;
     } else if (alertRef && alertSnap?.exists) {
-      const details = 'Se registraron ' + nextCount + ' intentos fallidos de PIN en una ventana de 10 minutos.';
+      const details = 'El cliente autenticado reportó ' + nextCount + ' fallos de PIN en 10 minutos; el reporte no se verifica de forma independiente.';
       const update: Record<string, unknown> = {
         intentos: nextCount,
         detalles: details,
