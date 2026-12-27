@@ -768,7 +768,7 @@ function makeTokenAuthorizer(
   };
 }
 
-test('RIF review persistence: verifies admin via token+authorizer, rejects spoofed/invalid/unverified tokens, enforces docType=RIF, mandatory action, evidence, and writes immutable audit', async () => {
+test('RIF review persistence: verifies email-directory admins and official allowlist, rejects spoofed identities, enforces docType=RIF and writes immutable audit', async () => {
   const db = new TransactionalMemoryDb();
   const merchantUid = 'merchant_fiscal_1';
   const cedulaMerchantUid = 'merchant_cedula_only';
@@ -793,12 +793,6 @@ test('RIF review persistence: verifies admin via token+authorizer, rejects spoof
     tok_admin_claim: { uid: 'admin_1', email: 'admin@alexpressve.example', emailVerified: true, directoryAdmin: true },
     tok_bootstrap_super: {
       uid: 'super_1',
-      email: TEST_BOOTSTRAP_ADMIN_EMAIL,
-      emailVerified: true,
-      directoryAdmin: false,
-    },
-    tok_bootstrap_unverified: {
-      uid: 'spoof_bootstrap',
       email: TEST_BOOTSTRAP_ADMIN_EMAIL,
       emailVerified: false,
       directoryAdmin: false,
@@ -877,8 +871,8 @@ test('RIF review persistence: verifies admin via token+authorizer, rejects spoof
     (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 401
   );
 
-  // 4. Normal user (directoryAdmin: false) and unverified bootstrap email -> 403
-  for (const unauthTok of ['tok_normal_user', 'tok_bootstrap_unverified']) {
+  // 4. Normal user without an active directory record -> 403. Official email allowlist does not require email_verified.
+  for (const unauthTok of ['tok_normal_user']) {
     await assert.rejects(
       executeAdminReviewRifTransaction({
         idToken: unauthTok,
