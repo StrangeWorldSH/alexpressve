@@ -4374,6 +4374,10 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     primaryDeviceLock?.devices && primaryDeviceLock.devices.length > 0
                       ? primaryDeviceLock.devices
                       : deviceLockInfo?.devices || [];
+                  const myRevoked =
+                    primaryDeviceLock?.revokedDevices && primaryDeviceLock.revokedDevices.length > 0
+                      ? primaryDeviceLock.revokedDevices
+                      : deviceLockInfo?.revokedDevices || [];
                   const maxDev = primaryDeviceLock?.maxDevices || deviceLockInfo?.maxDevices || 7;
                   return (
                     <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs space-y-2">
@@ -4400,17 +4404,33 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                                 className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl bg-white border border-emerald-200/80"
                               >
                                 <div className="min-w-0">
-                                  <p className="font-bold text-slate-900">
-                                    #{idx + 1} · {dev.name}
+                                  <p className="font-bold text-slate-900 flex flex-wrap items-center gap-1.5">
+                                    <span>
+                                      #{idx + 1} · {dev.name}
+                                    </span>
                                     {isCurrent && (
-                                      <span className="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[10px] font-bold">
+                                      <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 text-[10px] font-bold">
                                         Equipo actual
+                                      </span>
+                                    )}
+                                    {dev.status && (
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                          dev.status === 'activo'
+                                            ? 'bg-sky-50 text-sky-800 border border-sky-200'
+                                            : 'bg-amber-50 text-amber-800 border border-amber-200'
+                                        }`}
+                                      >
+                                        {dev.status}
                                       </span>
                                     )}
                                   </p>
                                   <p className="font-mono text-[11px] text-slate-600">
                                     IP: {dev.lastAccessIp || dev.ip} · Vinculado:{' '}
                                     {dev.boundAt ? new Date(dev.boundAt).toLocaleString('es-VE') : '—'}
+                                    {dev.lastPingAt
+                                      ? ` · Últ. actividad: ${new Date(dev.lastPingAt).toLocaleDateString('es-VE')}`
+                                      : ''}
                                   </p>
                                 </div>
                                 {!isCurrent && myDevices.length > 1 && (
@@ -4442,6 +4462,27 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                               </div>
                             );
                           })}
+                        </div>
+                      )}
+                      {myRevoked.length > 0 && (
+                        <div className="pt-2 border-t border-emerald-200/80 space-y-1">
+                          <p className="font-bold text-[11px] text-slate-800">
+                            Dispositivos revocados recientes ({myRevoked.length})
+                          </p>
+                          <div className="space-y-1">
+                            {myRevoked.slice(0, 5).map((rev) => (
+                              <p
+                                key={rev.id}
+                                className="font-mono text-[10px] text-slate-600 bg-white/80 px-2 py-1 rounded-lg border border-slate-200"
+                              >
+                                {rev.name} · Revocado{' '}
+                                {rev.revokedAt
+                                  ? new Date(rev.revokedAt).toLocaleString('es-VE')
+                                  : '—'}{' '}
+                                {rev.revokedByEmail ? `por ${rev.revokedByEmail}` : ''}
+                              </p>
+                            ))}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -4514,6 +4555,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       deviceRec?.devices && deviceRec.devices.length > 0
                         ? deviceRec.devices
                         : a.authorizedDevices || [];
+                    const maxDev = deviceRec?.maxDevices || deviceLockInfo?.maxDevices || 7;
                     return (
                       <div key={a.uid} className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
                         <div className="flex items-center justify-between gap-2">
@@ -4524,11 +4566,11 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             <p className="text-slate-500">{a.email} · UID: {a.uid}</p>
                             {devices.length > 0 ? (
                               <p className="text-[11px] font-mono text-emerald-800 mt-0.5">
-                                Dispositivos autorizados: {devices.length}/7
+                                Dispositivos autorizados: {devices.length}/{maxDev}
                               </p>
                             ) : (
                               <p className="text-[11px] text-amber-700 mt-0.5">
-                                Pendiente de vincular dispositivos al entrar a la consola (máx. 7).
+                                Pendiente de vincular dispositivos al entrar a la consola (máx. {maxDev}).
                               </p>
                             )}
                           </div>
@@ -4556,7 +4598,10 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                                 key={d.id}
                                 className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white border border-slate-200 font-mono text-[10px] text-slate-700"
                               >
-                                <span>{d.name} ({d.lastAccessIp || d.ip})</span>
+                                <span>
+                                  {d.name} ({d.lastAccessIp || d.ip})
+                                  {d.status ? ` · ${d.status}` : ''}
+                                </span>
                                 {adminRole === 'super_admin' && devices.length > 1 && !(a.uid === adminUid && d.id === currentDeviceId) && (
                                   <button
                                     type="button"

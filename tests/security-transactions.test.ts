@@ -819,7 +819,7 @@ test('Scenario 10: Admin claims planner detects stale/orphaned claims and preser
   assert.equal(bootAction?.shouldBeAdmin, true);
 
   const defaultAdminAction = result.actions.find((a) => a.uid === 'uDefaultAdmin');
-  assert.equal(defaultAdminAction?.nextRole, 'admin');
+  assert.equal(defaultAdminAction?.nextRole, 'super_admin');
   assert.equal(defaultAdminAction?.shouldBeAdmin, true);
 
   const unverifiedDefaultAction = result.actions.find((a) => a.uid === 'uUnverifiedDefault');

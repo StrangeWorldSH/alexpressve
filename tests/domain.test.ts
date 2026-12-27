@@ -427,7 +427,8 @@ test('Admin up-to-7 device limit is enforced in Firestore rules, server API, App
 
   const appCode = fs.readFileSync('src/App.tsx', 'utf8');
   assert.equal(appCode.includes('verifyOrBindAdminDevice'), true);
-  assert.equal(appCode.includes("adminDeviceLock.status === 'blocked'"), true);
+  assert.equal(appCode.includes("adminDeviceLock.status !== 'allowed'"), true);
+  assert.equal(appCode.includes("limit_reached"), true);
 
   const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
   assert.equal(adminCode.includes('revokeAdminAuthorizedDevice'), true);

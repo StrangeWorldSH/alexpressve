@@ -15,8 +15,22 @@ import {
   BOOTSTRAP_SUPER_ADMIN_EMAIL,
   getFirebaseAdmin,
   isAdminClaimOrBootstrap,
+  isDefaultSuperAdminEmail,
   isFirebaseAdminReady,
+  isSuperAdminClaimOrBootstrap,
 } from './server/firebaseAdmin.ts';
+import {
+  applyAdminDeviceRevocation,
+  deduplicateAdminDevices,
+  deduplicateRevokedDevices,
+  isValidAdminDeviceId,
+  resolveAdminDeviceDecision,
+  toClientAdminDeviceEntries,
+  toClientAdminRevokedDeviceEntries,
+  type AdminDeviceEntryRecord,
+  type AdminDeviceLockErrorCode,
+  type AdminRevokedDeviceRecord,
+} from './server/adminDevices.ts';
 import {
   executeAdminReviewRifTransaction,
   MANUAL_RIF_ACTION_TO_STATUS,
@@ -2104,32 +2118,143 @@ function isAllowedCorsOrigin(origin: string): boolean {
 
 const paymentUnlockRateLimit = new Map<string, { count: number; resetAt: number; lockedUntil: number }>();
 
-async function verifyAdminAndRole(idToken: string, uid: string): Promise<{ isAdmin: boolean; isSuperAdmin: boolean }> {
-  const isAdmin = await verifyMerchantIsAdminFromToken(idToken, uid);
-  if (!isAdmin) return { isAdmin: false, isSuperAdmin: false };
-  const claims = await getFirebaseTokenClaims(idToken);
-  if (claims?.email === 'carlosescalonash@gmail.com' && claims.emailVerified) {
-    return { isAdmin: true, isSuperAdmin: true };
+async function verifyAdminAndRole(
+  idToken: string,
+  uid: string
+): Promise<{
+  isAdmin: boolean;
+  isSuperAdmin: boolean;
+  errorCode?: AdminDeviceLockErrorCode;
+  email?: string;
+  emailVerified?: boolean;
+}> {
+  if (!idToken || !uid) {
+    return { isAdmin: false, isSuperAdmin: false, errorCode: 'ADMIN_UNAUTHORIZED' };
   }
+  const claims = await getFirebaseTokenClaims(idToken);
+  if (!claims || claims.uid !== uid) {
+    return { isAdmin: false, isSuperAdmin: false, errorCode: 'ADMIN_UNAUTHORIZED' };
+  }
+
+  const normalizedEmail = (claims.email || '').trim().toLowerCase();
+  const isDefaultSuper = isDefaultSuperAdminEmail(normalizedEmail);
+  const emailVerified = claims.emailVerified === true;
+
+  if (isDefaultSuper && !emailVerified) {
+    return {
+      isAdmin: false,
+      isSuperAdmin: false,
+      errorCode: 'ADMIN_EMAIL_UNVERIFIED',
+      email: normalizedEmail,
+      emailVerified: false,
+    };
+  }
+
+  if (claims.admin === true && !emailVerified) {
+    return {
+      isAdmin: false,
+      isSuperAdmin: false,
+      errorCode: 'ADMIN_EMAIL_UNVERIFIED',
+      email: normalizedEmail,
+      emailVerified: false,
+    };
+  }
+
+  const isAdmin = isAdminClaimOrBootstrap(claims);
+  if (!isAdmin) {
+    // Diagnostic-only check: NEVER grants access from mutable Firestore docs.
+    try {
+      const adminState = getFirebaseAdmin();
+      let docData: { activo?: boolean; rol?: string } | null = null;
+      if (isFirebaseAdminReady(adminState) && adminState.db) {
+        const snap = await adminState.db.collection('admins_alexpress').doc(uid).get();
+        if (snap.exists) {
+          const d = snap.data() || {};
+          docData = { activo: d.activo === true, rol: typeof d.rol === 'string' ? d.rol : '' };
+        }
+      } else {
+        const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(
+          uid
+        )}`;
+        const resp = await fetch(adminDocUrl, {
+          headers: { Authorization: `Bearer ${idToken}` },
+          signal: AbortSignal.timeout(4000),
+        });
+        if (resp.ok) {
+          const json = (await resp.json()) as {
+            fields?: { activo?: { booleanValue?: boolean }; rol?: { stringValue?: string } };
+          };
+          docData = {
+            activo: json.fields?.activo?.booleanValue === true,
+            rol: json.fields?.rol?.stringValue || '',
+          };
+        }
+      }
+      if (docData?.activo === true && (docData.rol === 'admin' || docData.rol === 'super_admin')) {
+        return {
+          isAdmin: false,
+          isSuperAdmin: false,
+          errorCode: emailVerified ? 'ADMIN_CLAIMS_OUTDATED' : 'ADMIN_EMAIL_UNVERIFIED',
+          email: normalizedEmail,
+          emailVerified,
+        };
+      }
+    } catch {
+      // ignore diagnostic lookup failure
+    }
+    return {
+      isAdmin: false,
+      isSuperAdmin: false,
+      errorCode: 'ADMIN_UNAUTHORIZED',
+      email: normalizedEmail,
+      emailVerified,
+    };
+  }
+
+  if (isSuperAdminClaimOrBootstrap(claims)) {
+    return {
+      isAdmin: true,
+      isSuperAdmin: true,
+      email: normalizedEmail,
+      emailVerified,
+    };
+  }
+
   try {
-    const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(
-      uid
-    )}`;
-    const resp = await fetch(adminDocUrl, {
-      headers: { Authorization: `Bearer ${idToken}` },
-      signal: AbortSignal.timeout(4000),
-    });
-    if (resp.ok) {
-      const json = (await resp.json()) as { fields?: { rol?: { stringValue?: string } } };
-      return {
-        isAdmin: true,
-        isSuperAdmin: json.fields?.rol?.stringValue === 'super_admin',
-      };
+    const adminState = getFirebaseAdmin();
+    if (isFirebaseAdminReady(adminState) && adminState.db) {
+      const snap = await adminState.db.collection('admins_alexpress').doc(uid).get();
+      if (snap.exists) {
+        const rol = snap.data()?.rol;
+        return {
+          isAdmin: true,
+          isSuperAdmin: rol === 'super_admin',
+          email: normalizedEmail,
+          emailVerified,
+        };
+      }
+    } else {
+      const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(
+        uid
+      )}`;
+      const resp = await fetch(adminDocUrl, {
+        headers: { Authorization: `Bearer ${idToken}` },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (resp.ok) {
+        const json = (await resp.json()) as { fields?: { rol?: { stringValue?: string } } };
+        return {
+          isAdmin: true,
+          isSuperAdmin: json.fields?.rol?.stringValue === 'super_admin',
+          email: normalizedEmail,
+          emailVerified,
+        };
+      }
     }
   } catch {
     // ignore
   }
-  return { isAdmin: true, isSuperAdmin: false };
+  return { isAdmin: true, isSuperAdmin: false, email: normalizedEmail, emailVerified };
 }
 
 async function readStoredPaymentKeyRecord(idToken: string): Promise<{ hash: string; salt: string } | null> {
@@ -2173,15 +2298,7 @@ function getClientIp(req: Request): string {
   return normalizeIpAddress(remote || 'unknown');
 }
 
-interface AdminDeviceEntryServer {
-  id: string;
-  nombre: string;
-  ua: string;
-  ip: string;
-  vinculado_at: string;
-  ultimo_acceso_ip: string;
-  ultimo_ping_at: string;
-}
+type AdminDeviceEntryServer = AdminDeviceEntryRecord;
 
 interface AdminFirestoreDeviceRecord {
   exists: boolean;
@@ -2207,22 +2324,13 @@ interface AdminDevicesDocRecord {
   adminNombre: string;
   maxDevices: number;
   devices: AdminDeviceEntryServer[];
+  revokedDevices: AdminRevokedDeviceRecord[];
   lastAccessIp: string;
   lastPingAt: string;
   createdAt?: string;
 }
 
 const MAX_ADMIN_DEVICES = 7;
-
-const adminDeviceMemoryFallback = new Map<
-  string,
-  {
-    adminUid: string;
-    adminEmail: string;
-    adminNombre: string;
-    devices: AdminDeviceEntryServer[];
-  }
->();
 
 function parseFirestoreDeviceArray(rawArrayVal?: {
   arrayValue?: {
@@ -2250,13 +2358,82 @@ function parseFirestoreDeviceArray(rawArrayVal?: {
       ultimo_ping_at: (f.ultimo_ping_at?.stringValue || '').slice(0, 50),
     });
   }
-  return parsed.slice(0, MAX_ADMIN_DEVICES);
+  return deduplicateAdminDevices(parsed, MAX_ADMIN_DEVICES);
+}
+
+function parseFirestoreRevokedDeviceArray(rawArrayVal?: {
+  arrayValue?: {
+    values?: Array<{
+      mapValue?: {
+        fields?: Record<string, { stringValue?: string }>;
+      };
+    }>;
+  };
+}): AdminRevokedDeviceRecord[] {
+  const vals = rawArrayVal?.arrayValue?.values || [];
+  const parsed: AdminRevokedDeviceRecord[] = [];
+  for (const item of vals) {
+    const f = item?.mapValue?.fields;
+    if (!f) continue;
+    const id = (f.id?.stringValue || '').trim();
+    if (!id) continue;
+    parsed.push({
+      id: id.slice(0, 128),
+      nombre: (f.nombre?.stringValue || 'Dispositivo').slice(0, 120),
+      revocado_at: (f.revocado_at?.stringValue || '').slice(0, 50),
+      revocado_por_uid: (f.revocado_por_uid?.stringValue || '').slice(0, 128),
+      revocado_por_email: (f.revocado_por_email?.stringValue || '').slice(0, 150),
+      motivo: (f.motivo?.stringValue || 'Revocado por administración').slice(0, 200),
+    });
+  }
+  return deduplicateRevokedDevices(parsed);
+}
+
+function parseAdminSdkDevices(raw: unknown): AdminDeviceEntryServer[] {
+  if (!Array.isArray(raw)) return [];
+  const parsed: AdminDeviceEntryServer[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const m = item as Record<string, unknown>;
+    const id = String(m.id || '').trim();
+    if (!id) continue;
+    parsed.push({
+      id: id.slice(0, 128),
+      nombre: String(m.nombre || 'Dispositivo').slice(0, 120),
+      ua: String(m.ua || '').slice(0, 240),
+      ip: String(m.ip || 'unknown').slice(0, 80),
+      vinculado_at: String(m.vinculado_at || '').slice(0, 50),
+      ultimo_acceso_ip: String(m.ultimo_acceso_ip || m.ip || 'unknown').slice(0, 80),
+      ultimo_ping_at: String(m.ultimo_ping_at || m.vinculado_at || '').slice(0, 50),
+    });
+  }
+  return deduplicateAdminDevices(parsed, MAX_ADMIN_DEVICES);
+}
+
+function parseAdminSdkRevokedDevices(raw: unknown): AdminRevokedDeviceRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const parsed: AdminRevokedDeviceRecord[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const m = item as Record<string, unknown>;
+    const id = String(m.id || '').trim();
+    if (!id) continue;
+    parsed.push({
+      id: id.slice(0, 128),
+      nombre: String(m.nombre || 'Dispositivo').slice(0, 120),
+      revocado_at: String(m.revocado_at || '').slice(0, 50),
+      revocado_por_uid: String(m.revocado_por_uid || '').slice(0, 128),
+      revocado_por_email: String(m.revocado_por_email || '').slice(0, 150),
+      motivo: String(m.motivo || 'Revocado por administración').slice(0, 200),
+    });
+  }
+  return deduplicateRevokedDevices(parsed);
 }
 
 function encodeFirestoreDeviceArray(devices: AdminDeviceEntryServer[]) {
   return {
     arrayValue: {
-      values: devices.slice(0, MAX_ADMIN_DEVICES).map((d) => ({
+      values: deduplicateAdminDevices(devices, MAX_ADMIN_DEVICES).map((d) => ({
         mapValue: {
           fields: {
             id: { stringValue: d.id.slice(0, 128) },
@@ -2274,21 +2451,55 @@ function encodeFirestoreDeviceArray(devices: AdminDeviceEntryServer[]) {
 }
 
 function toClientDeviceEntries(devices: AdminDeviceEntryServer[]) {
-  return devices.map((d) => ({
-    id: d.id,
-    name: d.nombre,
-    userAgent: d.ua,
-    ip: d.ip,
-    boundAt: d.vinculado_at,
-    lastAccessIp: d.ultimo_acceso_ip,
-    lastPingAt: d.ultimo_ping_at,
-  }));
+  return toClientAdminDeviceEntries(devices);
 }
 
 async function readAdminDocFromFirestore(
   idToken: string,
   uid: string
 ): Promise<AdminFirestoreDeviceRecord | null> {
+  const adminState = getFirebaseAdmin();
+  if (isFirebaseAdminReady(adminState) && adminState.db) {
+    try {
+      const snap = await adminState.db.collection('admins_alexpress').doc(uid).get();
+      if (!snap.exists) {
+        return {
+          exists: false,
+          uid,
+          email: '',
+          nombre: '',
+          rol: 'admin',
+          activo: true,
+          devices: [],
+          authorizedDeviceId: '',
+          authorizedDeviceName: '',
+          authorizedDeviceUa: '',
+          authorizedIp: '',
+          deviceBoundAt: '',
+          lastAccessIp: '',
+        };
+      }
+      const d = (snap.data() || {}) as Record<string, unknown>;
+      return {
+        exists: true,
+        uid: String(d.uid || uid),
+        email: String(d.email || ''),
+        nombre: String(d.nombre || ''),
+        rol: d.rol === 'super_admin' ? 'super_admin' : 'admin',
+        activo: d.activo !== false,
+        devices: parseAdminSdkDevices(d.dispositivos_autorizados),
+        authorizedDeviceId: String(d.dispositivo_autorizado_id || ''),
+        authorizedDeviceName: String(d.dispositivo_autorizado_nombre || ''),
+        authorizedDeviceUa: String(d.dispositivo_autorizado_ua || ''),
+        authorizedIp: String(d.ip_autorizada || ''),
+        deviceBoundAt: String(d.dispositivo_vinculado_at || ''),
+        lastAccessIp: String(d.ultimo_acceso_ip || ''),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   const docUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(
     uid
   )}`;
@@ -2362,6 +2573,40 @@ async function readAdminDevicesFromFirestore(
   idToken: string,
   uid: string
 ): Promise<AdminDevicesDocRecord | null> {
+  const adminState = getFirebaseAdmin();
+  if (isFirebaseAdminReady(adminState) && adminState.db) {
+    try {
+      const snap = await adminState.db.collection('administradores').doc(uid).get();
+      if (!snap.exists) {
+        return {
+          exists: false,
+          adminUid: uid,
+          adminEmail: '',
+          adminNombre: '',
+          maxDevices: MAX_ADMIN_DEVICES,
+          devices: [],
+          revokedDevices: [],
+          lastAccessIp: '',
+          lastPingAt: '',
+        };
+      }
+      const d = (snap.data() || {}) as Record<string, unknown>;
+      return {
+        exists: true,
+        adminUid: String(d.admin_uid || uid),
+        adminEmail: String(d.admin_email || ''),
+        adminNombre: String(d.admin_nombre || ''),
+        maxDevices: MAX_ADMIN_DEVICES,
+        devices: parseAdminSdkDevices(d.dispositivos_autorizados),
+        revokedDevices: parseAdminSdkRevokedDevices(d.dispositivos_revocados),
+        lastAccessIp: String(d.ultimo_acceso_ip || ''),
+        lastPingAt: String(d.ultimo_ping_at || ''),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   const docUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/administradores/${encodeURIComponent(
     uid
   )}`;
@@ -2378,6 +2623,7 @@ async function readAdminDevicesFromFirestore(
         adminNombre: '',
         maxDevices: MAX_ADMIN_DEVICES,
         devices: [],
+        revokedDevices: [],
         lastAccessIp: '',
         lastPingAt: '',
       };
@@ -2394,6 +2640,11 @@ async function readAdminDevicesFromFirestore(
             values?: Array<{ mapValue?: { fields?: Record<string, { stringValue?: string }> } }>;
           };
         };
+        dispositivos_revocados?: {
+          arrayValue?: {
+            values?: Array<{ mapValue?: { fields?: Record<string, { stringValue?: string }> } }>;
+          };
+        };
         ultimo_acceso_ip?: { stringValue?: string };
         ultimo_ping_at?: { stringValue?: string };
         created_at?: { timestampValue?: string };
@@ -2405,8 +2656,9 @@ async function readAdminDevicesFromFirestore(
       adminUid: f.admin_uid?.stringValue || uid,
       adminEmail: f.admin_email?.stringValue || '',
       adminNombre: f.admin_nombre?.stringValue || '',
-      maxDevices: Number(f.max_dispositivos?.integerValue || MAX_ADMIN_DEVICES),
+      maxDevices: MAX_ADMIN_DEVICES,
       devices: parseFirestoreDeviceArray(f.dispositivos_autorizados),
+      revokedDevices: parseFirestoreRevokedDeviceArray(f.dispositivos_revocados),
       lastAccessIp: f.ultimo_acceso_ip?.stringValue || '',
       lastPingAt: f.ultimo_ping_at?.stringValue || '',
       createdAt: f.created_at?.timestampValue,
@@ -2423,9 +2675,41 @@ async function commitAdminDevicesToFirestore(params: {
   adminEmail: string;
   adminNombre: string;
   devices: AdminDeviceEntryServer[];
+  revokedDevices?: AdminRevokedDeviceRecord[];
   currentIp: string;
   nowIso: string;
 }): Promise<boolean> {
+  const deduped = deduplicateAdminDevices(params.devices, MAX_ADMIN_DEVICES);
+  const adminState = getFirebaseAdmin();
+  if (isFirebaseAdminReady(adminState) && adminState.db) {
+    try {
+      const ref = adminState.db.collection('administradores').doc(params.adminUid);
+      const payload: Record<string, unknown> = {
+        admin_email: (params.adminEmail || 'admin@alexpressve.com').slice(0, 150),
+        admin_nombre: (params.adminNombre.trim().length >= 2 ? params.adminNombre.trim() : 'Administrador').slice(0, 100),
+        dispositivos_autorizados: deduped,
+        max_dispositivos: MAX_ADMIN_DEVICES,
+        ultimo_ping_at: params.nowIso.slice(0, 50),
+        ultimo_acceso_ip: params.currentIp.slice(0, 80),
+        updated_at: FieldValue.serverTimestamp(),
+      };
+      if (params.revokedDevices !== undefined) {
+        payload.dispositivos_revocados = deduplicateRevokedDevices(params.revokedDevices);
+      }
+      if (params.createDoc) {
+        payload.admin_uid = params.adminUid.slice(0, 128);
+        payload.created_at = FieldValue.serverTimestamp();
+        await ref.set(payload);
+      } else {
+        await ref.set(payload, { merge: true });
+      }
+      return true;
+    } catch (err) {
+      console.warn(`[AlExpressVE] Error Admin SDK escribiendo en administradores/${params.adminUid}:`, err);
+      return false;
+    }
+  }
+
   const commitUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:commit`;
   const docName = `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/administradores/${params.adminUid}`;
 
@@ -2434,7 +2718,7 @@ async function commitAdminDevicesToFirestore(params: {
     admin_nombre: {
       stringValue: (params.adminNombre.trim().length >= 2 ? params.adminNombre.trim() : 'Administrador').slice(0, 100),
     },
-    dispositivos_autorizados: encodeFirestoreDeviceArray(params.devices),
+    dispositivos_autorizados: encodeFirestoreDeviceArray(deduped),
     max_dispositivos: { integerValue: String(MAX_ADMIN_DEVICES) },
     ultimo_ping_at: { stringValue: params.nowIso.slice(0, 50) },
     ultimo_acceso_ip: { stringValue: params.currentIp.slice(0, 80) },
@@ -2504,13 +2788,48 @@ async function commitAdminDeviceRecord(params: {
   ip?: string;
   nowIso: string;
 }): Promise<boolean> {
+  const deduped = deduplicateAdminDevices(params.devices, MAX_ADMIN_DEVICES);
+  const first = deduped[0];
+  const adminState = getFirebaseAdmin();
+  if (isFirebaseAdminReady(adminState) && adminState.db) {
+    try {
+      const ref = adminState.db.collection('admins_alexpress').doc(params.uid);
+      const payload: Record<string, unknown> = {
+        ultimo_ping_at: params.nowIso,
+        dispositivos_autorizados: deduped,
+        updated_at: FieldValue.serverTimestamp(),
+      };
+      if (params.ip) payload.ultimo_acceso_ip = params.ip.slice(0, 80);
+      if (first) {
+        payload.dispositivo_autorizado_id = first.id.slice(0, 128);
+        payload.dispositivo_autorizado_nombre = first.nombre.slice(0, 120);
+        payload.dispositivo_autorizado_ua = first.ua.slice(0, 240);
+        payload.ip_autorizada = first.ip.slice(0, 80);
+        payload.dispositivo_vinculado_at = first.vinculado_at.slice(0, 50);
+      }
+      if (params.createDoc) {
+        payload.uid = params.uid;
+        payload.email = params.email;
+        payload.nombre = params.nombre.slice(0, 100) || 'Administrador';
+        payload.rol = params.rol;
+        payload.activo = true;
+        payload.created_at = FieldValue.serverTimestamp();
+        await ref.set(payload);
+      } else {
+        await ref.set(payload, { merge: true });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   const commitUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:commit`;
   const docName = `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${params.uid}`;
 
-  const first = params.devices[0];
   const fields: Record<string, unknown> = {
     ultimo_ping_at: { stringValue: params.nowIso },
-    dispositivos_autorizados: encodeFirestoreDeviceArray(params.devices),
+    dispositivos_autorizados: encodeFirestoreDeviceArray(deduped),
   };
   const fieldPaths: string[] = ['ultimo_ping_at', 'dispositivos_autorizados'];
 
@@ -2594,12 +2913,14 @@ async function verifyAdminDeviceAccess(params: {
   maxDevices: number;
   usedDevices: number;
   devices: ReturnType<typeof toClientDeviceEntries>;
+  revokedDevices: ReturnType<typeof toClientAdminRevokedDeviceEntries>;
   boundAdminEmail: string;
   boundDeviceId: string;
   boundDeviceName: string;
   boundIp: string;
   currentIp: string;
   boundAt: string;
+  code?: AdminDeviceLockErrorCode;
   reason?: string;
 }> {
   const currentIp = getClientIp(params.req);
@@ -2615,151 +2936,107 @@ async function verifyAdminDeviceAccess(params: {
     readAdminDevicesFromFirestore(params.idToken, params.uid),
     readAdminDocFromFirestore(params.idToken, params.uid),
   ]);
-  const memFallback = adminDeviceMemoryFallback.get(params.uid);
 
-  const isBootstrap = claims?.email === 'carlosescalonash@gmail.com' && Boolean(claims.emailVerified);
-  const defaultRole: 'admin' | 'super_admin' =
-    adminRoleDoc?.exists ? adminRoleDoc.rol : isBootstrap ? 'super_admin' : 'admin';
-  const resolvedEmail =
-    adminDevicesDoc?.adminEmail || adminRoleDoc?.email || memFallback?.adminEmail || claims?.email || 'admin@alexpressve.com';
-  const resolvedName =
-    adminDevicesDoc?.adminNombre ||
-    adminRoleDoc?.nombre ||
-    memFallback?.adminNombre ||
-    (isBootstrap ? 'Super Admin' : 'Administrador');
-
-  const existingDevices: AdminDeviceEntryServer[] =
-    adminDevicesDoc?.exists && adminDevicesDoc.devices.length > 0
-      ? [...adminDevicesDoc.devices]
-      : memFallback?.devices
-        ? [...memFallback.devices]
-        : [];
-
-  const existingIdx = cleanDeviceId ? existingDevices.findIndex((d) => d.id === cleanDeviceId) : -1;
-
-  if (existingIdx >= 0) {
-    const matched = existingDevices[existingIdx];
-    const updatedDevices = existingDevices.map((d, idx) =>
-      idx === existingIdx
-        ? {
-            ...d,
-            nombre: cleanDeviceName || d.nombre,
-            ua: cleanUa || d.ua,
-            ultimo_acceso_ip: currentIp,
-            ultimo_ping_at: nowIso,
-          }
-        : d
-    );
-
-    const persisted = await commitAdminDevicesToFirestore({
-      idToken: params.idToken,
-      createDoc: !adminDevicesDoc?.exists,
-      adminUid: params.uid,
-      adminEmail: resolvedEmail,
-      adminNombre: resolvedName,
-      devices: updatedDevices,
-      currentIp,
-      nowIso,
-    });
-
-    if (adminRoleDoc) {
-      void commitAdminDeviceRecord({
-        idToken: params.idToken,
-        uid: params.uid,
-        createDoc: !adminRoleDoc.exists,
-        email: resolvedEmail,
-        nombre: resolvedName,
-        rol: defaultRole,
-        devices: updatedDevices,
-        ip: currentIp,
-        nowIso,
-      });
-    }
-
-    adminDeviceMemoryFallback.set(params.uid, {
-      adminUid: params.uid,
-      adminEmail: resolvedEmail,
-      adminNombre: resolvedName,
-      devices: updatedDevices,
-    });
-
-    return {
-      allowed: true,
-      firstBinding: false,
-      persistedInFirestore: persisted || Boolean(adminDevicesDoc?.exists),
-      collectionName: 'administradores',
-      maxDevices: MAX_ADMIN_DEVICES,
-      usedDevices: updatedDevices.length,
-      devices: toClientDeviceEntries(updatedDevices),
-      boundAdminEmail: resolvedEmail,
-      boundDeviceId: matched.id,
-      boundDeviceName: cleanDeviceName || matched.nombre,
-      boundIp: matched.ip,
-      currentIp,
-      boundAt: matched.vinculado_at,
-    };
-  }
-
-  if (existingDevices.length >= MAX_ADMIN_DEVICES) {
-    const primary = existingDevices[0];
+  // Never fall back to ephemeral single-instance memory when Firestore cannot be read.
+  if (!adminDevicesDoc) {
     return {
       allowed: false,
       firstBinding: false,
-      persistedInFirestore: Boolean(adminDevicesDoc?.exists),
+      persistedInFirestore: false,
       collectionName: 'administradores',
       maxDevices: MAX_ADMIN_DEVICES,
-      usedDevices: existingDevices.length,
-      devices: toClientDeviceEntries(existingDevices),
+      usedDevices: 0,
+      devices: [],
+      revokedDevices: [],
+      boundAdminEmail: claims?.email || '',
+      boundDeviceId: '',
+      boundDeviceName: '',
+      boundIp: '',
+      currentIp,
+      boundAt: '',
+      code: 'TEMPORARY_FIREBASE_ERROR',
+      reason: 'No se pudo consultar la lista de dispositivos autorizados en Firestore. Intenta nuevamente.',
+    };
+  }
+
+  const isDefaultSuper = isDefaultSuperAdminEmail(claims?.email) && Boolean(claims?.emailVerified);
+  const defaultRole: 'admin' | 'super_admin' = isDefaultSuper
+    ? 'super_admin'
+    : adminRoleDoc?.exists
+      ? adminRoleDoc.rol
+      : 'admin';
+  const resolvedEmail =
+    adminDevicesDoc.adminEmail || adminRoleDoc?.email || claims?.email || 'admin@alexpressve.com';
+  const resolvedName =
+    adminDevicesDoc.adminNombre ||
+    adminRoleDoc?.nombre ||
+    (isDefaultSuper ? 'Super Admin' : 'Administrador');
+
+  const decision = resolveAdminDeviceDecision({
+    existingDevices: adminDevicesDoc.devices,
+    revokedDevices: adminDevicesDoc.revokedDevices,
+    deviceId: cleanDeviceId,
+    deviceName: cleanDeviceName,
+    userAgent: cleanUa,
+    currentIp,
+    nowIso,
+    bindIfMissing: params.bindIfMissing,
+    maxDevices: MAX_ADMIN_DEVICES,
+  });
+
+  if (!decision.allowed) {
+    const primary = decision.nextDevices[0];
+    return {
+      allowed: false,
+      firstBinding: false,
+      persistedInFirestore: adminDevicesDoc.exists,
+      collectionName: 'administradores',
+      maxDevices: MAX_ADMIN_DEVICES,
+      usedDevices: decision.nextDevices.length,
+      devices: toClientDeviceEntries(decision.nextDevices),
+      revokedDevices: toClientAdminRevokedDeviceEntries(adminDevicesDoc.revokedDevices),
       boundAdminEmail: resolvedEmail,
       boundDeviceId: primary?.id || '',
-      boundDeviceName: primary?.nombre || 'Dispositivos autorizados (7/7)',
+      boundDeviceName: primary?.nombre || `Dispositivos autorizados (${decision.nextDevices.length}/${MAX_ADMIN_DEVICES})`,
       boundIp: primary?.ip || '',
       currentIp,
       boundAt: primary?.vinculado_at || '',
-      reason: `Límite máximo alcanzado (${existingDevices.length}/${MAX_ADMIN_DEVICES}): los administradores solo pueden tener hasta 7 dispositivos autorizados para usar la consola.`,
+      code: decision.code,
+      reason: decision.reason,
     };
   }
-
-  if (!params.bindIfMissing || !cleanDeviceId) {
-    return {
-      allowed: false,
-      firstBinding: false,
-      persistedInFirestore: Boolean(adminDevicesDoc?.exists),
-      collectionName: 'administradores',
-      maxDevices: MAX_ADMIN_DEVICES,
-      usedDevices: existingDevices.length,
-      devices: toClientDeviceEntries(existingDevices),
-      boundAdminEmail: resolvedEmail,
-      boundDeviceId: existingDevices[0]?.id || '',
-      boundDeviceName: existingDevices[0]?.nombre || '',
-      boundIp: existingDevices[0]?.ip || '',
-      currentIp,
-      boundAt: existingDevices[0]?.vinculado_at || '',
-      reason: 'Debes abrir la consola administrativa desde uno de tus 3 dispositivos autorizados.',
-    };
-  }
-
-  const newEntry: AdminDeviceEntryServer = {
-    id: cleanDeviceId,
-    nombre: cleanDeviceName,
-    ua: cleanUa,
-    ip: currentIp,
-    vinculado_at: nowIso,
-    ultimo_acceso_ip: currentIp,
-    ultimo_ping_at: nowIso,
-  };
-  const nextDevices = [...existingDevices, newEntry].slice(0, MAX_ADMIN_DEVICES);
 
   const savedPrimary = await commitAdminDevicesToFirestore({
     idToken: params.idToken,
-    createDoc: !adminDevicesDoc?.exists,
+    createDoc: !adminDevicesDoc.exists,
     adminUid: params.uid,
     adminEmail: resolvedEmail,
     adminNombre: resolvedName,
-    devices: nextDevices,
+    devices: decision.nextDevices,
     currentIp,
     nowIso,
   });
+
+  if (!savedPrimary && decision.firstBinding) {
+    return {
+      allowed: false,
+      firstBinding: false,
+      persistedInFirestore: false,
+      collectionName: 'administradores',
+      maxDevices: MAX_ADMIN_DEVICES,
+      usedDevices: adminDevicesDoc.devices.length,
+      devices: toClientDeviceEntries(adminDevicesDoc.devices),
+      revokedDevices: toClientAdminRevokedDeviceEntries(adminDevicesDoc.revokedDevices),
+      boundAdminEmail: resolvedEmail,
+      boundDeviceId: '',
+      boundDeviceName: '',
+      boundIp: '',
+      currentIp,
+      boundAt: '',
+      code: 'TEMPORARY_FIREBASE_ERROR',
+      reason: 'No se pudo persistir el nuevo dispositivo autorizado en Firestore. Intenta nuevamente.',
+    };
+  }
 
   if (adminRoleDoc) {
     void commitAdminDeviceRecord({
@@ -2769,33 +3046,28 @@ async function verifyAdminDeviceAccess(params: {
       email: resolvedEmail,
       nombre: resolvedName,
       rol: defaultRole,
-      devices: nextDevices,
+      devices: decision.nextDevices,
       ip: currentIp,
       nowIso,
     });
   }
 
-  adminDeviceMemoryFallback.set(params.uid, {
-    adminUid: params.uid,
-    adminEmail: resolvedEmail,
-    adminNombre: resolvedName,
-    devices: nextDevices,
-  });
-
+  const matched = decision.matchedDevice || decision.nextDevices[0];
   return {
     allowed: true,
-    firstBinding: true,
-    persistedInFirestore: savedPrimary,
+    firstBinding: decision.firstBinding,
+    persistedInFirestore: savedPrimary || adminDevicesDoc.exists,
     collectionName: 'administradores',
     maxDevices: MAX_ADMIN_DEVICES,
-    usedDevices: nextDevices.length,
-    devices: toClientDeviceEntries(nextDevices),
+    usedDevices: decision.nextDevices.length,
+    devices: toClientDeviceEntries(decision.nextDevices),
+    revokedDevices: toClientAdminRevokedDeviceEntries(adminDevicesDoc.revokedDevices),
     boundAdminEmail: resolvedEmail,
-    boundDeviceId: newEntry.id,
-    boundDeviceName: newEntry.nombre,
-    boundIp: currentIp,
+    boundDeviceId: matched?.id || cleanDeviceId,
+    boundDeviceName: matched?.nombre || cleanDeviceName,
+    boundIp: matched?.ip || currentIp,
     currentIp,
-    boundAt: nowIso,
+    boundAt: matched?.vinculado_at || nowIso,
   };
 }
 
@@ -2960,9 +3232,19 @@ async function createApp() {
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     const role = await verifyAdminAndRole(idToken, uid);
     if (!role.isAdmin) {
+      const code = role.errorCode || 'ADMIN_UNAUTHORIZED';
+      const errorMsg =
+        code === 'ADMIN_EMAIL_UNVERIFIED'
+          ? 'Debes verificar tu correo electrónico en Firebase Auth antes de acceder a la consola administrativa.'
+          : code === 'ADMIN_CLAIMS_OUTDATED'
+            ? 'Tu cuenta figura activa en admins_alexpress, pero sus Custom Claims (admin/role) aún no están sincronizados o actualizados en tu sesión.'
+            : 'Esta cuenta no tiene privilegios de administrador activos en AlExpressVE.';
       res.status(403).json({
         allowed: false,
-        error: 'Esta cuenta no tiene privilegios de administrador activos en AlExpressVE.',
+        code,
+        maxDevices: MAX_ADMIN_DEVICES,
+        error: errorMsg,
+        reason: errorMsg,
       });
       return;
     }
@@ -2979,7 +3261,7 @@ async function createApp() {
         ? body.deviceId.trim()
         : headerDeviceId.trim();
 
-    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(rawDeviceId)) {
+    if (!isValidAdminDeviceId(rawDeviceId)) {
       res.status(400).json({
         allowed: false,
         error: 'Identificador de dispositivo inválido o faltante.',
@@ -2999,16 +3281,20 @@ async function createApp() {
 
     res.setHeader('Cache-Control', 'no-store');
     if (!result.allowed) {
-      res.status(403).json({
+      const status = result.code === 'TEMPORARY_FIREBASE_ERROR' ? 503 : 403;
+      res.status(status).json({
         allowed: false,
-        code: 'ADMIN_DEVICE_LOCKED',
+        code: result.code || 'ADMIN_DEVICE_LOCKED',
         collectionName: 'administradores',
         maxDevices: result.maxDevices,
         usedDevices: result.usedDevices,
         devices: result.devices,
+        revokedDevices: result.revokedDevices,
+        canRecover: role.isSuperAdmin,
+        isSuperAdmin: role.isSuperAdmin,
         error:
           result.reason ||
-          'Acceso administrativo bloqueado: cada administrador puede usar máximo 7 dispositivos autorizados en la colección administradores.',
+          `Acceso administrativo bloqueado: cada administrador puede usar máximo ${MAX_ADMIN_DEVICES} dispositivos autorizados en la colección administradores.`,
         reason: result.reason,
         boundAdminEmail: result.boundAdminEmail,
         boundDeviceName: result.boundDeviceName,
@@ -3036,7 +3322,198 @@ async function createApp() {
       }
     }
 
-    res.json(result);
+    res.json({
+      ...result,
+      canRecover: role.isSuperAdmin,
+      isSuperAdmin: role.isSuperAdmin,
+    });
+  });
+
+  // List authorized, stale, and revoked devices — accessible even when locked at 7/7
+  app.get('/api/admin/device-lock/list', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin) {
+      res.status(403).json({
+        code: role.errorCode || 'ADMIN_UNAUTHORIZED',
+        error: 'Solo administradores autorizados pueden consultar dispositivos administrativos.',
+      });
+      return;
+    }
+    const requestedUid =
+      typeof req.query?.targetAdminUid === 'string' && req.query.targetAdminUid.trim()
+        ? req.query.targetAdminUid.trim()
+        : uid;
+    if (!isValidAdminDeviceId(requestedUid)) {
+      res.status(400).json({ error: 'targetAdminUid inválido.' });
+      return;
+    }
+    if (requestedUid !== uid && !role.isSuperAdmin) {
+      res.status(403).json({ error: 'Solo un Super Admin puede consultar dispositivos de otro administrador.' });
+      return;
+    }
+
+    const targetDoc = await readAdminDevicesFromFirestore(idToken, requestedUid);
+    if (!targetDoc) {
+      res.status(503).json({
+        code: 'TEMPORARY_FIREBASE_ERROR',
+        error: 'No se pudo consultar los dispositivos en Firestore en este momento.',
+      });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      collectionName: 'administradores',
+      adminUid: requestedUid,
+      adminEmail: targetDoc.adminEmail || role.email || '',
+      maxDevices: MAX_ADMIN_DEVICES,
+      usedDevices: targetDoc.devices.length,
+      devices: toClientDeviceEntries(targetDoc.devices),
+      revokedDevices: toClientAdminRevokedDeviceEntries(targetDoc.revokedDevices),
+      canRecover: role.isSuperAdmin,
+      isSuperAdmin: role.isSuperAdmin,
+    });
+  });
+
+  // Super-Admin recovery endpoint: allows verified super_admin to revoke an old/stale device even while locked at 7/7
+  const recoverDeviceRateLimit = new Map<string, { count: number; resetAt: number }>();
+  app.post('/api/admin/device-lock/recover-revoke', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    const uid = req.uid || '';
+    const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+    const role = await verifyAdminAndRole(idToken, uid);
+    if (!role.isAdmin || !role.isSuperAdmin) {
+      res.status(403).json({
+        code: role.errorCode || 'ADMIN_UNAUTHORIZED',
+        error: 'Solo un Super Admin verificado puede ejecutar la recuperación de dispositivos.',
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const rate = recoverDeviceRateLimit.get(uid);
+    if (!rate || now >= rate.resetAt) {
+      recoverDeviceRateLimit.set(uid, { count: 1, resetAt: now + 60_000 });
+    } else if (rate.count >= 10) {
+      res.status(429).json({ error: 'Demasiados intentos de recuperación. Espera un minuto.' });
+      return;
+    } else {
+      rate.count += 1;
+    }
+    if (recoverDeviceRateLimit.size > 5000) {
+      for (const [key, value] of recoverDeviceRateLimit) if (now >= value.resetAt) recoverDeviceRateLimit.delete(key);
+    }
+
+    const body = req.body as {
+      targetAdminUid?: unknown;
+      targetDeviceId?: unknown;
+      reason?: unknown;
+    };
+    const targetAdminUid =
+      typeof body?.targetAdminUid === 'string' && body.targetAdminUid.trim()
+        ? body.targetAdminUid.trim()
+        : uid;
+    const targetDeviceId = typeof body?.targetDeviceId === 'string' ? body.targetDeviceId.trim() : '';
+    const reason =
+      typeof body?.reason === 'string' && body.reason.trim()
+        ? body.reason.trim().slice(0, 200)
+        : 'Recuperación de acceso por Super Admin';
+
+    if (!isValidAdminDeviceId(targetAdminUid) || !isValidAdminDeviceId(targetDeviceId)) {
+      res.status(400).json({ error: 'Identificador de administrador o dispositivo inválido.' });
+      return;
+    }
+
+    const targetDoc = await readAdminDevicesFromFirestore(idToken, targetAdminUid);
+    if (!targetDoc) {
+      res.status(503).json({
+        code: 'TEMPORARY_FIREBASE_ERROR',
+        error: 'Error temporal consultando dispositivos en Firestore.',
+      });
+      return;
+    }
+    if (!targetDoc.exists) {
+      res.status(404).json({ error: 'No se encontró registro de dispositivos para este administrador.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const currentIp = getClientIp(req);
+    const revocation = applyAdminDeviceRevocation({
+      existingDevices: targetDoc.devices,
+      revokedDevices: targetDoc.revokedDevices,
+      targetDeviceId,
+      actorUid: uid,
+      actorEmail: role.email || targetDoc.adminEmail || uid,
+      reason,
+      nowIso,
+      allowEmpty: false,
+    });
+    if (!revocation.ok) {
+      res.status(400).json({ error: revocation.error });
+      return;
+    }
+
+    const persisted = await commitAdminDevicesToFirestore({
+      idToken,
+      createDoc: false,
+      adminUid: targetAdminUid,
+      adminEmail: targetDoc.adminEmail || role.email || 'admin@alexpressve.com',
+      adminNombre: targetDoc.adminNombre || 'Super Admin',
+      devices: revocation.nextDevices,
+      revokedDevices: revocation.nextRevokedDevices,
+      currentIp,
+      nowIso,
+    });
+    if (!persisted) {
+      res.status(503).json({
+        code: 'TEMPORARY_FIREBASE_ERROR',
+        error: 'No se pudo persistir la revocación en Firestore. Intenta nuevamente.',
+      });
+      return;
+    }
+
+    const targetRoleDoc = await readAdminDocFromFirestore(idToken, targetAdminUid);
+    if (targetRoleDoc?.exists) {
+      void commitAdminDeviceRecord({
+        idToken,
+        uid: targetAdminUid,
+        createDoc: false,
+        email: targetRoleDoc.email,
+        nombre: targetRoleDoc.nombre,
+        rol: targetRoleDoc.rol,
+        devices: revocation.nextDevices,
+        ip: currentIp,
+        nowIso,
+      });
+    }
+
+    const adminState = getFirebaseAdmin();
+    if (isFirebaseAdminReady(adminState) && adminState.db) {
+      await adminState.db.collection('audit_logs').add({
+        actor_uid: uid,
+        actor_name: role.email || uid,
+        actor_role: 'super_admin',
+        action: 'ADMIN_DEVICE_REVOKED',
+        target_type: 'administradores',
+        target_id: targetAdminUid,
+        details: `Recuperación super_admin: dispositivo revocado (${targetDeviceId.slice(0, 24)}). Motivo: ${reason}. Restantes: ${revocation.nextDevices.length}/${MAX_ADMIN_DEVICES}.`,
+        timestamp: nowIso,
+        created_at: FieldValue.serverTimestamp(),
+      }).catch(() => undefined);
+    }
+
+    res.json({
+      ok: true,
+      recovered: true,
+      persistedInFirestore: true,
+      maxDevices: MAX_ADMIN_DEVICES,
+      usedDevices: revocation.nextDevices.length,
+      devices: toClientDeviceEntries(revocation.nextDevices),
+      revokedDevices: toClientAdminRevokedDeviceEntries(revocation.nextRevokedDevices),
+    });
   });
 
   app.post('/api/admin/device-lock/revoke', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
@@ -3052,6 +3529,7 @@ async function createApp() {
       targetAdminUid?: unknown;
       targetDeviceId?: unknown;
       callerDeviceId?: unknown;
+      reason?: unknown;
     };
     const callerDeviceId =
       typeof body?.callerDeviceId === 'string' && body.callerDeviceId.trim()
@@ -3064,8 +3542,12 @@ async function createApp() {
       typeof body?.targetAdminUid === 'string' && body.targetAdminUid.trim()
         ? body.targetAdminUid.trim()
         : uid;
+    const reason =
+      typeof body?.reason === 'string' && body.reason.trim()
+        ? body.reason.trim().slice(0, 200)
+        : 'Desvinculado desde la consola administrativa';
 
-    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(callerDeviceId) || !/^[a-zA-Z0-9_-]{1,128}$/.test(targetDeviceId)) {
+    if (!isValidAdminDeviceId(callerDeviceId) || !isValidAdminDeviceId(targetDeviceId) || !isValidAdminDeviceId(targetAdminUid)) {
       res.status(400).json({ error: 'Identificador de dispositivo inválido.' });
       return;
     }
@@ -3083,34 +3565,60 @@ async function createApp() {
       bindIfMissing: false,
     });
     if (!callerAccess.allowed) {
-      res.status(403).json({ error: 'Solo puedes revocar dispositivos desde un equipo ya autorizado.' });
+      res.status(callerAccess.code === 'TEMPORARY_FIREBASE_ERROR' ? 503 : 403).json({
+        code: callerAccess.code || 'ADMIN_DEVICE_NOT_BOUND',
+        error:
+          callerAccess.code === 'TEMPORARY_FIREBASE_ERROR'
+            ? callerAccess.reason
+            : 'Solo puedes revocar dispositivos desde un equipo ya autorizado.',
+      });
       return;
     }
 
     const targetDoc = await readAdminDevicesFromFirestore(idToken, targetAdminUid);
-    const currentList =
-      targetDoc?.exists && targetDoc.devices.length > 0
-        ? targetDoc.devices
-        : adminDeviceMemoryFallback.get(targetAdminUid)?.devices || [];
-    const nextList = currentList.filter((d) => d.id !== targetDeviceId);
-
-    if (nextList.length === 0) {
-      res.status(400).json({ error: 'Debe permanecer al menos 1 dispositivo autorizado activo para este administrador.' });
+    if (!targetDoc) {
+      res.status(503).json({
+        code: 'TEMPORARY_FIREBASE_ERROR',
+        error: 'Error temporal consultando dispositivos en Firestore.',
+      });
       return;
     }
 
     const nowIso = new Date().toISOString();
     const currentIp = getClientIp(req);
+    const revocation = applyAdminDeviceRevocation({
+      existingDevices: targetDoc.devices,
+      revokedDevices: targetDoc.revokedDevices,
+      targetDeviceId,
+      actorUid: uid,
+      actorEmail: callerAccess.boundAdminEmail || role.email || uid,
+      reason,
+      nowIso,
+      allowEmpty: false,
+    });
+    if (!revocation.ok) {
+      res.status(400).json({ error: revocation.error });
+      return;
+    }
+
     const persisted = await commitAdminDevicesToFirestore({
       idToken,
       createDoc: false,
       adminUid: targetAdminUid,
-      adminEmail: targetDoc?.adminEmail || 'admin@alexpressve.com',
-      adminNombre: targetDoc?.adminNombre || 'Administrador',
-      devices: nextList,
+      adminEmail: targetDoc.adminEmail || 'admin@alexpressve.com',
+      adminNombre: targetDoc.adminNombre || 'Administrador',
+      devices: revocation.nextDevices,
+      revokedDevices: revocation.nextRevokedDevices,
       currentIp,
       nowIso,
     });
+    if (!persisted) {
+      res.status(503).json({
+        code: 'TEMPORARY_FIREBASE_ERROR',
+        error: 'No se pudo persistir la revocación en Firestore.',
+      });
+      return;
+    }
 
     const targetRoleDoc = await readAdminDocFromFirestore(idToken, targetAdminUid);
     if (targetRoleDoc?.exists) {
@@ -3121,27 +3629,22 @@ async function createApp() {
         email: targetRoleDoc.email,
         nombre: targetRoleDoc.nombre,
         rol: targetRoleDoc.rol,
-        devices: nextList,
+        devices: revocation.nextDevices,
         ip: currentIp,
         nowIso,
       });
-    }
-
-    const prevMem = adminDeviceMemoryFallback.get(targetAdminUid);
-    if (prevMem) {
-      adminDeviceMemoryFallback.set(targetAdminUid, { ...prevMem, devices: nextList });
     }
 
     const adminState = getFirebaseAdmin();
     if (isFirebaseAdminReady(adminState) && adminState.db) {
       await adminState.db.collection('audit_logs').add({
         actor_uid: uid,
-        actor_name: callerAccess.boundAdminEmail || targetDoc?.adminEmail || uid,
+        actor_name: callerAccess.boundAdminEmail || targetDoc.adminEmail || uid,
         actor_role: role.isSuperAdmin ? 'super_admin' : 'admin',
         action: 'ADMIN_DEVICE_REVOKED',
         target_type: 'administradores',
         target_id: targetAdminUid,
-        details: `Dispositivo revocado (${targetDeviceId.slice(0, 24)}). Dispositivos restantes: ${nextList.length}/${MAX_ADMIN_DEVICES}.`,
+        details: `Dispositivo revocado (${targetDeviceId.slice(0, 24)}). Motivo: ${reason}. Dispositivos restantes: ${revocation.nextDevices.length}/${MAX_ADMIN_DEVICES}.`,
         timestamp: nowIso,
         created_at: FieldValue.serverTimestamp(),
       }).catch(() => undefined);
@@ -3151,8 +3654,9 @@ async function createApp() {
       ok: true,
       persistedInFirestore: persisted,
       maxDevices: MAX_ADMIN_DEVICES,
-      usedDevices: nextList.length,
-      devices: toClientDeviceEntries(nextList),
+      usedDevices: revocation.nextDevices.length,
+      devices: toClientDeviceEntries(revocation.nextDevices),
+      revokedDevices: toClientAdminRevokedDeviceEntries(revocation.nextRevokedDevices),
     });
   });
 

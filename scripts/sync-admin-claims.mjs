@@ -84,8 +84,8 @@ async function main() {
     `Mode: ${APPLY ? (REVOKE_STALE ? 'APPLY + REVOKE_STALE' : 'APPLY (stale preserved for review)') : 'DRY-RUN (read-only)'}`
   );
   console.log(`Project: ${projectId} | Database: ${databaseId || '(default)'}`);
-  console.log(`Default admin emails (verified only): ${DEFAULT_ADMIN_EMAILS.join(', ')}`);
-  console.log(`Super admin: ${BOOTSTRAP_SUPER_ADMIN_EMAIL}`);
+  console.log(`Super admin emails (verified only): ${DEFAULT_ADMIN_EMAILS.join(', ')}`);
+  console.log(`Bootstrap super admin: ${BOOTSTRAP_SUPER_ADMIN_EMAIL}`);
 
   // Fail-safe phase: read ALL Firestore docs and ALL Auth users BEFORE writing anything.
   const [snap, authUsers] = await Promise.all([

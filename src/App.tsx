@@ -55,6 +55,8 @@ import {
   isRegistrationAuthTransition,
   logoutFirebase,
   mapFirebaseError,
+  MAX_ADMIN_DEVICES,
+  recoverRevokeAdminDevice,
   resolveApiUrl,
   subscribeBuyerProfile,
   subscribeGlobalBanner,
@@ -214,10 +216,26 @@ export default function App() {
   const [adminCaptchaToken, setAdminCaptchaToken] = useState('');
   const [adminCaptchaReset, setAdminCaptchaReset] = useState(0);
   const [adminDeviceLock, setAdminDeviceLock] = useState<{
-    status: 'idle' | 'checking' | 'allowed' | 'blocked';
+    status:
+      | 'idle'
+      | 'checking'
+      | 'allowed'
+      | 'unauthorized'
+      | 'email_unverified'
+      | 'claims_outdated'
+      | 'revoked'
+      | 'limit_reached'
+      | 'temporary_error';
     info: AdminDeviceLockStatus | null;
     error?: string;
   }>({ status: 'idle', info: null });
+  const [adminDeviceRetryTick, setAdminDeviceRetryTick] = useState(0);
+  const [adminRecoverBusyId, setAdminRecoverBusyId] = useState<string | null>(null);
+  const [adminRecoverFeedback, setAdminRecoverFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [adminRefreshingSession, setAdminRefreshingSession] = useState(false);
 
   // Firebase ?mode=resetPassword&oobCode=... redirect handler
   const [urlResetCode, setUrlResetCode] = useState<string | null>(() => {
@@ -573,7 +591,7 @@ export default function App() {
     }
   }, [checkingAuth, activeModule, firebaseUser, userCtx, adminLoginAttempted, syncUrl]);
 
-  // Enforce max 3 authorized devices per admin whenever an admin opens the Admin Console (after 6-digit PIN unlock)
+  // Enforce max authorized devices per admin (MAX_ADMIN_DEVICES = 7) whenever an admin opens the Admin Console (after 6-digit PIN unlock)
   useEffect(() => {
     const pinUnlocked =
       Boolean(firebaseUser?.uid) &&
@@ -593,6 +611,25 @@ export default function App() {
     let cancelled = false;
     setAdminDeviceLock({ status: 'checking', info: null });
 
+    const mapCodeToStatus = (code?: string) => {
+      switch (code) {
+        case 'ADMIN_EMAIL_UNVERIFIED':
+          return 'email_unverified' as const;
+        case 'ADMIN_CLAIMS_OUTDATED':
+          return 'claims_outdated' as const;
+        case 'ADMIN_UNAUTHORIZED':
+          return 'unauthorized' as const;
+        case 'ADMIN_DEVICE_REVOKED':
+          return 'revoked' as const;
+        case 'ADMIN_DEVICE_LOCKED':
+          return 'limit_reached' as const;
+        case 'TEMPORARY_FIREBASE_ERROR':
+          return 'temporary_error' as const;
+        default:
+          return 'temporary_error' as const;
+      }
+    };
+
     verifyOrBindAdminDevice({
       uid: userCtx.uid,
       email: userCtx.email,
@@ -601,33 +638,110 @@ export default function App() {
       .then((res) => {
         if (cancelled) return;
         if (res.allowed) {
+          setAdminRecoverFeedback(null);
           setAdminDeviceLock({ status: 'allowed', info: res });
-        } else {
-          setAdminDeviceLock({
-            status: 'blocked',
-            info: res,
-            error:
-              res.reason ||
-              'Límite de dispositivos administrativos alcanzado (máximo 3 dispositivos autorizados por administrador).',
-          });
+          return;
         }
+        const status = mapCodeToStatus(res.code);
+        const maxDev = res.maxDevices || MAX_ADMIN_DEVICES;
+        setAdminDeviceLock({
+          status,
+          info: res,
+          error:
+            res.reason ||
+            (status === 'limit_reached'
+              ? `Límite de dispositivos administrativos alcanzado (${res.usedDevices ?? maxDev}/${maxDev}).`
+              : 'No se pudo autorizar el acceso administrativo para este dispositivo.'),
+        });
       })
       .catch((err) => {
         if (cancelled) return;
+        const e = err as { status?: number; payload?: { code?: string; reason?: string; error?: string }; message?: string };
+        const payloadCode = e?.payload?.code;
+        const status = payloadCode
+          ? mapCodeToStatus(payloadCode)
+          : e?.status === 401 || e?.status === 403
+            ? 'unauthorized'
+            : 'temporary_error';
         setAdminDeviceLock({
-          status: 'blocked',
+          status,
           info: null,
           error:
-            err instanceof Error
+            e?.payload?.reason ||
+            e?.payload?.error ||
+            (err instanceof Error
               ? err.message
-              : 'No se pudo verificar los dispositivos autorizados para la consola administrativa.',
+              : 'No se pudo verificar los dispositivos autorizados para la consola administrativa.'),
         });
       });
 
     return () => {
       cancelled = true;
     };
-  }, [checkingAuth, activeModule, firebaseUser, userCtx?.isAdmin, userCtx?.uid, userCtx?.email, userCtx?.adminName, pinGate.uid, pinGate.status]);
+  }, [
+    checkingAuth,
+    activeModule,
+    firebaseUser,
+    userCtx?.isAdmin,
+    userCtx?.uid,
+    userCtx?.email,
+    userCtx?.adminName,
+    pinGate.uid,
+    pinGate.status,
+    adminDeviceRetryTick,
+  ]);
+
+  const handleRefreshAdminSession = useCallback(async () => {
+    if (!firebaseUser) return;
+    setAdminRefreshingSession(true);
+    setAdminRecoverFeedback(null);
+    try {
+      await firebaseUser.reload().catch(() => undefined);
+      await firebaseUser.getIdToken(true);
+      const refreshedCtx = await detectUserContext(firebaseUser);
+      setUserCtx(refreshedCtx);
+      setAdminDeviceRetryTick((prev) => prev + 1);
+    } catch (err) {
+      setAdminRecoverFeedback({
+        type: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'No se pudo actualizar la sesión. Intenta cerrar sesión e iniciar de nuevo.',
+      });
+    } finally {
+      setAdminRefreshingSession(false);
+    }
+  }, [firebaseUser]);
+
+  const handleRecoverRevokeDevice = useCallback(
+    async (targetDeviceId: string, deviceName: string) => {
+      setAdminRecoverBusyId(targetDeviceId);
+      setAdminRecoverFeedback(null);
+      try {
+        await recoverRevokeAdminDevice({
+          targetDeviceId,
+          reason: `Recuperación segura de acceso por superadministrador (dispositivo "${deviceName}")`,
+        });
+        setAdminRecoverFeedback({
+          type: 'success',
+          message: `Dispositivo "${deviceName}" revocado correctamente. Reintentando acceso en este equipo...`,
+        });
+        setAdminDeviceRetryTick((prev) => prev + 1);
+      } catch (err) {
+        setAdminRecoverFeedback({
+          type: 'error',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'No se pudo revocar el dispositivo para recuperar el acceso.',
+        });
+      } finally {
+        setAdminRecoverBusyId(null);
+      }
+    },
+    []
+  );
 
   const unreadNotifications = useMemo(
     () => notifications.filter((n) => !n.read).length,
@@ -1283,15 +1397,58 @@ export default function App() {
         ) : !userCtx?.isAdmin ? (
           <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
             <div className="max-w-md w-full bg-white border border-rose-200 rounded-3xl p-7 text-center space-y-4 shadow-lg">
-              <ShieldCheck className="w-10 h-10 text-rose-600 mx-auto" />
-              <h1 className="font-display text-xl font-extrabold text-slate-950">
-                Acceso administrativo no autorizado
-              </h1>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Tu sesión actual ({firebaseUser.email}) no tiene rol de administrador activo en{' '}
-                <span className="font-mono">admins_alexpress</span>.
-              </p>
+              {userCtx?.adminAuthIssue === 'email_unverified' ? (
+                <>
+                  <AlertCircle className="w-10 h-10 text-amber-600 mx-auto" />
+                  <h1 className="font-display text-xl font-extrabold text-slate-950">
+                    Correo electrónico no verificado
+                  </h1>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Tu cuenta ({firebaseUser.email}) debe tener el correo electrónico verificado en Firebase Authentication antes de acceder a la consola administrativa.
+                  </p>
+                </>
+              ) : userCtx?.adminAuthIssue === 'claims_outdated' ? (
+                <>
+                  <KeyRound className="w-10 h-10 text-amber-600 mx-auto" />
+                  <h1 className="font-display text-xl font-extrabold text-slate-950">
+                    Permisos administrativos desactualizados (Custom Claims)
+                  </h1>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Tu cuenta ({firebaseUser.email}) figura como activa en{' '}
+                    <span className="font-mono">admins_alexpress</span>, pero tu token de sesión aún no contiene el claim administrativo verificado (<span className="font-mono">admin: true</span>). Refresca tu sesión o sincroniza los Custom Claims.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="w-10 h-10 text-rose-600 mx-auto" />
+                  <h1 className="font-display text-xl font-extrabold text-slate-950">
+                    Acceso administrativo no autorizado
+                  </h1>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Tu sesión actual ({firebaseUser.email}) no tiene privilegios de administrador activos en AlExpressVE (<span className="font-mono">admins_alexpress</span>).
+                  </p>
+                </>
+              )}
+              {adminRecoverFeedback && (
+                <p
+                  className={`text-[11px] font-semibold px-3 py-2 rounded-xl border ${
+                    adminRecoverFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-rose-50 border-rose-200 text-rose-700'
+                  }`}
+                >
+                  {adminRecoverFeedback.message}
+                </p>
+              )}
               <div className="flex flex-wrap justify-center gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={adminRefreshingSession}
+                  onClick={() => void handleRefreshAdminSession()}
+                  className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  {adminRefreshingSession ? 'Actualizando...' : 'Actualizar sesión y reintentar'}
+                </button>
                 <button
                   type="button"
                   onClick={() => handleSwitchModule('compradores')}
@@ -1324,80 +1481,189 @@ export default function App() {
                 Verificando dispositivo autorizado...
               </h1>
               <p className="text-xs text-slate-600 leading-relaxed">
-                Comprobando tu lista de dispositivos autorizados en la base de datos (máximo 3 dispositivos por administrador).
+                Comprobando tu lista de dispositivos autorizados en la base de datos (máximo {MAX_ADMIN_DEVICES} dispositivos por administrador).
               </p>
             </div>
           </div>
-        ) : adminDeviceLock.status === 'blocked' ? (
+        ) : adminDeviceLock.status !== 'allowed' ? (
           <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-            <div className="max-w-md w-full bg-white border border-rose-200 rounded-3xl p-7 text-center space-y-4 shadow-lg">
-              <Lock className="w-10 h-10 text-rose-600 mx-auto" />
-              <h1 className="font-display text-xl font-extrabold text-slate-950">
-                Límite de dispositivos administrativos alcanzado (3/3)
-              </h1>
-              <p className="text-xs text-slate-700 leading-relaxed">
-                {adminDeviceLock.error ||
-                  'Los administradores solo pueden tener hasta 3 dispositivos autorizados para usar la consola administrativa.'}
-              </p>
-              {adminDeviceLock.info && (
-                <div className="text-left p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-[11px] font-mono space-y-1.5 text-slate-700">
-                  <p>
-                    <span className="font-bold text-slate-950">Colección Firebase:</span>{' '}
-                    {adminDeviceLock.info.collectionName || 'administradores'}
-                  </p>
-                  <p>
-                    <span className="font-bold text-slate-950">Dispositivos registrados:</span>{' '}
-                    {adminDeviceLock.info.usedDevices ?? 3}/{adminDeviceLock.info.maxDevices ?? 3}
-                  </p>
-                  {adminDeviceLock.info.boundAdminEmail && (
-                    <p>
-                      <span className="font-bold text-slate-950">Administrador:</span>{' '}
-                      {adminDeviceLock.info.boundAdminEmail}
+            <div className="max-w-lg w-full bg-white border border-rose-200 rounded-3xl p-7 text-center space-y-4 shadow-lg">
+              {(() => {
+                const status = adminDeviceLock.status;
+                const maxDev = adminDeviceLock.info?.maxDevices ?? MAX_ADMIN_DEVICES;
+                const usedDev =
+                  adminDeviceLock.info?.usedDevices ??
+                  adminDeviceLock.info?.devices?.length ??
+                  0;
+                const canRecover =
+                  Boolean(adminDeviceLock.info?.canRecover) || userCtx?.adminRole === 'super_admin';
+
+                const heading =
+                  status === 'limit_reached'
+                    ? `Límite de dispositivos administrativos alcanzado (${usedDev}/${maxDev})`
+                    : status === 'revoked'
+                      ? 'Dispositivo revocado'
+                      : status === 'email_unverified'
+                        ? 'Correo electrónico no verificado'
+                        : status === 'claims_outdated'
+                          ? 'Permisos administrativos desactualizados (Custom Claims)'
+                          : status === 'unauthorized'
+                            ? 'Acceso administrativo no autorizado'
+                            : 'Error temporal verificando acceso administrativo';
+
+                const IconComp =
+                  status === 'limit_reached'
+                    ? Lock
+                    : status === 'revoked'
+                      ? Ban
+                      : status === 'email_unverified' || status === 'temporary_error'
+                        ? AlertCircle
+                        : status === 'claims_outdated'
+                          ? KeyRound
+                          : ShieldAlert;
+
+                const iconColor =
+                  status === 'temporary_error' ||
+                  status === 'email_unverified' ||
+                  status === 'claims_outdated'
+                    ? 'text-amber-600'
+                    : 'text-rose-600';
+
+                return (
+                  <>
+                    <IconComp className={`w-10 h-10 ${iconColor} mx-auto`} />
+                    <h1 className="font-display text-xl font-extrabold text-slate-950">
+                      {heading}
+                    </h1>
+                    <p className="text-xs text-slate-700 leading-relaxed">
+                      {adminDeviceLock.error ||
+                        (status === 'limit_reached'
+                          ? `Los administradores solo pueden tener hasta ${maxDev} dispositivos autorizados para usar la consola administrativa.`
+                          : 'No se pudo validar tu acceso administrativo en este momento.')}
                     </p>
-                  )}
-                  {Array.isArray(adminDeviceLock.info.devices) && adminDeviceLock.info.devices.length > 0 && (
-                    <div className="pt-1 space-y-1 border-t border-slate-200">
-                      {adminDeviceLock.info.devices.map((dev, idx) => (
-                        <p key={dev.id} className="truncate">
-                          #{idx + 1}: {dev.name} · IP {dev.lastAccessIp || dev.ip}
+                    {adminRecoverFeedback && (
+                      <p
+                        className={`text-[11px] font-semibold px-3 py-2 rounded-xl border ${
+                          adminRecoverFeedback.type === 'success'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : 'bg-rose-50 border-rose-200 text-rose-700'
+                        }`}
+                      >
+                        {adminRecoverFeedback.message}
+                      </p>
+                    )}
+                    {adminDeviceLock.info && (
+                      <div className="text-left p-3.5 rounded-2xl bg-slate-50 border border-slate-200 text-[11px] font-mono space-y-2 text-slate-700">
+                        <p>
+                          <span className="font-bold text-slate-950">Colección Firebase:</span>{' '}
+                          {adminDeviceLock.info.collectionName || 'administradores'}
                         </p>
-                      ))}
+                        <p>
+                          <span className="font-bold text-slate-950">Dispositivos registrados:</span>{' '}
+                          {usedDev}/{maxDev}
+                        </p>
+                        {adminDeviceLock.info.boundAdminEmail && (
+                          <p>
+                            <span className="font-bold text-slate-950">Administrador:</span>{' '}
+                            {adminDeviceLock.info.boundAdminEmail}
+                          </p>
+                        )}
+                        {Array.isArray(adminDeviceLock.info.devices) &&
+                          adminDeviceLock.info.devices.length > 0 && (
+                            <div className="pt-2 space-y-1.5 border-t border-slate-200">
+                              <p className="font-sans text-[11px] font-bold text-slate-900">
+                                Dispositivos registrados ({adminDeviceLock.info.devices.length}/{maxDev})
+                              </p>
+                              {adminDeviceLock.info.devices.map((dev, idx) => (
+                                <div
+                                  key={dev.id}
+                                  className="flex items-center justify-between gap-2 p-2 rounded-xl bg-white border border-slate-200"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="truncate font-bold text-slate-900">
+                                      #{idx + 1}: {dev.name}
+                                    </p>
+                                    <p className="truncate text-[10px] text-slate-500">
+                                      IP {dev.lastAccessIp || dev.ip} ·{' '}
+                                      {dev.lastPingAt
+                                        ? new Date(dev.lastPingAt).toLocaleDateString('es-VE')
+                                        : 'Sin actividad reciente'}
+                                      {dev.status ? ` · ${dev.status.toUpperCase()}` : ''}
+                                    </p>
+                                  </div>
+                                  {status === 'limit_reached' &&
+                                    canRecover &&
+                                    adminDeviceLock.info!.devices!.length > 1 && (
+                                      <button
+                                        type="button"
+                                        disabled={adminRecoverBusyId === dev.id}
+                                        onClick={() =>
+                                          void handleRecoverRevokeDevice(dev.id, dev.name)
+                                        }
+                                        className="shrink-0 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-sans font-bold text-[10px] cursor-pointer disabled:opacity-50"
+                                      >
+                                        {adminRecoverBusyId === dev.id
+                                          ? 'Revocando...'
+                                          : 'Revocar'}
+                                      </button>
+                                    )}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        {adminDeviceLock.info.currentIp && (
+                          <p>
+                            <span className="font-bold text-rose-700">Tu IP actual:</span>{' '}
+                            {adminDeviceLock.info.currentIp}
+                          </p>
+                        )}
+                        {status === 'limit_reached' && (
+                          <p className="text-[10px] font-sans text-slate-600 pt-1">
+                            {canRecover
+                              ? `Como Super Administrador puedes revocar un dispositivo antiguo arriba para liberar un cupo (máx. ${maxDev}) y volver a entrar desde este equipo.`
+                              : `Para usar este equipo, abre la consola en uno de tus ${maxDev} dispositivos autorizados y desvincula uno en Configuración, o solicita a un Super Administrador que revoque un equipo obsoleto.`}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap justify-center gap-2 pt-2">
+                      <button
+                        type="button"
+                        disabled={adminRefreshingSession}
+                        onClick={() => void handleRefreshAdminSession()}
+                        className="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {adminRefreshingSession
+                          ? 'Actualizando...'
+                          : status === 'claims_outdated'
+                            ? 'Actualizar sesión y reintentar'
+                            : 'Reintentar'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchModule('compradores')}
+                        className="px-4 py-2 rounded-xl bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
+                      >
+                        Ir a Compradores
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSwitchModule('comercios')}
+                        className="px-4 py-2 rounded-xl bg-slate-100 text-slate-900 text-xs font-bold cursor-pointer"
+                      >
+                        Ir a Comercios
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleLogout()}
+                        className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold cursor-pointer"
+                      >
+                        Cerrar sesión
+                      </button>
                     </div>
-                  )}
-                  {adminDeviceLock.info.currentIp && (
-                    <p>
-                      <span className="font-bold text-rose-700">Tu IP actual:</span>{' '}
-                      {adminDeviceLock.info.currentIp}
-                    </p>
-                  )}
-                  <p className="text-[10px] font-sans text-slate-600 pt-1">
-                    Para usar este equipo, abre la consola en uno de tus 3 dispositivos autorizados y desvincula uno en Configuración.
-                  </p>
-                </div>
-              )}
-              <div className="flex flex-wrap justify-center gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => handleSwitchModule('compradores')}
-                  className="px-4 py-2 rounded-xl bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
-                >
-                  Ir a Compradores
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSwitchModule('comercios')}
-                  className="px-4 py-2 rounded-xl bg-slate-100 text-slate-900 text-xs font-bold cursor-pointer"
-                >
-                  Ir a Comercios
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleLogout()}
-                  className="px-4 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold cursor-pointer"
-                >
-                  Cerrar sesión
-                </button>
-              </div>
+                  </>
+                );
+              })()}
             </div>
           </div>
         ) : (

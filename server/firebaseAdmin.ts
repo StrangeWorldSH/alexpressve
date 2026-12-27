@@ -9,6 +9,7 @@ export const DEFAULT_ADMIN_EMAILS = Object.freeze([
   'carlosescalonash@gmail.com',
   'strangeworldsh@gmail.com',
 ] as const);
+export const DEFAULT_SUPER_ADMIN_EMAILS = DEFAULT_ADMIN_EMAILS;
 export const DEFAULT_RENDER_SECRET_FILE = '/etc/secrets/firebase-service-account.json';
 
 export type AdminCredentialSource =
@@ -501,16 +502,38 @@ export function getFirebaseAdmin(): {
   };
 }
 
+export function isDefaultSuperAdminEmail(email: string | null | undefined): boolean {
+  if (typeof email !== 'string') return false;
+  return DEFAULT_SUPER_ADMIN_EMAILS.includes(
+    email.trim().toLowerCase() as (typeof DEFAULT_SUPER_ADMIN_EMAILS)[number]
+  );
+}
+
 export function isAdminClaimOrBootstrap(claims: {
   admin?: unknown;
   email?: string;
   emailVerified?: boolean;
 }): boolean {
   if (claims.admin === true && claims.emailVerified === true) return true;
+  if (isDefaultSuperAdminEmail(claims.email) && claims.emailVerified === true) {
+    return true;
+  }
+  return false;
+}
+
+export function isSuperAdminClaimOrBootstrap(claims: {
+  admin?: unknown;
+  role?: unknown;
+  email?: string;
+  emailVerified?: boolean;
+}): boolean {
+  if (isDefaultSuperAdminEmail(claims.email) && claims.emailVerified === true) {
+    return true;
+  }
   if (
-    typeof claims.email === 'string' &&
-    DEFAULT_ADMIN_EMAILS.includes(claims.email.trim().toLowerCase() as (typeof DEFAULT_ADMIN_EMAILS)[number]) &&
-    claims.emailVerified === true
+    claims.admin === true &&
+    claims.emailVerified === true &&
+    claims.role === 'super_admin'
   ) {
     return true;
   }

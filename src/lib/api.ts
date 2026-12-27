@@ -185,11 +185,14 @@ export const DEFAULT_ADMIN_EMAILS = Object.freeze([
   'carlosescalonash@gmail.com',
   'strangeworldsh@gmail.com',
 ] as const);
+export const DEFAULT_SUPER_ADMIN_EMAILS = DEFAULT_ADMIN_EMAILS;
 
 export function isDefaultAdminEmail(email: string | null | undefined): boolean {
   const normalized = (email || '').trim().toLowerCase();
   return DEFAULT_ADMIN_EMAILS.includes(normalized as (typeof DEFAULT_ADMIN_EMAILS)[number]);
 }
+
+export const isDefaultSuperAdminEmail = isDefaultAdminEmail;
 
 export const DEFAULT_STORE_SCHEDULE: StoreScheduleDay[] = [
   { day: 'Lun', open: true, from: '08:00', to: '18:00' },
@@ -2114,29 +2117,34 @@ export async function markAllNotificationsRead(ids: string[]): Promise<void> {
   await batch.commit().catch(() => undefined);
 }
 
+export type AdminAuthIssue = 'none' | 'unauthorized' | 'email_unverified' | 'claims_outdated';
+
 export interface DetectedUserContext {
   uid: string;
   email: string;
+  emailVerified?: boolean;
   buyer: BuyerAccount | null;
   merchant: MerchantAccount | null;
   isAdmin: boolean;
   adminRole: 'admin' | 'super_admin' | null;
   adminName: string;
+  adminAuthIssue?: AdminAuthIssue;
 }
 
 export async function detectUserContext(user: User): Promise<DetectedUserContext> {
   const email = (user.email || '').trim().toLowerCase();
-  const isBootstrap = email === BOOTSTRAP_SUPER_ADMIN_EMAIL && user.emailVerified;
-  const isDefaultAdmin = isDefaultAdminEmail(email) && user.emailVerified;
+  const emailVerified = user.emailVerified === true;
+  const isDefaultSuperAdmin = isDefaultAdminEmail(email);
 
-  const [buyerSnap, merchantSnap, adminSnap] = await withPromiseTimeout(
+  const [buyerSnap, merchantSnap, adminSnap, idTokenResult] = await withPromiseTimeout(
     Promise.all([
       getDoc(doc(db, COLLECTIONS.BUYERS, user.uid)).catch(() => null),
       getDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid)).catch(() => null),
       getDoc(doc(db, COLLECTIONS.ADMINS, user.uid)).catch(() => null),
+      user.getIdTokenResult().catch(() => null),
     ]),
     6500,
-    [null, null, null]
+    [null, null, null, null]
   );
 
   const buyer = buyerSnap?.exists()
@@ -2150,27 +2158,49 @@ export async function detectUserContext(user: User): Promise<DetectedUserContext
       )
     : null;
 
-  let isAdmin = isDefaultAdmin;
-  let adminRole: 'admin' | 'super_admin' | null = isBootstrap ? 'super_admin' : isDefaultAdmin ? 'admin' : null;
-  let adminName = user.displayName || merchant?.sellerName || buyer?.fullName || email;
+  const claims = (idTokenResult?.claims || {}) as Record<string, unknown>;
+  const claimAdmin = claims.admin === true;
+  const claimRole = claims.role === 'super_admin' ? 'super_admin' : claims.role === 'admin' ? 'admin' : null;
+  const docData = adminSnap?.exists() ? (adminSnap.data() as Record<string, unknown>) : null;
+  const docActiveAdmin =
+    docData?.activo === true && (docData.rol === 'admin' || docData.rol === 'super_admin');
+  const docName = docData?.nombre ? String(docData.nombre) : '';
 
-  if (adminSnap?.exists()) {
-    const ad = adminSnap.data() as Record<string, unknown>;
-    if (ad.activo === true && (ad.rol === 'admin' || ad.rol === 'super_admin')) {
-      isAdmin = true;
-      adminRole = ad.rol;
-      adminName = String(ad.nombre || adminName);
-    }
+  let isAdmin = false;
+  let adminRole: 'admin' | 'super_admin' | null = null;
+  let adminAuthIssue: AdminAuthIssue = 'unauthorized';
+  const adminName = docName || user.displayName || merchant?.sellerName || buyer?.fullName || email;
+
+  if (isDefaultSuperAdmin && emailVerified) {
+    isAdmin = true;
+    adminRole = 'super_admin';
+    adminAuthIssue = 'none';
+  } else if (claimAdmin && emailVerified) {
+    isAdmin = true;
+    adminRole = claimRole || (docData?.rol === 'super_admin' ? 'super_admin' : 'admin');
+    adminAuthIssue = 'none';
+  } else if ((isDefaultSuperAdmin || claimAdmin || docActiveAdmin) && !emailVerified) {
+    isAdmin = false;
+    adminRole = null;
+    adminAuthIssue = 'email_unverified';
+  } else if (docActiveAdmin && !claimAdmin) {
+    // Do NOT grant admin privileges from a mutable Firestore doc alone.
+    // Surface an explicit diagnostic so the operator knows Custom Claims need syncing.
+    isAdmin = false;
+    adminRole = null;
+    adminAuthIssue = 'claims_outdated';
   }
 
   return {
     uid: user.uid,
     email,
+    emailVerified,
     buyer,
     merchant,
     isAdmin,
     adminRole,
     adminName,
+    adminAuthIssue,
   };
 }
 
@@ -6179,32 +6209,100 @@ export async function adminUnsuspendBuyer(buyerId: string, _adminName: string): 
   });
 }
 
-const MAX_ADMIN_DEVICES = 7;
+export const MAX_ADMIN_DEVICES = 7;
+const STALE_ADMIN_DEVICE_MS = 30 * 24 * 60 * 60 * 1000;
 
 function mapAdminAuthorizedDevicesList(raw: unknown): AdminAuthorizedDeviceEntry[] {
   if (!Array.isArray(raw)) return [];
-  return raw
-    .map((item) => {
-      if (!item || typeof item !== 'object') return null;
-      const m = item as Record<string, unknown>;
-      const id = String(m.id || '').trim();
-      if (!id) return null;
-      return {
-        id,
-        name: String(m.nombre || 'Navegador').slice(0, 120),
-        userAgent: String(m.ua || '').slice(0, 240),
-        ip: String(m.ip || '').slice(0, 80),
-        boundAt: String(m.vinculado_at || '').slice(0, 50),
-        lastAccessIp: String(m.ultimo_acceso_ip || m.ip || '').slice(0, 80),
-        lastPingAt: String(m.ultimo_ping_at || m.vinculado_at || '').slice(0, 50),
-      } satisfies AdminAuthorizedDeviceEntry;
-    })
-    .filter((x): x is AdminAuthorizedDeviceEntry => Boolean(x))
-    .slice(0, MAX_ADMIN_DEVICES);
+  const nowMs = Date.now();
+  const byId = new Map<string, AdminAuthorizedDeviceEntry>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const m = item as Record<string, unknown>;
+    const id = String(m.id || '').trim();
+    if (!id) continue;
+    const boundAt = String(m.vinculado_at || '').slice(0, 50);
+    const lastPingAt = String(m.ultimo_ping_at || m.vinculado_at || '').slice(0, 50);
+    const lastSeenMs = Date.parse(lastPingAt || boundAt || '');
+    const status: 'activo' | 'obsoleto' =
+      Number.isFinite(lastSeenMs) && lastSeenMs > 0 && nowMs - lastSeenMs < STALE_ADMIN_DEVICE_MS
+        ? 'activo'
+        : 'obsoleto';
+    const entry: AdminAuthorizedDeviceEntry = {
+      id,
+      name: String(m.nombre || 'Navegador').slice(0, 120),
+      userAgent: String(m.ua || '').slice(0, 240),
+      ip: String(m.ip || '').slice(0, 80),
+      boundAt,
+      lastAccessIp: String(m.ultimo_acceso_ip || m.ip || '').slice(0, 80),
+      lastPingAt,
+      status,
+    };
+    const prev = byId.get(id);
+    if (!prev) {
+      byId.set(id, entry);
+      continue;
+    }
+    const prevTs = Date.parse(prev.lastPingAt || prev.boundAt || '') || 0;
+    const nextTs = Date.parse(entry.lastPingAt || entry.boundAt || '') || 0;
+    if (nextTs >= prevTs) {
+      byId.set(id, { ...prev, ...entry, boundAt: prev.boundAt || entry.boundAt });
+    }
+  }
+  return Array.from(byId.values()).slice(0, MAX_ADMIN_DEVICES);
+}
+
+function mapAdminRevokedDevicesList(
+  raw: unknown
+): Array<{
+  id: string;
+  name: string;
+  revokedAt: string;
+  revokedByUid: string;
+  revokedByEmail: string;
+  reason: string;
+}> {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<
+    string,
+    {
+      id: string;
+      name: string;
+      revokedAt: string;
+      revokedByUid: string;
+      revokedByEmail: string;
+      reason: string;
+    }
+  >();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const m = item as Record<string, unknown>;
+    const id = String(m.id || '').trim();
+    if (!id) continue;
+    const entry = {
+      id,
+      name: String(m.nombre || 'Dispositivo').slice(0, 120),
+      revokedAt: String(m.revocado_at || '').slice(0, 50),
+      revokedByUid: String(m.revocado_por_uid || '').slice(0, 128),
+      revokedByEmail: String(m.revocado_por_email || '').slice(0, 150),
+      reason: String(m.motivo || 'Revocado por administración').slice(0, 200),
+    };
+    const prev = byId.get(id);
+    if (!prev || entry.revokedAt >= prev.revokedAt) {
+      byId.set(id, entry);
+    }
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => (b.revokedAt || '').localeCompare(a.revokedAt || ''))
+    .slice(0, 50);
 }
 
 function mapAdminDeviceDocRecord(id: string, x: Record<string, unknown>): PrimaryAdminDeviceRecord {
-  const devices = mapAdminAuthorizedDevicesList(x.dispositivos_autorizados);
+  const revokedDevices = mapAdminRevokedDevicesList(x.dispositivos_revocados);
+  const revokedIds = new Set(revokedDevices.map((r) => r.id));
+  const devices = mapAdminAuthorizedDevicesList(x.dispositivos_autorizados).filter(
+    (d) => !revokedIds.has(d.id)
+  );
   const first = devices[0];
   return {
     id,
@@ -6213,6 +6311,7 @@ function mapAdminDeviceDocRecord(id: string, x: Record<string, unknown>): Primar
     adminName: String(x.admin_nombre || ''),
     maxDevices: Number(x.max_dispositivos || MAX_ADMIN_DEVICES),
     devices,
+    revokedDevices,
     authorizedDeviceId: first?.id || String(x.dispositivo_autorizado_id || ''),
     authorizedDeviceName: first?.name || String(x.dispositivo_autorizado_nombre || ''),
     authorizedDeviceUa: first?.userAgent || String(x.dispositivo_autorizado_ua || ''),
@@ -6324,26 +6423,67 @@ export async function verifyOrBindAdminDevice(params: {
       const e = err as {
         status?: number;
         isBackendOffline?: boolean;
-        payload?: Partial<AdminDeviceLockStatus>;
+        payload?: Partial<AdminDeviceLockStatus> & { error?: string };
         message?: string;
       };
-      if (e?.status === 403 && e?.payload?.code === 'ADMIN_DEVICE_LOCKED') {
+      const payloadCode = e?.payload?.code;
+      const structuredCodes = new Set([
+        'ADMIN_DEVICE_LOCKED',
+        'ADMIN_DEVICE_REVOKED',
+        'ADMIN_UNAUTHORIZED',
+        'ADMIN_EMAIL_UNVERIFIED',
+        'ADMIN_CLAIMS_OUTDATED',
+        'TEMPORARY_FIREBASE_ERROR',
+      ]);
+      if (payloadCode && structuredCodes.has(payloadCode)) {
+        const usedDevices = Number(
+          e.payload?.usedDevices ?? (Array.isArray(e.payload?.devices) ? e.payload.devices.length : 0)
+        );
+        const maxDevices = Number(e.payload?.maxDevices || MAX_ADMIN_DEVICES);
         return {
           allowed: false,
           firstBinding: false,
-          persistedInFirestore: true,
-          collectionName: String(e.payload.collectionName || COLLECTIONS.ADMINISTRADORES),
-          maxDevices: Number(e.payload.maxDevices || MAX_ADMIN_DEVICES),
-          usedDevices: Number(e.payload.usedDevices || MAX_ADMIN_DEVICES),
-          devices: Array.isArray(e.payload.devices) ? e.payload.devices : [],
-          boundAdminEmail: String(e.payload.boundAdminEmail || ''),
-          boundDeviceId: String(e.payload.boundDeviceId || ''),
-          boundDeviceName: String(e.payload.boundDeviceName || 'Dispositivos autorizados (7/7)'),
-          boundIp: String(e.payload.boundIp || ''),
-          currentIp: String(e.payload.currentIp || ''),
-          boundAt: String(e.payload.boundAt || ''),
-          reason: e.payload.reason || e.message,
-          code: 'ADMIN_DEVICE_LOCKED',
+          persistedInFirestore: Boolean(e.payload?.persistedInFirestore ?? payloadCode === 'ADMIN_DEVICE_LOCKED'),
+          collectionName: String(e.payload?.collectionName || COLLECTIONS.ADMINISTRADORES),
+          maxDevices,
+          usedDevices,
+          devices: Array.isArray(e.payload?.devices) ? e.payload.devices : [],
+          revokedDevices: Array.isArray(e.payload?.revokedDevices) ? e.payload.revokedDevices : [],
+          canRecover: Boolean(e.payload?.canRecover),
+          isSuperAdmin: Boolean(e.payload?.isSuperAdmin),
+          boundAdminEmail: String(e.payload?.boundAdminEmail || ''),
+          boundDeviceId: String(e.payload?.boundDeviceId || ''),
+          boundDeviceName: String(
+            e.payload?.boundDeviceName || `Dispositivos autorizados (${usedDevices}/${maxDevices})`
+          ),
+          boundIp: String(e.payload?.boundIp || ''),
+          currentIp: String(e.payload?.currentIp || ''),
+          boundAt: String(e.payload?.boundAt || ''),
+          reason: e.payload?.reason || e.payload?.error || e.message,
+          code: payloadCode,
+        };
+      }
+      const httpStatus = Number(e?.status || 0);
+      if (httpStatus >= 502 && httpStatus <= 504) {
+        return {
+          allowed: false,
+          firstBinding: false,
+          persistedInFirestore: false,
+          collectionName: COLLECTIONS.ADMINISTRADORES,
+          maxDevices: MAX_ADMIN_DEVICES,
+          usedDevices: 0,
+          devices: [],
+          boundDeviceId: deviceId,
+          boundDeviceName: cleanDeviceName,
+          boundIp: '',
+          currentIp: '',
+          boundAt: '',
+          reason:
+            e.payload?.reason ||
+            e.payload?.error ||
+            e.message ||
+            'Error temporal verificando los dispositivos autorizados en Firebase. Intenta nuevamente.',
+          code: 'TEMPORARY_FIREBASE_ERROR',
         };
       }
       if (!e?.isBackendOffline && e?.status !== 404 && e?.status !== 405) {
@@ -6362,11 +6502,11 @@ export async function verifyOrBindAdminDevice(params: {
     handleFirestoreError(err, OperationType.GET, lockPath);
   }
   const nowIso = new Date().toISOString().slice(0, 50);
-  const isBootstrap = params.email.toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL;
+  const isDefaultSuper = isDefaultAdminEmail(params.email);
   const resolvedName = (
     params.name && params.name.trim().length >= 2
       ? params.name.trim()
-      : isBootstrap
+      : isDefaultSuper
         ? 'Super Admin'
         : 'Administrador'
   ).slice(0, 100);
@@ -6384,8 +6524,35 @@ export async function verifyOrBindAdminDevice(params: {
 
   if (snap.exists()) {
     const data = snap.data() as Record<string, unknown>;
-    const existingDevices = mapAdminAuthorizedDevicesList(data.dispositivos_autorizados);
+    const revokedDevices = mapAdminRevokedDevicesList(data.dispositivos_revocados);
+    const revokedIds = new Set(revokedDevices.map((r) => r.id));
+    const existingDevices = mapAdminAuthorizedDevicesList(data.dispositivos_autorizados).filter(
+      (d) => !revokedIds.has(d.id)
+    );
     const storedEmail = String(data.admin_email || resolvedEmail);
+    if (revokedIds.has(deviceId)) {
+      return {
+        allowed: false,
+        firstBinding: false,
+        persistedInFirestore: true,
+        collectionName: COLLECTIONS.ADMINISTRADORES,
+        maxDevices: MAX_ADMIN_DEVICES,
+        usedDevices: existingDevices.length,
+        devices: existingDevices,
+        revokedDevices,
+        canRecover: isDefaultSuper,
+        isSuperAdmin: isDefaultSuper,
+        boundAdminEmail: storedEmail,
+        boundDeviceId: deviceId,
+        boundDeviceName: cleanDeviceName,
+        boundIp: '',
+        currentIp: 'static-client',
+        boundAt: '',
+        reason:
+          'Este dispositivo fue revocado por administración y no puede volver a vincularse automáticamente.',
+        code: 'ADMIN_DEVICE_REVOKED',
+      };
+    }
     const existingIdx = existingDevices.findIndex((d) => d.id === deviceId);
 
     if (existingIdx >= 0) {
@@ -6595,6 +6762,57 @@ export async function revokeAdminAuthorizedDevice(params: {
   return { usedDevices: nextList.length, devices: nextList };
 }
 
+export async function listAdminAuthorizedDevices(targetAdminUid?: string): Promise<{
+  ok: boolean;
+  adminUid: string;
+  adminEmail: string;
+  maxDevices: number;
+  usedDevices: number;
+  devices: AdminAuthorizedDeviceEntry[];
+  revokedDevices: Array<{
+    id: string;
+    name: string;
+    revokedAt: string;
+    revokedByUid: string;
+    revokedByEmail: string;
+    reason: string;
+  }>;
+  canRecover: boolean;
+  isSuperAdmin: boolean;
+}> {
+  const query = targetAdminUid ? `?targetAdminUid=${encodeURIComponent(targetAdminUid)}` : '';
+  return apiFetch(`/api/admin/device-lock/list${query}`, { method: 'GET' });
+}
+
+export async function recoverRevokeAdminDevice(params: {
+  targetAdminUid?: string;
+  targetDeviceId: string;
+  reason?: string;
+}): Promise<{
+  ok: boolean;
+  targetAdminUid: string;
+  maxDevices: number;
+  usedDevices: number;
+  devices: AdminAuthorizedDeviceEntry[];
+  revokedDevices: Array<{
+    id: string;
+    name: string;
+    revokedAt: string;
+    revokedByUid: string;
+    revokedByEmail: string;
+    reason: string;
+  }>;
+}> {
+  return apiFetch('/api/admin/device-lock/recover-revoke', {
+    method: 'POST',
+    body: JSON.stringify({
+      targetAdminUid: params.targetAdminUid,
+      targetDeviceId: params.targetDeviceId,
+      reason: params.reason || 'Recuperación segura de acceso por superadministrador',
+    }),
+  });
+}
+
 export async function pingAdminOnline(uid: string, email: string, name: string): Promise<void> {
   try {
     const ref = doc(db, COLLECTIONS.ADMINS, uid);
@@ -6606,7 +6824,7 @@ export async function pingAdminOnline(uid: string, email: string, name: string):
         updated_at: serverTimestamp(),
       });
     } else if (isDefaultAdminEmail(email)) {
-      const isSuperAdmin = email.trim().toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL;
+      const isSuperAdmin = isDefaultAdminEmail(email);
       await setDoc(ref, {
         uid,
         email,

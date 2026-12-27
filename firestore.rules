@@ -41,6 +41,7 @@ service cloud.firestore {
 
     function isSuperAdmin() {
       return isBootstrapSuperAdmin()
+        || isDefaultAdminEmail()
         || (
           isSignedIn()
           && request.auth.token.get('admin', false) == true
@@ -213,6 +214,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'admin_uid', 'admin_email', 'admin_nombre',
           'max_dispositivos', 'dispositivos_autorizados',
+          'dispositivos_revocados',
           'ultimo_acceso_ip', 'ultimo_ping_at',
           'created_at', 'updated_at'
         ])
@@ -230,6 +232,7 @@ service cloud.firestore {
         && (data.dispositivos_autorizados.size() < 5 || isValidAdminDeviceEntry(data.dispositivos_autorizados[4]))
         && (data.dispositivos_autorizados.size() < 6 || isValidAdminDeviceEntry(data.dispositivos_autorizados[5]))
         && (data.dispositivos_autorizados.size() < 7 || isValidAdminDeviceEntry(data.dispositivos_autorizados[6]))
+        && (!('dispositivos_revocados' in data) || (data.dispositivos_revocados is list && data.dispositivos_revocados.size() <= 50))
         && data.ultimo_acceso_ip is string && data.ultimo_acceso_ip.size() <= 80
         && data.ultimo_ping_at is string && data.ultimo_ping_at.size() <= 50
         && data.created_at is timestamp
@@ -1018,7 +1021,7 @@ service cloud.firestore {
             isOwner(uid)
             && isDefaultAdminEmail()
             && request.auth.token.get('email', '') == incoming().email
-            && incoming().rol == 'admin'
+            && incoming().rol in ['admin', 'super_admin']
           )
         )
         && isValidId(uid)

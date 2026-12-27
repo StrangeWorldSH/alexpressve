@@ -56,7 +56,7 @@ export function planAdminClaimReconciliation({
       doc?.rol === 'super_admin' ? 'super_admin' : doc?.rol === 'admin' ? 'admin' : '';
 
     const shouldBeAdmin = isDefaultAdmin || (docActive && (docRole === 'admin' || docRole === 'super_admin'));
-    const nextRole = isBootstrap ? 'super_admin' : shouldBeAdmin ? (isDefaultAdmin ? 'admin' : docRole) : null;
+    const nextRole = isDefaultAdmin ? 'super_admin' : shouldBeAdmin ? docRole : null;
 
     if (!doc && !isDefaultAdmin) {
       // Orphaned/stale Auth account not present in /admins_alexpress
@@ -105,7 +105,11 @@ export function planAdminClaimReconciliation({
         email: user.email || '',
         kind: hasAdminClaim ? 'update_role' : 'grant',
         isStale: false,
-        reason: isBootstrap ? 'Bootstrap super admin verificado' : isDefaultAdmin ? 'Correo administrador predeterminado verificado' : 'Documento activo en /admins_alexpress',
+        reason: isBootstrap
+          ? 'Bootstrap super admin verificado'
+          : isDefaultAdmin
+            ? 'Super admin predeterminado verificado'
+            : 'Documento activo en /admins_alexpress',
         nextClaims,
         shouldBeAdmin: true,
         nextRole,

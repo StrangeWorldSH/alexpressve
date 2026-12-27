@@ -590,8 +590,8 @@ test('admin role spoofing via admins_alexpress doc or es_administrador flag fail
   await assertSucceeds(setDoc(doc(verifiedSecondDefaultAdmin, 'admins_alexpress', 'default_admin_verified'), {
     uid: 'default_admin_verified',
     email: 'strangeworldsh@gmail.com',
-    nombre: 'Administrador',
-    rol: 'admin',
+    nombre: 'Super Administrador',
+    rol: 'super_admin',
     activo: true,
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
@@ -599,8 +599,8 @@ test('admin role spoofing via admins_alexpress doc or es_administrador flag fail
   await assertFails(setDoc(doc(unverifiedSecondDefaultAdmin, 'admins_alexpress', 'default_admin_unverified'), {
     uid: 'default_admin_unverified',
     email: 'strangeworldsh@gmail.com',
-    nombre: 'Administrador',
-    rol: 'admin',
+    nombre: 'Super Administrador',
+    rol: 'super_admin',
     activo: true,
     created_at: serverTimestamp(),
     updated_at: serverTimestamp(),
@@ -1448,6 +1448,11 @@ test('verified default admin can bind up to seven console devices, but not eight
   }));
   await assertFails(updateDoc(ref, {
     dispositivos_autorizados: Array.from({ length: 8 }, (_, i) => device(i + 1)),
+    updated_at: serverTimestamp(),
+  }));
+  // Client cannot clear or modify server-managed dispositivos_revocados
+  await assertFails(updateDoc(ref, {
+    dispositivos_revocados: [],
     updated_at: serverTimestamp(),
   }));
 });

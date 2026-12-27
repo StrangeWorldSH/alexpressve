@@ -285,6 +285,16 @@ export interface AdminAuthorizedDeviceEntry {
   boundAt: string;
   lastAccessIp: string;
   lastPingAt: string;
+  status?: 'activo' | 'obsoleto';
+}
+
+export interface AdminRevokedDeviceEntry {
+  id: string;
+  name: string;
+  revokedAt: string;
+  revokedByUid: string;
+  revokedByEmail: string;
+  reason: string;
 }
 
 export interface AdminUserRecord {
@@ -295,6 +305,7 @@ export interface AdminUserRecord {
   active: boolean;
   lastOnlineAt: string;
   authorizedDevices?: AdminAuthorizedDeviceEntry[];
+  revokedDevices?: AdminRevokedDeviceEntry[];
   authorizedDeviceId?: string;
   authorizedDeviceName?: string;
   authorizedIp?: string;
@@ -311,6 +322,9 @@ export interface AdminDeviceLockStatus {
   maxDevices?: number;
   usedDevices?: number;
   devices?: AdminAuthorizedDeviceEntry[];
+  revokedDevices?: AdminRevokedDeviceEntry[];
+  canRecover?: boolean;
+  isSuperAdmin?: boolean;
   boundAdminEmail?: string;
   boundDeviceId: string;
   boundDeviceName: string;
@@ -328,6 +342,7 @@ export interface PrimaryAdminDeviceRecord {
   adminName: string;
   maxDevices: number;
   devices: AdminAuthorizedDeviceEntry[];
+  revokedDevices?: AdminRevokedDeviceEntry[];
   authorizedDeviceId: string;
   authorizedDeviceName: string;
   authorizedDeviceUa: string;
