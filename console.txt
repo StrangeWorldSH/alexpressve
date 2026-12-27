@@ -30,7 +30,8 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isDefaultAdminEmail()
+      return isBootstrapSuperAdmin()
+        || isDefaultAdminEmail()
         || (
           isSignedIn()
           && request.auth.token.get('admin', false) == true
