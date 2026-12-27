@@ -746,39 +746,24 @@ test('Unique identity: fail-closed 503 when IDENTITY_HMAC_SECRET or Admin SDK mi
 // 3. ATOMIC RIF REVIEW PERSISTENCE TESTS
 // =========================================================================
 
-const TEST_BOOTSTRAP_ADMIN_EMAIL = 'bootstrap-admin@alexpressve.example';
+const TEST_BOOTSTRAP_ADMIN_EMAIL = 'carlosescalonash@gmail.com';
 
 function makeTokenAuthorizer(
-  tokenMap: Record<
-    string,
-    {
-      uid?: string;
-      email?: string;
-      emailVerified?: boolean;
-      admin?: unknown;
-      isFirestoreSuperAdmin?: boolean;
-      actorRole?: string;
-      isAdmin?: boolean;
-    } | null
-  >
+  tokenMap: Record<string, {
+    uid?: string; email?: string; emailVerified?: boolean;
+    directoryAdmin?: boolean; isFirestoreSuperAdmin?: boolean;
+    actorRole?: string; isAdmin?: boolean;
+  } | null>
 ): AdminAuthorizer {
   return async (idToken: string) => {
     if (!Object.prototype.hasOwnProperty.call(tokenMap, idToken) || !tokenMap[idToken]) {
       return { ok: false, httpStatus: 401, reason: 'Token de Firebase inválido, expirado o revocado.' };
     }
-    const claims = tokenMap[idToken]!;
+    const identity = tokenMap[idToken]!;
     return resolveVerifiedAdminFromClaims({
-      claims: {
-        uid: claims.uid,
-        email: claims.email,
-        emailVerified: claims.emailVerified,
-        admin: claims.admin,
-      },
-      bootstrapSuperAdminEmail: TEST_BOOTSTRAP_ADMIN_EMAIL,
-      isFirestoreSuperAdmin: Boolean(claims.isFirestoreSuperAdmin),
-      authorizedSuperAdminUids: {
-        [TEST_BOOTSTRAP_ADMIN_EMAIL]: 'super_1',
-      },
+      claims: { uid: identity.uid, email: identity.email },
+      isFirestoreAdmin: identity.directoryAdmin === true,
+      isFirestoreSuperAdmin: identity.isFirestoreSuperAdmin === true,
     });
   };
 }
@@ -805,7 +790,7 @@ test('RIF review persistence: verifies admin via token+authorizer, rejects spoof
   });
 
   const authorizeAdmin = makeTokenAuthorizer({
-    tok_admin_claim: { uid: 'admin_1', email: 'admin@alexpressve.example', emailVerified: true, admin: true },
+    tok_admin_claim: { uid: 'admin_1', email: 'admin@alexpressve.example', emailVerified: true, directoryAdmin: true },
     tok_bootstrap_super: {
       uid: 'super_1',
       email: TEST_BOOTSTRAP_ADMIN_EMAIL,
@@ -827,7 +812,7 @@ test('RIF review persistence: verifies admin via token+authorizer, rejects spoof
       actorRole: 'super_admin',
       isAdmin: true,
     },
-    tok_missing_uid: { uid: '', email: 'x@example.com', emailVerified: true, admin: true },
+    tok_missing_uid: { uid: '', email: 'x@example.com', emailVerified: true, directoryAdmin: true },
     tok_revoked: null,
   });
 
@@ -918,11 +903,9 @@ test('RIF review persistence: verifies admin via token+authorizer, rejects spoof
     claims: {
       uid: 'buyer_2',
       email: 'buyer2@example.com',
-      emailVerified: true,
-      admin: 'true', // string instead of strict boolean true
     },
-    bootstrapSuperAdminEmail: TEST_BOOTSTRAP_ADMIN_EMAIL,
-    isFirestoreSuperAdmin: true, // MUST NOT grant admin without custom claim or verified bootstrap email
+    isFirestoreAdmin: false,
+    isFirestoreSuperAdmin: true, // Directory super-admin metadata alone cannot grant access
   });
   assert.equal(spoofAttempt.ok, false);
   assert.equal(spoofAttempt.httpStatus, 403);
@@ -1111,7 +1094,7 @@ test('RIF review persistence: verifies admin via token+authorizer, rejects spoof
     })
   );
 
-  // 9. Valid admin manual review (custom claim) persists both docs atomically with officialVerification = false
+  // 9. Valid admin manual review (email-directory admin) persists both docs atomically with officialVerification = false
   const ok = await executeAdminReviewRifTransaction({
     idToken: 'tok_admin_claim',
     authorizeAdmin,
@@ -1146,7 +1129,7 @@ test('RIF review persistence: verifies admin via token+authorizer, rejects spoof
   assert.equal(auditDoc?.admin_uid, 'admin_1');
   assert.equal(auditDoc?.admin_email, 'admin@alexpressve.example');
   assert.equal(auditDoc?.admin_rol, 'admin');
-  assert.equal(auditDoc?.admin_verificado_por, 'firebase_id_token_custom_claim');
+  assert.equal(auditDoc?.admin_verificado_por, 'firebase_admin_directory');
   assert.equal(auditDoc?.estado_nuevo, 'verified');
   assert.equal(auditDoc?.accion, 'approve');
   assert.match(String(auditDoc?.rif_protegido), /^hmac:[a-f0-9]{24}$/);
@@ -1246,7 +1229,7 @@ test('RIF review persistence: verifies admin via token+authorizer, rejects spoof
   assert.equal(portalOk.adminRole, 'super_admin');
   assert.equal(portalOk.officialVerification, false);
   const portalAudit = db.store.get('auditoria_fiscal_rif/audit_portal_ok_1');
-  assert.equal(portalAudit?.admin_verificado_por, 'firebase_id_token_bootstrap_email');
+  assert.equal(portalAudit?.admin_verificado_por, 'firebase_official_email_allowlist');
 });
 
 test('RIF review internal source & confirmation enforcement: blocks automatic/unknown/empty/forged sources, wrong-type confirmation, invalid authorizer context, action mismatch, and empty storedDoc', async () => {
@@ -1272,7 +1255,7 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
   });
 
   const authorizeAdmin = makeTokenAuthorizer({
-    tok_admin: { uid: 'admin_1', email: 'admin@alexpressve.example', emailVerified: true, admin: true },
+    tok_admin: { uid: 'admin_1', email: 'admin@alexpressve.example', emailVerified: true, directoryAdmin: true },
   });
 
   const badSources = [
@@ -1334,7 +1317,7 @@ test('RIF review internal source & confirmation enforcement: blocks automatic/un
     ok: true,
     uid: '   ',
     role: 'admin',
-    verifiedBy: 'firebase_id_token_custom_claim',
+    verifiedBy: 'firebase_admin_directory',
   });
   await assert.rejects(
     executeAdminReviewRifTransaction({
@@ -1402,7 +1385,7 @@ test('RIF review strict stored tipo_documento enforcement: requires explicit RIF
   const db = new TransactionalMemoryDb();
   const validRif = makeValidRif('J', '40777888');
   const authorizeAdmin = makeTokenAuthorizer({
-    tok_admin: { uid: 'admin_strict_1', email: 'admin@alexpressve.example', emailVerified: true, admin: true },
+    tok_admin: { uid: 'admin_strict_1', email: 'admin@alexpressve.example', emailVerified: true, directoryAdmin: true },
   });
 
   // Positive cases: explicit 'RIF' and whitespace/lowercase normalized ' rif '
