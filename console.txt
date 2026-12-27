@@ -1031,6 +1031,7 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'admin_email',
           'admin_nombre',
+          'max_dispositivos',
           'dispositivos_autorizados',
           'ultimo_acceso_ip',
           'ultimo_ping_at',
