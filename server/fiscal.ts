@@ -623,7 +623,8 @@ const ALLOWED_MANUAL_RIF_ACTIONS = Object.keys(
 
 export type AdminAuthVerificationMethod =
   | 'firebase_id_token_custom_claim'
-  | 'firebase_id_token_bootstrap_email';
+  | 'firebase_id_token_bootstrap_email'
+  | 'firebase_admin_directory';
 
 export type AdminAuthResult =
   | {
@@ -684,7 +685,7 @@ export function resolveVerifiedAdminFromClaims(params: {
     uid,
     email: email || undefined,
     role: params.isFirestoreSuperAdmin === true ? 'super_admin' : 'admin',
-    verifiedBy: 'firebase_id_token_custom_claim',
+    verifiedBy: 'firebase_admin_directory',
   };
 }
 

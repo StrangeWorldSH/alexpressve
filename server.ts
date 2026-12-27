@@ -3382,7 +3382,7 @@ async function createApp() {
       return;
     }
 
-    const targetRoleDoc = await readAdminDocFromFirestore(idToken, targetAdminUid);
+    const targetRoleDoc = await readAdminDocFromFirestore(idToken, targetAdminUid, targetDoc.adminEmail || role.email || '');
     if (targetRoleDoc?.exists) {
       void commitAdminDeviceRecord({
         idToken,
@@ -3527,7 +3527,7 @@ async function createApp() {
       return;
     }
 
-    const targetRoleDoc = await readAdminDocFromFirestore(idToken, targetAdminUid);
+    const targetRoleDoc = await readAdminDocFromFirestore(idToken, targetAdminUid, targetDoc.adminEmail || '');
     if (targetRoleDoc?.exists) {
       void commitAdminDeviceRecord({
         idToken,
