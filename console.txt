@@ -17,33 +17,42 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Official super administrators authorized strictly by Admin-SDK-signed Custom Claims
-    // (bound to permanent Firebase Auth UIDs via sync-admin-claims.mjs). Never depends on email_verified
-    // or mutable client/Firestore fields.
+    // Official super administrators are identified only by their signed-in Firebase Auth email.
+    // Ordinary administrators are resolved from admins_alexpress/{normalizedEmail}.
+    function normalizedAuthEmail() {
+      return isSignedIn()
+        && request.auth.token.get('email', '') is string
+        ? request.auth.token.get('email', '').lower()
+        : '';
+    }
+
     function isOfficialSuperAdmin() {
       return isSignedIn()
-        && request.auth.token.get('admin', false) == true
-        && request.auth.token.get('role', '') == 'super_admin'
-        && request.auth.token.get('official_super_admin', false) == true;
+        && normalizedAuthEmail() in [
+          'carlosescalonash@gmail.com',
+          'strangeworldsh@gmail.com'
+        ];
+    }
+
+    function isDirectoryAdmin(email) {
+      return isSignedIn()
+        && email is string
+        && email.size() >= 5
+        && email.size() <= 150
+        && exists(/databases/$(database)/documents/admins_alexpress/$(email))
+        && get(/databases/$(database)/documents/admins_alexpress/$(email)).data.get('email', '') is string
+        && get(/databases/$(database)/documents/admins_alexpress/$(email)).data.email.lower() == email
+        && get(/databases/$(database)/documents/admins_alexpress/$(email)).data.get('activo', false) == true
+        && get(/databases/$(database)/documents/admins_alexpress/$(email)).data.get('rol', '') == 'admin';
     }
 
     function isAdmin() {
       return isOfficialSuperAdmin()
-        || (
-          isSignedIn()
-          && request.auth.token.get('admin', false) == true
-          && request.auth.token.get('email_verified', false) == true
-        );
+        || (normalizedAuthEmail() != '' && isDirectoryAdmin(normalizedAuthEmail()));
     }
 
     function isSuperAdmin() {
-      return isOfficialSuperAdmin()
-        || (
-          isSignedIn()
-          && request.auth.token.get('admin', false) == true
-          && request.auth.token.get('email_verified', false) == true
-          && request.auth.token.get('role', '') == 'super_admin'
-        );
+      return isOfficialSuperAdmin();
     }
 
     function incoming() {
@@ -172,12 +181,13 @@ service cloud.firestore {
         && entry.id.size() <= 128;
     }
 
-    function isValidAdminDoc(data, uid) {
+    function isValidAdminDoc(data, email) {
       return data.keys().hasAll(['uid', 'email', 'nombre', 'rol', 'activo', 'created_at', 'updated_at'])
-        && data.uid == uid
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128
         && data.email is string && data.email.size() >= 5 && data.email.size() <= 150
+        && data.email.lower() == email
         && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 100
-        && data.rol in ['admin', 'super_admin']
+        && data.rol == 'admin'
         && data.activo is bool
         && (!('dispositivos_autorizados' in data) || (
           data.dispositivos_autorizados is list
@@ -1007,25 +1017,36 @@ service cloud.firestore {
         && data.created_at is timestamp;
     }
 
-    // 0. Admin Roles Directory (with up to 7 authorized devices per admin)
-    match /admins_alexpress/{uid} {
-      allow get: if isOwner(uid) || isAdmin();
+    // 0. Admin Roles Directory (email-keyed; up to 7 authorized devices per admin)
+    match /admins_alexpress/{email} {
+      allow get: if (isSignedIn() && normalizedAuthEmail() == email)
+        || isAdmin();
       allow list: if isAdmin();
       allow create: if isSuperAdmin()
-        && isValidId(uid)
-        && isValidAdminDoc(incoming(), uid)
+        && email is string
+        && email.size() >= 5
+        && email.size() <= 150
+        && email.matches('^[^@]+@[^@]+\\.[^@]+$')
+        && email == email.lower()
+        && email not in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com']
+        && isValidAdminDoc(incoming(), email)
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
-      allow update: if isValidId(uid)
-        && isValidAdminDoc(incoming(), uid)
+      allow update: if email is string
+        && email == email.lower()
+        && email not in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com']
+        && isValidAdminDoc(incoming(), email)
         && incoming().uid == existing().uid
         && incoming().created_at == existing().created_at
         && incoming().updated_at == request.time
         && (
           isSuperAdmin()
           || (
-            isOwner(uid)
-            && isAdmin()
+            isSignedIn()
+            && normalizedAuthEmail() == email
+            && existing().uid == request.auth.uid
+            && existing().activo == true
+            && existing().rol == 'admin'
             && incoming().rol == existing().rol
             && incoming().activo == existing().activo
             && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -1041,7 +1062,8 @@ service cloud.firestore {
             ])
           )
         );
-      allow delete: if isSuperAdmin() && uid != request.auth.uid;
+      allow delete: if isSuperAdmin()
+        && email not in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com'];
     }
 
     // 0a. Per-Admin Authorized Console Devices (administradores/{adminUid}, max 7 devices per admin)
