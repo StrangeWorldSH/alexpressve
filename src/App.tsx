@@ -73,7 +73,7 @@ import {
 } from './lib/api';
 import { defaultNotificationPreferences } from './lib/commission';
 import { useKeyboardViewportAdapter } from './lib/keyboardViewport';
-import { detectDeviceContext, registerNativePushNotificationsIfAvailable } from './lib/device';
+import { detectDeviceContext, isCapacitorNativeApp, registerNativePushNotificationsIfAvailable, subscribeCapacitorAppPause } from './lib/device';
 import { auth } from './lib/firebase';
 import {
   registerNotificationServiceWorker,
@@ -165,6 +165,18 @@ export default function App() {
   }>({ uid: null, status: 'idle', error: null });
   const [pinCheckNonce, setPinCheckNonce] = useState(0);
   const [pinRecoveryOpen, setPinRecoveryOpen] = useState(false);
+
+  // The installed Android app locks again whenever it leaves the foreground.
+  useEffect(() => {
+    if (!isCapacitorNativeApp()) return;
+    return subscribeCapacitorAppPause(() => {
+      setPinGate((prev) =>
+        prev.uid && prev.status === 'unlocked'
+          ? { uid: prev.uid, status: 'locked', error: null }
+          : prev
+      );
+    });
+  }, []);
 
   const [exchangeRate, setExchangeRate] = useState<ExchangeRateInfo | null>(null);
   const [quotaExceeded, setQuotaExceeded] = useState(false);
@@ -688,7 +700,7 @@ export default function App() {
     !isRegistrationAuthTransition() &&
     !(pinGate.uid === activeSignedInUid && pinGate.status === 'unlocked');
 
-  const resolvedPinGateMode: 'checking' | 'create' | 'unlock' | 'error' =
+  const resolvedPinGateMode: 'checking' | 'create' | 'unlock' | 'biometric' | 'error' =
     !activeSignedInUid ||
     pinGate.uid !== activeSignedInUid ||
     pinGate.status === 'idle' ||
@@ -698,7 +710,9 @@ export default function App() {
         ? 'create'
         : pinGate.status === 'error'
           ? 'error'
-          : 'unlock';
+          : isCapacitorNativeApp()
+            ? 'biometric'
+            : 'unlock';
 
   // Public storefront preview when visiting ?tienda=slug before approved buyer entry (only when not gated behind PIN)
   if (
@@ -1098,7 +1112,11 @@ export default function App() {
             onVerifyPin={verifyUserPin}
             onPinSetupComplete={() => {
               if (activeSignedInUid) {
-                setPinGate({ uid: activeSignedInUid, status: 'unlocked', error: null });
+                setPinGate({
+                  uid: activeSignedInUid,
+                  status: isCapacitorNativeApp() ? 'locked' : 'unlocked',
+                  error: null,
+                });
               }
             }}
             onPinUnlockComplete={() => {

@@ -175,6 +175,10 @@ interface CapacitorGlobalLike {
         listenerFunc: (state: { isActive: boolean }) => void
       ) => Promise<{ remove: () => Promise<void> }>;
     };
+    AlExpressBiometric?: {
+      isAvailable?: () => Promise<{ available?: boolean }>;
+      authenticate?: (options?: { reason?: string }) => Promise<{ success?: boolean; reason?: string }>;
+    };
   };
   isNativePlatform?: () => boolean;
 }
@@ -195,6 +199,64 @@ export function isCapacitorNativeApp(): boolean {
     }
   }
   return typeof window !== 'undefined' && window.location.protocol === 'capacitor:';
+}
+
+export async function isNativeBiometricAvailable(): Promise<boolean> {
+  if (!isCapacitorNativeApp()) return false;
+  const plugin = getCapacitorGlobal()?.Plugins?.AlExpressBiometric;
+  if (!plugin?.isAvailable) return false;
+  try {
+    const result = await plugin.isAvailable();
+    return result?.available === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function authenticateNativeBiometric(): Promise<boolean> {
+  if (!isCapacitorNativeApp()) return false;
+  const plugin = getCapacitorGlobal()?.Plugins?.AlExpressBiometric;
+  if (!plugin?.authenticate) return false;
+  try {
+    const result = await plugin.authenticate({
+      reason: 'Confirma tu identidad para abrir AlExpressVE.',
+    });
+    return result?.success === true;
+  } catch {
+    return false;
+  }
+}
+
+export function subscribeCapacitorAppPause(onPause: () => void): () => void {
+  if (!isCapacitorNativeApp()) return () => undefined;
+  const appPlugin = getCapacitorGlobal()?.Plugins?.App;
+  let handlePromise: Promise<{ remove: () => Promise<void> }> | null = null;
+  let removed = false;
+
+  if (appPlugin?.addListener) {
+    handlePromise = appPlugin
+      .addListener('appStateChange', (state) => {
+        if (!state?.isActive && !removed) onPause();
+      })
+      .catch(() => ({ remove: async () => undefined }));
+  }
+
+  const onVisibility = () => {
+    if (document.visibilityState === 'hidden' && !removed) onPause();
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibility);
+  }
+
+  return () => {
+    removed = true;
+    if (handlePromise) {
+      void handlePromise.then((handle) => handle.remove()).catch(() => undefined);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibility);
+    }
+  };
 }
 
 function normalizePermStatus(raw: unknown): AppPermissionStatus {

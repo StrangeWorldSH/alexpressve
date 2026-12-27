@@ -6,6 +6,7 @@ import {
   Delete,
   Eye,
   EyeOff,
+  Fingerprint,
   KeyRound,
   Loader2,
   Lock,
@@ -15,9 +16,10 @@ import {
 } from 'lucide-react';
 import { reportPinFailure } from '../lib/api';
 import { isValidSixDigitPin } from '../lib/cryptoCompat';
+import { authenticateNativeBiometric, isNativeBiometricAvailable } from '../lib/device';
 
 export interface PinSecurityGateProps {
-  mode: 'checking' | 'create' | 'unlock' | 'error';
+  mode: 'checking' | 'create' | 'unlock' | 'biometric' | 'error';
   userUid?: string | null;
   userEmail: string | null;
   userLabel?: string | null;
@@ -59,6 +61,11 @@ export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
   const [localError, setLocalError] = useState<string | null>(null);
   const [failedAttempts, setFailedAttempts] = useState(0);
   const [cooldownLeft, setCooldownLeft] = useState(0);
+  const [showPinFallback, setShowPinFallback] = useState(false);
+  const [biometricStatus, setBiometricStatus] = useState<'checking' | 'prompting' | 'unavailable' | 'failed'>('checking');
+  const [biometricAttempt, setBiometricAttempt] = useState(0);
+  const onPinUnlockCompleteRef = useRef(onPinUnlockComplete);
+  onPinUnlockCompleteRef.current = onPinUnlockComplete;
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const autoSubmitLockRef = useRef(false);
@@ -70,8 +77,49 @@ export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
     setPinInput('');
     setLocalError(null);
     setBusy(false);
+    setShowPinFallback(false);
+    setBiometricStatus('checking');
     autoSubmitLockRef.current = false;
   }, [mode]);
+
+  // Android performs biometric verification locally; AlExpressVE never receives
+  // or stores fingerprint data. A failed/cancelled prompt never unlocks the app.
+  useEffect(() => {
+    if (mode !== 'biometric') return;
+    let cancelled = false;
+    let running = false;
+
+    const runBiometric = async () => {
+      if (cancelled || running) return;
+      running = true;
+      setBiometricStatus('checking');
+      try {
+        const available = await isNativeBiometricAvailable();
+        if (cancelled) return;
+        if (!available) {
+          setBiometricStatus('unavailable');
+          return;
+        }
+        setBiometricStatus('prompting');
+        const authenticated = await authenticateNativeBiometric();
+        if (cancelled) return;
+        if (authenticated) {
+          onPinUnlockCompleteRef.current();
+        } else {
+          setBiometricStatus('failed');
+        }
+      } catch {
+        if (!cancelled) setBiometricStatus('failed');
+      } finally {
+        running = false;
+      }
+    };
+
+    void runBiometric();
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, userUid, biometricAttempt]);
 
   // Cooldown countdown after repeated failed PIN attempts
   useEffect(() => {
@@ -121,7 +169,7 @@ export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
         return;
       }
 
-      if (mode === 'unlock') {
+      if (mode === 'unlock' || mode === 'biometric') {
         setBusy(true);
         try {
           const valid = await onVerifyPin(value);
@@ -219,18 +267,22 @@ export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
       ? createStep === 'enter'
         ? 'Crea tu PIN de 6 dígitos'
         : 'Confirma tu PIN de 6 dígitos'
-      : mode === 'unlock'
+      : mode === 'unlock' || (mode === 'biometric' && showPinFallback)
         ? 'Ingresa tu PIN de seguridad'
-        : mode === 'error'
+        : mode === 'biometric'
+          ? 'Desbloquea con huella'
+          : mode === 'error'
           ? 'Verificación PIN requerida'
           : 'Verificando seguridad PIN';
 
   const headerSubtitle =
     mode === 'create'
       ? 'Protege tu cuenta al iniciar sesión o al volver a abrir la aplicación.'
-      : mode === 'unlock'
+      : mode === 'unlock' || (mode === 'biometric' && showPinFallback)
         ? 'Sesión iniciada. Introduce tu PIN de 6 dígitos para acceder a tu cuenta.'
-        : mode === 'error'
+        : mode === 'biometric'
+          ? 'Confirma tu identidad con la biometría fuerte configurada en este dispositivo.'
+          : mode === 'error'
           ? 'No pudimos comprobar tu PIN de seguridad en este momento.'
           : 'Comprobando configuración de seguridad de tu cuenta...';
 
@@ -281,7 +333,57 @@ export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
             </div>
           )}
 
-          {mode === 'checking' ? (
+          {mode === 'biometric' && !showPinFallback ? (
+            <div className="py-7 flex flex-col items-center justify-center gap-4 text-center">
+              <div className="w-20 h-20 rounded-3xl bg-amber-50 border border-amber-200 flex items-center justify-center">
+                <Fingerprint className="w-11 h-11 text-amber-700" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-lg font-extrabold text-slate-950">Verificación biométrica</h2>
+                <p className="text-sm text-slate-600">
+                  Usa la huella o la biometría fuerte que admita tu teléfono. La comprobación ocurre dentro de Android.
+                </p>
+              </div>
+              <p className="text-xs font-semibold text-slate-500" aria-live="polite">
+                {biometricStatus === 'checking'
+                  ? 'Comprobando disponibilidad...'
+                  : biometricStatus === 'prompting'
+                    ? 'Completa la verificación del dispositivo.'
+                    : biometricStatus === 'unavailable'
+                      ? 'No hay biometría fuerte configurada. Puedes entrar con tu PIN de AlExpressVE.'
+                      : 'La verificación no se completó. Puedes reintentar o usar tu PIN.'}
+              </p>
+              <div className="w-full space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setBiometricAttempt((value) => value + 1)}
+                  disabled={biometricStatus === 'checking' || biometricStatus === 'prompting'}
+                  className="w-full py-3 rounded-xl bg-slate-950 hover:bg-slate-800 text-amber-300 text-sm font-extrabold inline-flex items-center justify-center gap-2 disabled:opacity-50"
+                >
+                  <Fingerprint className="w-4 h-4" />
+                  Reintentar biometría
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPinFallback(true)}
+                  className="w-full py-3 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-800 text-sm font-extrabold"
+                >
+                  Iniciar con PIN
+                </button>
+              </div>
+              <div className="pt-3 border-t border-slate-100 w-full flex justify-center">
+                <button
+                  type="button"
+                  disabled={loggingOut || busy}
+                  onClick={() => void handleSignOutClick()}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-600 hover:text-rose-700 disabled:opacity-50"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  {loggingOut ? 'Saliendo...' : 'Cerrar sesión'}
+                </button>
+              </div>
+            </div>
+          ) : mode === 'checking' ? (
             <div className="py-10 flex flex-col items-center justify-center gap-3 text-center">
               <Loader2 className="w-8 h-8 text-amber-500 animate-spin" />
               <p className="text-sm font-semibold text-slate-700">
@@ -493,7 +595,7 @@ export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
                 )}
               </button>
 
-              {mode === 'unlock' && onForgotPin && (
+              {(mode === 'unlock' || (mode === 'biometric' && showPinFallback)) && onForgotPin && (
                 <div className="flex justify-center">
                   <button
                     type="button"

@@ -114,6 +114,9 @@ jobs:
           fi
           bunx cap sync android
 
+      - name: Configure native biometric authentication
+        run: node scripts/configure-android-biometric.mjs
+
       - name: Configure AndroidManifest permissions
         run: |
           node -e "

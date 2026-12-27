@@ -105,6 +105,11 @@ if ($LASTEXITCODE -ne 0) {
   throw "bunx cap sync android fallo (codigo $LASTEXITCODE)."
 }
 
+node scripts/configure-android-biometric.mjs
+if ($LASTEXITCODE -ne 0) {
+  throw "No se pudo configurar la autenticacion biometrica nativa (codigo $LASTEXITCODE)."
+}
+
 $manifestPath = "android/app/src/main/AndroidManifest.xml"
 if (Test-Path $manifestPath) {
   [xml]$manifest = Get-Content $manifestPath -Encoding UTF8
