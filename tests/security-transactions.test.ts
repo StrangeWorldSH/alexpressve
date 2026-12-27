@@ -931,11 +931,16 @@ test('Scenario 11: Hardened stock endpoint prevents blocked/rejected/pending rea
 test('Scenario 13: antifraud alert writes are server-only and client code uses protected backend endpoints', () => {
   const routes = fs.readFileSync('server/securityRoutes.ts', 'utf8');
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  const pinGate = fs.readFileSync('src/components/PinSecurityGate.tsx', 'utf8');
   const rules = fs.readFileSync('firestore.rules', 'utf8');
   assert.match(routes, /ALERTA_ANTIFRAUDE_GENERADA/);
   assert.match(routes, /\/api\/admin\/antifraud-alerts\/:alertId\/resolve/);
+  assert.match(routes, /\/api\/security\/pin-failed/);
   assert.match(apiCode, /\/api\/admin\/antifraud-alerts\//);
+  assert.match(apiCode, /reportPinFailure/);
   assert.doesNotMatch(apiCode, /addDoc\(collection\(db, COLLECTIONS\.ANTIFRAUD_ALERTS/);
+  assert.match(pinGate, /reportPinFailure\(\)/);
+  assert.doesNotMatch(pinGate, /reportAntifraudAlert/);
   assert.match(rules, /match \/alertas_antifraude\/\{alertId\}[\s\S]*?allow create, update, delete: if false;/);
 });
 
