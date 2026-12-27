@@ -14,13 +14,37 @@ service firebase.storage {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    function isAdmin() {
+    // Storage authorization mirrors the Firestore email-based admin directory.
+    function normalizedAuthEmail() {
       return isSignedIn()
-        && request.auth.token.get('email_verified', false) == true
-        && (
-          request.auth.token.get('admin', false) == true
-          || request.auth.token.get('email', '') in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com']
-        );
+        && request.auth.token.get('email', '') is string
+        ? request.auth.token.get('email', '').lower()
+        : '';
+    }
+
+    function isOfficialSuperAdmin() {
+      return isSignedIn()
+        && normalizedAuthEmail() in [
+          'carlosescalonash@gmail.com',
+          'strangeworldsh@gmail.com'
+        ];
+    }
+
+    function isDirectoryAdmin(email) {
+      return isSignedIn()
+        && email is string
+        && email.size() >= 5
+        && email.size() <= 150
+        && firestore.exists(/databases/(default)/documents/admins_alexpress/$(email))
+        && firestore.get(/databases/(default)/documents/admins_alexpress/$(email)).data.email is string
+        && firestore.get(/databases/(default)/documents/admins_alexpress/$(email)).data.email.lower() == email
+        && firestore.get(/databases/(default)/documents/admins_alexpress/$(email)).data.activo == true
+        && firestore.get(/databases/(default)/documents/admins_alexpress/$(email)).data.rol == 'admin';
+    }
+
+    function isAdmin() {
+      return isOfficialSuperAdmin()
+        || (normalizedAuthEmail() != '' && isDirectoryAdmin(normalizedAuthEmail()));
     }
 
     function isValidFileName(fileName) {
