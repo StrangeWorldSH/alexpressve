@@ -65,6 +65,10 @@ beforeEach(async () => {
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
     const now = Timestamp.now();
+    await setDoc(doc(db, 'admins_alexpress', 'admin@test.com'), {
+      uid: 'admin_1', email: 'admin@test.com', nombre: 'Admin Emulator',
+      rol: 'admin', activo: true, created_at: now, updated_at: now,
+    });
 
     await setDoc(doc(db, 'compradores_alexpress', 'buyer_a'), {
       uid: 'buyer_a',
@@ -307,7 +311,7 @@ test('merchant_b cannot modify merchant_a product; merchant_a cannot manipulate 
   );
 
   // Admin direct client stock/disponible mutations MUST also fail (backend Admin SDK exclusive)
-  const adminDb = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+  const adminDb = testEnv.authenticatedContext('admin_1', { email: 'admin@test.com' }).firestore();
   await assertFails(
     updateDoc(doc(adminDb, 'productos_alexpress', 'prod_a'), {
       stock: 999,
@@ -419,7 +423,7 @@ test('legacy raffle collections are completely inaccessible from clients via def
   const unauth = testEnv.unauthenticatedContext().firestore();
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
   const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
-  const adminClaim = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+  const adminClaim = testEnv.authenticatedContext('admin_1', { email: 'admin@test.com' }).firestore();
 
   // Client reads denied across all roles (historical data preserved untouched in Firestore)
   await assertFails(getDoc(doc(unauth, 'rifas_alexpress', 'raffle_a')));
@@ -473,7 +477,7 @@ test('antifraud alerts are readable only by admins and all client writes are den
 
   const unauth = testEnv.unauthenticatedContext().firestore();
   const buyer = testEnv.authenticatedContext('buyer_a').firestore();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { email: 'admin@test.com' }).firestore();
   const alertRefBuyer = doc(buyer, 'alertas_antifraude', 'alert_test_1');
   const alertRefAdmin = doc(admin, 'alertas_antifraude', 'alert_test_1');
 
@@ -495,7 +499,7 @@ test('buyer private KYC/banking doc is isolated from other buyers and unauthenti
   const unauth = testEnv.unauthenticatedContext().firestore();
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
   const buyerB = testEnv.authenticatedContext('buyer_b').firestore();
-  const adminClaim = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+  const adminClaim = testEnv.authenticatedContext('admin_1', { email: 'admin@test.com' }).firestore();
 
   await assertFails(getDoc(doc(unauth, 'compradores_alexpress', 'buyer_a')));
   await assertFails(getDoc(doc(buyerB, 'compradores_alexpress', 'buyer_a')));
@@ -713,7 +717,7 @@ test('backend-only collections reject all client writes and enforce strict read 
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
   const buyerB = testEnv.authenticatedContext('buyer_b').firestore();
   const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { email: 'admin@test.com' }).firestore();
   const unauth = testEnv.unauthenticatedContext().firestore();
 
   // Strictly unreadable AND unwritable from any client (including admin claim)
@@ -763,7 +767,7 @@ test('audit_logs blocks ALL client creates (buyer, merchant, admin), updates, de
   const unauth = testEnv.unauthenticatedContext().firestore();
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
   const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { email: 'admin@test.com' }).firestore();
 
   const samplePayload = {
     actor_uid: 'buyer_a',
@@ -866,7 +870,7 @@ test('mensajes_tiendas blocks direct client writes, allows participant reads and
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
   const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
   const outsider = testEnv.authenticatedContext('buyer_b').firestore();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { email: 'admin@test.com' }).firestore();
 
   // Direct client creates into mensajes_tiendas or mensajes subcollection MUST fail (moderation bypass protection)
   await assertFails(
@@ -1099,7 +1103,7 @@ test('adaptive AI, Help AI review, and cleanup collections are backend-exclusive
   const unauth = testEnv.unauthenticatedContext().firestore();
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
   const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { email: 'admin@test.com' }).firestore();
 
   // Admin read-only, ZERO client writes (including admin)
   for (const col of [
@@ -1283,7 +1287,7 @@ test('active cleanup lease blocks concurrent writes on soporte_chats, tickets_so
   });
 
   const buyerA = testEnv.authenticatedContext('buyer_a').firestore();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { email: 'admin@test.com' }).firestore();
 
   // Active lease MUST reject owner & admin updates and new message/reply creates
   await assertFails(
@@ -1386,9 +1390,6 @@ test('official super admin can bind up to seven console devices without email_ve
   const adminDb = testEnv.authenticatedContext(adminUid, {
     email: 'strangeworldsh@gmail.com',
     email_verified: false,
-    admin: true,
-    role: 'super_admin',
-    official_super_admin: true,
   }).firestore();
   const ref = doc(adminDb, 'administradores', adminUid);
   const device = (n: number) => ({
@@ -1458,7 +1459,7 @@ test('soporte_chats/mensajes strictly enforces sender roles and forbids system f
 
   const buyer = testEnv.authenticatedContext('buyer_role_test').firestore();
   const merchant = testEnv.authenticatedContext('merchant_role_test').firestore();
-  const admin = testEnv.authenticatedContext('admin_role_test', { admin: true, email_verified: true }).firestore();
+  const admin = testEnv.authenticatedContext('admin_role_test', { email: 'admin@test.com' }).firestore();
 
   // 1. Comprador -> mensaje soporte como system: DENEGADO
   await assertFails(
@@ -1588,7 +1589,7 @@ test('notificaciones_alexpress blocks ADMIN_BROADCAST, spoofed admin notificatio
   });
 
   const user = testEnv.authenticatedContext('buyer_notif').firestore();
-  const admin = testEnv.authenticatedContext('admin_notif', { admin: true, email_verified: true }).firestore();
+  const admin = testEnv.authenticatedContext('admin_notif', { email: 'admin@test.com' }).firestore();
 
   // 7. Usuario -> crear ADMIN_BROADCAST: DENEGADO
   await assertFails(
@@ -1698,7 +1699,7 @@ test('seguridad_pin_recuperacion/mensajes forbids system from owner and admin cl
   });
 
   const owner = testEnv.authenticatedContext('pin_owner').firestore();
-  const admin = testEnv.authenticatedContext('pin_admin', { admin: true, email_verified: true }).firestore();
+  const admin = testEnv.authenticatedContext('pin_admin', { email: 'admin@test.com' }).firestore();
 
   // 9. Usuario -> mensaje recuperación PIN como system: DENEGADO
   await assertFails(
