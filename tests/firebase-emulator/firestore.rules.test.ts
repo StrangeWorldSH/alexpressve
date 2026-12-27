@@ -464,6 +464,11 @@ test('antifraud alerts are readable only by admins and all client writes are den
       resuelta: false,
       created_at: Timestamp.now(),
     });
+    await setDoc(doc(ctx.firestore(), 'contadores_antifraude', 'buyer_a'), {
+      usuario_uid: 'buyer_a',
+      comprobantes_rechazados: 2,
+      updated_at: Timestamp.now(),
+    });
   });
 
   const unauth = testEnv.unauthenticatedContext().firestore();
@@ -479,6 +484,10 @@ test('antifraud alerts are readable only by admins and all client writes are den
   await assertFails(setDoc(doc(admin, 'alertas_antifraude', 'forged_admin'), { usuario_uid: 'buyer_a' }));
   await assertFails(updateDoc(alertRefAdmin, { resuelta: true }));
   await assertFails(deleteDoc(alertRefAdmin));
+  for (const db of [buyer, admin, unauth]) {
+    await assertFails(getDoc(doc(db, 'contadores_antifraude', 'buyer_a')));
+    await assertFails(setDoc(doc(db, 'contadores_antifraude', 'forged'), { comprobantes_rechazados: 99 }));
+  }
 });
 
 test('buyer private KYC/banking doc is isolated from other buyers and unauthenticated users', async (t) => {
