@@ -2117,13 +2117,7 @@ export async function markAllNotificationsRead(ids: string[]): Promise<void> {
   await batch.commit().catch(() => undefined);
 }
 
-export type AdminAuthIssue =
-  | 'none'
-  | 'unauthorized'
-  | 'email_unverified'
-  | 'claims_outdated'
-  | 'uid_not_configured'
-  | 'uid_mismatch';
+export type AdminAuthIssue = 'none' | 'unauthorized';
 
 export interface DetectedUserContext {
   uid: string;
@@ -2139,18 +2133,16 @@ export interface DetectedUserContext {
 
 export async function detectUserContext(user: User): Promise<DetectedUserContext> {
   const email = (user.email || '').trim().toLowerCase();
-  const emailVerified = user.emailVerified === true;
-  const isOfficialEmail = isDefaultAdminEmail(email);
+  const isOfficialSuperAdmin = isDefaultSuperAdminEmail(email);
 
-  const [buyerSnap, merchantSnap, adminSnap, idTokenResult] = await withPromiseTimeout(
+  const [buyerSnap, merchantSnap, adminSnap] = await withPromiseTimeout(
     Promise.all([
       getDoc(doc(db, COLLECTIONS.BUYERS, user.uid)).catch(() => null),
       getDoc(doc(db, COLLECTIONS.MERCHANTS, user.uid)).catch(() => null),
-      getDoc(doc(db, COLLECTIONS.ADMINS, user.uid)).catch(() => null),
-      user.getIdTokenResult().catch(() => null),
+      email ? getDoc(doc(db, COLLECTIONS.ADMINS, email)).catch(() => null) : Promise.resolve(null),
     ]),
     6500,
-    [null, null, null, null]
+    [null, null, null]
   );
 
   const buyer = buyerSnap?.exists()
@@ -2164,54 +2156,29 @@ export async function detectUserContext(user: User): Promise<DetectedUserContext
       )
     : null;
 
-  const claims = (idTokenResult?.claims || {}) as Record<string, unknown>;
-  const claimAdmin = claims.admin === true;
-  const claimRole =
-    claims.role === 'super_admin' ? 'super_admin' : claims.role === 'admin' ? 'admin' : null;
-  const claimOfficialSuperAdmin = claims.official_super_admin === true;
   const docData = adminSnap?.exists() ? (adminSnap.data() as Record<string, unknown>) : null;
-  const docActiveAdmin =
-    docData?.activo === true && (docData.rol === 'admin' || docData.rol === 'super_admin');
+  const matchingEmail = String(docData?.email || '').trim().toLowerCase() === email;
+  const activeDirectoryAdmin =
+    Boolean(email) && matchingEmail && docData?.activo === true && docData?.rol === 'admin';
+  const isAdmin = isOfficialSuperAdmin || activeDirectoryAdmin;
+  const adminRole: 'admin' | 'super_admin' | null = isOfficialSuperAdmin
+    ? 'super_admin'
+    : activeDirectoryAdmin
+      ? 'admin'
+      : null;
   const docName = docData?.nombre ? String(docData.nombre) : '';
-
-  let isAdmin = false;
-  let adminRole: 'admin' | 'super_admin' | null = null;
-  let adminAuthIssue: AdminAuthIssue = 'unauthorized';
   const adminName = docName || user.displayName || merchant?.sellerName || buyer?.fullName || email;
-
-  if (claimAdmin && claimRole === 'super_admin' && claimOfficialSuperAdmin) {
-    // Official super admin verified by Admin-SDK-signed Custom Claim bound to permanent UID.
-    // Does NOT require emailVerified. Backend still re-verifies UID + email match on every request.
-    isAdmin = true;
-    adminRole = 'super_admin';
-    adminAuthIssue = 'none';
-  } else if (claimAdmin && !isOfficialEmail && emailVerified) {
-    // Regular administrators keep their existing authorization rule (verified email + admin claim).
-    isAdmin = true;
-    adminRole = claimRole || (docData?.rol === 'super_admin' ? 'super_admin' : 'admin');
-    adminAuthIssue = 'none';
-  } else if (claimAdmin && !isOfficialEmail && !emailVerified) {
-    isAdmin = false;
-    adminRole = null;
-    adminAuthIssue = 'email_unverified';
-  } else if (isOfficialEmail || docActiveAdmin) {
-    // Never grant privileges from email string or mutable Firestore doc alone.
-    // Backend verifies permanent UID and reports exact diagnostic if claims aren't synced yet.
-    isAdmin = false;
-    adminRole = null;
-    adminAuthIssue = 'claims_outdated';
-  }
 
   return {
     uid: user.uid,
     email,
-    emailVerified,
+    emailVerified: user.emailVerified === true,
     buyer,
     merchant,
     isAdmin,
     adminRole,
     adminName,
-    adminAuthIssue,
+    adminAuthIssue: isAdmin ? 'none' : 'unauthorized',
   };
 }
 
@@ -6348,10 +6315,10 @@ export function subscribeAdminsForAdmin(
           const authorizedDevices = mapAdminAuthorizedDevicesList(x.dispositivos_autorizados);
           const first = authorizedDevices[0];
           return {
-            uid: d.id,
-            email: String(x.email || ''),
+            uid: String(x.uid || ''),
+            email: String(x.email || d.id).trim().toLowerCase(),
             name: String(x.nombre || ''),
-            role: x.rol === 'super_admin' ? 'super_admin' : 'admin',
+            role: 'admin',
             active: x.activo !== false,
             lastOnlineAt: String(x.ultimo_ping_at || ''),
             authorizedDevices,
@@ -6821,13 +6788,15 @@ export async function recoverRevokeAdminDevice(params: {
   });
 }
 
-export async function pingAdminOnline(uid: string, _email: string, _name: string): Promise<void> {
+export async function pingAdminOnline(_uid: string, emailValue: string, _name: string): Promise<void> {
   try {
-    const ref = doc(db, COLLECTIONS.ADMINS, uid);
+    const email = emailValue.trim().toLowerCase();
+    if (!email) return;
+    const ref = doc(db, COLLECTIONS.ADMINS, email);
     const snap = await getDoc(ref);
     const nowIso = new Date().toISOString();
-    // Never attempt to self-create admins_alexpress/{uid} from the client; only update heartbeat on existing docs.
-    if (snap.exists()) {
+    // Never create admin records from a client heartbeat; only update the caller's own existing email-keyed record.
+    if (snap.exists() && String(snap.data().email || '').trim().toLowerCase() === email) {
       await updateDoc(ref, {
         ultimo_ping_at: nowIso,
         updated_at: serverTimestamp(),
@@ -6856,17 +6825,27 @@ export async function adminSaveAdminRole(payload: {
   uid: string;
   email: string;
   name: string;
-  role: 'admin' | 'super_admin';
+  role: 'admin';
   active: boolean;
 }): Promise<void> {
   const targetUid = payload.uid.trim();
-  const ref = doc(db, COLLECTIONS.ADMINS, targetUid);
+  const email = payload.email.trim().toLowerCase();
+  if (!targetUid || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('Se requiere un UID de Firebase válido y un correo electrónico válido.');
+  }
+  if (isDefaultSuperAdminEmail(email)) {
+    throw new Error('Las cuentas oficiales no se administran desde este directorio.');
+  }
+  const ref = doc(db, COLLECTIONS.ADMINS, email);
   const existing = await getDoc(ref).catch(() => null);
   if (existing?.exists()) {
+    const current = existing.data();
+    if (String(current.email || '').trim().toLowerCase() !== email || String(current.uid || '') !== targetUid) {
+      throw new Error('El correo ya está asociado a otra identidad de Firebase.');
+    }
     await updateDoc(ref, {
-      email: payload.email.trim().toLowerCase(),
       nombre: payload.name.trim(),
-      rol: payload.role,
+      rol: 'admin',
       activo: payload.active,
       updated_at: serverTimestamp(),
     });
@@ -6874,9 +6853,9 @@ export async function adminSaveAdminRole(payload: {
   }
   await setDoc(ref, {
     uid: targetUid,
-    email: payload.email.trim().toLowerCase(),
+    email,
     nombre: payload.name.trim(),
-    rol: payload.role,
+    rol: 'admin',
     activo: payload.active,
     ultimo_ping_at: '',
     created_at: serverTimestamp(),
@@ -6884,8 +6863,12 @@ export async function adminSaveAdminRole(payload: {
   });
 }
 
-export async function adminRemoveAdminRole(uid: string): Promise<void> {
-  await deleteDoc(doc(db, COLLECTIONS.ADMINS, uid));
+export async function adminRemoveAdminRole(emailValue: string): Promise<void> {
+  const email = emailValue.trim().toLowerCase();
+  if (!email || isDefaultSuperAdminEmail(email)) {
+    throw new Error('No se puede revocar una cuenta oficial.');
+  }
+  await deleteDoc(doc(db, COLLECTIONS.ADMINS, email));
 }
 
 export function subscribeAuditLogs(

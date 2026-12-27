@@ -356,7 +356,6 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
   const [newAdminUid, setNewAdminUid] = useState('');
   const [newAdminEmail, setNewAdminEmail] = useState('');
   const [newAdminName, setNewAdminName] = useState('');
-  const [newAdminRole, setNewAdminRole] = useState<'admin' | 'super_admin'>('admin');
 
   // PIN Recovery section state
   const [pinRecoveries, setPinRecoveries] = useState<PinRecoveryRequest[]>([]);
@@ -4497,10 +4496,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           uid: newAdminUid,
                           email: newAdminEmail,
                           name: newAdminName,
-                          role: newAdminRole,
+                          role: 'admin',
                           active: true,
                         });
-                        setNewAdminUid('');
                         setNewAdminEmail('');
                         setNewAdminName('');
                         showToast('success', 'Rol de administrador asignado.');
@@ -4534,14 +4532,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       placeholder="Nombre"
                       className="px-2.5 py-2 bg-white border border-slate-300 rounded-lg"
                     />
-                    <select
-                      value={newAdminRole}
-                      onChange={(e) => setNewAdminRole(e.target.value as 'admin' | 'super_admin')}
-                      className="px-2.5 py-2 bg-white border border-slate-300 rounded-lg"
-                    >
-                      <option value="admin">admin</option>
-                      <option value="super_admin">super_admin</option>
-                    </select>
+                    <div className="px-2.5 py-2 bg-slate-100 border border-slate-200 rounded-lg text-slate-600">
+                      Rol asignado: admin
+                    </div>
                     <button type="submit" className="px-3 py-2 aev-btn-dark">
                       Guardar rol
                     </button>
@@ -4557,13 +4550,13 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                         : a.authorizedDevices || [];
                     const maxDev = deviceRec?.maxDevices || deviceLockInfo?.maxDevices || 7;
                     return (
-                      <div key={a.uid} className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                      <div key={a.email} className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
                         <div className="flex items-center justify-between gap-2">
                           <div>
                             <p className="font-bold text-slate-950">
                               {a.name} · <span className="font-mono">{a.role}</span>
                             </p>
-                            <p className="text-slate-500">{a.email} · UID: {a.uid}</p>
+                            <p className="text-slate-500">{a.email} · UID: {a.uid || '—'}</p>
                             {devices.length > 0 ? (
                               <p className="text-[11px] font-mono text-emerald-800 mt-0.5">
                                 Dispositivos autorizados: {devices.length}/{maxDev}
@@ -4574,12 +4567,12 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                               </p>
                             )}
                           </div>
-                          {adminRole === 'super_admin' && a.uid !== adminUid && (
+                          {adminRole === 'super_admin' && a.email !== adminEmail.trim().toLowerCase() && (
                             <button
                               type="button"
                               onClick={async () => {
                                 try {
-                                  await adminRemoveAdminRole(a.uid);
+                                  await adminRemoveAdminRole(a.email);
                                   showToast('success', `Rol revocado para ${a.name}.`);
                                 } catch (err) {
                                   showToast('error', err instanceof Error ? err.message : 'No se pudo revocar el rol.');

@@ -221,10 +221,6 @@ export default function App() {
       | 'checking'
       | 'allowed'
       | 'unauthorized'
-      | 'email_unverified'
-      | 'claims_outdated'
-      | 'uid_not_configured'
-      | 'uid_mismatch'
       | 'revoked'
       | 'limit_reached'
       | 'temporary_error';
@@ -615,14 +611,6 @@ export default function App() {
 
     const mapCodeToStatus = (code?: string) => {
       switch (code) {
-        case 'ADMIN_EMAIL_UNVERIFIED':
-          return 'email_unverified' as const;
-        case 'ADMIN_CLAIMS_OUTDATED':
-          return 'claims_outdated' as const;
-        case 'ADMIN_UID_NOT_CONFIGURED':
-          return 'uid_not_configured' as const;
-        case 'ADMIN_UID_MISMATCH':
-          return 'uid_mismatch' as const;
         case 'ADMIN_UNAUTHORIZED':
           return 'unauthorized' as const;
         case 'ADMIN_DEVICE_REVOKED':
@@ -1403,57 +1391,16 @@ export default function App() {
         ) : !userCtx?.isAdmin ? (
           <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
             <div className="max-w-md w-full bg-white border border-rose-200 rounded-3xl p-7 text-center space-y-4 shadow-lg">
-              {userCtx?.adminAuthIssue === 'email_unverified' ? (
-                <>
-                  <AlertCircle className="w-10 h-10 text-amber-600 mx-auto" />
-                  <h1 className="font-display text-xl font-extrabold text-slate-950">
-                    Correo electrónico no verificado
-                  </h1>
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    Tu cuenta administrativa secundaria ({firebaseUser.email}) requiere correo electrónico verificado en Firebase Authentication.
-                  </p>
-                </>
-              ) : userCtx?.adminAuthIssue === 'uid_not_configured' ? (
-                <>
-                  <KeyRound className="w-10 h-10 text-amber-600 mx-auto" />
-                  <h1 className="font-display text-xl font-extrabold text-slate-950">
-                    UID permanente no configurado en el servidor
-                  </h1>
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    El servidor requiere configurar el UID permanente de Firebase Authentication para esta cuenta Super Admin oficial antes de otorgar acceso.
-                  </p>
-                </>
-              ) : userCtx?.adminAuthIssue === 'uid_mismatch' ? (
-                <>
-                  <ShieldAlert className="w-10 h-10 text-rose-600 mx-auto" />
-                  <h1 className="font-display text-xl font-extrabold text-slate-950">
-                    UID no autorizado para esta cuenta
-                  </h1>
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    El identificador permanente (UID) de la sesión no coincide con el UID autorizado para esta cuenta Super Admin. Acceso bloqueado por seguridad.
-                  </p>
-                </>
-              ) : userCtx?.adminAuthIssue === 'claims_outdated' ? (
-                <>
-                  <KeyRound className="w-10 h-10 text-amber-600 mx-auto" />
-                  <h1 className="font-display text-xl font-extrabold text-slate-950">
-                    Permisos administrativos desactualizados (Custom Claims)
-                  </h1>
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    Tu sesión ({firebaseUser.email}) aún no contiene los Custom Claims administrativos firmados por el servidor (<span className="font-mono">admin: true</span>). Ejecuta la sincronización de claims con los UID permanentes verificados y pulsa «Actualizar sesión y reintentar».
-                  </p>
-                </>
-              ) : (
-                <>
-                  <ShieldCheck className="w-10 h-10 text-rose-600 mx-auto" />
-                  <h1 className="font-display text-xl font-extrabold text-slate-950">
-                    Acceso administrativo no autorizado
-                  </h1>
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    Tu sesión actual ({firebaseUser.email}) no tiene privilegios de administrador activos en AlExpressVE (<span className="font-mono">admins_alexpress</span>).
-                  </p>
-                </>
-              )}
+              <>
+                <ShieldCheck className="w-10 h-10 text-rose-600 mx-auto" />
+                <h1 className="font-display text-xl font-extrabold text-slate-950">
+                  Acceso administrativo no autorizado
+                </h1>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  La cuenta {firebaseUser.email} no tiene un rol administrativo activo en AlExpressVE.
+                  Los permisos se determinan mediante el correo de la cuenta y el directorio de administradores.
+                </p>
+              </>
               {adminRecoverFeedback && (
                 <p
                   className={`text-[11px] font-semibold px-3 py-2 rounded-xl border ${
@@ -1528,17 +1475,9 @@ export default function App() {
                     ? `Límite de dispositivos administrativos alcanzado (${usedDev}/${maxDev})`
                     : status === 'revoked'
                       ? 'Dispositivo revocado'
-                      : status === 'email_unverified'
-                        ? 'Correo electrónico no verificado'
-                        : status === 'uid_not_configured'
-                          ? 'UID permanente no configurado en el servidor'
-                          : status === 'uid_mismatch'
-                            ? 'UID no autorizado para esta cuenta'
-                            : status === 'claims_outdated'
-                              ? 'Permisos administrativos desactualizados (Custom Claims)'
-                              : status === 'unauthorized'
-                                ? 'Acceso administrativo no autorizado'
-                                : 'Error temporal verificando acceso administrativo';
+                      : status === 'unauthorized'
+                        ? 'Acceso administrativo no autorizado'
+                        : 'Error temporal verificando acceso administrativo';
 
                 const IconComp =
                   status === 'limit_reached'
@@ -1552,10 +1491,7 @@ export default function App() {
                           : ShieldAlert;
 
                 const iconColor =
-                  status === 'temporary_error' ||
-                  status === 'email_unverified' ||
-                  status === 'claims_outdated' ||
-                  status === 'uid_not_configured'
+                  status === 'temporary_error'
                     ? 'text-amber-600'
                     : 'text-rose-600';
 
@@ -1665,9 +1601,7 @@ export default function App() {
                       >
                         {adminRefreshingSession
                           ? 'Actualizando...'
-                          : status === 'claims_outdated'
-                            ? 'Actualizar sesión y reintentar'
-                            : 'Reintentar'}
+                          : 'Reintentar'}
                       </button>
                       <button
                         type="button"
