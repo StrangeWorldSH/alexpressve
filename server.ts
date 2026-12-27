@@ -12,14 +12,10 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { FieldValue } from 'firebase-admin/firestore';
 import {
-  BOOTSTRAP_SUPER_ADMIN_EMAIL,
-  diagnoseOfficialSuperAdmin,
-  getAuthorizedSuperAdminUids,
   getFirebaseAdmin,
-  isAdminClaimOrBootstrap,
+  isDefaultSuperAdminEmail,
   isFirebaseAdminReady,
-  isOfficialSuperAdminIdentity,
-  isSuperAdminClaimOrBootstrap,
+  resolveAdminDirectoryAuthorization,
 } from './server/firebaseAdmin.ts';
 import {
   applyAdminDeviceRevocation,
@@ -1625,10 +1621,11 @@ async function verifyMerchantIsAdminFromToken(idToken: string, uid: string): Pro
   if (!idToken || !uid) return false;
   try {
     const claims = await getFirebaseTokenClaims(idToken);
-    if (!claims || claims.uid !== uid) return false;
-    // Unified Phase 2 RBAC: Custom Claim admin == true OR verified bootstrap email only.
-    // Never falls back to mutable Firestore fields or comercios_alexpress.es_administrador.
-    return isAdminClaimOrBootstrap(claims);
+    if (!claims || claims.uid !== uid || !claims.email) return false;
+    const adminState = getFirebaseAdmin();
+    if (!isFirebaseAdminReady(adminState) || !adminState.db) return false;
+    const authorization = await resolveAdminDirectoryAuthorization(adminState.db, claims.email);
+    return authorization.isAdmin;
   } catch {
     return false;
   }
@@ -2136,159 +2133,32 @@ async function verifyAdminAndRole(
     return { isAdmin: false, isSuperAdmin: false, errorCode: 'ADMIN_UNAUTHORIZED' };
   }
   const claims = await getFirebaseTokenClaims(idToken);
-  if (!claims || claims.uid !== uid) {
+  if (!claims || claims.uid !== uid || !claims.email) {
     return { isAdmin: false, isSuperAdmin: false, errorCode: 'ADMIN_UNAUTHORIZED' };
   }
 
-  const normalizedEmail = (claims.email || '').trim().toLowerCase();
-  const emailVerified = claims.emailVerified === true;
-  const officialDiag = diagnoseOfficialSuperAdmin(uid, normalizedEmail);
-
-  if (officialDiag === 'matched') {
-    // Official permanent UID + exact email: super_admin permanently regardless of emailVerified.
-    return {
-      isAdmin: true,
-      isSuperAdmin: true,
-      email: normalizedEmail,
-      emailVerified,
-    };
-  }
-  if (officialDiag === 'uid_not_configured') {
-    return {
-      isAdmin: false,
-      isSuperAdmin: false,
-      errorCode: 'ADMIN_UID_NOT_CONFIGURED',
-      email: normalizedEmail,
-      emailVerified,
-    };
-  }
-  if (officialDiag === 'uid_mismatch') {
-    return {
-      isAdmin: false,
-      isSuperAdmin: false,
-      errorCode: 'ADMIN_UID_MISMATCH',
-      email: normalizedEmail,
-      emailVerified,
-    };
+  const adminState = getFirebaseAdmin();
+  if (!isFirebaseAdminReady(adminState) || !adminState.db) {
+    return { isAdmin: false, isSuperAdmin: false, errorCode: 'TEMPORARY_FIREBASE_ERROR' };
   }
 
-  // Reject any unexpected identity carrying official_super_admin claim.
-  if (claims.officialSuperAdmin === true) {
-    return {
-      isAdmin: false,
-      isSuperAdmin: false,
-      errorCode: 'ADMIN_UID_MISMATCH',
-      email: normalizedEmail,
-      emailVerified,
-    };
-  }
-
-  // Regular (non-official) administrators keep their existing emailVerified requirement.
-  if (claims.admin === true && !emailVerified) {
-    return {
-      isAdmin: false,
-      isSuperAdmin: false,
-      errorCode: 'ADMIN_EMAIL_UNVERIFIED',
-      email: normalizedEmail,
-      emailVerified: false,
-    };
-  }
-
-  const isAdmin = isAdminClaimOrBootstrap(claims);
-  if (!isAdmin) {
-    // Diagnostic-only check: NEVER grants access from mutable Firestore docs.
-    try {
-      const adminState = getFirebaseAdmin();
-      let docData: { activo?: boolean; rol?: string } | null = null;
-      if (isFirebaseAdminReady(adminState) && adminState.db) {
-        const snap = await adminState.db.collection('admins_alexpress').doc(uid).get();
-        if (snap.exists) {
-          const d = snap.data() || {};
-          docData = { activo: d.activo === true, rol: typeof d.rol === 'string' ? d.rol : '' };
-        }
-      } else {
-        const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(
-          uid
-        )}`;
-        const resp = await fetch(adminDocUrl, {
-          headers: { Authorization: `Bearer ${idToken}` },
-          signal: AbortSignal.timeout(4000),
-        });
-        if (resp.ok) {
-          const json = (await resp.json()) as {
-            fields?: { activo?: { booleanValue?: boolean }; rol?: { stringValue?: string } };
-          };
-          docData = {
-            activo: json.fields?.activo?.booleanValue === true,
-            rol: json.fields?.rol?.stringValue || '',
-          };
-        }
-      }
-      if (docData?.activo === true && (docData.rol === 'admin' || docData.rol === 'super_admin')) {
-        return {
-          isAdmin: false,
-          isSuperAdmin: false,
-          errorCode: emailVerified ? 'ADMIN_CLAIMS_OUTDATED' : 'ADMIN_EMAIL_UNVERIFIED',
-          email: normalizedEmail,
-          emailVerified,
-        };
-      }
-    } catch {
-      // ignore diagnostic lookup failure
-    }
+  const authorization = await resolveAdminDirectoryAuthorization(adminState.db, claims.email);
+  if (!authorization.isAdmin) {
     return {
       isAdmin: false,
       isSuperAdmin: false,
       errorCode: 'ADMIN_UNAUTHORIZED',
-      email: normalizedEmail,
-      emailVerified,
+      email: authorization.email,
+      emailVerified: claims.emailVerified === true,
     };
   }
 
-  if (isSuperAdminClaimOrBootstrap(claims)) {
-    return {
-      isAdmin: true,
-      isSuperAdmin: true,
-      email: normalizedEmail,
-      emailVerified,
-    };
-  }
-
-  try {
-    const adminState = getFirebaseAdmin();
-    if (isFirebaseAdminReady(adminState) && adminState.db) {
-      const snap = await adminState.db.collection('admins_alexpress').doc(uid).get();
-      if (snap.exists) {
-        const rol = snap.data()?.rol;
-        return {
-          isAdmin: true,
-          isSuperAdmin: rol === 'super_admin',
-          email: normalizedEmail,
-          emailVerified,
-        };
-      }
-    } else {
-      const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(
-        uid
-      )}`;
-      const resp = await fetch(adminDocUrl, {
-        headers: { Authorization: `Bearer ${idToken}` },
-        signal: AbortSignal.timeout(4000),
-      });
-      if (resp.ok) {
-        const json = (await resp.json()) as { fields?: { rol?: { stringValue?: string } } };
-        return {
-          isAdmin: true,
-          isSuperAdmin: json.fields?.rol?.stringValue === 'super_admin',
-          email: normalizedEmail,
-          emailVerified,
-        };
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return { isAdmin: true, isSuperAdmin: false, email: normalizedEmail, emailVerified };
+  return {
+    isAdmin: true,
+    isSuperAdmin: authorization.isSuperAdmin,
+    email: authorization.email,
+    emailVerified: claims.emailVerified === true,
+  };
 }
 
 async function readStoredPaymentKeyRecord(idToken: string): Promise<{ hash: string; salt: string } | null> {
@@ -2490,12 +2360,15 @@ function toClientDeviceEntries(devices: AdminDeviceEntryServer[]) {
 
 async function readAdminDocFromFirestore(
   idToken: string,
-  uid: string
+  uid: string,
+  email: string
 ): Promise<AdminFirestoreDeviceRecord | null> {
+  const adminEmail = email.trim().toLowerCase();
+  if (!adminEmail) return null;
   const adminState = getFirebaseAdmin();
   if (isFirebaseAdminReady(adminState) && adminState.db) {
     try {
-      const snap = await adminState.db.collection('admins_alexpress').doc(uid).get();
+      const snap = await adminState.db.collection('admins_alexpress').doc(adminEmail).get();
       if (!snap.exists) {
         return {
           exists: false,
@@ -2535,7 +2408,7 @@ async function readAdminDocFromFirestore(
   }
 
   const docUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(
-    uid
+    adminEmail
   )}`;
   try {
     const resp = await fetch(docUrl, {
@@ -2827,7 +2700,7 @@ async function commitAdminDeviceRecord(params: {
   const adminState = getFirebaseAdmin();
   if (isFirebaseAdminReady(adminState) && adminState.db) {
     try {
-      const ref = adminState.db.collection('admins_alexpress').doc(params.uid);
+      const ref = adminState.db.collection('admins_alexpress').doc(params.email.trim().toLowerCase());
       const payload: Record<string, unknown> = {
         ultimo_ping_at: params.nowIso,
         dispositivos_autorizados: deduped,
@@ -2859,7 +2732,7 @@ async function commitAdminDeviceRecord(params: {
   }
 
   const commitUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:commit`;
-  const docName = `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${params.uid}`;
+  const docName = `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/admins_alexpress/${encodeURIComponent(params.email.trim().toLowerCase())}`;
 
   const fields: Record<string, unknown> = {
     ultimo_ping_at: { stringValue: params.nowIso },
@@ -2968,7 +2841,7 @@ async function verifyAdminDeviceAccess(params: {
   const claims = await getFirebaseTokenClaims(params.idToken);
   const [adminDevicesDoc, adminRoleDoc] = await Promise.all([
     readAdminDevicesFromFirestore(params.idToken, params.uid),
-    readAdminDocFromFirestore(params.idToken, params.uid),
+    readAdminDocFromFirestore(params.idToken, params.uid, claims?.email || ''),
   ]);
 
   // Never fall back to ephemeral single-instance memory when Firestore cannot be read.
@@ -2993,7 +2866,7 @@ async function verifyAdminDeviceAccess(params: {
     };
   }
 
-  const isDefaultSuper = isOfficialSuperAdminIdentity(params.uid, claims?.email);
+  const isDefaultSuper = isDefaultSuperAdminEmail(claims?.email);
   const defaultRole: 'admin' | 'super_admin' = isDefaultSuper
     ? 'super_admin'
     : adminRoleDoc?.exists
@@ -5663,27 +5536,14 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
               reason: 'Token de Firebase inválido, expirado o revocado.',
             };
           }
-          let isFirestoreSuperAdmin = false;
-          if (decoded.admin === true) {
-            try {
-              const adminSnap = await db.collection('admins_alexpress').doc(decoded.uid).get();
-              isFirestoreSuperAdmin = adminSnap.exists && adminSnap.data()?.rol === 'super_admin';
-            } catch {
-              isFirestoreSuperAdmin = false;
-            }
-          }
+          const adminAuthorization = await resolveAdminDirectoryAuthorization(db, decoded.email);
           return resolveVerifiedAdminFromClaims({
             claims: {
               uid: decoded.uid,
               email: decoded.email,
-              emailVerified: decoded.email_verified === true,
-              admin: decoded.admin,
-              role: (decoded as { role?: unknown }).role,
-              officialSuperAdmin: (decoded as { official_super_admin?: unknown }).official_super_admin,
             },
-            bootstrapSuperAdminEmail: BOOTSTRAP_SUPER_ADMIN_EMAIL,
-            isFirestoreSuperAdmin,
-            authorizedSuperAdminUids: getAuthorizedSuperAdminUids(),
+            isFirestoreAdmin: adminAuthorization.isAdmin,
+            isFirestoreSuperAdmin: adminAuthorization.isSuperAdmin,
           });
         },
         merchantUid: String(body.merchantUid || ''),
@@ -8436,9 +8296,13 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     requireFirebaseAuth: requireFirebaseAuth as never,
     requireAdminClaimAuth: (async (req: AuthedRequest, res: Response, next: NextFunction) => {
       await requireFirebaseAuth(req as FirebaseAuthRequest, res, async () => {
-        if (!req.claims || !isAdminClaimOrBootstrap(req.claims)) {
+        const db = ensureAdminSdk(res);
+        if (!db) return;
+        const authorization = await resolveAdminDirectoryAuthorization(db, req.claims?.email);
+        if (!authorization.isAdmin) {
           res.status(403).json({
-            error: 'Acceso restringido exclusivamente a Administración verificada.',
+            error: 'Acceso restringido a administradores activos.',
+            code: 'ADMIN_UNAUTHORIZED',
           });
           return;
         }
