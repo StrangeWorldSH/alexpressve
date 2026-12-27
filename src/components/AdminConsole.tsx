@@ -4374,7 +4374,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     primaryDeviceLock?.devices && primaryDeviceLock.devices.length > 0
                       ? primaryDeviceLock.devices
                       : deviceLockInfo?.devices || [];
-                  const maxDev = primaryDeviceLock?.maxDevices || deviceLockInfo?.maxDevices || 3;
+                  const maxDev = primaryDeviceLock?.maxDevices || deviceLockInfo?.maxDevices || 7;
                   return (
                     <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs space-y-2">
                       <div className="flex flex-wrap items-center justify-between gap-2">
