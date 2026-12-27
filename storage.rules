@@ -21,10 +21,8 @@ service firebase.storage {
 
     function isOfficialSuperAdmin() {
       return isSignedIn()
-        && normalizedAuthEmail() in [
-          'carlosescalonash@gmail.com',
-          'strangeworldsh@gmail.com'
-        ];
+        && (normalizedAuthEmail() == 'carlosescalonash@gmail.com'
+          || normalizedAuthEmail() == 'strangeworldsh@gmail.com');
     }
 
     function isDirectoryAdmin(email) {
