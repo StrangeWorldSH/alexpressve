@@ -2278,7 +2278,7 @@ service cloud.firestore {
 
     // 21. Antifraud Security Alerts (admin read-only; every write is backend-only via Firebase Admin SDK)
     match /alertas_antifraude/{alertId} {
-      allow get, list: if isAdmin() && isValidId(alertId);
+      allow get, list: if isAdmin();
       allow create, update, delete: if false;
     }
   }
