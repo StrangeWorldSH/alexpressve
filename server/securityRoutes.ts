@@ -4202,7 +4202,7 @@ export function registerPhase2SecurityRoutes(deps: {
     try {
       const outcome = await executeRecordPinFailureTransaction(db, {
         uid,
-        email: req.claims?.email || '',
+        email: req.claims?.emailVerified ? req.claims.email || '' : '',
         nowMs: now,
       });
       res.json(outcome);
