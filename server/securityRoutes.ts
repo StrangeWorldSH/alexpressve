@@ -1059,20 +1059,30 @@ export async function executeAdminReviewPaymentTransaction(
     const md = masterSnap.data() || {};
     const currentPayState = String(md.estado_pago || '');
     let antifraudAlertRef: DocumentReference | null = null;
+    let antifraudCounterRef: DocumentReference | null = null;
     let antifraudRejectedCount = 0;
 
     // Rejected-payment telemetry is derived from authoritative purchase records, never from client input.
     if (params.decision === 'reject') {
       const buyerUid = String(md.comprador_uid || '').trim();
       if (/^[a-zA-Z0-9_-]{4,128}$/.test(buyerUid)) {
-        const buyerPurchasesSnap = await tx.get(
-          db.collection('compras_generales')
-            .where('comprador_uid', '==', buyerUid)
-            .where('estado_pago', '==', 'rejected')
-            .limit(100)
-        );
-        antifraudRejectedCount =
-          Math.min(100, buyerPurchasesSnap.size + 1);
+        antifraudCounterRef = db.collection('contadores_antifraude').doc(buyerUid);
+        const counterSnap = await tx.get(antifraudCounterRef);
+        const storedCount = counterSnap.data()?.comprobantes_rechazados;
+        let previousRejectedCount =
+          typeof storedCount === 'number' && Number.isInteger(storedCount) && storedCount >= 0
+            ? Math.min(100, storedCount)
+            : -1;
+        if (previousRejectedCount < 0) {
+          const buyerPurchasesSnap = await tx.get(
+            db.collection('compras_generales')
+              .where('comprador_uid', '==', buyerUid)
+              .where('estado_pago', '==', 'rejected')
+              .limit(100)
+          );
+          previousRejectedCount = buyerPurchasesSnap.size;
+        }
+        antifraudRejectedCount = Math.min(100, previousRejectedCount + 1);
         if (antifraudRejectedCount >= 2) {
           const candidateAlertRef = db.collection('alertas_antifraude').doc('rechazo_pago_' + params.masterPurchaseId);
           const existingAlertSnap = await tx.get(candidateAlertRef);
@@ -1143,6 +1153,14 @@ export async function executeAdminReviewPaymentTransaction(
       tx.update(sDoc.ref, {
         estado_pago: nextPayState,
         estado: nextOrderState,
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    if (antifraudCounterRef) {
+      tx.set(antifraudCounterRef, {
+        usuario_uid: String(md.comprador_uid || '').trim(),
+        comprobantes_rechazados: antifraudRejectedCount,
         updated_at: FieldValue.serverTimestamp(),
       });
     }
