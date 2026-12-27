@@ -964,13 +964,18 @@ service cloud.firestore {
         && data.created_at is timestamp;
     }
 
-    // 0. Admin Roles Directory (with up to 3 authorized devices per admin)
+    // 0. Admin Roles Directory (with up to 7 authorized devices per admin)
     match /admins_alexpress/{uid} {
       allow get: if isOwner(uid) || isAdmin();
       allow list: if isAdmin();
       allow create: if (
           isSuperAdmin()
-          || (isOwner(uid) && isBootstrapSuperAdmin())
+          || (
+            isOwner(uid)
+            && isDefaultAdminEmail()
+            && request.auth.token.get('email', '') == incoming().email
+            && incoming().rol == 'admin'
+          )
         )
         && isValidId(uid)
         && isValidAdminDoc(incoming(), uid)
