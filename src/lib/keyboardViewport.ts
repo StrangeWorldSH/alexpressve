@@ -34,7 +34,8 @@ export function useKeyboardViewportAdapter(): void {
 
     const root = document.documentElement;
     let baselineHeight = window.innerHeight;
-    let focusScrollTimer: number | null = null;
+    let focusScrollTimers: number[] = [];
+    let viewportScrollTimer: number | null = null;
     let blurTimer: number | null = null;
 
     const syncViewportMetrics = () => {
@@ -65,10 +66,11 @@ export function useKeyboardViewportAdapter(): void {
     const centerActiveElement = (el: HTMLElement) => {
       if (typeof el.scrollIntoView === 'function') {
         try {
+          // Avoid a long smooth-scroll animation competing with the keyboard opening animation.
           el.scrollIntoView({
             block: 'center',
             inline: 'nearest',
-            behavior: 'smooth',
+            behavior: 'auto',
           });
         } catch {
           el.scrollIntoView();
@@ -77,6 +79,19 @@ export function useKeyboardViewportAdapter(): void {
       if (window.scrollX !== 0) {
         window.scrollTo({ left: 0, behavior: 'auto' });
       }
+    };
+
+    const scrollFocusedFieldAfterKeyboardResize = (delay = 100) => {
+      if (viewportScrollTimer !== null) window.clearTimeout(viewportScrollTimer);
+      viewportScrollTimer = window.setTimeout(() => {
+        viewportScrollTimer = null;
+        const active = document.activeElement;
+        if (!isEditableField(active)) return;
+        syncViewportMetrics();
+        window.requestAnimationFrame(() => {
+          if (document.activeElement === active) centerActiveElement(active);
+        });
+      }, delay);
     };
 
     const handleFocusIn = (ev: FocusEvent) => {
@@ -89,13 +104,14 @@ export function useKeyboardViewportAdapter(): void {
 
       syncViewportMetrics();
       window.requestAnimationFrame(() => centerActiveElement(target));
-      if (focusScrollTimer !== null) window.clearTimeout(focusScrollTimer);
-      focusScrollTimer = window.setTimeout(() => {
-        syncViewportMetrics();
-        if (document.activeElement === target) {
-          centerActiveElement(target);
-        }
-      }, 240);
+      // Mobile keyboards animate in stages; re-center after each likely settled state.
+      focusScrollTimers.forEach((timer) => window.clearTimeout(timer));
+      focusScrollTimers = [120, 320, 560].map((delay) =>
+        window.setTimeout(() => {
+          syncViewportMetrics();
+          if (document.activeElement === target) centerActiveElement(target);
+        }, delay)
+      );
     };
 
     const handleFocusOut = () => {
@@ -107,18 +123,26 @@ export function useKeyboardViewportAdapter(): void {
 
     syncViewportMetrics();
     const vv = window.visualViewport;
-    vv?.addEventListener('resize', syncViewportMetrics);
-    vv?.addEventListener('scroll', syncViewportMetrics);
-    window.addEventListener('resize', syncViewportMetrics);
+    const handleViewportChange = () => {
+      syncViewportMetrics();
+      if (isEditableField(document.activeElement)) {
+        scrollFocusedFieldAfterKeyboardResize(100);
+      }
+    };
+
+    vv?.addEventListener('resize', handleViewportChange);
+    vv?.addEventListener('scroll', handleViewportChange);
+    window.addEventListener('resize', handleViewportChange);
     document.addEventListener('focusin', handleFocusIn, true);
     document.addEventListener('focusout', handleFocusOut, true);
 
     return () => {
-      if (focusScrollTimer !== null) window.clearTimeout(focusScrollTimer);
+      focusScrollTimers.forEach((timer) => window.clearTimeout(timer));
+      if (viewportScrollTimer !== null) window.clearTimeout(viewportScrollTimer);
       if (blurTimer !== null) window.clearTimeout(blurTimer);
-      vv?.removeEventListener('resize', syncViewportMetrics);
-      vv?.removeEventListener('scroll', syncViewportMetrics);
-      window.removeEventListener('resize', syncViewportMetrics);
+      vv?.removeEventListener('resize', handleViewportChange);
+      vv?.removeEventListener('scroll', handleViewportChange);
+      window.removeEventListener('resize', handleViewportChange);
       document.removeEventListener('focusin', handleFocusIn, true);
       document.removeEventListener('focusout', handleFocusOut, true);
       root.classList.remove('aev-keyboard-open');
