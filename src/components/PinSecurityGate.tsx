@@ -169,7 +169,6 @@ export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
       onPinSetupComplete,
       onPinUnlockComplete,
       onVerifyPin,
-      roleLabel,
     ]
   );
 
