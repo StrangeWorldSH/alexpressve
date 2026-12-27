@@ -511,7 +511,7 @@ export async function executeRecordPinFailureTransaction(
         detalles: details,
         updated_at: FieldValue.serverTimestamp(),
       };
-      if (alertSnap.get('resuelta') === true) {
+      if (alertSnap.data()?.resuelta === true) {
         update.resuelta = false;
         update.resuelta_por_uid = FieldValue.delete();
         update.resuelta_por_nombre = FieldValue.delete();
