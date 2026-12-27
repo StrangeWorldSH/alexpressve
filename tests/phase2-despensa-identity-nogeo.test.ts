@@ -979,7 +979,7 @@ test('Admin payouts & refunds run atomically via server math, block cross-store/
   assert.equal(serverAudits.some((a) => a.accion === 'BUYER_REFUND_PROCESSED_SERVIDOR' && a.origen === 'backend_transaccion'), true);
 });
 
-test('Rules lock unauthorized direct writes, prevent receipt/proof overwrite or delete, and fail-closed checks reject fake admins, missing creds, and weak secrets', () => {
+test('Rules lock unauthorized direct writes, prevent receipt/proof overwrite or delete, and fail-closed checks reject fake admins, missing creds, and weak secrets', async () => {
   const rules = fs.readFileSync('firestore.rules', 'utf8');
   const storageRules = fs.readFileSync('storage.rules', 'utf8');
 

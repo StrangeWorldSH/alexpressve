@@ -8,7 +8,7 @@ import {
   type ProductModerationInput,
 } from './moderationEngine.ts';
 import type { AuthedRequest } from './securityRoutes.ts';
-import { resolveAdminDirectoryAuthorization } from './firebaseAdmin.ts';
+import { isDefaultSuperAdminEmail, resolveAdminDirectoryAuthorization } from './firebaseAdmin.ts';
 import { ADAPTIVE_ENGINE_VERSION, type AdaptiveKnowledgeManager } from './adaptiveKnowledge.ts';
 import { getCleanupOverview, isCleanupLeaseActive, runInactiveChatCleanup } from './chatCleanupService.ts';
 import {
@@ -1260,12 +1260,12 @@ export function registerModerationRoutes(
   deps: {
     ensureAdminSdk: (res: Response) => Firestore | null;
     requireFirebaseAuth: RequestHandler;
-    requireAdminClaimAuth: RequestHandler;
+    requireAdminDirectoryAuth: RequestHandler;
     coordinator: ModerationCoordinator;
     loadImageNote?: (imageUrl: string) => Promise<string>;
   }
 ): void {
-  const { ensureAdminSdk, requireFirebaseAuth, requireAdminClaimAuth, coordinator, loadImageNote } = deps;
+  const { ensureAdminSdk, requireFirebaseAuth, requireAdminDirectoryAuth, coordinator, loadImageNote } = deps;
   const chatRateLimit = new Map<string, { count: number; resetAt: number }>();
 
   // 1) Send a moderated buyer-merchant chat message (exclusive publishing path)
@@ -1396,7 +1396,7 @@ export function registerModerationRoutes(
   });
 
   // 5) Admin moderation overview (held messages, infractions, sanctions, appeals, circuit health)
-  app.get('/api/admin/moderation/overview', requireAdminClaimAuth, async (_req: AuthedRequest, res: Response) => {
+  app.get('/api/admin/moderation/overview', requireAdminDirectoryAuth, async (_req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
@@ -1506,7 +1506,7 @@ export function registerModerationRoutes(
   });
 
   // 6) Admin review held chat message
-  app.post('/api/admin/moderation/held-messages/:heldId/review', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/admin/moderation/held-messages/:heldId/review', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
@@ -1517,7 +1517,7 @@ export function registerModerationRoutes(
         confirmInfraction: Boolean(req.body?.confirmInfraction),
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -1527,7 +1527,7 @@ export function registerModerationRoutes(
   });
 
   // 7) Admin lift 30-day messaging sanction
-  app.post('/api/admin/moderation/sanctions/:targetUid/lift', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/admin/moderation/sanctions/:targetUid/lift', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
@@ -1536,7 +1536,7 @@ export function registerModerationRoutes(
         reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -1546,7 +1546,7 @@ export function registerModerationRoutes(
   });
 
   // 8) Admin resolve appeal
-  app.post('/api/admin/moderation/appeals/:appealId/resolve', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/admin/moderation/appeals/:appealId/resolve', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
@@ -1557,7 +1557,7 @@ export function registerModerationRoutes(
         liftSanction: Boolean(req.body?.liftSanction),
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -1655,7 +1655,7 @@ export function registerModerationRoutes(
   });
 
   // 10) Unified Adaptive AI Governance Overview (Admin Only)
-  app.get('/api/admin/ai/overview', requireAdminClaimAuth, async (_req: AuthedRequest, res: Response) => {
+  app.get('/api/admin/ai/overview', requireAdminDirectoryAuth, async (_req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     const adaptive: AdaptiveKnowledgeManager | undefined = coordinator.adaptiveStore;
@@ -1693,7 +1693,7 @@ export function registerModerationRoutes(
   });
 
   // 11) Admin approve / reject / revert learned rule
-  app.post('/api/admin/ai/rules/:ruleId/review', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/admin/ai/rules/:ruleId/review', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     const adaptive = coordinator.adaptiveStore;
@@ -1712,12 +1712,12 @@ export function registerModerationRoutes(
         action,
         reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
         actorUid: req.uid!,
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
         actor_uid: req.uid!,
         actor_nombre: req.claims?.email || 'Administración',
-        actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actor_rol: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
         accion: `IA_REGLA_${action.toUpperCase()}`,
         detalles: `Regla ${rule.id} (${rule.domain}/${rule.category}) → ${rule.status} (v${rule.version})`,
         created_at: FieldValue.serverTimestamp(),
@@ -1730,7 +1730,7 @@ export function registerModerationRoutes(
   });
 
   // 12) Admin validate / revert learned example
-  app.post('/api/admin/ai/examples/:exampleId/review', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/admin/ai/examples/:exampleId/review', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     const adaptive = coordinator.adaptiveStore;
@@ -1749,12 +1749,12 @@ export function registerModerationRoutes(
         action,
         reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
         actorUid: req.uid!,
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
         actor_uid: req.uid!,
         actor_nombre: req.claims?.email || 'Administración',
-        actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actor_rol: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
         accion: `IA_EJEMPLO_${action.toUpperCase()}`,
         detalles: `Ejemplo ${example.id} (${example.domain}/${example.category}) → ${example.status} (v${example.version})`,
         created_at: FieldValue.serverTimestamp(),
@@ -1767,7 +1767,7 @@ export function registerModerationRoutes(
   });
 
   // 13) Admin resolve flagged Help AI Q&A review
-  app.post('/api/admin/ai/help-reviews/:reviewId/resolve', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/admin/ai/help-reviews/:reviewId/resolve', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     const adaptive = coordinator.adaptiveStore;
@@ -1787,12 +1787,12 @@ export function registerModerationRoutes(
         correctedAnswer: typeof req.body?.correctedAnswer === 'string' ? req.body.correctedAnswer : undefined,
         reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
         actorUid: req.uid!,
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
         actor_uid: req.uid!,
         actor_nombre: req.claims?.email || 'Administración',
-        actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actor_rol: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
         accion: `IA_AYUDA_${action.toUpperCase()}`,
         detalles: `Revisión ayuda ${item.id} (${item.issueType}) → ${item.status}`,
         created_at: FieldValue.serverTimestamp(),
@@ -1805,7 +1805,7 @@ export function registerModerationRoutes(
   });
 
   // 14) 7-day inactive conversation cleanup overview (dry-run preview + history)
-  app.get('/api/admin/cleanup/overview', requireAdminClaimAuth, async (_req: AuthedRequest, res: Response) => {
+  app.get('/api/admin/cleanup/overview', requireAdminDirectoryAuth, async (_req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
@@ -1817,7 +1817,7 @@ export function registerModerationRoutes(
   });
 
   // 15) Admin manual trigger for inactive conversation cleanup (defaults to dryRun: true)
-  app.post('/api/admin/cleanup/run', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/admin/cleanup/run', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     const dryRun = req.body?.dryRun !== false;
@@ -1837,7 +1837,7 @@ export function registerModerationRoutes(
         await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
           actor_uid: req.uid!,
           actor_nombre: req.claims?.email || 'Administración',
-          actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+          actor_rol: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
           accion: 'LIMPIEZA_CHATS_EJECUTADA',
           detalles: `Ejecución ${result.runId}: eliminadas=${result.deletedCount}, mensajes=${result.deletedMessagesCount}, adj_elim=${result.cleanedAttachmentsCount}, adj_pend=${result.deferredExternalAttachmentsCount}, adj_comp=${result.skippedSharedAttachmentsCount}, protegidas=${result.skippedProtectedCount}, errores=${result.errorCount}`,
           created_at: FieldValue.serverTimestamp(),
@@ -1850,7 +1850,7 @@ export function registerModerationRoutes(
   });
 
   // 16) List pending / max_attempts / audit attachment cleanup records
-  app.get('/api/admin/cleanup/pending-attachments', requireAdminClaimAuth, async (_req: AuthedRequest, res: Response) => {
+  app.get('/api/admin/cleanup/pending-attachments', requireAdminDirectoryAuth, async (_req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
@@ -1862,7 +1862,7 @@ export function registerModerationRoutes(
   });
 
   // 17) Recover/retry or resolve pending/max_attempts attachment cleanup records (keeps audit trail)
-  app.post('/api/admin/cleanup/pending-attachments/:docId/action', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+  app.post('/api/admin/cleanup/pending-attachments/:docId/action', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     const action = String(req.body?.action || '');
@@ -1882,7 +1882,7 @@ export function registerModerationRoutes(
       await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
         actor_uid: req.uid!,
         actor_nombre: req.claims?.email || 'Administración',
-        actor_rol: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actor_rol: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
         accion: `LIMPIEZA_ADJUNTO_${action.toUpperCase()}`,
         detalles: `Adjunto ${outcome.docId}: ${outcome.previousStatus} → ${outcome.newStatus}. Motivo: ${reason || action}`,
         created_at: FieldValue.serverTimestamp(),

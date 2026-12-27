@@ -795,19 +795,19 @@ test('RIF review persistence: verifies admin via token+authorizer, rejects spoof
       uid: 'super_1',
       email: TEST_BOOTSTRAP_ADMIN_EMAIL,
       emailVerified: true,
-      admin: false,
+      directoryAdmin: false,
     },
     tok_bootstrap_unverified: {
       uid: 'spoof_bootstrap',
       email: TEST_BOOTSTRAP_ADMIN_EMAIL,
       emailVerified: false,
-      admin: false,
+      directoryAdmin: false,
     },
     tok_normal_user: {
       uid: 'buyer_spoof_1',
       email: 'buyer@example.com',
       emailVerified: true,
-      admin: false,
+      directoryAdmin: false,
       // Even if extra spoofed fields appear on an untrusted object, resolveVerifiedAdminFromClaims MUST ignore them
       actorRole: 'super_admin',
       isAdmin: true,
@@ -877,7 +877,7 @@ test('RIF review persistence: verifies admin via token+authorizer, rejects spoof
     (err: unknown) => (err as { httpStatus?: number })?.httpStatus === 401
   );
 
-  // 4. Normal user (admin: false) and unverified bootstrap email -> 403
+  // 4. Normal user (directoryAdmin: false) and unverified bootstrap email -> 403
   for (const unauthTok of ['tok_normal_user', 'tok_bootstrap_unverified']) {
     await assert.rejects(
       executeAdminReviewRifTransaction({

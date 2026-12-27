@@ -15,6 +15,7 @@ import type { DeliveryConfig, DeliveryZoneTariff, StoreLocation } from '../src/t
 import {
   getFirebaseAdmin,
   isFirebaseAdminReady,
+  isDefaultSuperAdminEmail,
   resolveAdminDirectoryAuthorization,
 } from './firebaseAdmin.ts';
 
@@ -4462,7 +4463,7 @@ export function registerPhase2SecurityRoutes(deps: {
         confirmBankVerified: confirmBankVerified === true,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Admin',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json({
         ...outcome,
@@ -4502,7 +4503,7 @@ export function registerPhase2SecurityRoutes(deps: {
         writeServerAudit(tx, db, {
           actorUid: req.uid!,
           actorName,
-          actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+          actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
           action: 'ALERTA_ANTIFRAUDE_RESUELTA',
           targetType: 'alertas_antifraude',
           targetId: alertId,
@@ -4532,7 +4533,7 @@ export function registerPhase2SecurityRoutes(deps: {
         proofId,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Admin',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json({ ...outcome, proofId });
     } catch (err) {
@@ -4584,7 +4585,7 @@ export function registerPhase2SecurityRoutes(deps: {
         note,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Admin',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json({ ...outcome, subOrderId, approve });
     } catch (err) {
@@ -4647,7 +4648,7 @@ export function registerPhase2SecurityRoutes(deps: {
         reason,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Admin',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -4673,7 +4674,7 @@ export function registerPhase2SecurityRoutes(deps: {
         reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Admin',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -4900,7 +4901,7 @@ export function registerPhase2SecurityRoutes(deps: {
         exchangeRateUsd: serverRate,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Admin',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.status(201).json(outcome);
     } catch (err) {
@@ -4937,7 +4938,7 @@ export function registerPhase2SecurityRoutes(deps: {
         receiptUrl: typeof body.receiptUrl === 'string' ? body.receiptUrl : '',
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Admin',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -4974,7 +4975,7 @@ export function registerPhase2SecurityRoutes(deps: {
         receiptUrl: typeof body.receiptUrl === 'string' ? body.receiptUrl : '',
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Admin',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -4998,7 +4999,7 @@ export function registerPhase2SecurityRoutes(deps: {
         verified: req.body.verified,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5021,7 +5022,7 @@ export function registerPhase2SecurityRoutes(deps: {
         expireDays,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5042,7 +5043,7 @@ export function registerPhase2SecurityRoutes(deps: {
         ...(clearIndex !== undefined ? { clearIndex } : {}),
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5061,7 +5062,7 @@ export function registerPhase2SecurityRoutes(deps: {
         merchantId,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5084,7 +5085,7 @@ export function registerPhase2SecurityRoutes(deps: {
         durationHours,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5103,7 +5104,7 @@ export function registerPhase2SecurityRoutes(deps: {
         merchantId,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5130,7 +5131,7 @@ export function registerPhase2SecurityRoutes(deps: {
         reason,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5157,7 +5158,7 @@ export function registerPhase2SecurityRoutes(deps: {
         reason,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5178,7 +5179,7 @@ export function registerPhase2SecurityRoutes(deps: {
         reason,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5197,7 +5198,7 @@ export function registerPhase2SecurityRoutes(deps: {
         buyerId,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5226,7 +5227,7 @@ export function registerPhase2SecurityRoutes(deps: {
         reason,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {
@@ -5246,7 +5247,7 @@ export function registerPhase2SecurityRoutes(deps: {
         sourceLabel: req.body?.sourceLabel,
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
       });
       res.json(outcome);
     } catch (err) {

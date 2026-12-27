@@ -8283,7 +8283,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       return adminState.db;
     },
     requireFirebaseAuth: requireFirebaseAuth as never,
-    requireAdminClaimAuth: (async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    requireAdminDirectoryAuth: (async (req: AuthedRequest, res: Response, next: NextFunction) => {
       await requireFirebaseAuth(req as FirebaseAuthRequest, res, async () => {
         const adminState = getFirebaseAdmin();
         const db = isFirebaseAdminReady(adminState) ? adminState.db : null;
