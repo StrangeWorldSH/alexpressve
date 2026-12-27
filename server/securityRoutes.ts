@@ -1058,6 +1058,25 @@ export async function executeAdminReviewPaymentTransaction(
 
     const md = masterSnap.data() || {};
     const currentPayState = String(md.estado_pago || '');
+    let antifraudAlertRef: DocumentReference | null = null;
+    let antifraudRejectedCount = 0;
+
+    // Rejected-payment telemetry is derived from authoritative purchase records, never from client input.
+    if (params.decision === 'reject') {
+      const buyerUid = String(md.comprador_uid || '').trim();
+      if (/^[a-zA-Z0-9_-]{4,128}$/.test(buyerUid)) {
+        const buyerPurchasesSnap = await tx.get(
+          db.collection('compras_generales').where('comprador_uid', '==', buyerUid)
+        );
+        antifraudRejectedCount =
+          buyerPurchasesSnap.docs.filter((purchaseDoc) => String(purchaseDoc.get('estado_pago') || '') === 'rejected').length + 1;
+        if (antifraudRejectedCount >= 2) {
+          const candidateAlertRef = db.collection('alertas_antifraude').doc('rechazo_pago_' + params.masterPurchaseId);
+          const existingAlertSnap = await tx.get(candidateAlertRef);
+          if (!existingAlertSnap.exists) antifraudAlertRef = candidateAlertRef;
+        }
+      }
+    }
 
     if (currentPayState === 'approved' && params.decision === 'approve') {
       return {
@@ -1125,6 +1144,41 @@ export async function executeAdminReviewPaymentTransaction(
       });
     }
 
+    let antifraudAlertId: string | undefined;
+    if (antifraudAlertRef) {
+      const buyerUid = String(md.comprador_uid || '').trim();
+      const buyerName = String(md.nombre_comprador || 'Comprador').trim().slice(0, 120) || 'Comprador';
+      const reference = String(md.referencia_pago || '').trim().slice(0, 80);
+      const alertDetails =
+        'El comprador acumula ' + antifraudRejectedCount + ' comprobantes de pago rechazados.' +
+        (reference ? ' Referencia revisada: ' + reference + '.' : '');
+      tx.create(antifraudAlertRef, {
+        tipo: 'comprobante_rechazado',
+        usuario_uid: buyerUid,
+        usuario_email: '',
+        usuario_nombre: buyerName,
+        usuario_rol: 'comprador',
+        ip_key: 'not_collected',
+        ip_mask: 'No disponible',
+        intentos: Math.min(100, antifraudRejectedCount),
+        detalles: alertDetails.slice(0, 390),
+        resuelta: false,
+        source_purchase_id: params.masterPurchaseId,
+        created_at: FieldValue.serverTimestamp(),
+      });
+      writeServerAudit(tx, db, {
+        actorUid: params.actorUid,
+        actorName: params.actorEmail,
+        actorRole: params.actorRole,
+        action: 'ALERTA_ANTIFRAUDE_GENERADA',
+        targetType: 'alertas_antifraude',
+        targetId: antifraudAlertRef.id,
+        details: 'Alerta automática por ' + antifraudRejectedCount + ' comprobantes rechazados del comprador ' + buyerUid + '.',
+        evidencePresent: hasProof,
+      });
+      antifraudAlertId = antifraudAlertRef.id;
+    }
+
     writeServerAudit(tx, db, {
       actorUid: params.actorUid,
       actorName: params.actorEmail,
@@ -1147,6 +1201,7 @@ export async function executeAdminReviewPaymentTransaction(
       idempotentReplay: false,
       subOrderCount: subSnap.size,
       bankIntegration: false,
+      ...(antifraudAlertId ? { antifraudAlertId, antifraudAttempts: antifraudRejectedCount } : {}),
     };
   });
 }
@@ -4224,7 +4279,47 @@ export function registerPhase2SecurityRoutes(deps: {
     }
   });
 
-  // 4) Admin-only delivery proof approval releasing 80% seller liquidation atomically
+  // Admin-only antifraud alert resolution. Actor identity is always derived from verified token claims.
+  app.post('/api/admin/antifraud-alerts/:alertId/resolve', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const alertId = String(req.params.alertId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(alertId)) {
+      res.status(400).json({ error: 'Identificador de alerta inválido.' });
+      return;
+    }
+    try {
+      const outcome = await db.runTransaction(async (tx) => {
+        const alertRef = db.collection('alertas_antifraude').doc(alertId);
+        const alertSnap = await tx.get(alertRef);
+        if (!alertSnap.exists) throw httpError('La alerta antifraude no existe.', 404);
+        if (alertSnap.get('resuelta') === true) return { ok: true as const, idempotentReplay: true as const };
+        const actorName = String(req.claims?.email || 'Admin').trim().slice(0, 100) || 'Admin';
+        tx.update(alertRef, {
+          resuelta: true,
+          resuelta_por_uid: req.uid!,
+          resuelta_por_nombre: actorName,
+          resuelta_at: FieldValue.serverTimestamp(),
+        });
+        writeServerAudit(tx, db, {
+          actorUid: req.uid!,
+          actorName,
+          actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+          action: 'ALERTA_ANTIFRAUDE_RESUELTA',
+          targetType: 'alertas_antifraude',
+          targetId: alertId,
+          details: 'Alerta antifraude marcada como resuelta desde el panel administrativo.',
+        });
+        return { ok: true as const, idempotentReplay: false as const };
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo resolver la alerta antifraude.' });
+    }
+  });
+
+    // 4) Admin-only delivery proof approval releasing 80% seller liquidation atomically
   app.post('/api/admin/delivery-proofs/:proofId/approve', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
