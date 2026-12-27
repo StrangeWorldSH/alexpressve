@@ -14,9 +14,8 @@ import { isInsideVenezuela } from '../src/lib/venezuela.ts';
 import type { DeliveryConfig, DeliveryZoneTariff, StoreLocation } from '../src/types.ts';
 import {
   getFirebaseAdmin,
-  isAdminClaimOrBootstrap,
   isFirebaseAdminReady,
-  isSuperAdminClaimOrBootstrap,
+  resolveAdminDirectoryAuthorization,
 } from './firebaseAdmin.ts';
 
 export interface VerifiedTokenClaims {
@@ -4221,10 +4220,13 @@ export function registerPhase2SecurityRoutes(deps: {
 
   const requireAdminClaimAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
     await requireFirebaseAuth(req, res, async () => {
-      const claims = req.claims;
-      if (!claims || !isAdminClaimOrBootstrap(claims)) {
+      const db = ensureAdminSdk(res);
+      if (!db) return;
+      const authorization = await resolveAdminDirectoryAuthorization(db, req.claims?.email);
+      if (!authorization.isAdmin) {
         res.status(403).json({
-          error: 'Acceso restringido exclusivamente a Administración verificada (Custom Claim admin).',
+          error: 'Acceso restringido a administradores activos.',
+          code: 'ADMIN_UNAUTHORIZED',
         });
         return;
       }
@@ -4548,7 +4550,8 @@ export function registerPhase2SecurityRoutes(deps: {
     if (!db) return;
     const subOrderId = String(req.params.subOrderId || '').trim();
     const reason = String(req.body?.reason || '').trim().slice(0, 300) || 'Cancelación solicitada';
-    const isAdmin = isAdminClaimOrBootstrap(req.claims || { uid: req.uid! });
+    const adminAuthorization = await resolveAdminDirectoryAuthorization(db, req.claims?.email);
+    const isAdmin = adminAuthorization.isAdmin;
 
     try {
       const outcome = await executeCancelSubOrderTransaction(db, {
@@ -4609,7 +4612,8 @@ export function registerPhase2SecurityRoutes(deps: {
       return;
     }
     const requestedAvailable = rawAvail as boolean | undefined;
-    const isAdmin = isAdminClaimOrBootstrap(req.claims || { uid: req.uid! });
+    const adminAuthorization = await resolveAdminDirectoryAuthorization(db, req.claims?.email);
+    const isAdmin = adminAuthorization.isAdmin;
 
     try {
       const outcome = await executeUpdateProductStockTransaction(db, {
@@ -4725,13 +4729,14 @@ export function registerPhase2SecurityRoutes(deps: {
 
     // Derive actor_rol and actor_nombre STRICTLY from verified server-side state (never trust client actorName/actorRole).
     const claims = req.claims || { uid };
-    const isAdmin = isAdminClaimOrBootstrap(claims);
+    const adminAuthorization = await resolveAdminDirectoryAuthorization(db, claims.email);
+    const isAdmin = adminAuthorization.isAdmin;
     let verifiedRole: 'comprador' | 'vendedor' | 'admin' | 'super_admin' = 'comprador';
     let verifiedName = '';
 
     try {
       if (isAdmin) {
-        verifiedRole = isSuperAdminClaimOrBootstrap(claims) ? 'super_admin' : 'admin';
+        verifiedRole = adminAuthorization.isSuperAdmin ? 'super_admin' : 'admin';
       } else {
         const merchantSnap = await db.collection('comercios_alexpress').doc(uid).get();
         if (merchantSnap.exists) {
@@ -5289,7 +5294,8 @@ export function registerPhase2SecurityRoutes(deps: {
     const eventKey = typeof req.body?.eventKey === 'string' && req.body.eventKey.trim()
       ? req.body.eventKey.trim()
       : 'soporte_tickets';
-    const isAdminCaller = Boolean(req.claims && isAdminClaimOrBootstrap(req.claims));
+    const adminAuthorization = await resolveAdminDirectoryAuthorization(db, req.claims?.email);
+    const isAdminCaller = adminAuthorization.isAdmin;
     if (ADMIN_ONLY_BROADCAST_EVENTS.has(eventKey) && !isAdminCaller) {
       res.status(403).json({ error: 'Evento administrativo reservado al servidor o administradores.' });
       return;
@@ -5347,7 +5353,8 @@ export function registerPhase2SecurityRoutes(deps: {
       return;
     }
 
-    const isAdminCaller = Boolean(req.claims && isAdminClaimOrBootstrap(req.claims));
+    const adminAuthorization = await resolveAdminDirectoryAuthorization(db, req.claims?.email);
+    const isAdminCaller = adminAuthorization.isAdmin;
     try {
       const chatRef = db.collection('soporte_chats').doc(chatId);
       const chatSnap = await chatRef.get();
@@ -5423,7 +5430,8 @@ export function registerPhase2SecurityRoutes(deps: {
       return;
     }
 
-    const isAdminCaller = Boolean(req.claims && isAdminClaimOrBootstrap(req.claims));
+    const adminAuthorization = await resolveAdminDirectoryAuthorization(db, req.claims?.email);
+    const isAdminCaller = adminAuthorization.isAdmin;
     try {
       const reqRef = db.collection('seguridad_pin_recuperacion').doc(requestId);
       const reqSnap = await reqRef.get();
