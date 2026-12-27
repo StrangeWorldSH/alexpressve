@@ -25,7 +25,7 @@ import {
 import { ref, uploadBytes, getBytes, deleteObject, updateMetadata } from 'firebase/storage';
 import { doc, setDoc, Timestamp } from 'firebase/firestore';
 
-const PROJECT_ID = 'marketplaceomnicanal-storage-test';
+const PROJECT_ID = 'marketplaceomnicanal-rules-test';
 const EMULATOR_HOST = process.env.FIREBASE_STORAGE_EMULATOR_HOST || '';
 const FIRESTORE_EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || '';
 const HAS_EMULATOR = Boolean(EMULATOR_HOST);
