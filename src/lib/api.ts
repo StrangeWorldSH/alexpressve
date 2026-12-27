@@ -6314,6 +6314,7 @@ export async function verifyOrBindAdminDevice(params: {
       await updateDoc(ref, {
         admin_email: resolvedEmail,
         admin_nombre: resolvedName,
+        max_dispositivos: MAX_ADMIN_DEVICES,
         dispositivos_autorizados: updatedDevices.map(toFirestoreDeviceMap),
         ultimo_acceso_ip: 'static-client',
         ultimo_ping_at: nowIso,
@@ -6373,6 +6374,7 @@ export async function verifyOrBindAdminDevice(params: {
       await updateDoc(ref, {
         admin_email: resolvedEmail,
         admin_nombre: resolvedName,
+        max_dispositivos: MAX_ADMIN_DEVICES,
         dispositivos_autorizados: nextDevices.map(toFirestoreDeviceMap),
         ultimo_acceso_ip: 'static-client',
         ultimo_ping_at: nowIso,
@@ -6485,6 +6487,7 @@ export async function revokeAdminAuthorizedDevice(params: {
   const nowIso = new Date().toISOString().slice(0, 50);
   try {
     await updateDoc(ref, {
+      max_dispositivos: MAX_ADMIN_DEVICES,
       dispositivos_autorizados: nextList.map((d) => ({
         id: d.id.slice(0, 128),
         nombre: (d.name || 'Navegador').slice(0, 120),
