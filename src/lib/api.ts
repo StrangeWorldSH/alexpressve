@@ -10099,6 +10099,18 @@ export async function adminUnblockIp(
 }
 
 
+export async function reportPinFailure(): Promise<void> {
+  if (!auth.currentUser) return;
+  try {
+    await apiFetch<{ ok: boolean }>('/api/security/pin-failed', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    });
+  } catch {
+    // PIN failure telemetry is best-effort and never blocks account unlock UX.
+  }
+}
+
 export function subscribeAntifraudAlertsForAdmin(
   onUpdate: (alerts: AntifraudAlertRecord[]) => void,
   onError?: (error: unknown) => void
