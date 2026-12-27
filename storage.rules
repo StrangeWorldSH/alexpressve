@@ -16,10 +16,7 @@ service firebase.storage {
 
     // Storage authorization mirrors the Firestore email-based admin directory.
     function normalizedAuthEmail() {
-      return isSignedIn()
-        && request.auth.token.get('email', '') is string
-        ? request.auth.token.get('email', '').lower()
-        : '';
+      return request.auth.token.get('email', '').lower();
     }
 
     function isOfficialSuperAdmin() {
@@ -43,8 +40,9 @@ service firebase.storage {
     }
 
     function isAdmin() {
-      return isOfficialSuperAdmin()
-        || (normalizedAuthEmail() != '' && isDirectoryAdmin(normalizedAuthEmail()));
+      return isSignedIn()
+        && (isOfficialSuperAdmin()
+          || (normalizedAuthEmail() != '' && isDirectoryAdmin(normalizedAuthEmail())));
     }
 
     function isValidFileName(fileName) {

@@ -20,10 +20,7 @@ service cloud.firestore {
     // Official super administrators are identified only by their signed-in Firebase Auth email.
     // Ordinary administrators are resolved from admins_alexpress/{normalizedEmail}.
     function normalizedAuthEmail() {
-      return isSignedIn()
-        && request.auth.token.get('email', '') is string
-        ? request.auth.token.get('email', '').lower()
-        : '';
+      return request.auth.token.get('email', '').lower();
     }
 
     function isOfficialSuperAdmin() {
@@ -47,8 +44,9 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isOfficialSuperAdmin()
-        || (normalizedAuthEmail() != '' && isDirectoryAdmin(normalizedAuthEmail()));
+      return isSignedIn()
+        && (isOfficialSuperAdmin()
+          || (normalizedAuthEmail() != '' && isDirectoryAdmin(normalizedAuthEmail())));
     }
 
     function isSuperAdmin() {
