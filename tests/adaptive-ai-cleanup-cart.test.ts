@@ -655,18 +655,20 @@ test('cleanup fails closed when hold/refund verification queries are unavailable
   const baseDb = createFakeFirestore({
     'mensajes_tiendas/chat_hold_check': { ultima_interaccion_cliente_at: oldIso },
   });
+  const wrapFailingQuery = (q: any): any => ({
+    ...q,
+    where: (f: string, op: string, v: unknown) => wrapFailingQuery(q.where(f, op, v)),
+    limit: (n: number) => wrapFailingQuery(q.limit(n)),
+    get: async () => {
+      throw new Error('Firestore query unavailable');
+    },
+  });
   const failHeldQueryDb = {
     ...baseDb,
     collection(name: string) {
       const col = baseDb.collection(name);
       if (name !== 'mensajes_retenidos') return col;
-      return {
-        ...col,
-        where(field: string, op: string, value: unknown) {
-          const query = col.where(field, op, value);
-          return { ...query, get: async () => { throw new Error('Firestore query unavailable'); } };
-        },
-      };
+      return wrapFailingQuery(col);
     },
   };
   const result = await runInactiveChatCleanup(failHeldQueryDb as any, { dryRun: true, nowMs });
@@ -696,6 +698,37 @@ test('cleanup preserves a chat and its messages if attachment audit/deletion han
   assert.equal(result.errorCount, 1);
   assert.ok(db._store.has('mensajes_tiendas/chat_attachment_fail'));
   assert.ok(db._store.has('mensajes_tiendas/chat_attachment_fail/mensajes/m1'));
+});
+
+test('cleanup preserves message and parent thread when attachment returns deferred_external', async () => {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const oldIso = new Date(nowMs - INACTIVE_CHAT_MAX_AGE_MS - 2 * 3600_000).toISOString();
+  const db = createFakeFirestore({
+    'mensajes_tiendas/chat_deferred': { ultima_interaccion_cliente_at: oldIso },
+    'mensajes_tiendas/chat_deferred/mensajes/m1': {
+      texto: 'Mensaje con adjunto diferido',
+      imagen_url: 'https://res.cloudinary.com/llrgc17y/image/upload/v1/chat/msg_deferred.jpg',
+    },
+    'mensajes_tiendas/chat_deferred/mensajes/m2': {
+      texto: 'Mensaje sin adjunto',
+    },
+  });
+  const result = await runInactiveChatCleanup(db as any, {
+    dryRun: false,
+    nowMs,
+    attachments: {
+      deleteAttachmentUrl: async () => 'deferred_external',
+    },
+  });
+  assert.equal(result.deletedCount, 0);
+  assert.equal(result.deletedMessagesCount, 1);
+  assert.equal(result.deferredExternalAttachmentsCount, 1);
+  assert.equal(result.skippedProtectedCount, 1);
+  assert.equal(result.errorCount, 0);
+  assert.ok(db._store.has('mensajes_tiendas/chat_deferred'));
+  assert.ok(db._store.has('mensajes_tiendas/chat_deferred/mensajes/m1'));
+  assert.ok(!db._store.has('mensajes_tiendas/chat_deferred/mensajes/m2'));
+  assert.equal(db._store.get('mensajes_tiendas/chat_deferred')?.limpieza_en_progreso, false);
 });
 
 test('parseStrictPositiveInt validates only positive integers within safe range', () => {

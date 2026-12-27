@@ -19,7 +19,7 @@ service firebase.storage {
         && request.auth.token.get('email_verified', false) == true
         && (
           request.auth.token.get('admin', false) == true
-          || request.auth.token.get('email', '') == 'carlosescalonash@gmail.com'
+          || request.auth.token.get('email', '') in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com']
         );
     }
 

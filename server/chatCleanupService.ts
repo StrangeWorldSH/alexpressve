@@ -561,8 +561,12 @@ export async function runInactiveChatCleanup(
                 continue;
               }
 
-              // Delete subcollection messages in bounded pages & safely process attachments
+              // Delete subcollection messages in bounded pages & safely process attachments.
+              // Messages with deferred_external attachments are preserved along with the parent thread
+              // until the external cleanup retry queue resolves them safely.
               const deferredAttachmentUrls: string[] = [];
+              let preservedMessagesCount = 0;
+              let msgCursorDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
               const threadRef = db.collection(target.collection).doc(chatId);
               while (true) {
                 const leaseRenewed = await renewConversationLease(
@@ -571,16 +575,22 @@ export async function runInactiveChatCleanup(
                 if (!leaseRenewed) {
                   throw new Error('cleanup_lease_lost_before_message_scan');
                 }
-                const msgSnap = await threadRef
+                let msgQuery: FirebaseFirestore.Query = threadRef
                   .collection(target.subcollection)
-                  .limit(25)
-                  .get();
+                  .orderBy('__name__')
+                  .limit(25);
+                if (msgCursorDoc) {
+                  msgQuery = msgQuery.startAfter(msgCursorDoc);
+                }
+                const msgSnap = await msgQuery.get();
                 if (msgSnap.empty) break;
 
                 const batch = db.batch();
+                let batchHasDeletes = false;
                 for (const msgDoc of msgSnap.docs) {
                   const msgData = msgDoc.data() || {};
                   const urls = collectAttachmentUrlsFromMessage(msgData);
+                  let messageHasDeferred = false;
                   for (const url of urls) {
                     if (opts.attachments?.deleteAttachmentUrl) {
                       const leaseBeforeAttachment = await renewConversationLease(
@@ -599,10 +609,15 @@ export async function runInactiveChatCleanup(
                       } else {
                         result.deferredExternalAttachmentsCount += 1;
                         deferredAttachmentUrls.push(url);
+                        messageHasDeferred = true;
                       }
                     } else {
                       throw new Error('attachment_cleanup_handler_missing; message_preserved');
                     }
+                  }
+                  if (messageHasDeferred) {
+                    preservedMessagesCount += 1;
+                    continue;
                   }
                   const leaseBeforeBatchCommit = await renewConversationLease(
                     db, target.collection, chatId, runId, cutoffMs, currentNowMs()
@@ -611,9 +626,39 @@ export async function runInactiveChatCleanup(
                     throw new Error('cleanup_lease_lost_before_message_delete');
                   }
                   batch.delete(msgDoc.ref);
+                  batchHasDeletes = true;
                   result.deletedMessagesCount += 1;
                 }
-                await batch.commit();
+                if (batchHasDeletes) {
+                  await batch.commit();
+                }
+                msgCursorDoc = msgSnap.docs[msgSnap.docs.length - 1];
+                if (msgSnap.docs.length < 25) break;
+              }
+
+              // If any message still has a deferred external attachment, keep the parent thread intact
+              // and release the lease so a later cleanup pass can finalize it once the retry queue clears.
+              if (preservedMessagesCount > 0 || deferredAttachmentUrls.length > 0) {
+                const tombstoneId = `${target.collection}__${chatId}`.slice(0, 128);
+                await db
+                  .collection(CLEANUP_COLLECTIONS.TOMBSTONES)
+                  .doc(tombstoneId)
+                  .set({
+                    run_id: runId,
+                    collection: target.collection,
+                    chat_id: chatId,
+                    status: 'deferred_attachments',
+                    last_client_activity_iso: new Date(claim.lastMs).toISOString(),
+                    inactive_days: inactiveDays,
+                    reason: 'adjuntos_externos_pendientes',
+                    preserved_messages: preservedMessagesCount,
+                    deferred_external_attachments: deferredAttachmentUrls.length,
+                    updated_at: FieldValue.serverTimestamp(),
+                  });
+                await releaseConversationLease(db, target.collection, chatId, runId);
+                leaseReleasedOrDeleted = true;
+                result.skippedProtectedCount += 1;
+                continue;
               }
 
               // Save minimal non-content tombstone metadata
@@ -625,10 +670,11 @@ export async function runInactiveChatCleanup(
                   run_id: runId,
                   collection: target.collection,
                   chat_id: chatId,
+                  status: 'deleted',
                   last_client_activity_iso: new Date(claim.lastMs).toISOString(),
                   inactive_days: inactiveDays,
                   reason: 'inactividad_mayor_7_dias',
-                  deferred_external_attachments: deferredAttachmentUrls.length,
+                  deferred_external_attachments: 0,
                   deleted_at: FieldValue.serverTimestamp(),
                 });
 

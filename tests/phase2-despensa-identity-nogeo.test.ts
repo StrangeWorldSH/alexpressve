@@ -1173,8 +1173,8 @@ test('Final phase: emailVerified admin enforcement, strict Firestore rules locks
     'storage.rules must safely read email_verified via get()'
   );
   assert.ok(
-    storageRules.includes("request.auth.token.get('email', '') == 'carlosescalonash@gmail.com'"),
-    'storage.rules must safely read bootstrap email via get()'
+    storageRules.includes("request.auth.token.get('email', '') in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com']"),
+    'storage.rules must safely read default admin emails via get()'
   );
   assert.equal(
     storageRules.includes('request.auth.token.email '),

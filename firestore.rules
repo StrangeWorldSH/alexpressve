@@ -152,6 +152,11 @@ service cloud.firestore {
     function isDeliveredSubOrderPartyData(subData, data) {
       return subData.vendedor_uid == data.vendedor_uid
         && subData.comprador_uid == data.comprador_uid
+        && subData.compra_general_id == data.compra_general_id
+        && subData.subtotal_productos_usd == data.subtotal_productos_usd
+        && subData.costo_delivery_usd == data.costo_delivery_usd
+        && subData.comision_alexpress_usd == data.comision_alexpress_usd
+        && subData.ganancia_tienda_usd == data.ganancia_tienda_usd
         && subData.estado in ['Entregado', 'Recepción confirmada'];
     }
 
@@ -1052,10 +1057,11 @@ service cloud.firestore {
         || (
           configId == 'seguridad_pagos'
           && incoming().keys().hasAll(['key_hash', 'key_salt', 'configured_by', 'updated_at'])
+          && incoming().keys().hasOnly(['key_hash', 'key_salt', 'configured_by', 'updated_at'])
           && incoming().key_hash is string && incoming().key_hash.size() == 128
           && incoming().key_salt is string && incoming().key_salt.size() == 32
           && incoming().configured_by == request.auth.uid
-          && incoming().updated_at is timestamp
+          && incoming().updated_at == request.time
         )
       );
       allow delete: if false;
@@ -1075,7 +1081,7 @@ service cloud.firestore {
         && incoming().key_count >= 0
         && incoming().key_count <= 50
         && incoming().key_source == 'server_environment'
-        && incoming().updated_at is timestamp
+        && incoming().updated_at == request.time
         && incoming().updated_by == request.auth.uid;
       allow delete: if false;
     }
@@ -1476,6 +1482,12 @@ service cloud.firestore {
             'metodo_pago', 'banco_origen', 'referencia_pago', 'fecha_hora_pago',
             'comprobante_url', 'estado_pago', 'motivo_rechazo_pago', 'updated_at'
           ])
+          && (!('metodo_pago' in incoming()) || (incoming().metodo_pago is string && incoming().metodo_pago.size() <= 60))
+          && (!('banco_origen' in incoming()) || (incoming().banco_origen is string && incoming().banco_origen.size() <= 80))
+          && (!('referencia_pago' in incoming()) || (incoming().referencia_pago is string && incoming().referencia_pago.size() <= 80))
+          && (!('fecha_hora_pago' in incoming()) || (incoming().fecha_hora_pago is string && incoming().fecha_hora_pago.size() <= 60))
+          && (!('comprobante_url' in incoming()) || (incoming().comprobante_url is string && incoming().comprobante_url.size() <= 2000))
+          && (!('motivo_rechazo_pago' in incoming()) || (incoming().motivo_rechazo_pago is string && incoming().motivo_rechazo_pago.size() <= 400))
         );
       allow delete: if false;
     }
@@ -1545,6 +1557,7 @@ service cloud.firestore {
                 existing().estado in ['Preparando pedido', 'En camino']
                 && incoming().solicitud_cancelacion == true
                 && incoming().estado_cancelacion == 'requested'
+                && (!('motivo_cancelacion' in incoming()) || (incoming().motivo_cancelacion is string && incoming().motivo_cancelacion.size() <= 400))
                 && incoming().diff(existing()).affectedKeys().hasOnly(['solicitud_cancelacion', 'motivo_cancelacion', 'estado_cancelacion', 'updated_at'])
               ) ||
               (
@@ -1620,6 +1633,12 @@ service cloud.firestore {
           'subpedido_id', 'compra_general_id', 'comprador_uid', 'vendedor_uid',
           'subtotal_productos_usd', 'costo_delivery_usd', 'comision_alexpress_usd',
           'ganancia_tienda_usd', 'confirmado_at', 'retencion_hasta', 'created_at'
+        ])
+        && incoming().keys().hasOnly([
+          'subpedido_id', 'compra_general_id', 'comprador_uid', 'vendedor_uid',
+          'nombre_tienda', 'subtotal_productos_usd', 'costo_delivery_usd', 'comision_alexpress_usd',
+          'ganancia_tienda_usd', 'tasa_bcv', 'referencia_pago',
+          'confirmado_at', 'retencion_hasta', 'created_at'
         ])
         && (
           (

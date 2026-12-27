@@ -175,4 +175,14 @@ test('admin claim role is required in Storage; email without email_verified fail
     .authenticatedContext('boot', { email: 'carlosescalonash@gmail.com', email_verified: true })
     .storage();
   await assertSucceeds(getBytes(ref(verifiedBootstrap, 'compradores_kyc/user_a/selfie.jpg')));
+
+  const unverifiedDefaultAdmin = testEnv
+    .authenticatedContext('admin2_unv', { email: 'strangeworldsh@gmail.com', email_verified: false })
+    .storage();
+  await assertFails(getBytes(ref(unverifiedDefaultAdmin, 'compradores_kyc/user_a/selfie.jpg')));
+
+  const verifiedDefaultAdmin = testEnv
+    .authenticatedContext('admin2_ok', { email: 'strangeworldsh@gmail.com', email_verified: true })
+    .storage();
+  await assertSucceeds(getBytes(ref(verifiedDefaultAdmin, 'compradores_kyc/user_a/selfie.jpg')));
 });
