@@ -83,6 +83,9 @@ class StrictMockFirestore {
         path: colPath,
         isCollection: false,
         filters: [{ field, op, value }],
+        where(nextField: string, nextOp: string, nextValue: unknown) {
+          return { ...this, filters: [...this.filters, { field: nextField, op: nextOp, value: nextValue }] };
+        },
         limit(n: number) {
           return { ...this, maxLimit: n };
         },
@@ -343,6 +346,7 @@ test('Scenario 1: Admin payment approval reads master + all suborders before wri
 test('Scenario 1b: rejected payment creates one authoritative antifraud alert after the second rejection', async () => {
   const mock = new StrictMockFirestore();
   mock.seed('compras_generales/mp_previous', { comprador_uid: 'buyer1', estado_pago: 'rejected' });
+  mock.seed('compras_generales/mp_other_buyer', { comprador_uid: 'buyer2', estado_pago: 'rejected' });
   mock.seed('compras_generales/mp_current', {
     comprador_uid: 'buyer1',
     nombre_comprador: 'Comprador Uno',
