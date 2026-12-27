@@ -388,7 +388,7 @@ test('AI vision endpoints prioritize Groq with automatic Gemini AI fallback on s
   assert.equal(apiCode.includes('e?.status === 503'), false);
 });
 
-test('Admin up-to-3 device limit is enforced in Firestore rules, server API, App gate, and AdminConsole', () => {
+test('Admin up-to-7 device limit is enforced in Firestore rules, server API, App gate, and AdminConsole', () => {
   const blueprint = JSON.parse(fs.readFileSync('firebase-blueprint.json', 'utf8')) as {
     entities: {
       AdminUser: { properties: Record<string, unknown> };
@@ -403,8 +403,8 @@ test('Admin up-to-3 device limit is enforced in Firestore rules, server API, App
 
   const rulesCode = fs.readFileSync('firestore.rules', 'utf8');
   assert.equal(rulesCode.includes('isValidAdminDeviceEntry(entry)'), true);
-  assert.equal(rulesCode.includes('data.max_dispositivos == 3'), true);
-  assert.equal(rulesCode.includes('data.dispositivos_autorizados.size() <= 3'), true);
+  assert.equal(rulesCode.includes('data.max_dispositivos == 7'), true);
+  assert.equal(rulesCode.includes('data.dispositivos_autorizados.size() <= 7'), true);
   assert.equal(rulesCode.includes('match /administradores/{docId}'), true);
   assert.equal(rulesCode.includes('isValidAdministradorDeviceDoc(incoming())'), true);
   assert.equal(rulesCode.includes('docId == request.auth.uid'), true);
@@ -413,14 +413,14 @@ test('Admin up-to-3 device limit is enforced in Firestore rules, server API, App
   assert.equal(firebaseCode.includes("ADMINISTRADORES: 'administradores'"), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
-  assert.equal(serverCode.includes('MAX_ADMIN_DEVICES = 3'), true);
+  assert.equal(serverCode.includes('MAX_ADMIN_DEVICES = 7'), true);
   assert.equal(serverCode.includes('/api/admin/device-lock/verify'), true);
   assert.equal(serverCode.includes('/api/admin/device-lock/revoke'), true);
   assert.equal(serverCode.includes('ADMIN_DEVICE_LOCKED'), true);
   assert.equal(serverCode.includes('documents/administradores/'), true);
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
-  assert.equal(apiCode.includes('MAX_ADMIN_DEVICES = 3'), true);
+  assert.equal(apiCode.includes('MAX_ADMIN_DEVICES = 7'), true);
   assert.equal(apiCode.includes('COLLECTIONS.ADMINISTRADORES'), true);
   assert.equal(apiCode.includes('subscribePrimaryAdminDeviceLock'), true);
   assert.equal(apiCode.includes('revokeAdminAuthorizedDevice'), true);
