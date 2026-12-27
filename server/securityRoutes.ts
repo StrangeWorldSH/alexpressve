@@ -1066,10 +1066,10 @@ export async function executeAdminReviewPaymentTransaction(
       const buyerUid = String(md.comprador_uid || '').trim();
       if (/^[a-zA-Z0-9_-]{4,128}$/.test(buyerUid)) {
         const buyerPurchasesSnap = await tx.get(
-          db.collection('compras_generales').where('comprador_uid', '==', buyerUid)
+          db.collection('compras_generales').where('comprador_uid', '==', buyerUid).limit(100)
         );
         antifraudRejectedCount =
-          buyerPurchasesSnap.docs.filter((purchaseDoc) => String(purchaseDoc.get('estado_pago') || '') === 'rejected').length + 1;
+          Math.min(100, buyerPurchasesSnap.docs.filter((purchaseDoc) => String(purchaseDoc.data()?.estado_pago || '') === 'rejected').length + 1);
         if (antifraudRejectedCount >= 2) {
           const candidateAlertRef = db.collection('alertas_antifraude').doc('rechazo_pago_' + params.masterPurchaseId);
           const existingAlertSnap = await tx.get(candidateAlertRef);
@@ -1152,7 +1152,7 @@ export async function executeAdminReviewPaymentTransaction(
       const alertDetails =
         'El comprador acumula ' + antifraudRejectedCount + ' comprobantes de pago rechazados.' +
         (reference ? ' Referencia revisada: ' + reference + '.' : '');
-      tx.create(antifraudAlertRef, {
+      tx.set(antifraudAlertRef, {
         tipo: 'comprobante_rechazado',
         usuario_uid: buyerUid,
         usuario_email: '',
