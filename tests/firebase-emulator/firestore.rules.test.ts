@@ -578,6 +578,16 @@ test('admin role spoofing via admins_alexpress doc or es_administrador flag fail
     .firestore();
   await assertSucceeds(getDoc(doc(verifiedBootstrap, 'compradores_alexpress', 'buyer_a')));
 
+  // Second default administrator is allowed only with a verified email.
+  const unverifiedSecondDefaultAdmin = testEnv.authenticatedContext('default_admin_unverified', {
+    email: 'strangeworldsh@gmail.com', email_verified: false,
+  }).firestore();
+  await assertFails(getDoc(doc(unverifiedSecondDefaultAdmin, 'compradores_alexpress', 'buyer_a')));
+  const verifiedSecondDefaultAdmin = testEnv.authenticatedContext('default_admin_verified', {
+    email: 'strangeworldsh@gmail.com', email_verified: true,
+  }).firestore();
+  await assertSucceeds(getDoc(doc(verifiedSecondDefaultAdmin, 'compradores_alexpress', 'buyer_a')));
+
   // Admin Custom Claim WITHOUT email_verified MUST FAIL (no missing-field error)
   const claimNoEmailVerified = testEnv.authenticatedContext('admin_no_ev', { admin: true }).firestore();
   await assertFails(getDoc(doc(claimNoEmailVerified, 'compradores_alexpress', 'buyer_a')));
@@ -1384,3 +1394,42 @@ test('active cleanup lease blocks concurrent writes on soporte_chats, tickets_so
 });
 
 
+
+ 
+test('verified default admin can bind up to seven console devices, but not eight', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const adminUid = 'default_admin_device_limit';
+  const adminDb = testEnv.authenticatedContext(adminUid, {
+    email: 'strangeworldsh@gmail.com',
+    email_verified: true,
+  }).firestore();
+  const ref = doc(adminDb, 'administradores', adminUid);
+  const device = (n: number) => ({
+    id: `device_${n}`,
+    nombre: `Dispositivo ${n}`,
+    ua: 'test-agent',
+    ip: 'test',
+    vinculado_at: '2026-12-27T00:00:00.000Z',
+    ultimo_acceso_ip: 'test',
+    ultimo_ping_at: '2026-12-27T00:00:00.000Z',
+  });
+  await assertSucceeds(setDoc(ref, {
+    admin_uid: adminUid,
+    admin_email: 'strangeworldsh@gmail.com',
+    admin_nombre: 'Administrador',
+    max_dispositivos: 7,
+    dispositivos_autorizados: [device(1)],
+    ultimo_acceso_ip: 'test',
+    ultimo_ping_at: '2026-12-27T00:00:00.000Z',
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  }));
+  await assertSucceeds(updateDoc(ref, {
+    dispositivos_autorizados: Array.from({ length: 7 }, (_, i) => device(i + 1)),
+    updated_at: serverTimestamp(),
+  }));
+  await assertFails(updateDoc(ref, {
+    dispositivos_autorizados: Array.from({ length: 8 }, (_, i) => device(i + 1)),
+    updated_at: serverTimestamp(),
+  }));
+});

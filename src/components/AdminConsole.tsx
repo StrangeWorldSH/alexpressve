@@ -857,7 +857,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                 </p>
                 <p className="text-[11px] font-mono font-bold text-slate-900 tabular-nums truncate">
                   BCV: {exchangeRate ? `Bs. ${exchangeRate.rate.toFixed(2)}` : '—'} · Admins en línea: {onlineAdminsCount || 1}
-                  {` · Dispositivos: ${primaryDeviceLock?.devices.length || deviceLockInfo?.usedDevices || 1}/${primaryDeviceLock?.maxDevices || deviceLockInfo?.maxDevices || 3}`}
+                  {` · Dispositivos: ${primaryDeviceLock?.devices.length || deviceLockInfo?.usedDevices || 1}/${primaryDeviceLock?.maxDevices || deviceLockInfo?.maxDevices || 7}`}
                 </p>
               </div>
             </div>
@@ -4524,11 +4524,11 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             <p className="text-slate-500">{a.email} · UID: {a.uid}</p>
                             {devices.length > 0 ? (
                               <p className="text-[11px] font-mono text-emerald-800 mt-0.5">
-                                Dispositivos autorizados: {devices.length}/3
+                                Dispositivos autorizados: {devices.length}/7
                               </p>
                             ) : (
                               <p className="text-[11px] text-amber-700 mt-0.5">
-                                Pendiente de vincular dispositivos al entrar a la consola (máx. 3).
+                                Pendiente de vincular dispositivos al entrar a la consola (máx. 7).
                               </p>
                             )}
                           </div>

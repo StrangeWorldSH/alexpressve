@@ -181,6 +181,15 @@ import type {
 emailjs.init({ publicKey: EMAILJS_CONFIG.PUBLIC_KEY });
 
 export const BOOTSTRAP_SUPER_ADMIN_EMAIL = 'carlosescalonash@gmail.com';
+export const DEFAULT_ADMIN_EMAILS = Object.freeze([
+  'carlosescalonash@gmail.com',
+  'strangeworldsh@gmail.com',
+] as const);
+
+export function isDefaultAdminEmail(email: string | null | undefined): boolean {
+  const normalized = (email || '').trim().toLowerCase();
+  return DEFAULT_ADMIN_EMAILS.includes(normalized as (typeof DEFAULT_ADMIN_EMAILS)[number]);
+}
 
 export const DEFAULT_STORE_SCHEDULE: StoreScheduleDay[] = [
   { day: 'Lun', open: true, from: '08:00', to: '18:00' },
@@ -2029,6 +2038,7 @@ export interface DetectedUserContext {
 export async function detectUserContext(user: User): Promise<DetectedUserContext> {
   const email = (user.email || '').trim().toLowerCase();
   const isBootstrap = email === BOOTSTRAP_SUPER_ADMIN_EMAIL && user.emailVerified;
+  const isDefaultAdmin = isDefaultAdminEmail(email) && user.emailVerified;
 
   const [buyerSnap, merchantSnap, adminSnap] = await withPromiseTimeout(
     Promise.all([
@@ -2051,8 +2061,8 @@ export async function detectUserContext(user: User): Promise<DetectedUserContext
       )
     : null;
 
-  let isAdmin = isBootstrap;
-  let adminRole: 'admin' | 'super_admin' | null = isBootstrap ? 'super_admin' : null;
+  let isAdmin = isDefaultAdmin;
+  let adminRole: 'admin' | 'super_admin' | null = isBootstrap ? 'super_admin' : isDefaultAdmin ? 'admin' : null;
   let adminName = user.displayName || merchant?.sellerName || buyer?.fullName || email;
 
   if (adminSnap?.exists()) {
@@ -6080,7 +6090,7 @@ export async function adminUnsuspendBuyer(buyerId: string, _adminName: string): 
   });
 }
 
-const MAX_ADMIN_DEVICES = 3;
+const MAX_ADMIN_DEVICES = 7;
 
 function mapAdminAuthorizedDevicesList(raw: unknown): AdminAuthorizedDeviceEntry[] {
   if (!Array.isArray(raw)) return [];
@@ -6239,7 +6249,7 @@ export async function verifyOrBindAdminDevice(params: {
           devices: Array.isArray(e.payload.devices) ? e.payload.devices : [],
           boundAdminEmail: String(e.payload.boundAdminEmail || ''),
           boundDeviceId: String(e.payload.boundDeviceId || ''),
-          boundDeviceName: String(e.payload.boundDeviceName || 'Dispositivos autorizados (3/3)'),
+          boundDeviceName: String(e.payload.boundDeviceName || 'Dispositivos autorizados (7/7)'),
           boundIp: String(e.payload.boundIp || ''),
           currentIp: String(e.payload.currentIp || ''),
           boundAt: String(e.payload.boundAt || ''),
@@ -6253,7 +6263,7 @@ export async function verifyOrBindAdminDevice(params: {
     }
   }
 
-  // Static-host fallback: enforce up-to-3 devices per admin in Firestore `administradores/{uid}`
+  // Static-host fallback: enforce up-to-7 devices per admin in Firestore `administradores/{uid}`
   const lockPath = `${COLLECTIONS.ADMINISTRADORES}/${params.uid}`;
   const ref = doc(db, COLLECTIONS.ADMINISTRADORES, params.uid);
   let snap;
@@ -6344,7 +6354,7 @@ export async function verifyOrBindAdminDevice(params: {
         boundIp: first?.ip || 'static-client',
         currentIp: 'static-client',
         boundAt: first?.boundAt || '',
-        reason: `Límite máximo alcanzado (${existingDevices.length}/${MAX_ADMIN_DEVICES}): los administradores solo pueden tener hasta 3 dispositivos autorizados para usar la consola.`,
+        reason: `Límite máximo alcanzado (${existingDevices.length}/${MAX_ADMIN_DEVICES}): los administradores solo pueden tener hasta 7 dispositivos autorizados para usar la consola.`,
         code: 'ADMIN_DEVICE_LOCKED',
       };
     }
@@ -6503,12 +6513,13 @@ export async function pingAdminOnline(uid: string, email: string, name: string):
         ultimo_ping_at: nowIso,
         updated_at: serverTimestamp(),
       });
-    } else if (email.toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL) {
+    } else if (isDefaultAdminEmail(email)) {
+      const isSuperAdmin = email.trim().toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL;
       await setDoc(ref, {
         uid,
         email,
-        nombre: name || 'Super Admin',
-        rol: 'super_admin',
+        nombre: name || (isSuperAdmin ? 'Super Admin' : 'Administrador'),
+        rol: isSuperAdmin ? 'super_admin' : 'admin',
         activo: true,
         ultimo_ping_at: nowIso,
         created_at: serverTimestamp(),

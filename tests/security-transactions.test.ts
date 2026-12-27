@@ -790,11 +790,13 @@ test('Scenario 10: Admin claims planner detects stale/orphaned claims and preser
       { uid: 'uInactive', email: 'old@ve.app', emailVerified: true, customClaims: { admin: true, role: 'admin' } },
       { uid: 'uStale', email: 'orphan@ve.app', emailVerified: true, customClaims: { admin: true, role: 'super_admin' } },
       { uid: 'uBoot', email: BOOTSTRAP_SUPER_ADMIN_EMAIL, emailVerified: true, customClaims: {} },
+      { uid: 'uDefaultAdmin', email: 'strangeworldsh@gmail.com', emailVerified: true, customClaims: {} },
+      { uid: 'uUnverifiedDefault', email: 'strangeworldsh@gmail.com', emailVerified: false, customClaims: {} },
       { uid: 'uBuyer', email: 'buyer@ve.app', emailVerified: true, customClaims: {} },
     ],
   });
 
-  assert.equal(result.summary.grants, 2); // uActive + uBoot
+  assert.equal(result.summary.grants, 3); // uActive + both verified default admins
   assert.equal(result.summary.inactiveRevocations, 1); // uInactive
   assert.equal(result.summary.staleDetected, 1); // uStale
   assert.deepEqual(result.missingAuthUids, ['uMissingAuth']);
@@ -806,6 +808,13 @@ test('Scenario 10: Admin claims planner detects stale/orphaned claims and preser
   const bootAction = result.actions.find((a) => a.uid === 'uBoot');
   assert.equal(bootAction?.nextRole, 'super_admin');
   assert.equal(bootAction?.shouldBeAdmin, true);
+
+  const defaultAdminAction = result.actions.find((a) => a.uid === 'uDefaultAdmin');
+  assert.equal(defaultAdminAction?.nextRole, 'admin');
+  assert.equal(defaultAdminAction?.shouldBeAdmin, true);
+
+  const unverifiedDefaultAction = result.actions.find((a) => a.uid === 'uUnverifiedDefault');
+  assert.equal(unverifiedDefaultAction?.shouldBeAdmin, false);
 });
 
 test('Service account validator & store QR URL/slug helpers work safely', () => {

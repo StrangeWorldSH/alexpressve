@@ -23,6 +23,7 @@ import fs from 'fs';
 import path from 'path';
 import {
   BOOTSTRAP_SUPER_ADMIN_EMAIL,
+  DEFAULT_ADMIN_EMAILS,
   planAdminClaimReconciliation,
 } from './admin-claims-planner.mjs';
 
@@ -83,7 +84,8 @@ async function main() {
     `Mode: ${APPLY ? (REVOKE_STALE ? 'APPLY + REVOKE_STALE' : 'APPLY (stale preserved for review)') : 'DRY-RUN (read-only)'}`
   );
   console.log(`Project: ${projectId} | Database: ${databaseId || '(default)'}`);
-  console.log(`Bootstrap preserved (verified email only): ${BOOTSTRAP_SUPER_ADMIN_EMAIL}`);
+  console.log(`Default admin emails (verified only): ${DEFAULT_ADMIN_EMAILS.join(', ')}`);
+  console.log(`Super admin: ${BOOTSTRAP_SUPER_ADMIN_EMAIL}`);
 
   // Fail-safe phase: read ALL Firestore docs and ALL Auth users BEFORE writing anything.
   const [snap, authUsers] = await Promise.all([

@@ -23,8 +23,14 @@ service cloud.firestore {
         && request.auth.token.get('email_verified', false) == true;
     }
 
+    function isDefaultAdminEmail() {
+      return isSignedIn()
+        && request.auth.token.get('email_verified', false) == true
+        && request.auth.token.get('email', '') in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com'];
+    }
+
     function isAdmin() {
-      return isBootstrapSuperAdmin()
+      return isDefaultAdminEmail()
         || (
           isSignedIn()
           && request.auth.token.get('admin', false) == true
@@ -176,10 +182,14 @@ service cloud.firestore {
         && data.activo is bool
         && (!('dispositivos_autorizados' in data) || (
           data.dispositivos_autorizados is list
-          && data.dispositivos_autorizados.size() <= 3
+          && data.dispositivos_autorizados.size() <= 7
           && (data.dispositivos_autorizados.size() < 1 || isValidAdminDeviceEntry(data.dispositivos_autorizados[0]))
           && (data.dispositivos_autorizados.size() < 2 || isValidAdminDeviceEntry(data.dispositivos_autorizados[1]))
           && (data.dispositivos_autorizados.size() < 3 || isValidAdminDeviceEntry(data.dispositivos_autorizados[2]))
+          && (data.dispositivos_autorizados.size() < 4 || isValidAdminDeviceEntry(data.dispositivos_autorizados[3]))
+          && (data.dispositivos_autorizados.size() < 5 || isValidAdminDeviceEntry(data.dispositivos_autorizados[4]))
+          && (data.dispositivos_autorizados.size() < 6 || isValidAdminDeviceEntry(data.dispositivos_autorizados[5]))
+          && (data.dispositivos_autorizados.size() < 7 || isValidAdminDeviceEntry(data.dispositivos_autorizados[6]))
         ))
         && (!('dispositivo_autorizado_id' in data) || (data.dispositivo_autorizado_id is string && data.dispositivo_autorizado_id.size() <= 128))
         && (!('dispositivo_autorizado_nombre' in data) || (data.dispositivo_autorizado_nombre is string && data.dispositivo_autorizado_nombre.size() <= 120))
@@ -207,13 +217,17 @@ service cloud.firestore {
         && isValidId(data.admin_uid)
         && data.admin_email is string && data.admin_email.size() >= 5 && data.admin_email.size() <= 150
         && data.admin_nombre is string && data.admin_nombre.size() >= 2 && data.admin_nombre.size() <= 100
-        && data.max_dispositivos == 3
+        && data.max_dispositivos == 7
         && data.dispositivos_autorizados is list
         && data.dispositivos_autorizados.size() >= 1
-        && data.dispositivos_autorizados.size() <= 3
+        && data.dispositivos_autorizados.size() <= 7
         && isValidAdminDeviceEntry(data.dispositivos_autorizados[0])
         && (data.dispositivos_autorizados.size() < 2 || isValidAdminDeviceEntry(data.dispositivos_autorizados[1]))
         && (data.dispositivos_autorizados.size() < 3 || isValidAdminDeviceEntry(data.dispositivos_autorizados[2]))
+        && (data.dispositivos_autorizados.size() < 4 || isValidAdminDeviceEntry(data.dispositivos_autorizados[3]))
+        && (data.dispositivos_autorizados.size() < 5 || isValidAdminDeviceEntry(data.dispositivos_autorizados[4]))
+        && (data.dispositivos_autorizados.size() < 6 || isValidAdminDeviceEntry(data.dispositivos_autorizados[5]))
+        && (data.dispositivos_autorizados.size() < 7 || isValidAdminDeviceEntry(data.dispositivos_autorizados[6]))
         && data.ultimo_acceso_ip is string && data.ultimo_acceso_ip.size() <= 80
         && data.ultimo_ping_at is string && data.ultimo_ping_at.size() <= 50
         && data.created_at is timestamp
@@ -990,7 +1004,7 @@ service cloud.firestore {
       allow delete: if isSuperAdmin() && uid != request.auth.uid;
     }
 
-    // 0a. Per-Admin Authorized Console Devices (administradores/{adminUid}, max 3 devices per admin)
+    // 0a. Per-Admin Authorized Console Devices (administradores/{adminUid}, max 7 devices per admin)
     match /administradores/{docId} {
       allow get: if isAdmin() && isValidId(docId);
       allow list: if isAdmin();

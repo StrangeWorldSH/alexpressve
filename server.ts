@@ -2212,7 +2212,7 @@ interface AdminDevicesDocRecord {
   createdAt?: string;
 }
 
-const MAX_ADMIN_DEVICES = 3;
+const MAX_ADMIN_DEVICES = 7;
 
 const adminDeviceMemoryFallback = new Map<
   string,
@@ -2711,11 +2711,11 @@ async function verifyAdminDeviceAccess(params: {
       devices: toClientDeviceEntries(existingDevices),
       boundAdminEmail: resolvedEmail,
       boundDeviceId: primary?.id || '',
-      boundDeviceName: primary?.nombre || 'Dispositivos autorizados (3/3)',
+      boundDeviceName: primary?.nombre || 'Dispositivos autorizados (7/7)',
       boundIp: primary?.ip || '',
       currentIp,
       boundAt: primary?.vinculado_at || '',
-      reason: `Límite máximo alcanzado (${existingDevices.length}/${MAX_ADMIN_DEVICES}): los administradores solo pueden tener hasta 3 dispositivos autorizados para usar la consola.`,
+      reason: `Límite máximo alcanzado (${existingDevices.length}/${MAX_ADMIN_DEVICES}): los administradores solo pueden tener hasta 7 dispositivos autorizados para usar la consola.`,
     };
   }
 
@@ -3007,7 +3007,7 @@ async function createApp() {
         devices: result.devices,
         error:
           result.reason ||
-          'Acceso administrativo bloqueado: cada administrador puede usar máximo 3 dispositivos autorizados en la colección administradores.',
+          'Acceso administrativo bloqueado: cada administrador puede usar máximo 7 dispositivos autorizados en la colección administradores.',
         reason: result.reason,
         boundAdminEmail: result.boundAdminEmail,
         boundDeviceName: result.boundDeviceName,
@@ -5161,7 +5161,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
 - Módulos compartiendo 1 base de datos Firestore ('marketplaceomnicanal' / DB 'ai-studio-alexpressve-f7494794-9142-4f1d-b2fa-6e8143272702'):
   1. AlExpressVE Compradores: registro obligatorio 18+ con Cédula, GPS VE y Pago Móvil privado para reembolsos + verificación KYC enviada a revisión humana + carrito multitienda + Pago Móvil, Transferencia y Fiado confirmado con descuento inmediato de stock + tracking y reseñas verificadas.
   2. AlExpressVE Comercios: registro RIF/Cédula SENIAT, horarios, tarifas de delivery por zonas, catálogo con código de barras obligatorio por cámara y aprobación administrativa, Almacén/Despensa con ventas en tienda y fiados confirmados, subpedidos propios y liquidaciones 80%/20%.
-  3. AlExpressVE Administración: 15 secciones con roles admin/super_admin (máximo 3 dispositivos por admin), validación humana exclusiva de identidad/KYC/RIF y aprobación/rechazo de productos, aprobación manual de pagos, transferencias 80% a tiendas, reembolsos, tickets/chat en vivo, categorías y auditoría.
+  3. AlExpressVE Administración: 15 secciones con roles admin/super_admin (máximo 7 dispositivos por admin), validación humana exclusiva de identidad/KYC/RIF y aprobación/rechazo de productos, aprobación manual de pagos, transferencias 80% a tiendas, reembolsos, tickets/chat en vivo, categorías y auditoría.
 - Regla financiera estricta: 20% comisión AlExpressVE y 80% ganancia tienda aplican SOLO al valor de productos; el delivery tiene 0% comisión y se calcula aparte.`;
 
   async function runFirestoreQuery(

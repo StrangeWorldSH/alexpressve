@@ -4,6 +4,10 @@
  */
 
 export const BOOTSTRAP_SUPER_ADMIN_EMAIL = 'carlosescalonash@gmail.com';
+export const DEFAULT_ADMIN_EMAILS = Object.freeze([
+  'carlosescalonash@gmail.com',
+  'strangeworldsh@gmail.com',
+]);
 
 /**
  * Computes exact grants, updates, revocations, and stale/orphaned admin claims.
@@ -43,17 +47,16 @@ export function planAdminClaimReconciliation({
     const currentClaims = user.customClaims && typeof user.customClaims === 'object' ? user.customClaims : {};
     const hasAdminClaim = currentClaims.admin === true;
     const hasRoleClaim = typeof currentClaims.role === 'string' && currentClaims.role.length > 0;
-    const isBootstrap =
-      typeof user.email === 'string' &&
-      user.email.toLowerCase() === normalizedBootstrap &&
-      user.emailVerified === true;
+    const normalizedEmail = typeof user.email === 'string' ? user.email.trim().toLowerCase() : '';
+    const isBootstrap = normalizedEmail === normalizedBootstrap && user.emailVerified === true;
+    const isDefaultAdmin = DEFAULT_ADMIN_EMAILS.includes(normalizedEmail) && user.emailVerified === true;
 
     const docActive = doc?.activo === true;
     const docRole =
       doc?.rol === 'super_admin' ? 'super_admin' : doc?.rol === 'admin' ? 'admin' : '';
 
-    const shouldBeAdmin = isBootstrap || (docActive && (docRole === 'admin' || docRole === 'super_admin'));
-    const nextRole = isBootstrap ? 'super_admin' : shouldBeAdmin ? docRole : null;
+    const shouldBeAdmin = isDefaultAdmin || (docActive && (docRole === 'admin' || docRole === 'super_admin'));
+    const nextRole = isBootstrap ? 'super_admin' : shouldBeAdmin ? (isDefaultAdmin ? 'admin' : docRole) : null;
 
     if (!doc && !isBootstrap) {
       // Orphaned/stale Auth account not present in /admins_alexpress
@@ -102,7 +105,7 @@ export function planAdminClaimReconciliation({
         email: user.email || '',
         kind: hasAdminClaim ? 'update_role' : 'grant',
         isStale: false,
-        reason: isBootstrap ? 'Bootstrap verificado' : 'Documento activo en /admins_alexpress',
+        reason: isBootstrap ? 'Bootstrap super admin verificado' : isDefaultAdmin ? 'Correo administrador predeterminado verificado' : 'Documento activo en /admins_alexpress',
         nextClaims,
         shouldBeAdmin: true,
         nextRole,

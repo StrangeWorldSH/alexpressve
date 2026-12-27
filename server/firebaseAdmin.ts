@@ -5,6 +5,10 @@ import fs from 'fs';
 import path from 'path';
 
 export const BOOTSTRAP_SUPER_ADMIN_EMAIL = 'carlosescalonash@gmail.com';
+export const DEFAULT_ADMIN_EMAILS = Object.freeze([
+  'carlosescalonash@gmail.com',
+  'strangeworldsh@gmail.com',
+] as const);
 export const DEFAULT_RENDER_SECRET_FILE = '/etc/secrets/firebase-service-account.json';
 
 export type AdminCredentialSource =
@@ -505,7 +509,7 @@ export function isAdminClaimOrBootstrap(claims: {
   if (claims.admin === true && claims.emailVerified === true) return true;
   if (
     typeof claims.email === 'string' &&
-    claims.email.toLowerCase() === BOOTSTRAP_SUPER_ADMIN_EMAIL &&
+    DEFAULT_ADMIN_EMAILS.includes(claims.email.trim().toLowerCase() as (typeof DEFAULT_ADMIN_EMAILS)[number]) &&
     claims.emailVerified === true
   ) {
     return true;
