@@ -1484,11 +1484,9 @@ export default function App() {
                     ? Lock
                     : status === 'revoked'
                       ? Ban
-                      : status === 'email_unverified' || status === 'temporary_error'
+                      : status === 'temporary_error'
                         ? AlertCircle
-                        : status === 'claims_outdated' || status === 'uid_not_configured'
-                          ? KeyRound
-                          : ShieldAlert;
+                        : ShieldAlert;
 
                 const iconColor =
                   status === 'temporary_error'
