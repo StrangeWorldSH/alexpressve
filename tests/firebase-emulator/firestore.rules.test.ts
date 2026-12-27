@@ -546,11 +546,12 @@ test('email directory grants only official super admins and active matching admi
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
     const db = ctx.firestore();
     const now = Timestamp.now();
-    for (const [email, uid, role, active] of [
+    const adminFixtures: Array<[string, string, 'admin' | 'super_admin', boolean]> = [
       ['staff@alexpressve.com', 'staff_admin_1', 'admin', true],
       ['inactive@alexpressve.com', 'inactive_admin_1', 'admin', false],
       ['spoof@alexpressve.com', 'spoof_admin_1', 'super_admin', true],
-    ]) {
+    ];
+    for (const [email, uid, role, active] of adminFixtures) {
       await setDoc(doc(db, 'admins_alexpress', email), {
         uid, email, nombre: 'Admin de prueba', rol: role, activo: active,
         created_at: now, updated_at: now,

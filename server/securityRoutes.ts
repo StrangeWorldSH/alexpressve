@@ -22,9 +22,6 @@ export interface VerifiedTokenClaims {
   uid: string;
   email?: string;
   emailVerified?: boolean;
-  admin?: boolean;
-  role?: string;
-  officialSuperAdmin?: boolean;
 }
 
 export interface AuthedRequest extends Request {

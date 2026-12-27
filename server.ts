@@ -1600,17 +1600,11 @@ async function getFirebaseTokenClaims(idToken: string): Promise<VerifiedTokenCla
     const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
       email?: string;
       email_verified?: boolean;
-      admin?: boolean;
-      role?: string;
-      official_super_admin?: boolean;
     };
     return {
       uid,
       email: typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : undefined,
       emailVerified: payload.email_verified === true,
-      admin: payload.admin === true,
-      role: typeof payload.role === 'string' ? payload.role.trim() : undefined,
-      officialSuperAdmin: payload.official_super_admin === true,
     };
   } catch {
     return { uid };
@@ -8291,8 +8285,15 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     requireFirebaseAuth: requireFirebaseAuth as never,
     requireAdminClaimAuth: (async (req: AuthedRequest, res: Response, next: NextFunction) => {
       await requireFirebaseAuth(req as FirebaseAuthRequest, res, async () => {
-        const db = ensureAdminSdk(res);
-        if (!db) return;
+        const adminState = getFirebaseAdmin();
+        const db = isFirebaseAdminReady(adminState) ? adminState.db : null;
+        if (!db) {
+          res.status(503).json({
+            error: adminState.publicError || 'Firebase Admin SDK no está disponible en el servidor.',
+            code: 'ADMIN_SDK_UNAVAILABLE',
+          });
+          return;
+        }
         const authorization = await resolveAdminDirectoryAuthorization(db, req.claims?.email);
         if (!authorization.isAdmin) {
           res.status(403).json({

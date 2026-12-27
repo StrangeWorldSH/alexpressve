@@ -8,7 +8,7 @@ import {
   type ProductModerationInput,
 } from './moderationEngine.ts';
 import type { AuthedRequest } from './securityRoutes.ts';
-import { isAdminClaimOrBootstrap } from './firebaseAdmin.ts';
+import { resolveAdminDirectoryAuthorization } from './firebaseAdmin.ts';
 import { ADAPTIVE_ENGINE_VERSION, type AdaptiveKnowledgeManager } from './adaptiveKnowledge.ts';
 import { getCleanupOverview, isCleanupLeaseActive, runInactiveChatCleanup } from './chatCleanupService.ts';
 import {
@@ -1357,10 +1357,11 @@ export function registerModerationRoutes(
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
+      const adminAuthorization = await resolveAdminDirectoryAuthorization(db, req.claims?.email);
       const outcome = await executeApplyProductModerationTransaction(db, coordinator, {
         productId: String(req.params.productId || ''),
         actorUid: req.uid!,
-        isAdmin: Boolean(req.claims && isAdminClaimOrBootstrap(req.claims)),
+        isAdmin: adminAuthorization.isAdmin,
         loadImageNote,
       });
       res.json(outcome);

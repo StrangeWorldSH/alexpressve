@@ -2136,31 +2136,22 @@ test('RedTeam security hardening invariants across Firestore rules, Storage rule
   assert.equal(appCode.includes('authenticatedMerchant.isAdmin'), false);
 });
 
-test('Phase 2 hardening: unified admin claims, raffles fully removed, backend-only order writes, and Storage MIME coherence', async () => {
-  // 1) Unit test: isAdminClaimOrBootstrap strictly enforces UID-bound official super admins (no emailVerified needed) and emailVerified for regular admins
-  const { isAdminClaimOrBootstrap } = await import('../server/firebaseAdmin.ts');
-  const testEnv = { SUPER_ADMIN_UID_CARLOS: 'uid_carlos_dom_1' };
-  assert.equal(isAdminClaimOrBootstrap({ admin: true }, testEnv), false);
-  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: false }, testEnv), false);
-  assert.equal(isAdminClaimOrBootstrap({ admin: true, emailVerified: true }, testEnv), true);
-  assert.equal(isAdminClaimOrBootstrap({ admin: false, email: 'user@example.com', emailVerified: true }, testEnv), false);
-  assert.equal(isAdminClaimOrBootstrap({ admin: 'true', emailVerified: true }, testEnv), false);
-  // Email alone without configured/matching UID MUST fail closed even when emailVerified=true
-  assert.equal(isAdminClaimOrBootstrap({ email: 'carlosescalonash@gmail.com', emailVerified: true }, {}), false);
-  assert.equal(isAdminClaimOrBootstrap({ uid: 'wrong_uid', email: 'carlosescalonash@gmail.com', emailVerified: true }, testEnv), false);
-  // Exact permanent UID + exact email succeeds regardless of emailVerified
-  assert.equal(isAdminClaimOrBootstrap({ uid: 'uid_carlos_dom_1', email: 'carlosescalonash@gmail.com', emailVerified: false }, testEnv), true);
-  assert.equal(isAdminClaimOrBootstrap({ uid: 'uid_carlos_dom_1', email: 'CARLOSESCALONASH@GMAIL.COM', emailVerified: true }, testEnv), true);
+test('Phase 2 hardening: email-directory admins, raffles fully removed, backend-only order writes, and Storage MIME coherence', async () => {
+  // 1) Official super admins are allowlisted by normalized Firebase-authenticated email.
+  const { isDefaultSuperAdminEmail } = await import('../server/firebaseAdmin.ts');
+  assert.equal(isDefaultSuperAdminEmail('CARLOSESCALONASH@gmail.com'), true);
+  assert.equal(isDefaultSuperAdminEmail('strangeworldsh@gmail.com'), true);
+  assert.equal(isDefaultSuperAdminEmail('attacker@example.com'), false);
 
-  // 2) Static contract: Firestore & Storage share unified Custom Claim isAdmin()
+  // 2) Static contract: Firestore & Storage share the email-based admin directory
   const rules = fs.readFileSync('firestore.rules', 'utf8');
   const storageRules = fs.readFileSync('storage.rules', 'utf8');
   const secRoutes = fs.readFileSync('server/securityRoutes.ts', 'utf8');
   const electronMain = fs.readFileSync('electron/main.cjs', 'utf8');
 
-  assert.equal(rules.includes("request.auth.token.get('admin', false) == true"), true);
+  assert.equal(rules.includes('function isDirectoryAdmin(email)'), true);
   assert.equal(rules.includes('match /idempotencias_checkout/{idemId}'), true);
-  assert.equal(storageRules.includes("request.auth.token.get('admin', false) == true"), true);
+  assert.equal(storageRules.includes('firestore.get(/databases/(default)/documents/admins_alexpress/$(email))'), true);
   assert.equal(storageRules.includes('function isSafeRasterImage(fileName)'), true);
   assert.equal(storageRules.includes('function isSafeDocumentOrImage(fileName)'), true);
   assert.equal(storageRules.includes('function isSafeVideo(fileName)'), true);
@@ -2176,8 +2167,8 @@ test('Phase 2 hardening: unified admin claims, raffles fully removed, backend-on
   // 5) Electron rejects remote hostname in file:// URLs
   assert.equal(electronMain.includes("parsed.protocol !== 'file:' || parsed.hostname"), true);
 
-  // 6) Emulator suites & admin claims script exist
-  assert.equal(fs.existsSync('scripts/sync-admin-claims.mjs'), true);
+  // 6) Emulator suites remain; obsolete claims tooling is removed.
+  assert.equal(fs.existsSync('scripts/sync-admin-claims.mjs'), false);
   assert.equal(fs.existsSync('tests/firebase-emulator/firestore.rules.test.ts'), true);
   assert.equal(fs.existsSync('tests/firebase-emulator/storage.rules.test.ts'), true);
 });

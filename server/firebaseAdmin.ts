@@ -501,3 +501,59 @@ export function getFirebaseAdmin(): {
     publicError: cachedPublicError,
   };
 }
+
+export function normalizeAdminEmail(email: unknown): string {
+  return typeof email === 'string' ? email.trim().toLowerCase() : '';
+}
+
+export function isDefaultSuperAdminEmail(email: string | null | undefined): boolean {
+  return DEFAULT_SUPER_ADMIN_EMAILS.includes(
+    normalizeAdminEmail(email) as (typeof DEFAULT_SUPER_ADMIN_EMAILS)[number]
+  );
+}
+
+export interface AdminDirectoryAuthorization {
+  email: string;
+  isAdmin: boolean;
+  isSuperAdmin: boolean;
+  role: 'admin' | 'super_admin' | null;
+  displayName: string;
+}
+
+/**
+ * Resolve admin privileges from the signed-in account email and the server-side
+ * directory. Official super admins are allowlisted by exact normalized email;
+ * regular admins require an active matching admins_alexpress/{email} record.
+ */
+export async function resolveAdminDirectoryAuthorization(
+  db: Firestore,
+  emailValue: unknown
+): Promise<AdminDirectoryAuthorization> {
+  const email = normalizeAdminEmail(emailValue);
+  if (!email) {
+    return { email: '', isAdmin: false, isSuperAdmin: false, role: null, displayName: '' };
+  }
+  if (isDefaultSuperAdminEmail(email)) {
+    return { email, isAdmin: true, isSuperAdmin: true, role: 'super_admin', displayName: '' };
+  }
+  try {
+    const snapshot = await db.collection('admins_alexpress').doc(email).get();
+    if (!snapshot.exists) {
+      return { email, isAdmin: false, isSuperAdmin: false, role: null, displayName: '' };
+    }
+    const data = snapshot.data() || {};
+    const isAdmin =
+      data.activo === true &&
+      data.rol === 'admin' &&
+      normalizeAdminEmail(data.email) === email;
+    return {
+      email,
+      isAdmin,
+      isSuperAdmin: false,
+      role: isAdmin ? 'admin' : null,
+      displayName: isAdmin && typeof data.nombre === 'string' ? data.nombre.trim().slice(0, 100) : '',
+    };
+  } catch {
+    return { email, isAdmin: false, isSuperAdmin: false, role: null, displayName: '' };
+  }
+}
