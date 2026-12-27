@@ -377,7 +377,40 @@ test('Scenario 1b: rejected payment creates one authoritative antifraud alert af
   assert.equal(alert?.intentos, 2);
   assert.equal(alert?.source_purchase_id, 'mp_current');
   assert.equal(alert?.ip_key, 'not_collected');
+  assert.equal(mock.getDocData('contadores_antifraude/buyer1')?.comprobantes_rechazados, 2);
   assert.equal(mock.listCollection('audit_logs').some((entry) => entry.data.accion === 'ALERTA_ANTIFRAUDE_GENERADA'), true);
+});
+
+test('Scenario 1c: concurrent rejected payments serialize through the per-buyer antifraud counter', async () => {
+  const mock = new StrictMockFirestore();
+  mock.seed('compras_generales/mp_previous', { comprador_uid: 'buyer1', estado_pago: 'rejected' });
+  for (const id of ['mp_a', 'mp_b']) {
+    mock.seed('compras_generales/' + id, {
+      comprador_uid: 'buyer1',
+      nombre_comprador: 'Comprador Uno',
+      estado_pago: 'submitted',
+      comprobante_url: 'https://firebasestorage.googleapis.com/v0/b/x/proof.jpg',
+      referencia_pago: 'REF12345',
+    });
+    mock.seed('subpedidos_alexpress/sub_' + id, { compra_general_id: id, estado_pago: 'submitted', estado: 'Comprobante enviado' });
+  }
+  const review = (masterPurchaseId: string) => executeAdminReviewPaymentTransaction(mock.asFirestore(), {
+    masterPurchaseId,
+    decision: 'reject',
+    reason: 'Comprobante ilegible',
+    confirmBankVerified: false,
+    actorUid: 'admin1',
+    actorEmail: 'admin@alexpressve.app',
+    actorRole: 'admin',
+  });
+  const results = await Promise.all([review('mp_a'), review('mp_b')]);
+  assert.equal(results.every((result) => result.ok), true);
+  assert.equal(mock.getDocData('contadores_antifraude/buyer1')?.comprobantes_rechazados, 3);
+  assert.equal(mock.listCollection('alertas_antifraude').length, 2);
+  assert.deepEqual(
+    mock.listCollection('alertas_antifraude').map((entry) => entry.data.intentos).sort(),
+    [2, 3]
+  );
 });
 
 test('Scenario 2: Order cancellation with multiple products reads all products before writing and restores stock + creates refund', async () => {
