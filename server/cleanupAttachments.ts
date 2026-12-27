@@ -318,12 +318,17 @@ export async function recordPendingAttachmentCleanup(
 ): Promise<void> {
   const docId = hashAttachmentKey(params.url);
   const ref = db.collection(PENDING_ATTACHMENTS_COLLECTION).doc(docId);
-  const attempts = params.attempts ?? 1;
-  const status: PendingAttachmentStatus =
-    params.status ?? (attempts >= MAX_ATTACHMENT_CLEANUP_ATTEMPTS ? 'max_attempts' : 'pending');
 
-  await ref.set(
-    {
+  // Persist the audit/queue record transactionally before any external deletion.
+  // If this write fails, the caller must keep the chat message and its attachment.
+  await db.runTransaction(async (tx) => {
+    const existing = await tx.get(ref);
+    const previousAttempts = Math.max(0, Math.floor(Number(existing.data()?.attempts ?? 0)));
+    const attempts = params.attempts ?? Math.max(1, previousAttempts);
+    const status: PendingAttachmentStatus =
+      params.status ?? (attempts >= MAX_ATTACHMENT_CLEANUP_ATTEMPTS ? 'max_attempts' : 'pending');
+
+    tx.set(ref, {
       url: params.url.slice(0, 1000),
       provider: params.parsed.provider,
       ...(params.parsed.cloudName ? { cloud_name: params.parsed.cloudName } : {}),
@@ -339,9 +344,8 @@ export async function recordPendingAttachmentCleanup(
       next_retry_at_ms: status === 'pending' ? params.nowMs + RETRY_BASE_BACKOFF_MS : 0,
       ...(status === 'deleted' ? { deleted_at: FieldValue.serverTimestamp() } : {}),
       updated_at: FieldValue.serverTimestamp(),
-    },
-    { merge: true }
-  ).catch(() => undefined);
+    }, { merge: true });
+  });
 }
 
 /**
@@ -422,6 +426,14 @@ export function createSafeAttachmentCleanupHandler(
         });
         return 'deferred_external';
       }
+
+      // Durable pending record must exist before an external provider is asked to delete.
+      await recordPendingAttachmentCleanup(db, {
+        url, parsed, collection, chatId,
+        reason: 'external_deletion_started',
+        nowMs,
+        status: 'pending',
+      });
 
       // 3) Cloudinary (primary)
       if (parsed.provider === 'cloudinary') {

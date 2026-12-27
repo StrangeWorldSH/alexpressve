@@ -156,13 +156,18 @@ async function isConversationProtected(
     }
     const relatedOrderId = String(data?.subpedido_id || '').trim();
     if (relatedOrderId) {
-      const refundSnap = await db
-        .collection(CLEANUP_COLLECTIONS.REFUNDS)
-        .where('subpedido_id', '==', relatedOrderId)
-        .limit(1)
-        .get()
-        .catch(() => null);
-      if (refundSnap && !refundSnap.empty) {
+      let refundSnap;
+      try {
+        refundSnap = await db
+          .collection(CLEANUP_COLLECTIONS.REFUNDS)
+          .where('subpedido_id', '==', relatedOrderId)
+          .limit(1)
+          .get();
+      } catch {
+        // Fail closed: an unavailable refund query must never authorize chat deletion.
+        return 'verificacion_reembolso_no_disponible';
+      }
+      if (!refundSnap.empty) {
         const refData = refundSnap.docs[0].data() || {};
         const refStatus = String(refData.estado || '').toLowerCase();
         if (refStatus !== 'completado' && refStatus !== 'rechazado' && refStatus !== 'resuelto') {
@@ -173,25 +178,33 @@ async function isConversationProtected(
   }
 
   if (collection === CLEANUP_COLLECTIONS.STORE_CHATS) {
-    const heldSnap = await db
-      .collection(CLEANUP_COLLECTIONS.HELD_MESSAGES)
-      .where('chat_id', '==', chatId)
-      .where('estado', '==', 'pending_review')
-      .limit(1)
-      .get()
-      .catch(() => null);
-    if (heldSnap && !heldSnap.empty) {
+    let heldSnap;
+    try {
+      heldSnap = await db
+        .collection(CLEANUP_COLLECTIONS.HELD_MESSAGES)
+        .where('chat_id', '==', chatId)
+        .where('estado', '==', 'pending_review')
+        .limit(1)
+        .get();
+    } catch {
+      return 'verificacion_mensajes_retenidos_no_disponible';
+    }
+    if (!heldSnap.empty) {
       return 'mensaje_retenido_pendiente';
     }
 
-    const appealSnap = await db
-      .collection(CLEANUP_COLLECTIONS.APPEALS)
-      .where('chat_id', '==', chatId)
-      .where('estado', '==', 'pending_review')
-      .limit(1)
-      .get()
-      .catch(() => null);
-    if (appealSnap && !appealSnap.empty) {
+    let appealSnap;
+    try {
+      appealSnap = await db
+        .collection(CLEANUP_COLLECTIONS.APPEALS)
+        .where('chat_id', '==', chatId)
+        .where('estado', '==', 'pending_review')
+        .limit(1)
+        .get();
+    } catch {
+      return 'verificacion_apelaciones_no_disponible';
+    }
+    if (!appealSnap.empty) {
       return 'apelacion_pendiente';
     }
   }
@@ -329,6 +342,30 @@ async function claimConversationForCleanup(
   });
 }
 
+async function renewConversationLease(
+  db: Firestore,
+  collection: CleanupCollectionKind,
+  chatId: string,
+  runId: string,
+  cutoffMs: number,
+  nowMs: number
+): Promise<boolean> {
+  const docRef = db.collection(collection).doc(chatId);
+  return db.runTransaction(async (tx) => {
+    const snap = await tx.get(docRef);
+    if (!snap.exists) return false;
+    const data = snap.data() || {};
+    // Only the worker that still owns the lease may renew it.
+    if (data.limpieza_en_progreso !== true || data.limpieza_run_id !== runId) return false;
+    const lastMs = resolveLastClientActivityMs(data, nowMs);
+    if (lastMs === null || lastMs >= cutoffMs || hasExplicitHoldFlag(data)) return false;
+    tx.update(docRef, {
+      limpieza_lease_expires_ms: nowMs + CLEANUP_CHAT_LEASE_TTL_MS,
+    });
+    return true;
+  });
+}
+
 async function releaseConversationLease(
   db: Firestore,
   collection: CleanupCollectionKind,
@@ -371,6 +408,7 @@ export async function runInactiveChatCleanup(
 ): Promise<CleanupRunResult> {
   const dryRun = opts.dryRun !== false;
   const nowMs = opts.nowMs ?? Date.now();
+  const currentNowMs = opts.nowMs === undefined ? () => Date.now() : () => nowMs;
   const cutoffMs = nowMs - INACTIVE_CHAT_MAX_AGE_MS;
   const pageSize = Math.max(1, Math.min(25, opts.pageSize ?? 20));
   const maxPerCol = Math.max(1, Math.min(100, opts.maxDocsPerCollection ?? 40));
@@ -527,6 +565,12 @@ export async function runInactiveChatCleanup(
               const deferredAttachmentUrls: string[] = [];
               const threadRef = db.collection(target.collection).doc(chatId);
               while (true) {
+                const leaseRenewed = await renewConversationLease(
+                  db, target.collection, chatId, runId, cutoffMs, currentNowMs()
+                );
+                if (!leaseRenewed) {
+                  throw new Error('cleanup_lease_lost_before_message_scan');
+                }
                 const msgSnap = await threadRef
                   .collection(target.subcollection)
                   .limit(25)
@@ -539,9 +583,15 @@ export async function runInactiveChatCleanup(
                   const urls = collectAttachmentUrlsFromMessage(msgData);
                   for (const url of urls) {
                     if (opts.attachments?.deleteAttachmentUrl) {
-                      const attRes = await opts.attachments
-                        .deleteAttachmentUrl(url, target.collection, chatId)
-                        .catch(() => 'deferred_external' as const);
+                      const leaseBeforeAttachment = await renewConversationLease(
+                        db, target.collection, chatId, runId, cutoffMs, currentNowMs()
+                      );
+                      if (!leaseBeforeAttachment) {
+                        throw new Error('cleanup_lease_lost_before_attachment_cleanup');
+                      }
+                      const attRes = await opts.attachments.deleteAttachmentUrl(
+                        url, target.collection, chatId
+                      );
                       if (attRes === 'deleted') {
                         result.cleanedAttachmentsCount += 1;
                       } else if (attRes === 'skipped') {
@@ -551,9 +601,14 @@ export async function runInactiveChatCleanup(
                         deferredAttachmentUrls.push(url);
                       }
                     } else {
-                      result.deferredExternalAttachmentsCount += 1;
-                      deferredAttachmentUrls.push(url);
+                      throw new Error('attachment_cleanup_handler_missing; message_preserved');
                     }
+                  }
+                  const leaseBeforeBatchCommit = await renewConversationLease(
+                    db, target.collection, chatId, runId, cutoffMs, currentNowMs()
+                  );
+                  if (!leaseBeforeBatchCommit) {
+                    throw new Error('cleanup_lease_lost_before_message_delete');
                   }
                   batch.delete(msgDoc.ref);
                   result.deletedMessagesCount += 1;
@@ -582,8 +637,12 @@ export async function runInactiveChatCleanup(
                 const finalSnap = await tx.get(threadRef);
                 if (!finalSnap.exists) return false;
                 const fd = finalSnap.data() || {};
-                if (fd.limpieza_run_id !== runId) return false;
-                const finalLastMs = resolveLastClientActivityMs(fd, nowMs);
+                if (
+                  fd.limpieza_en_progreso !== true ||
+                  fd.limpieza_run_id !== runId ||
+                  !isCleanupLeaseActive(fd, currentNowMs())
+                ) return false;
+                const finalLastMs = resolveLastClientActivityMs(fd, currentNowMs());
                 if (finalLastMs === null || finalLastMs >= cutoffMs || hasExplicitHoldFlag(fd)) {
                   tx.update(threadRef, {
                     limpieza_en_progreso: false,

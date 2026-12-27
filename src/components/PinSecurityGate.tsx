@@ -119,7 +119,7 @@ export const PinSecurityGate: React.FC<PinSecurityGateProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [mode, userUid, biometricAttempt]);
+  }, [mode, biometricAttempt]);
 
   // Cooldown countdown after repeated failed PIN attempts
   useEffect(() => {

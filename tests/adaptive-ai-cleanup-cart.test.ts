@@ -649,6 +649,55 @@ test('7-day inactive chat cleanup removes only eligible inactive threads and pro
 // 4. Cart Quantity Selector & Atomic Availability/Stock Validation
 // ===========================================================================
 
+test('cleanup fails closed when hold/refund verification queries are unavailable', async () => {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const oldIso = new Date(nowMs - INACTIVE_CHAT_MAX_AGE_MS - 2 * 3600_000).toISOString();
+  const baseDb = createFakeFirestore({
+    'mensajes_tiendas/chat_hold_check': { ultima_interaccion_cliente_at: oldIso },
+  });
+  const failHeldQueryDb = {
+    ...baseDb,
+    collection(name: string) {
+      const col = baseDb.collection(name);
+      if (name !== 'mensajes_retenidos') return col;
+      return {
+        ...col,
+        where(field: string, op: string, value: unknown) {
+          const query = col.where(field, op, value);
+          return { ...query, get: async () => { throw new Error('Firestore query unavailable'); } };
+        },
+      };
+    },
+  };
+  const result = await runInactiveChatCleanup(failHeldQueryDb as any, { dryRun: true, nowMs });
+  assert.equal(result.eligibleCount, 0);
+  assert.equal(result.skippedProtectedCount, 1);
+  assert.ok(baseDb._store.has('mensajes_tiendas/chat_hold_check'));
+});
+
+test('cleanup preserves a chat and its messages if attachment audit/deletion handler fails', async () => {
+  const nowMs = Date.UTC(2026, 11, 26, 12, 0, 0);
+  const oldIso = new Date(nowMs - INACTIVE_CHAT_MAX_AGE_MS - 2 * 3600_000).toISOString();
+  const db = createFakeFirestore({
+    'mensajes_tiendas/chat_attachment_fail': { ultima_interaccion_cliente_at: oldIso },
+    'mensajes_tiendas/chat_attachment_fail/mensajes/m1': {
+      texto: 'Adjunto pendiente',
+      imagen_url: 'https://res.cloudinary.com/llrgc17y/image/upload/v1/chat/msg_1.jpg',
+    },
+  });
+  const result = await runInactiveChatCleanup(db as any, {
+    dryRun: false,
+    nowMs,
+    attachments: {
+      deleteAttachmentUrl: async () => { throw new Error('attachment audit unavailable'); },
+    },
+  });
+  assert.equal(result.deletedCount, 0);
+  assert.equal(result.errorCount, 1);
+  assert.ok(db._store.has('mensajes_tiendas/chat_attachment_fail'));
+  assert.ok(db._store.has('mensajes_tiendas/chat_attachment_fail/mensajes/m1'));
+});
+
 test('parseStrictPositiveInt validates only positive integers within safe range', () => {
   assert.equal(parseStrictPositiveInt('1'), 1);
   assert.equal(parseStrictPositiveInt(' 25 '), 25);
