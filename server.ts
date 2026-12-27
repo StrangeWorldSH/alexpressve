@@ -3140,12 +3140,7 @@ async function createApp() {
     const role = await verifyAdminAndRole(idToken, uid);
     if (!role.isAdmin) {
       const code = role.errorCode || 'ADMIN_UNAUTHORIZED';
-      const errorMsg =
-        code === 'ADMIN_EMAIL_UNVERIFIED'
-          ? 'Debes verificar tu correo electrónico en Firebase Auth antes de acceder a la consola administrativa.'
-          : code === 'ADMIN_CLAIMS_OUTDATED'
-            ? 'Tu cuenta figura activa en admins_alexpress, pero sus Custom Claims (admin/role) aún no están sincronizados o actualizados en tu sesión.'
-            : 'Esta cuenta no tiene privilegios de administrador activos en AlExpressVE.';
+      const errorMsg = 'Esta cuenta no tiene privilegios de administrador activos en AlExpressVE.';
       res.status(403).json({
         allowed: false,
         code,

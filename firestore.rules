@@ -1028,13 +1028,13 @@ service cloud.firestore {
         && email.size() <= 150
         && email.matches('^[^@]+@[^@]+\\.[^@]+$')
         && email == email.lower()
-        && email not in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com']
+        && !(email in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com'])
         && isValidAdminDoc(incoming(), email)
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
       allow update: if email is string
         && email == email.lower()
-        && email not in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com']
+        && !(email in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com'])
         && isValidAdminDoc(incoming(), email)
         && incoming().uid == existing().uid
         && incoming().created_at == existing().created_at
@@ -1063,7 +1063,7 @@ service cloud.firestore {
           )
         );
       allow delete: if isSuperAdmin()
-        && email not in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com'];
+        && !(email in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com']);
     }
 
     // 0a. Per-Admin Authorized Console Devices (administradores/{adminUid}, max 7 devices per admin)

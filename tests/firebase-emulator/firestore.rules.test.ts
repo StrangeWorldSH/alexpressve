@@ -541,143 +541,87 @@ test('buyer private KYC/banking doc is isolated from other buyers and unauthenti
   await assertSucceeds(deleteDoc(doc(buyerA, 'biometria_verificaciones', 'kyc_rejected_a')));
 });
 
-test('admin role spoofing via admins_alexpress doc or es_administrador flag fails; Custom Claim and verified bootstrap succeed', async (t) => {
+test('email directory grants only official super admins and active matching admin records', async (t) => {
   if (skipIfNoEmulator(t)) return;
-  // Seed a spoofed admins_alexpress doc without custom claim
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
-    await setDoc(doc(ctx.firestore(), 'admins_alexpress', 'spoof_uid'), {
-      uid: 'spoof_uid',
-      email: 'spoof@example.com',
-      nombre: 'Spoof',
-      rol: 'super_admin',
-      activo: true,
-      created_at: Timestamp.now(),
-      updated_at: Timestamp.now(),
-    });
+    const db = ctx.firestore();
+    const now = Timestamp.now();
+    for (const [email, uid, role, active] of [
+      ['staff@alexpressve.com', 'staff_admin_1', 'admin', true],
+      ['inactive@alexpressve.com', 'inactive_admin_1', 'admin', false],
+      ['spoof@alexpressve.com', 'spoof_admin_1', 'super_admin', true],
+    ]) {
+      await setDoc(doc(db, 'admins_alexpress', email), {
+        uid, email, nombre: 'Admin de prueba', rol: role, activo: active,
+        created_at: now, updated_at: now,
+      });
+    }
   });
 
-  const spoofDb = testEnv.authenticatedContext('spoof_uid').firestore();
-  await assertFails(getDoc(doc(spoofDb, 'compradores_alexpress', 'buyer_a')));
-  await assertFails(deleteDoc(doc(spoofDb, 'rifas_alexpress', 'raffle_a')));
+  for (const [uid, email] of [
+    ['official_carlos_uid', 'carlosescalonash@gmail.com'],
+    ['official_strange_uid', 'strangeworldsh@gmail.com'],
+  ]) {
+    const official = testEnv.authenticatedContext(uid, { email, email_verified: false }).firestore();
+    await assertSucceeds(getDoc(doc(official, 'compradores_alexpress', 'buyer_a')));
+    await assertSucceeds(getDoc(doc(official, 'admins_alexpress', email)));
+  }
 
-  // Email-only tokens MUST FAIL even when email_verified is true (no email-based bypass)
-  const emailOnlyCarlos = testEnv
-    .authenticatedContext('boot_1', {
-      email: 'carlosescalonash@gmail.com',
-      email_verified: true,
-    })
-    .firestore();
-  await assertFails(getDoc(doc(emailOnlyCarlos, 'compradores_alexpress', 'buyer_a')));
-  await assertFails(setDoc(doc(emailOnlyCarlos, 'admins_alexpress', 'boot_1'), {
-    uid: 'boot_1',
-    email: 'carlosescalonash@gmail.com',
-    nombre: 'Intento Email',
-    rol: 'super_admin',
-    activo: true,
-    created_at: serverTimestamp(),
-    updated_at: serverTimestamp(),
+  const official = testEnv.authenticatedContext('official_carlos_uid', {
+    email: 'carlosescalonash@gmail.com', email_verified: false,
+  }).firestore();
+  await assertSucceeds(setDoc(doc(official, 'admins_alexpress', 'newstaff@alexpressve.com'), {
+    uid: 'new_staff_uid', email: 'newstaff@alexpressve.com', nombre: 'Nuevo Staff',
+    rol: 'admin', activo: true, created_at: serverTimestamp(), updated_at: serverTimestamp(),
+  }));
+  await assertFails(setDoc(doc(official, 'admins_alexpress', 'carlosescalonash@gmail.com'), {
+    uid: 'official_carlos_uid', email: 'carlosescalonash@gmail.com', nombre: 'Override',
+    rol: 'admin', activo: true, created_at: serverTimestamp(), updated_at: serverTimestamp(),
   }));
 
-  const emailOnlyStrange = testEnv
-    .authenticatedContext('default_admin_email_only', {
-      email: 'strangeworldsh@gmail.com',
-      email_verified: true,
-    })
-    .firestore();
-  await assertFails(getDoc(doc(emailOnlyStrange, 'compradores_alexpress', 'buyer_a')));
-  await assertFails(setDoc(doc(emailOnlyStrange, 'admins_alexpress', 'default_admin_email_only'), {
-    uid: 'default_admin_email_only',
-    email: 'strangeworldsh@gmail.com',
-    nombre: 'Intento Email',
-    rol: 'super_admin',
-    activo: true,
-    created_at: serverTimestamp(),
-    updated_at: serverTimestamp(),
+  const regular = testEnv.authenticatedContext('staff_admin_1', {
+    email: 'staff@alexpressve.com', email_verified: false,
+  }).firestore();
+  await assertSucceeds(getDoc(doc(regular, 'compradores_alexpress', 'buyer_a')));
+  await assertSucceeds(getDoc(doc(regular, 'admins_alexpress', 'staff@alexpressve.com')));
+  await assertSucceeds(updateDoc(doc(regular, 'admins_alexpress', 'staff@alexpressve.com'), {
+    ultimo_ping_at: '2026-12-27T12:00:00.000Z', updated_at: serverTimestamp(),
+  }));
+  await assertFails(updateDoc(doc(regular, 'admins_alexpress', 'staff@alexpressve.com'), {
+    activo: false, updated_at: serverTimestamp(),
+  }));
+  await assertFails(setDoc(doc(regular, 'admins_alexpress', 'another@alexpressve.com'), {
+    uid: 'another_uid', email: 'another@alexpressve.com', nombre: 'Another',
+    rol: 'admin', activo: true, created_at: serverTimestamp(), updated_at: serverTimestamp(),
   }));
 
-  // Signed official_super_admin Custom Claim SUCCEEDS even with email_verified: false
-  const officialCarlosUnverified = testEnv
-    .authenticatedContext('official_carlos_uid', {
-      email: 'carlosescalonash@gmail.com',
-      email_verified: false,
-      admin: true,
-      role: 'super_admin',
-      official_super_admin: true,
-    })
-    .firestore();
-  await assertSucceeds(getDoc(doc(officialCarlosUnverified, 'compradores_alexpress', 'buyer_a')));
+  const inactive = testEnv.authenticatedContext('inactive_admin_1', {
+    email: 'inactive@alexpressve.com',
+  }).firestore();
+  await assertFails(getDoc(doc(inactive, 'compradores_alexpress', 'buyer_a')));
+  const spoof = testEnv.authenticatedContext('spoof_admin_1', {
+    email: 'spoof@alexpressve.com',
+  }).firestore();
+  await assertFails(getDoc(doc(spoof, 'compradores_alexpress', 'buyer_a')));
+  const unlisted = testEnv.authenticatedContext('ordinary_user', {
+    email: 'ordinary@example.com',
+  }).firestore();
+  await assertFails(getDoc(doc(unlisted, 'compradores_alexpress', 'buyer_a')));
 
-  const officialStrangeUnverified = testEnv
-    .authenticatedContext('official_strange_uid', {
-      email: 'strangeworldsh@gmail.com',
-      email_verified: false,
-      admin: true,
-      role: 'super_admin',
-      official_super_admin: true,
-    })
-    .firestore();
-  await assertSucceeds(getDoc(doc(officialStrangeUnverified, 'compradores_alexpress', 'buyer_a')));
-  await assertSucceeds(setDoc(doc(officialStrangeUnverified, 'admins_alexpress', 'official_strange_uid'), {
-    uid: 'official_strange_uid',
-    email: 'strangeworldsh@gmail.com',
-    nombre: 'Super Administrador',
-    rol: 'super_admin',
-    activo: true,
-    created_at: serverTimestamp(),
-    updated_at: serverTimestamp(),
-  }));
-
-  // Admin Custom Claim WITHOUT email_verified MUST FAIL (no missing-field error)
-  const claimNoEmailVerified = testEnv.authenticatedContext('admin_no_ev', { admin: true }).firestore();
-  await assertFails(getDoc(doc(claimNoEmailVerified, 'compradores_alexpress', 'buyer_a')));
-
-  // Admin Custom Claim WITH email_verified: false MUST FAIL
-  const claimFalseEmailVerified = testEnv
-    .authenticatedContext('admin_false_ev', { admin: true, email_verified: false })
-    .firestore();
-  await assertFails(getDoc(doc(claimFalseEmailVerified, 'compradores_alexpress', 'buyer_a')));
-
-  // Verified Admin Custom Claim MUST SUCCEED
-  const claimAdmin = testEnv
-    .authenticatedContext('admin_2', { admin: true, email_verified: true })
-    .firestore();
-  await assertSucceeds(getDoc(doc(claimAdmin, 'compradores_alexpress', 'buyer_a')));
-
-  // User WITHOUT email property can still perform legitimate owner operations without evaluation errors
   const noEmailBuyer = testEnv.authenticatedContext('buyer_a', {}).firestore();
   await assertSucceeds(getDoc(doc(noEmailBuyer, 'compradores_alexpress', 'buyer_a')));
-  await assertSucceeds(
-    updateDoc(doc(noEmailBuyer, 'compradores_alexpress', 'buyer_a'), {
-      telefono: '04129998877',
-      updated_at: serverTimestamp(),
-    })
-  );
-
-  // Buyer CANNOT modify own suspension fields
-  await assertFails(
-    updateDoc(doc(noEmailBuyer, 'compradores_alexpress', 'buyer_a'), {
-      cuenta_suspendida: true,
-      suspension_motivo: 'Auto-suspend',
-      updated_at: serverTimestamp(),
-    })
-  );
-
-  // Even a verified admin CANNOT directly update compradores_alexpress or tasa_cambio from client
-  await assertFails(
-    updateDoc(doc(claimAdmin, 'compradores_alexpress', 'buyer_a'), {
-      cuenta_suspendida: true,
-      suspension_motivo: 'Directo cliente',
-      updated_at: serverTimestamp(),
-    })
-  );
-  await assertFails(
-    setDoc(doc(claimAdmin, 'configuracion_alexpress', 'tasa_cambio'), {
-      modo: 'manual_admin',
-      tasa_manual: 99,
-      fuente: 'Cliente',
-      updated_at: serverTimestamp(),
-    })
-  );
+  await assertSucceeds(updateDoc(doc(noEmailBuyer, 'compradores_alexpress', 'buyer_a'), {
+    telefono: '04129998877', updated_at: serverTimestamp(),
+  }));
+  await assertFails(updateDoc(doc(noEmailBuyer, 'compradores_alexpress', 'buyer_a'), {
+    cuenta_suspendida: true, suspension_motivo: 'Auto-suspend', updated_at: serverTimestamp(),
+  }));
+  await assertFails(updateDoc(doc(regular, 'compradores_alexpress', 'buyer_a'), {
+    cuenta_suspendida: true, suspension_motivo: 'Directo cliente', updated_at: serverTimestamp(),
+  }));
+  await assertFails(setDoc(doc(regular, 'configuracion_alexpress', 'tasa_cambio'), {
+    modo: 'manual_admin', tasa_manual: 99, fuente: 'Cliente', updated_at: serverTimestamp(),
+  }));
 });
 
 test('merchant cannot self-approve products via moderado_por_ia gemini or reactivate blocked products', async (t) => {

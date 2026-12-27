@@ -14,10 +14,6 @@ import {
 } from '../server/securityRoutes.ts';
 import { validateServiceAccountJson } from '../server/firebaseAdmin.ts';
 import {
-  BOOTSTRAP_SUPER_ADMIN_EMAIL,
-  planAdminClaimReconciliation,
-} from '../scripts/admin-claims-planner.mjs';
-import {
   buildStorePublicUrl,
   extractStoreSlugFromQr,
   loadImageWithCorsFallback,
@@ -785,53 +781,6 @@ test('Scenario 9: Delivery proof approval refuses premature payout release and a
   assert.equal(mock.getDocData('productos_alexpress/prodA2')?.stock, 17);
   assert.equal(mock.getDocData('subpedidos_alexpress/subCan')?.estado_cancelacion, 'approved');
   assert.equal(mock.listCollection('reembolsos_alexpress').length, 1);
-});
-
-test('Scenario 10: Admin claims planner detects stale/orphaned claims, enforces permanent UIDs without emailVerified, and rejects UID mismatch', () => {
-  const result = planAdminClaimReconciliation({
-    adminDocs: [
-      { uid: 'uActive', activo: true, rol: 'admin' },
-      { uid: 'uInactive', activo: false, rol: 'admin' },
-      { uid: 'uMissingAuth', activo: true, rol: 'admin' },
-    ],
-    authUsers: [
-      { uid: 'uActive', email: 'active@ve.app', emailVerified: true, customClaims: {} },
-      { uid: 'uInactive', email: 'old@ve.app', emailVerified: true, customClaims: { admin: true, role: 'admin' } },
-      { uid: 'uStale', email: 'orphan@ve.app', emailVerified: true, customClaims: { admin: true, role: 'super_admin' } },
-      { uid: 'uBoot_perm', email: BOOTSTRAP_SUPER_ADMIN_EMAIL, emailVerified: false, customClaims: {} },
-      { uid: 'uDefaultAdmin_perm', email: 'strangeworldsh@gmail.com', emailVerified: false, customClaims: {} },
-      { uid: 'uMismatchedDefault', email: 'strangeworldsh@gmail.com', emailVerified: true, customClaims: {} },
-      { uid: 'uBuyer', email: 'buyer@ve.app', emailVerified: true, customClaims: {} },
-    ],
-    authorizedSuperAdminUids: {
-      [BOOTSTRAP_SUPER_ADMIN_EMAIL]: 'uBoot_perm',
-      'strangeworldsh@gmail.com': 'uDefaultAdmin_perm',
-    },
-  });
-
-  assert.equal(result.summary.grants, 3); // uActive + both UID-verified official super admins
-  assert.equal(result.summary.inactiveRevocations, 1); // uInactive
-  assert.equal(result.summary.staleDetected, 1); // uStale
-  assert.equal(result.summary.uidDiscrepancies, 1); // uMismatchedDefault
-  assert.deepEqual(result.missingAuthUids, ['uMissingAuth']);
-
-  const staleAction = result.actions.find((a) => a.uid === 'uStale');
-  assert.equal(staleAction?.kind, 'revoke_stale');
-  assert.equal(staleAction?.shouldBeAdmin, false);
-
-  const bootAction = result.actions.find((a) => a.uid === 'uBoot_perm');
-  assert.equal(bootAction?.nextRole, 'super_admin');
-  assert.equal(bootAction?.shouldBeAdmin, true);
-  assert.equal(bootAction?.nextClaims.official_super_admin, true);
-
-  const defaultAdminAction = result.actions.find((a) => a.uid === 'uDefaultAdmin_perm');
-  assert.equal(defaultAdminAction?.nextRole, 'super_admin');
-  assert.equal(defaultAdminAction?.shouldBeAdmin, true);
-  assert.equal(defaultAdminAction?.nextClaims.official_super_admin, true);
-
-  const mismatchedAction = result.actions.find((a) => a.uid === 'uMismatchedDefault');
-  assert.equal(mismatchedAction?.kind, 'uid_mismatch');
-  assert.equal(mismatchedAction?.shouldBeAdmin, false);
 });
 
 test('Service account validator & store QR URL/slug helpers work safely', () => {

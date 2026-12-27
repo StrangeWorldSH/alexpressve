@@ -23,9 +23,11 @@ import {
   type RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
 import { ref, uploadBytes, getBytes, deleteObject, updateMetadata } from 'firebase/storage';
+import { doc, setDoc, Timestamp } from 'firebase/firestore';
 
 const PROJECT_ID = 'marketplaceomnicanal-storage-test';
 const EMULATOR_HOST = process.env.FIREBASE_STORAGE_EMULATOR_HOST || '';
+const FIRESTORE_EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || '';
 const HAS_EMULATOR = Boolean(EMULATOR_HOST);
 const REQUIRE_EMULATOR = process.env.REQUIRE_EMULATOR === 'true';
 
@@ -39,13 +41,24 @@ function parseHostPort(raw: string): { host: string; port: number } {
 before(async () => {
   if (!HAS_EMULATOR) return;
   const { host, port } = parseHostPort(EMULATOR_HOST);
+  const firestoreEndpoint = FIRESTORE_EMULATOR_HOST
+    ? parseHostPort(FIRESTORE_EMULATOR_HOST)
+    : { host: '127.0.0.1', port: 8080 };
   testEnv = await initializeTestEnvironment({
     projectId: PROJECT_ID,
-    storage: {
-      host,
-      port,
-      rules: fs.readFileSync('storage.rules', 'utf8'),
-    },
+    firestore: { host: firestoreEndpoint.host, port: firestoreEndpoint.port },
+    storage: { host, port, rules: fs.readFileSync('storage.rules', 'utf8') },
+  });
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const now = Timestamp.now();
+    await setDoc(doc(ctx.firestore(), 'admins_alexpress', 'admin@example.com'), {
+      uid: 'admin_1', email: 'admin@example.com', nombre: 'Admin de prueba',
+      rol: 'admin', activo: true, created_at: now, updated_at: now,
+    });
+    await setDoc(doc(ctx.firestore(), 'admins_alexpress', 'inactive@example.com'), {
+      uid: 'admin_inactive', email: 'inactive@example.com', nombre: 'Admin inactivo',
+      rol: 'admin', activo: false, created_at: now, updated_at: now,
+    });
   });
 });
 
@@ -72,11 +85,11 @@ const TINY_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 const TINY_PDF = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]);
 const TINY_TEXT = new Uint8Array([0x68, 0x6f, 0x6c, 0x61]);
 
-test('private comprobantes/kyc/soporte/entregas readable strictly by owner and admin claim', async (t) => {
+test('private comprobantes/kyc/soporte/entregas readable strictly by owner and email-directory admin', async (t) => {
   if (skipIfNoEmulator(t)) return;
   const owner = testEnv.authenticatedContext('user_a').storage();
   const stranger = testEnv.authenticatedContext('user_b').storage();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).storage();
+  const admin = testEnv.authenticatedContext('admin_1', { email: 'admin@example.com', email_verified: false }).storage();
   const unauth = testEnv.unauthenticatedContext().storage();
 
   await assertSucceeds(uploadBytes(ref(owner, 'comprobantes/user_a/pago1.jpg'), TINY_JPEG, { contentType: 'image/jpeg' }));
@@ -110,7 +123,7 @@ test('immutable receipts, support, and delivery proofs reject overwrite, metadat
   const owner = testEnv.authenticatedContext('user_a').storage();
   const merchant = testEnv.authenticatedContext('merchant_a').storage();
   const stranger = testEnv.authenticatedContext('user_b').storage();
-  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).storage();
+  const admin = testEnv.authenticatedContext('admin_1', { email: 'admin@example.com', email_verified: false }).storage();
 
   // Receipts: create succeeds once; overwrite/updateMetadata/delete fail for owner, stranger, merchant, and admin
   const receiptRef = ref(owner, 'comprobantes/user_a/inmutable.pdf');
@@ -147,42 +160,30 @@ test('immutable receipts, support, and delivery proofs reject overwrite, metadat
   await assertFails(uploadBytes(ref(owner, 'comprobantes/user_a/a..b.pdf'), TINY_PDF, { contentType: 'application/pdf' }));
 });
 
-test('admin claim role is required in Storage; email without email_verified fails', async (t) => {
+test('Storage admin access uses official email allowlist or active matching admin directory record', async (t) => {
   if (skipIfNoEmulator(t)) return;
   const owner = testEnv.authenticatedContext('user_a').storage();
   await assertSucceeds(uploadBytes(ref(owner, 'compradores_kyc/user_a/selfie.jpg'), TINY_JPEG, { contentType: 'image/jpeg' }));
-
-  const unverifiedBootstrap = testEnv
-    .authenticatedContext('boot', { email: 'carlosescalonash@gmail.com', email_verified: false })
-    .storage();
-  await assertFails(getBytes(ref(unverifiedBootstrap, 'compradores_kyc/user_a/selfie.jpg')));
-
-  const unverifiedClaim = testEnv
-    .authenticatedContext('admin_no_ev', { admin: true })
-    .storage();
-  await assertFails(getBytes(ref(unverifiedClaim, 'compradores_kyc/user_a/selfie.jpg')));
-
-  const falseEvClaim = testEnv
-    .authenticatedContext('admin_false_ev', { admin: true, email_verified: false })
-    .storage();
-  await assertFails(getBytes(ref(falseEvClaim, 'compradores_kyc/user_a/selfie.jpg')));
-
-  // User WITHOUT email property can still access own private Storage objects cleanly
+  const officialCarlos = testEnv.authenticatedContext('official_carlos', {
+    email: 'carlosescalonash@gmail.com', email_verified: false,
+  }).storage();
+  const officialStrange = testEnv.authenticatedContext('official_strange', {
+    email: 'strangeworldsh@gmail.com',
+  }).storage();
+  await assertSucceeds(getBytes(ref(officialCarlos, 'compradores_kyc/user_a/selfie.jpg')));
+  await assertSucceeds(getBytes(ref(officialStrange, 'compradores_kyc/user_a/selfie.jpg')));
+  const directoryAdmin = testEnv.authenticatedContext('admin_1', {
+    email: 'admin@example.com', email_verified: false,
+  }).storage();
+  await assertSucceeds(getBytes(ref(directoryAdmin, 'compradores_kyc/user_a/selfie.jpg')));
+  const forgedClaimOnly = testEnv.authenticatedContext('claim_only', {
+    email: 'claim-only@example.com', admin: true, email_verified: true,
+  }).storage();
+  await assertFails(getBytes(ref(forgedClaimOnly, 'compradores_kyc/user_a/selfie.jpg')));
+  const inactiveAdmin = testEnv.authenticatedContext('admin_inactive', {
+    email: 'inactive@example.com',
+  }).storage();
+  await assertFails(getBytes(ref(inactiveAdmin, 'compradores_kyc/user_a/selfie.jpg')));
   const noEmailOwner = testEnv.authenticatedContext('user_a', {}).storage();
   await assertSucceeds(getBytes(ref(noEmailOwner, 'compradores_kyc/user_a/selfie.jpg')));
-
-  const verifiedBootstrap = testEnv
-    .authenticatedContext('boot', { email: 'carlosescalonash@gmail.com', email_verified: true })
-    .storage();
-  await assertSucceeds(getBytes(ref(verifiedBootstrap, 'compradores_kyc/user_a/selfie.jpg')));
-
-  const unverifiedDefaultAdmin = testEnv
-    .authenticatedContext('admin2_unv', { email: 'strangeworldsh@gmail.com', email_verified: false })
-    .storage();
-  await assertFails(getBytes(ref(unverifiedDefaultAdmin, 'compradores_kyc/user_a/selfie.jpg')));
-
-  const verifiedDefaultAdmin = testEnv
-    .authenticatedContext('admin2_ok', { email: 'strangeworldsh@gmail.com', email_verified: true })
-    .storage();
-  await assertSucceeds(getBytes(ref(verifiedDefaultAdmin, 'compradores_kyc/user_a/selfie.jpg')));
 });

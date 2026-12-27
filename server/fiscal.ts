@@ -622,8 +622,7 @@ const ALLOWED_MANUAL_RIF_ACTIONS = Object.keys(
 ) as ManualRifReviewAction[];
 
 export type AdminAuthVerificationMethod =
-  | 'firebase_id_token_custom_claim'
-  | 'firebase_id_token_bootstrap_email'
+  | 'firebase_official_email_allowlist'
   | 'firebase_admin_directory';
 
 export type AdminAuthResult =
@@ -668,7 +667,7 @@ export function resolveVerifiedAdminFromClaims(params: {
       uid,
       email,
       role: 'super_admin',
-      verifiedBy: 'firebase_id_token_bootstrap_email',
+      verifiedBy: 'firebase_official_email_allowlist',
     };
   }
 
@@ -761,8 +760,8 @@ export async function executeAdminReviewRifTransaction(params: {
   if (
     verifiedUid.length < 3 ||
     (authResult.role !== 'admin' && authResult.role !== 'super_admin') ||
-    (authResult.verifiedBy !== 'firebase_id_token_custom_claim' &&
-      authResult.verifiedBy !== 'firebase_id_token_bootstrap_email')
+    (authResult.verifiedBy !== 'firebase_admin_directory' &&
+      authResult.verifiedBy !== 'firebase_official_email_allowlist')
   ) {
     const err = new Error('Contexto de autorización administrativa inválido.') as Error & {
       httpStatus?: number;
