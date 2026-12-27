@@ -444,6 +444,87 @@ function writeServerAudit(
   });
 }
 
+export async function executeRecordPinFailureTransaction(
+  db: Firestore,
+  params: { uid: string; email: string; nowMs: number }
+) {
+  const uid = String(params.uid || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(uid)) throw httpError('Usuario inválido para registrar el evento PIN.', 400);
+  if (!Number.isSafeInteger(params.nowMs) || params.nowMs <= 0) throw httpError('Marca de tiempo inválida.', 400);
+  const uidHash = crypto.createHash('sha256').update(uid).digest('hex').slice(0, 32);
+  const windowMs = 10 * 60 * 1000;
+
+  return db.runTransaction(async (tx) => {
+    const counterRef = db.collection('contadores_antifraude').doc('pin_' + uidHash);
+    const counterSnap = await tx.get(counterRef);
+    const counterData = counterSnap.data() || {};
+    const storedCount = counterData.pin_fallidos_ventana;
+    const storedWindowStart = counterData.pin_ventana_inicio_ms;
+    const sameWindow =
+      typeof storedCount === 'number' && Number.isInteger(storedCount) && storedCount >= 0 &&
+      typeof storedWindowStart === 'number' && Number.isSafeInteger(storedWindowStart) &&
+      params.nowMs >= storedWindowStart && params.nowMs - storedWindowStart < windowMs;
+    const windowStart = sameWindow ? storedWindowStart : params.nowMs;
+    const nextCount = Math.min(100, (sameWindow ? storedCount : 0) + 1);
+    const alertRef =
+      nextCount >= 3 ? db.collection('alertas_antifraude').doc('pin_' + uidHash + '_' + windowStart) : null;
+    const alertSnap = alertRef ? await tx.get(alertRef) : null;
+
+    // All reads complete. The per-user counter serializes concurrent reports.
+    tx.set(counterRef, {
+      usuario_uid: uid,
+      pin_fallidos_ventana: nextCount,
+      pin_ventana_inicio_ms: windowStart,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    let alertCreated = false;
+    if (alertRef && alertSnap && !alertSnap.exists) {
+      const details = 'Se registraron ' + nextCount + ' intentos fallidos de PIN en una ventana de 10 minutos.';
+      tx.set(alertRef, {
+        tipo: 'pin_fallido',
+        usuario_uid: uid,
+        usuario_email: String(params.email || '').slice(0, 150),
+        usuario_nombre: 'Usuario',
+        usuario_rol: 'usuario',
+        ip_key: 'not_collected',
+        ip_mask: 'No disponible',
+        intentos: nextCount,
+        detalles: details,
+        resuelta: false,
+        created_at: FieldValue.serverTimestamp(),
+      });
+      writeServerAudit(tx, db, {
+        actorUid: uid,
+        actorName: String(params.email || 'Usuario'),
+        actorRole: 'sistema',
+        action: 'ALERTA_ANTIFRAUDE_GENERADA',
+        targetType: 'alertas_antifraude',
+        targetId: alertRef.id,
+        details: 'Alerta automática por intentos fallidos de PIN del usuario ' + uid + '.',
+      });
+      alertCreated = true;
+    } else if (alertRef && alertSnap?.exists) {
+      const details = 'Se registraron ' + nextCount + ' intentos fallidos de PIN en una ventana de 10 minutos.';
+      const update: Record<string, unknown> = {
+        intentos: nextCount,
+        detalles: details,
+        updated_at: FieldValue.serverTimestamp(),
+      };
+      if (alertSnap.get('resuelta') === true) {
+        update.resuelta = false;
+        update.resuelta_por_uid = FieldValue.delete();
+        update.resuelta_por_nombre = FieldValue.delete();
+        update.resuelta_at = FieldValue.delete();
+        update.reabierta_at = FieldValue.serverTimestamp();
+      }
+      tx.update(alertRef, update);
+    }
+
+    return { ok: true, attempts: nextCount, ...(alertRef ? { alertId: alertRef.id } : {}), alertCreated };
+  });
+}
+
 function aggregateProductQuantities(rawItems: unknown): Map<string, number> {
   const totals = new Map<string, number>();
   if (!Array.isArray(rawItems)) return totals;
@@ -1045,7 +1126,14 @@ export async function executeAdminReviewPaymentTransaction(
     actorEmail: string;
     actorRole: 'admin' | 'super_admin';
   }
-) {
+): Promise<{
+  ok: boolean;
+  idempotentReplay: boolean;
+  subOrderCount: number;
+  bankIntegration?: boolean;
+  antifraudAlertId?: string;
+  antifraudAttempts?: number;
+}> {
   return db.runTransaction(async (tx) => {
     // --- PHASE 1: ALL READS BEFORE ANY WRITE ---
     const masterRef = db.collection('compras_generales').doc(params.masterPurchaseId);
@@ -4088,6 +4176,41 @@ export function registerPhase2SecurityRoutes(deps: {
       next();
     });
   };
+
+  const pinFailureRateLimit = new Map<string, { count: number; resetAt: number }>();
+  app.post('/api/security/pin-failed', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const uid = String(req.uid || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(uid)) {
+      res.status(400).json({ error: 'Usuario inválido.' });
+      return;
+    }
+    const now = Date.now();
+    const rate = pinFailureRateLimit.get(uid);
+    if (!rate || now >= rate.resetAt) {
+      pinFailureRateLimit.set(uid, { count: 1, resetAt: now + 60_000 });
+    } else if (rate.count >= 10) {
+      res.status(429).json({ error: 'Demasiados reportes de PIN. Espera un minuto.', code: 'RATE_LIMIT_EXCEEDED' });
+      return;
+    } else {
+      rate.count += 1;
+    }
+    if (pinFailureRateLimit.size > 5000) {
+      for (const [key, value] of pinFailureRateLimit) if (now >= value.resetAt) pinFailureRateLimit.delete(key);
+    }
+    try {
+      const outcome = await executeRecordPinFailureTransaction(db, {
+        uid,
+        email: req.claims?.email || '',
+        nowMs: now,
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo registrar el intento de PIN.' });
+    }
+  });
 
   // Health/status diagnostic (no secrets or private paths exposed)
   app.get('/api/security/admin-sdk-status', (_req, res) => {
