@@ -46,7 +46,7 @@ before(async () => {
     : { host: '127.0.0.1', port: 8080 };
   testEnv = await initializeTestEnvironment({
     projectId: PROJECT_ID,
-    firestore: { host: firestoreEndpoint.host, port: firestoreEndpoint.port, rules: fs.readFileSync('firestore.rules', 'utf8') },
+    firestore: { host: firestoreEndpoint.host, port: firestoreEndpoint.port },
     storage: { host, port, rules: fs.readFileSync('storage.rules', 'utf8') },
   });
   await testEnv.withSecurityRulesDisabled(async (ctx) => {

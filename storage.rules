@@ -16,7 +16,7 @@ service firebase.storage {
 
     // Storage authorization mirrors the Firestore email-based admin directory.
     function normalizedAuthEmail() {
-      return request.auth.token.get('email', '');
+      return request.auth.token.get('email', '').lower();
     }
 
     function isOfficialSuperAdmin() {
@@ -34,7 +34,7 @@ service firebase.storage {
         && email.size() <= 150
         && firestore.exists(/databases/(default)/documents/admins_alexpress/$(email))
         && firestore.get(/databases/(default)/documents/admins_alexpress/$(email)).data.email is string
-        && firestore.get(/databases/(default)/documents/admins_alexpress/$(email)).data.email == email
+        && firestore.get(/databases/(default)/documents/admins_alexpress/$(email)).data.email.lower() == email
         && firestore.get(/databases/(default)/documents/admins_alexpress/$(email)).data.activo == true
         && firestore.get(/databases/(default)/documents/admins_alexpress/$(email)).data.rol == 'admin';
     }
