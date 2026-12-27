@@ -1747,6 +1747,12 @@ test('Brand AlExpressLogoMark notifications, keyboard viewport shift, Gemini pro
   assert.equal(css.includes('html.aev-keyboard-open'), true);
   assert.equal(css.includes('--aev-keyboard-inset'), true);
 
+  const keyboardAdapter = fs.readFileSync('src/lib/keyboardViewport.ts', 'utf8');
+  assert.equal(keyboardAdapter.includes('window.visualViewport'), true);
+  assert.equal(keyboardAdapter.includes('scrollFocusedFieldAfterKeyboardResize'), true);
+  assert.equal(keyboardAdapter.includes('[120, 320, 560]'), true);
+  assert.equal(keyboardAdapter.includes("behavior: 'auto'"), true);
+
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('ADMIN_BROADCAST'), true);
   assert.equal(apiCode.includes('notifyAdminsBroadcast'), true);
