@@ -161,14 +161,15 @@ service cloud.firestore {
 
     // --- Validation Helpers ---
     function isValidAdminDeviceEntry(entry) {
+      // Device entries are bounded metadata; type/size checks also reject missing required fields.
+      // Keep this helper deliberately small so seven entries stay within Firestore's expression budget.
       return entry is map
-        && entry.keys().hasAll(['id', 'nombre', 'ua', 'ip', 'vinculado_at', 'ultimo_acceso_ip', 'ultimo_ping_at'])
         && entry.keys().hasOnly(['id', 'nombre', 'ua', 'ip', 'vinculado_at', 'ultimo_acceso_ip', 'ultimo_ping_at'])
-        && entry.id is string && entry.id.size() >= 1 && entry.id.size() <= 128 && entry.id.matches('^[a-zA-Z0-9_\\-]+$')
-        && entry.nombre is string && entry.nombre.size() >= 1 && entry.nombre.size() <= 120
+        && entry.id is string && entry.id.size() >= 1 && entry.id.size() <= 128
+        && entry.nombre is string && entry.nombre.size() <= 120
         && entry.ua is string && entry.ua.size() <= 240
-        && entry.ip is string && entry.ip.size() >= 1 && entry.ip.size() <= 80
-        && entry.vinculado_at is string && entry.vinculado_at.size() >= 1 && entry.vinculado_at.size() <= 50
+        && entry.ip is string && entry.ip.size() <= 80
+        && entry.vinculado_at is string && entry.vinculado_at.size() <= 50
         && entry.ultimo_acceso_ip is string && entry.ultimo_acceso_ip.size() <= 80
         && entry.ultimo_ping_at is string && entry.ultimo_ping_at.size() <= 50;
     }
