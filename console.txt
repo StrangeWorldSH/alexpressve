@@ -2276,6 +2276,11 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(ipId);
     }
 
+    // Per-buyer rejected-payment counters are maintained only by backend transactions.
+    match /contadores_antifraude/{uid} {
+      allow read, write: if false;
+    }
+
     // 21. Antifraud Security Alerts (admin read-only; every write is backend-only via Firebase Admin SDK)
     match /alertas_antifraude/{alertId} {
       allow get, list: if isAdmin();
