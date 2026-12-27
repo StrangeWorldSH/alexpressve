@@ -444,6 +444,88 @@ function writeServerAudit(
   });
 }
 
+export async function executeRecordPinFailureTransaction(
+  db: Firestore,
+  params: { uid: string; email: string; nowMs: number }
+) {
+  const uid = String(params.uid || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(uid)) throw httpError('Usuario inválido para registrar el evento PIN.', 400);
+  if (!Number.isSafeInteger(params.nowMs) || params.nowMs <= 0) throw httpError('Marca de tiempo inválida.', 400);
+  const uidHash = crypto.createHash('sha256').update(uid).digest('hex').slice(0, 32);
+  const windowMs = 10 * 60 * 1000;
+
+  return db.runTransaction(async (tx) => {
+    const counterRef = db.collection('contadores_antifraude').doc('pin_' + uidHash);
+    const counterSnap = await tx.get(counterRef);
+    const counterData = counterSnap.data() || {};
+    const storedCount = counterData.pin_fallidos_ventana;
+    const storedWindowStart = counterData.pin_ventana_inicio_ms;
+    const sameWindow =
+      typeof storedCount === 'number' && Number.isInteger(storedCount) && storedCount >= 0 &&
+      typeof storedWindowStart === 'number' && Number.isSafeInteger(storedWindowStart) &&
+      params.nowMs >= storedWindowStart && params.nowMs - storedWindowStart < windowMs;
+    const windowStart = sameWindow ? storedWindowStart : params.nowMs;
+    const nextCount = Math.min(100, (sameWindow ? storedCount : 0) + 1);
+    const alertRef =
+      nextCount >= 3 ? db.collection('alertas_antifraude').doc('pin_' + uidHash + '_' + windowStart) : null;
+    const alertSnap = alertRef ? await tx.get(alertRef) : null;
+
+    // All reads complete. The per-user counter serializes concurrent reports.
+    tx.set(counterRef, {
+      usuario_uid: uid,
+      pin_fallidos_ventana: nextCount,
+      pin_ventana_inicio_ms: windowStart,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    let alertCreated = false;
+    if (alertRef && alertSnap && !alertSnap.exists) {
+      const details = 'El cliente autenticado reportó ' + nextCount + ' fallos de PIN en 10 minutos; el reporte no se verifica de forma independiente.';
+      tx.set(alertRef, {
+        tipo: 'pin_fallido',
+        origen_evento: 'reporte_cliente_autenticado_no_verificado',
+        usuario_uid: uid,
+        usuario_email: String(params.email || '').slice(0, 150),
+        usuario_nombre: 'Usuario',
+        usuario_rol: 'usuario',
+        ip_key: 'not_collected',
+        ip_mask: 'No disponible',
+        intentos: nextCount,
+        detalles: details,
+        resuelta: false,
+        created_at: FieldValue.serverTimestamp(),
+      });
+      writeServerAudit(tx, db, {
+        actorUid: uid,
+        actorName: String(params.email || 'Usuario'),
+        actorRole: 'sistema',
+        action: 'ALERTA_ANTIFRAUDE_GENERADA',
+        targetType: 'alertas_antifraude',
+        targetId: alertRef.id,
+        details: 'Alerta basada en reportes de fallos de PIN no verificados independientemente para el usuario ' + uid + '.',
+      });
+      alertCreated = true;
+    } else if (alertRef && alertSnap?.exists) {
+      const details = 'El cliente autenticado reportó ' + nextCount + ' fallos de PIN en 10 minutos; el reporte no se verifica de forma independiente.';
+      const update: Record<string, unknown> = {
+        intentos: nextCount,
+        detalles: details,
+        updated_at: FieldValue.serverTimestamp(),
+      };
+      if (alertSnap.data()?.resuelta === true) {
+        update.resuelta = false;
+        update.resuelta_por_uid = FieldValue.delete();
+        update.resuelta_por_nombre = FieldValue.delete();
+        update.resuelta_at = FieldValue.delete();
+        update.reabierta_at = FieldValue.serverTimestamp();
+      }
+      tx.update(alertRef, update);
+    }
+
+    return { ok: true, attempts: nextCount, ...(alertRef ? { alertId: alertRef.id } : {}), alertCreated };
+  });
+}
+
 function aggregateProductQuantities(rawItems: unknown): Map<string, number> {
   const totals = new Map<string, number>();
   if (!Array.isArray(rawItems)) return totals;
@@ -1045,7 +1127,14 @@ export async function executeAdminReviewPaymentTransaction(
     actorEmail: string;
     actorRole: 'admin' | 'super_admin';
   }
-) {
+): Promise<{
+  ok: boolean;
+  idempotentReplay: boolean;
+  subOrderCount: number;
+  bankIntegration?: boolean;
+  antifraudAlertId?: string;
+  antifraudAttempts?: number;
+}> {
   return db.runTransaction(async (tx) => {
     // --- PHASE 1: ALL READS BEFORE ANY WRITE ---
     const masterRef = db.collection('compras_generales').doc(params.masterPurchaseId);
@@ -1058,6 +1147,38 @@ export async function executeAdminReviewPaymentTransaction(
 
     const md = masterSnap.data() || {};
     const currentPayState = String(md.estado_pago || '');
+    let antifraudAlertRef: DocumentReference | null = null;
+    let antifraudCounterRef: DocumentReference | null = null;
+    let antifraudRejectedCount = 0;
+
+    // Rejected-payment telemetry is derived from authoritative purchase records, never from client input.
+    if (params.decision === 'reject') {
+      const buyerUid = String(md.comprador_uid || '').trim();
+      if (/^[a-zA-Z0-9_-]{4,128}$/.test(buyerUid)) {
+        antifraudCounterRef = db.collection('contadores_antifraude').doc(buyerUid);
+        const counterSnap = await tx.get(antifraudCounterRef);
+        const storedCount = counterSnap.data()?.comprobantes_rechazados;
+        let previousRejectedCount =
+          typeof storedCount === 'number' && Number.isInteger(storedCount) && storedCount >= 0
+            ? Math.min(100, storedCount)
+            : -1;
+        if (previousRejectedCount < 0) {
+          const buyerPurchasesSnap = await tx.get(
+            db.collection('compras_generales')
+              .where('comprador_uid', '==', buyerUid)
+              .where('estado_pago', '==', 'rejected')
+              .limit(100)
+          );
+          previousRejectedCount = buyerPurchasesSnap.size;
+        }
+        antifraudRejectedCount = Math.min(100, previousRejectedCount + 1);
+        if (antifraudRejectedCount >= 2) {
+          const candidateAlertRef = db.collection('alertas_antifraude').doc('rechazo_pago_' + params.masterPurchaseId);
+          const existingAlertSnap = await tx.get(candidateAlertRef);
+          if (!existingAlertSnap.exists) antifraudAlertRef = candidateAlertRef;
+        }
+      }
+    }
 
     if (currentPayState === 'approved' && params.decision === 'approve') {
       return {
@@ -1125,6 +1246,49 @@ export async function executeAdminReviewPaymentTransaction(
       });
     }
 
+    if (antifraudCounterRef) {
+      tx.set(antifraudCounterRef, {
+        usuario_uid: String(md.comprador_uid || '').trim(),
+        comprobantes_rechazados: antifraudRejectedCount,
+        updated_at: FieldValue.serverTimestamp(),
+      });
+    }
+
+    let antifraudAlertId: string | undefined;
+    if (antifraudAlertRef) {
+      const buyerUid = String(md.comprador_uid || '').trim();
+      const buyerName = String(md.nombre_comprador || 'Comprador').trim().slice(0, 120) || 'Comprador';
+      const reference = String(md.referencia_pago || '').trim().slice(0, 80);
+      const alertDetails =
+        'El comprador acumula ' + antifraudRejectedCount + ' comprobantes de pago rechazados.' +
+        (reference ? ' Referencia revisada: ' + reference + '.' : '');
+      tx.set(antifraudAlertRef, {
+        tipo: 'comprobante_rechazado',
+        usuario_uid: buyerUid,
+        usuario_email: '',
+        usuario_nombre: buyerName,
+        usuario_rol: 'comprador',
+        ip_key: 'not_collected',
+        ip_mask: 'No disponible',
+        intentos: Math.min(100, antifraudRejectedCount),
+        detalles: alertDetails.slice(0, 390),
+        resuelta: false,
+        source_purchase_id: params.masterPurchaseId,
+        created_at: FieldValue.serverTimestamp(),
+      });
+      writeServerAudit(tx, db, {
+        actorUid: params.actorUid,
+        actorName: params.actorEmail,
+        actorRole: params.actorRole,
+        action: 'ALERTA_ANTIFRAUDE_GENERADA',
+        targetType: 'alertas_antifraude',
+        targetId: antifraudAlertRef.id,
+        details: 'Alerta automática por ' + antifraudRejectedCount + ' comprobantes rechazados del comprador ' + buyerUid + '.',
+        evidencePresent: hasProof,
+      });
+      antifraudAlertId = antifraudAlertRef.id;
+    }
+
     writeServerAudit(tx, db, {
       actorUid: params.actorUid,
       actorName: params.actorEmail,
@@ -1147,6 +1311,7 @@ export async function executeAdminReviewPaymentTransaction(
       idempotentReplay: false,
       subOrderCount: subSnap.size,
       bankIntegration: false,
+      ...(antifraudAlertId ? { antifraudAlertId, antifraudAttempts: antifraudRejectedCount } : {}),
     };
   });
 }
@@ -4013,6 +4178,41 @@ export function registerPhase2SecurityRoutes(deps: {
     });
   };
 
+  const pinFailureRateLimit = new Map<string, { count: number; resetAt: number }>();
+  app.post('/api/security/pin-failed', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const uid = String(req.uid || '').trim();
+    if (!/^[a-zA-Z0-9_-]{4,128}$/.test(uid)) {
+      res.status(400).json({ error: 'Usuario inválido.' });
+      return;
+    }
+    const now = Date.now();
+    const rate = pinFailureRateLimit.get(uid);
+    if (!rate || now >= rate.resetAt) {
+      pinFailureRateLimit.set(uid, { count: 1, resetAt: now + 60_000 });
+    } else if (rate.count >= 10) {
+      res.status(429).json({ error: 'Demasiados reportes de PIN. Espera un minuto.', code: 'RATE_LIMIT_EXCEEDED' });
+      return;
+    } else {
+      rate.count += 1;
+    }
+    if (pinFailureRateLimit.size > 5000) {
+      for (const [key, value] of pinFailureRateLimit) if (now >= value.resetAt) pinFailureRateLimit.delete(key);
+    }
+    try {
+      const outcome = await executeRecordPinFailureTransaction(db, {
+        uid,
+        email: req.claims?.emailVerified ? req.claims.email || '' : '',
+        nowMs: now,
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo registrar el intento de PIN.' });
+    }
+  });
+
   // Health/status diagnostic (no secrets or private paths exposed)
   app.get('/api/security/admin-sdk-status', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -4224,7 +4424,47 @@ export function registerPhase2SecurityRoutes(deps: {
     }
   });
 
-  // 4) Admin-only delivery proof approval releasing 80% seller liquidation atomically
+  // Admin-only antifraud alert resolution. Actor identity is always derived from verified token claims.
+  app.post('/api/admin/antifraud-alerts/:alertId/resolve', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const alertId = String(req.params.alertId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(alertId)) {
+      res.status(400).json({ error: 'Identificador de alerta inválido.' });
+      return;
+    }
+    try {
+      const outcome = await db.runTransaction(async (tx) => {
+        const alertRef = db.collection('alertas_antifraude').doc(alertId);
+        const alertSnap = await tx.get(alertRef);
+        if (!alertSnap.exists) throw httpError('La alerta antifraude no existe.', 404);
+        if (alertSnap.get('resuelta') === true) return { ok: true as const, idempotentReplay: true as const };
+        const actorName = String(req.claims?.email || 'Admin').trim().slice(0, 100) || 'Admin';
+        tx.update(alertRef, {
+          resuelta: true,
+          resuelta_por_uid: req.uid!,
+          resuelta_por_nombre: actorName,
+          resuelta_at: FieldValue.serverTimestamp(),
+        });
+        writeServerAudit(tx, db, {
+          actorUid: req.uid!,
+          actorName,
+          actorRole: req.claims?.role === 'super_admin' ? 'super_admin' : 'admin',
+          action: 'ALERTA_ANTIFRAUDE_RESUELTA',
+          targetType: 'alertas_antifraude',
+          targetId: alertId,
+          details: 'Alerta antifraude marcada como resuelta desde el panel administrativo.',
+        });
+        return { ok: true as const, idempotentReplay: false as const };
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo resolver la alerta antifraude.' });
+    }
+  });
+
+    // 4) Admin-only delivery proof approval releasing 80% seller liquidation atomically
   app.post('/api/admin/delivery-proofs/:proofId/approve', requireAdminClaimAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;

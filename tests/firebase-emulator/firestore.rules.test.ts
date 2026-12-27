@@ -448,6 +448,48 @@ test('legacy raffle collections are completely inaccessible from clients via def
   await assertFails(deleteDoc(doc(adminClaim, 'rifas_alexpress', 'raffle_a')));
 });
 
+test('antifraud alerts are readable only by admins and all client writes are denied', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), 'alertas_antifraude', 'alert_test_1'), {
+      tipo: 'comprobante_rechazado',
+      usuario_uid: 'buyer_a',
+      usuario_email: '',
+      usuario_nombre: 'Comprador A',
+      usuario_rol: 'comprador',
+      ip_key: 'not_collected',
+      ip_mask: 'No disponible',
+      intentos: 2,
+      detalles: 'Dos comprobantes rechazados.',
+      resuelta: false,
+      created_at: Timestamp.now(),
+    });
+    await setDoc(doc(ctx.firestore(), 'contadores_antifraude', 'buyer_a'), {
+      usuario_uid: 'buyer_a',
+      comprobantes_rechazados: 2,
+      updated_at: Timestamp.now(),
+    });
+  });
+
+  const unauth = testEnv.unauthenticatedContext().firestore();
+  const buyer = testEnv.authenticatedContext('buyer_a').firestore();
+  const admin = testEnv.authenticatedContext('admin_1', { admin: true, email_verified: true }).firestore();
+  const alertRefBuyer = doc(buyer, 'alertas_antifraude', 'alert_test_1');
+  const alertRefAdmin = doc(admin, 'alertas_antifraude', 'alert_test_1');
+
+  await assertFails(getDoc(doc(unauth, 'alertas_antifraude', 'alert_test_1')));
+  await assertFails(getDoc(alertRefBuyer));
+  await assertSucceeds(getDoc(alertRefAdmin));
+  await assertFails(setDoc(doc(buyer, 'alertas_antifraude', 'forged_buyer'), { usuario_uid: 'buyer_a' }));
+  await assertFails(setDoc(doc(admin, 'alertas_antifraude', 'forged_admin'), { usuario_uid: 'buyer_a' }));
+  await assertFails(updateDoc(alertRefAdmin, { resuelta: true }));
+  await assertFails(deleteDoc(alertRefAdmin));
+  for (const db of [buyer, admin, unauth]) {
+    await assertFails(getDoc(doc(db, 'contadores_antifraude', 'buyer_a')));
+    await assertFails(setDoc(doc(db, 'contadores_antifraude', 'forged'), { comprobantes_rechazados: 99 }));
+  }
+});
+
 test('buyer private KYC/banking doc is isolated from other buyers and unauthenticated users', async (t) => {
   if (skipIfNoEmulator(t)) return;
   const unauth = testEnv.unauthenticatedContext().firestore();

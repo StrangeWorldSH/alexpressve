@@ -5815,7 +5815,11 @@ export async function adminVerifyMasterPayment(
   _admin: { uid: string; name: string },
   confirmBankVerified = false
 ): Promise<void> {
-  await apiFetch<{ ok: boolean }>('/api/admin/orders/review-payment', {
+  const reviewResult = await apiFetch<{
+    ok: boolean;
+    antifraudAlertId?: string;
+    antifraudAttempts?: number;
+  }>('/api/admin/orders/review-payment', {
     method: 'POST',
     body: JSON.stringify({
       masterPurchaseId: purchase.id,
@@ -5849,28 +5853,13 @@ export async function adminVerifyMasterPayment(
         referenceId: so.id,
       });
     }
-  } else {
-    try {
-      const buyerSnap = await getDocs(
-        query(collection(db, COLLECTIONS.MASTER_PURCHASES), where('comprador_uid', '==', purchase.buyerUid))
-      );
-      const rejectedCount = buyerSnap.docs.filter(
-        (d) => (d.data() as Record<string, unknown>).estado_pago === 'rejected'
-      ).length;
-      if (rejectedCount >= 2) {
-        await reportAntifraudAlert({
-          type: 'comprobante_rechazado',
-          userUid: purchase.buyerUid,
-          userEmail: '',
-          userName: purchase.buyerName,
-          userRole: 'comprador',
-          attempts: rejectedCount,
-          details: `Comprador ${purchase.buyerName} acumula ${rejectedCount} comprobantes rechazados (Ref. ${purchase.paymentReference}).`,
-        });
-      }
-    } catch {
-      // ignore antifraud aggregation errors
-    }
+  } else if (reviewResult.antifraudAlertId) {
+    void notifyAdminsBroadcast({
+      eventKey: 'alerta_antifraude',
+      title: 'Alerta antifraude: comprobantes rechazados',
+      body: 'Se generó una alerta por comprobantes de pago rechazados. Revisa el panel antifraude.',
+      referenceId: reviewResult.antifraudAlertId,
+    });
   }
 }
 
@@ -10109,42 +10098,16 @@ export async function adminUnblockIp(
   });
 }
 
-export async function reportAntifraudAlert(params: {
-  type: AntifraudAlertRecord['type'];
-  userUid: string;
-  userEmail: string;
-  userName: string;
-  userRole: string;
-  attempts: number;
-  details: string;
-}): Promise<void> {
+
+export async function reportPinFailure(): Promise<void> {
   if (!auth.currentUser) return;
   try {
-    const ipInfo = await fetchClientIpInfo();
-    const docData = {
-      tipo: params.type,
-      usuario_uid: params.userUid.slice(0, 128),
-      usuario_email: params.userEmail.slice(0, 150),
-      usuario_nombre: (params.userName || 'Usuario').slice(0, 120),
-      usuario_rol: (params.userRole || 'usuario').slice(0, 40),
-      ip_key: ipInfo.ipKey,
-      ip_mask: ipInfo.ipMask,
-      attempts: undefined,
-      intentos: Math.max(1, Math.min(100, Math.floor(params.attempts || 1))),
-      detalles: params.details.trim().slice(0, 390) || 'Alerta de seguridad detectada.',
-      resuelta: false,
-      created_at: serverTimestamp(),
-    };
-    delete (docData as Record<string, unknown>).attempts;
-    const ref = await addDoc(collection(db, COLLECTIONS.ANTIFRAUD_ALERTS), docData);
-    void notifyAdminsBroadcast({
-      eventKey: 'alerta_antifraude',
-      title: `Alerta antifraude: ${params.type.replace(/_/g, ' ')}`,
-      body: `${params.userName || params.userEmail} (${ipInfo.ipMask}) · ${params.details.slice(0, 180)}`,
-      referenceId: ref.id,
+    await apiFetch<{ ok: boolean }>('/api/security/pin-failed', {
+      method: 'POST',
+      body: JSON.stringify({}),
     });
   } catch {
-    // Non-blocking antifraud telemetry
+    // PIN failure telemetry is best-effort and never blocks account unlock UX.
   }
 }
 
@@ -10183,11 +10146,11 @@ export function subscribeAntifraudAlertsForAdmin(
   );
 }
 
-export async function adminResolveAntifraudAlert(alertId: string, adminName: string): Promise<void> {
-  await updateDoc(doc(db, COLLECTIONS.ANTIFRAUD_ALERTS, alertId), {
-    resuelta: true,
-    resuelta_por_nombre: adminName.slice(0, 100),
-  });
+export async function adminResolveAntifraudAlert(alertId: string, _adminName: string): Promise<void> {
+  await apiFetch<{ ok: boolean }>(
+    `/api/admin/antifraud-alerts/${encodeURIComponent(alertId)}/resolve`,
+    { method: 'POST', body: JSON.stringify({}) }
+  );
 }
 
 // --- Global Announcement Banner (`configuracion_alexpress/aviso_global`) ---

@@ -2276,24 +2276,15 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(ipId);
     }
 
-    // 21. Antifraud Security Alerts (Admin read/update, signed-in self-attributed reporting only)
+    // Per-buyer rejected-payment counters are maintained only by backend transactions.
+    match /contadores_antifraude/{uid} {
+      allow read, write: if false;
+    }
+
+    // 21. Antifraud Security Alerts (admin read-only; every write is backend-only via Firebase Admin SDK)
     match /alertas_antifraude/{alertId} {
       allow get, list: if isAdmin();
-      allow create: if isSignedIn()
-        && isValidId(alertId)
-        && incoming().keys().hasAll([
-          'tipo', 'usuario_uid', 'ip_key', 'intentos', 'detalles', 'resuelta', 'created_at'
-        ])
-        && incoming().tipo in ['pin_fallido', 'comprobante_rechazado', 'acceso_sospechoso']
-        && incoming().usuario_uid == request.auth.uid
-        && incoming().intentos is int && incoming().intentos >= 1 && incoming().intentos <= 100
-        && incoming().detalles is string && incoming().detalles.size() >= 3 && incoming().detalles.size() <= 400
-        && incoming().resuelta == false
-        && incoming().created_at == request.time;
-      allow update: if isAdmin()
-        && isValidId(alertId)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['resuelta', 'resuelta_por_nombre']);
-      allow delete: if isAdmin() && isValidId(alertId);
+      allow create, update, delete: if false;
     }
   }
 }

@@ -4,6 +4,7 @@ import type { Firestore } from 'firebase-admin/firestore';
 import fs from 'node:fs';
 import {
   executeAdminReviewPaymentTransaction,
+  executeRecordPinFailureTransaction,
   executeApproveDeliveryProofTransaction,
   executeCancelSubOrderTransaction,
   executeCreateFiadoTransaction,
@@ -83,6 +84,9 @@ class StrictMockFirestore {
         path: colPath,
         isCollection: false,
         filters: [{ field, op, value }],
+        where(nextField: string, nextOp: string, nextValue: unknown) {
+          return { ...this, filters: [...this.filters, { field: nextField, op: nextOp, value: nextValue }] };
+        },
         limit(n: number) {
           return { ...this, maxLimit: n };
         },
@@ -338,6 +342,99 @@ test('Scenario 1: Admin payment approval reads master + all suborders before wri
   const audits = mock.listCollection('audit_logs');
   assert.equal(audits.length, 1);
   assert.equal(audits[0].data.accion, 'PAGO_COMPRA_APROBADO_ADMIN');
+});
+
+test('Scenario 1b: rejected payment creates one authoritative antifraud alert after the second rejection', async () => {
+  const mock = new StrictMockFirestore();
+  mock.seed('compras_generales/mp_previous', { comprador_uid: 'buyer1', estado_pago: 'rejected' });
+  mock.seed('compras_generales/mp_other_buyer', { comprador_uid: 'buyer2', estado_pago: 'rejected' });
+  mock.seed('compras_generales/mp_current', {
+    comprador_uid: 'buyer1',
+    nombre_comprador: 'Comprador Uno',
+    estado_pago: 'submitted',
+    comprobante_url: 'https://firebasestorage.googleapis.com/v0/b/x/proof.jpg',
+    referencia_pago: 'REF12345',
+  });
+  mock.seed('subpedidos_alexpress/sub_current', { compra_general_id: 'mp_current', estado_pago: 'submitted', estado: 'Comprobante enviado' });
+
+  const result = await executeAdminReviewPaymentTransaction(mock.asFirestore(), {
+    masterPurchaseId: 'mp_current',
+    decision: 'reject',
+    reason: 'Comprobante ilegible',
+    confirmBankVerified: false,
+    actorUid: 'admin1',
+    actorEmail: 'admin@alexpressve.app',
+    actorRole: 'admin',
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.antifraudAttempts, 2);
+  assert.equal(result.antifraudAlertId, 'rechazo_pago_mp_current');
+  assert.equal(mock.getDocData('compras_generales/mp_current')?.estado_pago, 'rejected');
+  assert.equal(mock.getDocData('subpedidos_alexpress/sub_current')?.estado_pago, 'rejected');
+  const alert = mock.getDocData('alertas_antifraude/rechazo_pago_mp_current');
+  assert.equal(alert?.tipo, 'comprobante_rechazado');
+  assert.equal(alert?.usuario_uid, 'buyer1');
+  assert.equal(alert?.intentos, 2);
+  assert.equal(alert?.source_purchase_id, 'mp_current');
+  assert.equal(alert?.ip_key, 'not_collected');
+  assert.equal(mock.getDocData('contadores_antifraude/buyer1')?.comprobantes_rechazados, 2);
+  assert.equal(mock.listCollection('audit_logs').some((entry) => entry.data.accion === 'ALERTA_ANTIFRAUDE_GENERADA'), true);
+});
+
+test('Scenario 1c: concurrent rejected payments serialize through the per-buyer antifraud counter', async () => {
+  const mock = new StrictMockFirestore();
+  mock.seed('compras_generales/mp_previous', { comprador_uid: 'buyer1', estado_pago: 'rejected' });
+  for (const id of ['mp_a', 'mp_b']) {
+    mock.seed('compras_generales/' + id, {
+      comprador_uid: 'buyer1',
+      nombre_comprador: 'Comprador Uno',
+      estado_pago: 'submitted',
+      comprobante_url: 'https://firebasestorage.googleapis.com/v0/b/x/proof.jpg',
+      referencia_pago: 'REF12345',
+    });
+    mock.seed('subpedidos_alexpress/sub_' + id, { compra_general_id: id, estado_pago: 'submitted', estado: 'Comprobante enviado' });
+  }
+  const review = (masterPurchaseId: string) => executeAdminReviewPaymentTransaction(mock.asFirestore(), {
+    masterPurchaseId,
+    decision: 'reject',
+    reason: 'Comprobante ilegible',
+    confirmBankVerified: false,
+    actorUid: 'admin1',
+    actorEmail: 'admin@alexpressve.app',
+    actorRole: 'admin',
+  });
+  const results = await Promise.all([review('mp_a'), review('mp_b')]);
+  assert.equal(results.every((result) => result.ok), true);
+  assert.equal(mock.getDocData('contadores_antifraude/buyer1')?.comprobantes_rechazados, 3);
+  assert.equal(mock.listCollection('alertas_antifraude').length, 2);
+  assert.deepEqual(
+    mock.listCollection('alertas_antifraude').map((entry) => entry.data.intentos).sort(),
+    [2, 3]
+  );
+});
+
+test('Scenario 1d: PIN failure telemetry counts server-side, alerts on the third event, and serializes concurrent reports', async () => {
+  const mock = new StrictMockFirestore();
+  const first = await executeRecordPinFailureTransaction(mock.asFirestore(), { uid: 'buyerPin', email: 'buyer@example.test', nowMs: 100_000 });
+  assert.equal(first.attempts, 1);
+  assert.equal(first.alertCreated, false);
+
+  const concurrent = await Promise.all([
+    executeRecordPinFailureTransaction(mock.asFirestore(), { uid: 'buyerPin', email: 'buyer@example.test', nowMs: 101_000 }),
+    executeRecordPinFailureTransaction(mock.asFirestore(), { uid: 'buyerPin', email: 'buyer@example.test', nowMs: 102_000 }),
+  ]);
+  assert.deepEqual(concurrent.map((entry) => entry.attempts).sort(), [2, 3]);
+  const alertId = concurrent.find((entry) => entry.alertCreated)?.alertId;
+  assert.equal(typeof alertId, 'string');
+  const alert = mock.getDocData('alertas_antifraude/' + alertId);
+  assert.equal(alert?.tipo, 'pin_fallido');
+  assert.equal(alert?.origen_evento, 'reporte_cliente_autenticado_no_verificado');
+  assert.match(String(alert?.detalles || ''), /no se verifica de forma independiente/);
+  assert.equal(alert?.usuario_uid, 'buyerPin');
+  assert.equal(alert?.intentos, 3);
+  assert.equal(alert?.resuelta, false);
+  assert.equal(mock.listCollection('contadores_antifraude').find((entry) => entry.data.usuario_uid === 'buyerPin')?.data.pin_fallidos_ventana, 3);
 });
 
 test('Scenario 2: Order cancellation with multiple products reads all products before writing and restores stock + creates refund', async () => {
@@ -831,6 +928,22 @@ test('Scenario 11: Hardened stock endpoint prevents blocked/rejected/pending rea
   ]);
   const finalStock = mock.getDocData('productos_alexpress/prodA2')?.stock;
   assert.ok(finalStock === 7 || finalStock === 9);
+});
+
+test('Scenario 13: antifraud alert writes are server-only and client code uses protected backend endpoints', () => {
+  const routes = fs.readFileSync('server/securityRoutes.ts', 'utf8');
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  const pinGate = fs.readFileSync('src/components/PinSecurityGate.tsx', 'utf8');
+  const rules = fs.readFileSync('firestore.rules', 'utf8');
+  assert.match(routes, /ALERTA_ANTIFRAUDE_GENERADA/);
+  assert.match(routes, /\/api\/admin\/antifraud-alerts\/:alertId\/resolve/);
+  assert.match(routes, /\/api\/security\/pin-failed/);
+  assert.match(apiCode, /\/api\/admin\/antifraud-alerts\//);
+  assert.match(apiCode, /reportPinFailure/);
+  assert.doesNotMatch(apiCode, /addDoc\(collection\(db, COLLECTIONS\.ANTIFRAUD_ALERTS/);
+  assert.match(pinGate, /reportPinFailure\(\)/);
+  assert.doesNotMatch(pinGate, /reportAntifraudAlert/);
+  assert.match(rules, /match \/alertas_antifraude\/\{alertId\}[\s\S]*?allow create, update, delete: if false;/);
 });
 
 test('Scenario 12: Firestore rules & console.txt completely remove client gemini self-approval on products', () => {

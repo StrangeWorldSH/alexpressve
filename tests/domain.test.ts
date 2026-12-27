@@ -1882,7 +1882,8 @@ test('Store fuzzy search, Venezuela open/closed schedule, bulk discount pricing,
     'adminBlockIp',
     'adminUnblockIp',
     'adminSaveGlobalBanner',
-    'reportAntifraudAlert',
+    'reportPinFailure',
+    'adminResolveAntifraudAlert',
   ]) {
     assert.equal(apiCode.includes(fn), true, `api.ts missing ${fn}`);
   }
