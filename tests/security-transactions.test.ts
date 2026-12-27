@@ -4,6 +4,7 @@ import type { Firestore } from 'firebase-admin/firestore';
 import fs from 'node:fs';
 import {
   executeAdminReviewPaymentTransaction,
+  executeRecordPinFailureTransaction,
   executeApproveDeliveryProofTransaction,
   executeCancelSubOrderTransaction,
   executeCreateFiadoTransaction,
@@ -411,6 +412,27 @@ test('Scenario 1c: concurrent rejected payments serialize through the per-buyer 
     mock.listCollection('alertas_antifraude').map((entry) => entry.data.intentos).sort(),
     [2, 3]
   );
+});
+
+test('Scenario 1d: PIN failure telemetry counts server-side, alerts on the third event, and serializes concurrent reports', async () => {
+  const mock = new StrictMockFirestore();
+  const first = await executeRecordPinFailureTransaction(mock.asFirestore(), { uid: 'buyerPin', email: 'buyer@example.test', nowMs: 100_000 });
+  assert.equal(first.attempts, 1);
+  assert.equal(first.alertCreated, false);
+
+  const concurrent = await Promise.all([
+    executeRecordPinFailureTransaction(mock.asFirestore(), { uid: 'buyerPin', email: 'buyer@example.test', nowMs: 101_000 }),
+    executeRecordPinFailureTransaction(mock.asFirestore(), { uid: 'buyerPin', email: 'buyer@example.test', nowMs: 102_000 }),
+  ]);
+  assert.deepEqual(concurrent.map((entry) => entry.attempts).sort(), [2, 3]);
+  const alertId = concurrent.find((entry) => entry.alertCreated)?.alertId;
+  assert.equal(typeof alertId, 'string');
+  const alert = mock.getDocData('alertas_antifraude/' + alertId);
+  assert.equal(alert?.tipo, 'pin_fallido');
+  assert.equal(alert?.usuario_uid, 'buyerPin');
+  assert.equal(alert?.intentos, 3);
+  assert.equal(alert?.resuelta, false);
+  assert.equal(mock.getDocData('contadores_antifraude/pin_' + (await import('node:crypto')).default.createHash('sha256').update('buyerPin').digest('hex').slice(0, 32))?.pin_fallidos_ventana, 3);
 });
 
 test('Scenario 2: Order cancellation with multiple products reads all products before writing and restores stock + creates refund', async () => {
