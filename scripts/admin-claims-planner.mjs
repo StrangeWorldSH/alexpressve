@@ -58,7 +58,7 @@ export function planAdminClaimReconciliation({
     const shouldBeAdmin = isDefaultAdmin || (docActive && (docRole === 'admin' || docRole === 'super_admin'));
     const nextRole = isBootstrap ? 'super_admin' : shouldBeAdmin ? (isDefaultAdmin ? 'admin' : docRole) : null;
 
-    if (!doc && !isBootstrap) {
+    if (!doc && !isDefaultAdmin) {
       // Orphaned/stale Auth account not present in /admins_alexpress
       if (hasAdminClaim || hasRoleClaim) {
         const nextClaims = { ...currentClaims };
