@@ -814,7 +814,7 @@ test('Scenario 10: Admin claims planner detects stale/orphaned claims and preser
   assert.equal(defaultAdminAction?.shouldBeAdmin, true);
 
   const unverifiedDefaultAction = result.actions.find((a) => a.uid === 'uUnverifiedDefault');
-  assert.equal(unverifiedDefaultAction?.shouldBeAdmin, false);
+  assert.equal(unverifiedDefaultAction, undefined); // no claim is granted to an unverified email
 });
 
 test('Service account validator & store QR URL/slug helpers work safely', () => {
