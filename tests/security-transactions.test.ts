@@ -429,6 +429,8 @@ test('Scenario 1d: PIN failure telemetry counts server-side, alerts on the third
   assert.equal(typeof alertId, 'string');
   const alert = mock.getDocData('alertas_antifraude/' + alertId);
   assert.equal(alert?.tipo, 'pin_fallido');
+  assert.equal(alert?.origen_evento, 'reporte_cliente_autenticado_no_verificado');
+  assert.match(String(alert?.detalles || ''), /no se verifica de forma independiente/);
   assert.equal(alert?.usuario_uid, 'buyerPin');
   assert.equal(alert?.intentos, 3);
   assert.equal(alert?.resuelta, false);
