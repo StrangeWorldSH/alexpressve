@@ -520,6 +520,88 @@ export function isDefaultSuperAdminEmail(email: string | null | undefined): bool
   );
 }
 
+/** Normalize an authenticated Firebase email before using it as an admin-directory key. */
+export function normalizeAdminEmail(email: unknown): string {
+  return typeof email === 'string' ? email.trim().toLowerCase() : '';
+}
+
+export interface AdminDirectoryAuthorization {
+  email: string;
+  isAdmin: boolean;
+  isSuperAdmin: boolean;
+  role: 'admin' | 'super_admin' | null;
+  displayName: string;
+}
+
+/**
+ * Resolve authorization from the server-side admin directory.
+ * The two official accounts are permanent super administrators by exact email.
+ * Every other administrator must have an active, matching admins_alexpress/{email}
+ * document with role "admin". A Firestore document can never grant super_admin.
+ */
+export async function resolveAdminDirectoryAuthorization(
+  db: Firestore,
+  emailValue: unknown
+): Promise<AdminDirectoryAuthorization> {
+  const email = normalizeAdminEmail(emailValue);
+  const official = isDefaultSuperAdminEmail(email);
+  if (!email) {
+    return {
+      email: '',
+      isAdmin: false,
+      isSuperAdmin: false,
+      role: null,
+      displayName: '',
+    };
+  }
+
+  if (official) {
+    return {
+      email,
+      isAdmin: true,
+      isSuperAdmin: true,
+      role: 'super_admin',
+      displayName: '',
+    };
+  }
+
+  try {
+    const snapshot = await db.collection('admins_alexpress').doc(email).get();
+    if (!snapshot.exists) {
+      return {
+        email,
+        isAdmin: false,
+        isSuperAdmin: false,
+        role: null,
+        displayName: '',
+      };
+    }
+
+    const data = snapshot.data() || {};
+    const active = data.activo === true;
+    const matchingEmail = normalizeAdminEmail(data.email) === email;
+    const validRole = data.rol === 'admin';
+    const isAdmin = active && matchingEmail && validRole;
+
+    return {
+      email,
+      isAdmin,
+      isSuperAdmin: false,
+      role: isAdmin ? 'admin' : null,
+      displayName: isAdmin && typeof data.nombre === 'string' ? data.nombre.trim().slice(0, 100) : '',
+    };
+  } catch {
+    // Authorization must fail closed if the directory cannot be read.
+    return {
+      email,
+      isAdmin: false,
+      isSuperAdmin: false,
+      role: null,
+      displayName: '',
+    };
+  }
+}
+
 /**
  * Reads the server-configured permanent Firebase Auth UIDs for the two official
  * super-admin accounts. Missing, empty, or malformed values resolve to null
