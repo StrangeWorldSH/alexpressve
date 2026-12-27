@@ -623,13 +623,55 @@ service cloud.firestore {
 
     function isValidNotification(data) {
       return data.keys().hasAll(['target_uid', 'target_rol', 'evento', 'titulo', 'mensaje', 'leida', 'created_at'])
+        && data.keys().hasOnly([
+          'target_uid', 'target_rol', 'evento', 'titulo', 'mensaje',
+          'modulo', 'referencia_id', 'remitente_uid', 'leida', 'created_at'
+        ])
         && isValidId(data.target_uid)
         && data.target_rol in ['comprador', 'vendedor', 'admin']
         && data.evento is string && data.evento.size() >= 2 && data.evento.size() <= 60
         && data.titulo is string && data.titulo.size() >= 1 && data.titulo.size() <= 140
         && data.mensaje is string && data.mensaje.size() >= 1 && data.mensaje.size() <= 600
+        && (!('modulo' in data) || data.modulo in ['compradores', 'comercios', 'admin'])
+        && (!('referencia_id' in data) || (data.referencia_id is string && data.referencia_id.size() <= 160))
+        && (!('remitente_uid' in data) || isValidId(data.remitente_uid))
         && data.leida is bool
         && data.created_at is timestamp;
+    }
+
+    function isOrderNotificationCounterparty(data, uid) {
+      let refId = data.get('referencia_id', '');
+      return refId is string
+        && isValidId(refId)
+        && data.evento in [
+          'pedido_confirmado', 'pedido_preparando', 'pedido_en_camino',
+          'pedido_entregado', 'pedido_cancelado'
+        ]
+        && (
+          (
+            exists(/databases/$(database)/documents/subpedidos_alexpress/$(refId))
+            && (
+              (
+                get(/databases/$(database)/documents/subpedidos_alexpress/$(refId)).data.comprador_uid == uid
+                && get(/databases/$(database)/documents/subpedidos_alexpress/$(refId)).data.vendedor_uid == data.target_uid
+              ) || (
+                get(/databases/$(database)/documents/subpedidos_alexpress/$(refId)).data.vendedor_uid == uid
+                && get(/databases/$(database)/documents/subpedidos_alexpress/$(refId)).data.comprador_uid == data.target_uid
+              )
+            )
+          ) || (
+            exists(/databases/$(database)/documents/ventas_despensa/$(refId))
+            && (
+              (
+                get(/databases/$(database)/documents/ventas_despensa/$(refId)).data.get('comprador_uid', '') == uid
+                && get(/databases/$(database)/documents/ventas_despensa/$(refId)).data.get('vendedor_uid', '') == data.target_uid
+              ) || (
+                get(/databases/$(database)/documents/ventas_despensa/$(refId)).data.get('vendedor_uid', '') == uid
+                && get(/databases/$(database)/documents/ventas_despensa/$(refId)).data.get('comprador_uid', '') == data.target_uid
+              )
+            )
+          )
+        );
     }
 
     function isValidDespensaItem(item) {
@@ -960,7 +1002,7 @@ service cloud.firestore {
         && data.request_id is string && data.request_id == requestId
         && isValidId(data.owner_uid)
         && isValidId(data.remitente_uid)
-        && data.remitente_rol in ['usuario', 'admin', 'system']
+        && data.remitente_rol in ['usuario', 'admin']
         && data.remitente_nombre is string && data.remitente_nombre.size() >= 1 && data.remitente_nombre.size() <= 120
         && data.texto is string && data.texto.size() >= 1 && data.texto.size() <= 2000
         && data.created_at is timestamp;
@@ -1672,15 +1714,31 @@ service cloud.firestore {
         && isValidNotification(incoming())
         && incoming().leida == false
         && incoming().created_at == request.time
+        && (!('remitente_uid' in incoming()) || incoming().remitente_uid == request.auth.uid)
         && (
           isAdmin()
-          || !(incoming().evento in [
-            'pago_verificado_rechazado',
-            'verificacion_identidad',
-            'reembolso_procesado',
-            'transferencia_comercio',
-            'registro_aprobado_rechazado'
-          ])
+          || (
+            incoming().target_uid != 'ADMIN_BROADCAST'
+            && incoming().target_rol in ['comprador', 'vendedor']
+            && incoming().get('modulo', 'compradores') in ['compradores', 'comercios']
+            && !(incoming().evento in [
+              'pago_verificado_rechazado',
+              'verificacion_identidad',
+              'reembolso_procesado',
+              'transferencia_comercio',
+              'registro_aprobado_rechazado',
+              'sancion_mensajeria',
+              'alerta_antifraude',
+              'soporte_tickets'
+            ])
+            && (
+              (
+                incoming().target_uid == request.auth.uid
+                && incoming().evento in ['alerta_stock', 'pago_recibido']
+              )
+              || isOrderNotificationCounterparty(incoming(), request.auth.uid)
+            )
+          )
         );
       allow update: if isSignedIn()
         && isValidId(notifId)
@@ -1711,8 +1769,16 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(chatId)
         && (
-          incoming().get('user_uid', '') == request.auth.uid
-          || incoming().get('vendedor_uid', '') == request.auth.uid
+          (
+            incoming().get('vendedor_uid', '') == ''
+            && incoming().get('user_uid', '') == request.auth.uid
+            && incoming().get('user_rol', 'comprador') == 'comprador'
+          ) || (
+            incoming().get('vendedor_uid', '') == request.auth.uid
+            && incoming().get('user_uid', request.auth.uid) == request.auth.uid
+            && incoming().get('user_rol', 'vendedor') == 'vendedor'
+            && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+          )
         )
         && incoming().estado == 'waiting_admin'
         && (!('ultima_interaccion_cliente_at' in incoming()) || incoming().ultima_interaccion_cliente_at == request.time)
@@ -1740,6 +1806,19 @@ service cloud.firestore {
               'ultima_interaccion_cliente_at', 'estado', 'cerrado_por', 'cerrado_at', 'updated_at'
             ])
             && (
+              !incoming().diff(existing()).affectedKeys().hasAny(['ultimo_remitente_rol'])
+              || (
+                (
+                  existing().get('user_uid', '') == request.auth.uid
+                  && existing().get('vendedor_uid', '') != request.auth.uid
+                  && incoming().get('ultimo_remitente_rol', '') == 'comprador'
+                ) || (
+                  existing().get('vendedor_uid', '') == request.auth.uid
+                  && incoming().get('ultimo_remitente_rol', '') == 'merchant'
+                )
+              )
+            )
+            && (
               !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
               || (
                 incoming().diff(existing()).affectedKeys().hasAny(['ultimo_mensaje'])
@@ -1762,9 +1841,14 @@ service cloud.firestore {
           )
           || isAdmin()
         );
+        // System messages (remitente_rol == 'system') are strictly backend Admin SDK exclusive.
         allow create: if isSignedIn()
           && isValidId(chatId)
           && isValidId(msgId)
+          && incoming().keys().hasOnly([
+            'chat_id', 'owner_uid', 'vendedor_uid', 'remitente_uid', 'remitente_rol',
+            'remitente_nombre', 'texto', 'imagen_url', 'archivo_nombre', 'created_at'
+          ])
           && incoming().remitente_uid == request.auth.uid
           && incoming().texto is string && incoming().texto.size() >= 1 && incoming().texto.size() <= 2100
           && incoming().remitente_nombre is string && incoming().remitente_nombre.size() >= 1 && incoming().remitente_nombre.size() <= 120
@@ -1773,14 +1857,15 @@ service cloud.firestore {
           && isNotUnderCleanupLease(get(/databases/$(database)/documents/soporte_chats/$(chatId)).data)
           && (
             (
-              (
-                get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('user_uid', '') == request.auth.uid
-                || get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('vendedor_uid', '') == request.auth.uid
-              )
-              && incoming().remitente_rol in ['comprador', 'merchant', 'system']
+              get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('user_uid', '') == request.auth.uid
+              && get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('vendedor_uid', '') != request.auth.uid
+              && incoming().remitente_rol == 'comprador'
+            ) || (
+              get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('vendedor_uid', '') == request.auth.uid
+              && incoming().remitente_rol == 'merchant'
             ) || (
               isAdmin()
-              && incoming().remitente_rol in ['admin', 'system']
+              && incoming().remitente_rol == 'admin'
             )
           );
         allow update, delete: if false;
@@ -2209,6 +2294,7 @@ service cloud.firestore {
           )
           || isAdmin()
         );
+        // System messages (remitente_rol == 'system') are strictly backend Admin SDK exclusive.
         allow create: if isSignedIn()
           && isValidId(requestId)
           && isValidId(msgId)
@@ -2220,10 +2306,10 @@ service cloud.firestore {
           && (
             (
               get(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId)).data.owner_uid == request.auth.uid
-              && incoming().remitente_rol in ['usuario', 'system']
+              && incoming().remitente_rol == 'usuario'
             ) || (
               isAdmin()
-              && incoming().remitente_rol in ['admin', 'system']
+              && incoming().remitente_rol == 'admin'
             )
           );
         allow update, delete: if false;

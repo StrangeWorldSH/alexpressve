@@ -5246,4 +5246,227 @@ export function registerPhase2SecurityRoutes(deps: {
       res.status(e.status || 500).json({ error: e.message || 'No se pudo actualizar la configuración de tasa de cambio.' });
     }
   });
+
+  // 27) Trusted backend endpoint for ADMIN_BROADCAST notifications (blocks direct client spoofing)
+  const adminBroadcastRateLimit = new Map<string, { count: number; resetAt: number }>();
+  const SAFE_USER_BROADCAST_EVENTS = new Set([
+    'soporte_tickets',
+    'pago_recibido',
+    'pedido_entregado',
+    'pedido_cancelado',
+  ]);
+  const ADMIN_ONLY_BROADCAST_EVENTS = new Set(['alerta_antifraude']);
+  const safeFirestoreIdRegex = /^[a-zA-Z0-9_-]{1,128}$/;
+
+  app.post('/api/notifications/admin-broadcast', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const uid = String(req.uid || '').trim();
+    if (!safeFirestoreIdRegex.test(uid)) {
+      res.status(400).json({ error: 'Usuario inválido.' });
+      return;
+    }
+    const now = Date.now();
+    const rate = adminBroadcastRateLimit.get(uid);
+    if (!rate || now >= rate.resetAt) {
+      adminBroadcastRateLimit.set(uid, { count: 1, resetAt: now + 60_000 });
+    } else if (rate.count >= 20) {
+      res.status(429).json({ error: 'Demasiadas notificaciones enviadas. Espera un minuto.', code: 'RATE_LIMIT_EXCEEDED' });
+      return;
+    } else {
+      rate.count += 1;
+    }
+    if (adminBroadcastRateLimit.size > 5000) {
+      for (const [key, value] of adminBroadcastRateLimit) if (now >= value.resetAt) adminBroadcastRateLimit.delete(key);
+    }
+
+    const eventKey = typeof req.body?.eventKey === 'string' && req.body.eventKey.trim()
+      ? req.body.eventKey.trim()
+      : 'soporte_tickets';
+    const isAdminCaller = Boolean(req.claims && isAdminClaimOrBootstrap(req.claims));
+    if (ADMIN_ONLY_BROADCAST_EVENTS.has(eventKey) && !isAdminCaller) {
+      res.status(403).json({ error: 'Evento administrativo reservado al servidor o administradores.' });
+      return;
+    }
+    if (!SAFE_USER_BROADCAST_EVENTS.has(eventKey) && !ADMIN_ONLY_BROADCAST_EVENTS.has(eventKey)) {
+      res.status(400).json({ error: 'Tipo de notificación global no permitido.' });
+      return;
+    }
+
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : '';
+    const bodyText = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 420) : '';
+    const rawRefId = typeof req.body?.referenceId === 'string' ? req.body.referenceId.trim() : '';
+    if (!title || !bodyText) {
+      res.status(400).json({ error: 'Título y mensaje son obligatorios.' });
+      return;
+    }
+    if (rawRefId && !/^[a-zA-Z0-9_-]{1,160}$/.test(rawRefId)) {
+      res.status(400).json({ error: 'referenceId inválido.' });
+      return;
+    }
+
+    try {
+      const ref = await db.collection('notificaciones_alexpress').add({
+        target_uid: 'ADMIN_BROADCAST',
+        target_rol: 'admin',
+        evento: eventKey,
+        titulo: title,
+        mensaje: bodyText,
+        modulo: 'admin',
+        referencia_id: rawRefId,
+        remitente_uid: uid,
+        leida: false,
+        created_at: FieldValue.serverTimestamp(),
+      });
+      res.json({ ok: true, id: ref.id });
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo emitir la alerta administrativa.' });
+    }
+  });
+
+  // 28) Trusted backend endpoint for system messages in support chats
+  app.post('/api/support-chats/:chatId/system-message', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const uid = String(req.uid || '').trim();
+    const chatId = String(req.params.chatId || '').trim();
+    const event = req.body?.event;
+    if (!safeFirestoreIdRegex.test(uid) || !safeFirestoreIdRegex.test(chatId)) {
+      res.status(400).json({ error: 'Identificador inválido.' });
+      return;
+    }
+    if (event !== 'admin_joined' && event !== 'chat_closed') {
+      res.status(400).json({ error: 'Evento de sistema inválido.' });
+      return;
+    }
+
+    const isAdminCaller = Boolean(req.claims && isAdminClaimOrBootstrap(req.claims));
+    try {
+      const chatRef = db.collection('soporte_chats').doc(chatId);
+      const chatSnap = await chatRef.get();
+      if (!chatSnap.exists) {
+        res.status(404).json({ error: 'Chat de soporte no encontrado.' });
+        return;
+      }
+      const chatData = (chatSnap.data() || {}) as Record<string, unknown>;
+      const leaseActive =
+        chatData.limpieza_en_progreso === true &&
+        Number(chatData.limpieza_lease_expires_ms || 0) > Date.now();
+      if (leaseActive) {
+        res.status(409).json({ error: 'El chat está en limpieza programada en este momento.' });
+        return;
+      }
+      const ownerUid = String(chatData.user_uid || '');
+      const vendorUid = String(chatData.vendedor_uid || '');
+      const isParticipant = ownerUid === uid || (vendorUid !== '' && vendorUid === uid);
+
+      if (event === 'admin_joined' && !isAdminCaller) {
+        res.status(403).json({ error: 'Solo un administrador puede registrar la conexión de soporte.' });
+        return;
+      }
+      if (event === 'chat_closed' && !isAdminCaller && !isParticipant) {
+        res.status(403).json({ error: 'No autorizado para registrar eventos en este chat.' });
+        return;
+      }
+
+      const rawActorName = typeof req.body?.actorName === 'string' ? req.body.actorName.trim().slice(0, 100) : '';
+      const actorName = rawActorName || (isAdminCaller ? 'Soporte AlExpressVE' : 'Usuario');
+      const systemText =
+        event === 'admin_joined'
+          ? `${actorName} (Soporte AlExpressVE) se ha conectado al chat.`
+          : isAdminCaller && req.body?.closedBy !== 'user'
+            ? `Chat cerrado por ${actorName}. La IA de ayuda se reactivó.`
+            : `Chat cerrado por ${actorName}.`;
+
+      const msgRef = await chatRef.collection('mensajes').add({
+        chat_id: chatId,
+        owner_uid: ownerUid || vendorUid,
+        vendedor_uid: vendorUid || ownerUid,
+        remitente_uid: uid,
+        remitente_rol: 'system',
+        remitente_nombre: 'Sistema AlExpressVE',
+        texto: systemText.slice(0, 2000),
+        created_at: FieldValue.serverTimestamp(),
+      });
+      res.json({ ok: true, id: msgRef.id, text: systemText });
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo registrar el mensaje de sistema.' });
+    }
+  });
+
+  // 29) Trusted backend endpoint for system messages in PIN recovery threads
+  app.post('/api/pin-recovery/:requestId/system-message', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const uid = String(req.uid || '').trim();
+    const requestId = String(req.params.requestId || '').trim();
+    const event = req.body?.event;
+    if (!safeFirestoreIdRegex.test(uid) || !safeFirestoreIdRegex.test(requestId)) {
+      res.status(400).json({ error: 'Identificador inválido.' });
+      return;
+    }
+    if (
+      event !== 'request_opened' &&
+      event !== 'codes_configured' &&
+      event !== 'codes_verified_closed' &&
+      event !== 'closed_admin'
+    ) {
+      res.status(400).json({ error: 'Evento de sistema inválido.' });
+      return;
+    }
+
+    const isAdminCaller = Boolean(req.claims && isAdminClaimOrBootstrap(req.claims));
+    try {
+      const reqRef = db.collection('seguridad_pin_recuperacion').doc(requestId);
+      const reqSnap = await reqRef.get();
+      if (!reqSnap.exists) {
+        res.status(404).json({ error: 'Solicitud de recuperación de PIN no encontrada.' });
+        return;
+      }
+      const reqData = (reqSnap.data() || {}) as Record<string, unknown>;
+      const ownerUid = String(reqData.owner_uid || '');
+      const status = String(reqData.estado || '');
+      const isOwner = ownerUid === uid;
+
+      if ((event === 'request_opened' || event === 'codes_verified_closed') && !isOwner) {
+        res.status(403).json({ error: 'Solo el propietario puede registrar este evento.' });
+        return;
+      }
+      if ((event === 'codes_configured' || event === 'closed_admin') && !isAdminCaller) {
+        res.status(403).json({ error: 'Solo un administrador puede registrar este evento.' });
+        return;
+      }
+      if (event === 'codes_verified_closed' && status !== 'verificado_cerrado') {
+        res.status(409).json({ error: 'La solicitud aún no se encuentra verificada y cerrada.' });
+        return;
+      }
+
+      const rawActorName = typeof req.body?.actorName === 'string' ? req.body.actorName.trim().slice(0, 100) : '';
+      const actorName = rawActorName || (isAdminCaller ? 'Administrador' : 'Usuario');
+      const systemText =
+        event === 'request_opened'
+          ? 'Solicitud recibida. Un administrador de AlExpressVE se conectará a este chat para verificar tu identidad y enviarte los dos códigos de 4 dígitos (uno a tu número de WhatsApp y otro a tu correo electrónico).'
+          : event === 'codes_configured'
+            ? 'El administrador ha configurado y enviado tus dos códigos de 4 dígitos (uno a tu número de WhatsApp y otro a tu correo electrónico). Ingrésalos ahora en los campos "Numero" y "Correo".'
+            : event === 'codes_verified_closed'
+              ? 'Códigos de Número (WhatsApp) y Correo verificados correctamente. Chat cerrado automáticamente para crear tu nuevo PIN de 6 dígitos.'
+              : `Chat de recuperación PIN cerrado por ${actorName}.`;
+
+      const msgRef = await reqRef.collection('mensajes').add({
+        request_id: requestId,
+        owner_uid: ownerUid,
+        remitente_uid: uid,
+        remitente_rol: 'system',
+        remitente_nombre: 'Sistema AlExpressVE',
+        texto: systemText.slice(0, 2000),
+        created_at: FieldValue.serverTimestamp(),
+      });
+      res.json({ ok: true, id: msgRef.id, text: systemText });
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo registrar el mensaje de sistema de PIN.' });
+    }
+  });
 }

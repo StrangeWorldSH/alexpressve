@@ -1998,6 +1998,7 @@ export async function sendNotification(payload: {
       mensaje: payload.body.slice(0, 420),
       modulo: payload.linkModule || 'compradores',
       referencia_id: payload.referenceId || '',
+      remitente_uid: auth.currentUser.uid,
       leida: false,
       created_at: serverTimestamp(),
     });
@@ -2012,15 +2013,20 @@ export async function notifyAdminsBroadcast(payload: {
   body: string;
   referenceId?: string;
 }): Promise<void> {
-  await sendNotification({
-    targetUid: 'ADMIN_BROADCAST',
-    targetRole: 'admin',
-    eventKey: payload.eventKey || 'soporte_tickets',
-    title: payload.title,
-    body: payload.body,
-    linkModule: 'admin',
-    referenceId: payload.referenceId,
-  });
+  if (!auth.currentUser || isStaticNoBackendHost()) return;
+  try {
+    await apiFetch<{ ok: boolean }>('/api/notifications/admin-broadcast', {
+      method: 'POST',
+      body: JSON.stringify({
+        eventKey: payload.eventKey || 'soporte_tickets',
+        title: payload.title.slice(0, 140),
+        body: payload.body.slice(0, 420),
+        referenceId: payload.referenceId || '',
+      }),
+    });
+  } catch {
+    // Non-blocking notification
+  }
 }
 
 function mapNotificationDoc(id: string, x: Record<string, unknown>, fallbackUid: string): NotificationItem {
@@ -7562,7 +7568,7 @@ export function subscribeSupportMessages(
 export async function sendSupportMessage(payload: {
   chatId: string;
   ownerUid: string;
-  senderRole: 'comprador' | 'merchant' | 'admin' | 'system';
+  senderRole: 'comprador' | 'merchant' | 'admin';
   senderName: string;
   text: string;
   imageUrl?: string;
@@ -7610,7 +7616,7 @@ export async function sendSupportMessage(payload: {
       linkModule: 'compradores',
       referenceId: payload.chatId,
     });
-  } else if (payload.senderRole !== 'system') {
+  } else {
     void notifyAdminsBroadcast({
       eventKey: 'soporte_tickets',
       title: `Mensaje en chat de soporte (${payload.senderName})`,
@@ -7634,16 +7640,16 @@ export async function claimSupportChatAsAdmin(
     ultimo_mensaje: welcome,
     updated_at: serverTimestamp(),
   });
-  await addDoc(collection(db, COLLECTIONS.SUPPORT_CHATS, chatId, COLLECTIONS.SUPPORT_MESSAGES), {
-    chat_id: chatId,
-    owner_uid: ownerUid,
-    vendedor_uid: ownerUid,
-    remitente_uid: admin.uid,
-    remitente_rol: 'system',
-    remitente_nombre: 'Sistema AlExpressVE',
-    texto: welcome,
-    created_at: serverTimestamp(),
-  });
+  if (!isStaticNoBackendHost()) {
+    try {
+      await apiFetch(`/api/support-chats/${encodeURIComponent(chatId)}/system-message`, {
+        method: 'POST',
+        body: JSON.stringify({ event: 'admin_joined', actorName: admin.name }),
+      });
+    } catch {
+      // Non-blocking system notice; chat state already updated.
+    }
+  }
   void sendNotification({
     targetUid: ownerUid,
     targetRole: 'comprador',
@@ -7667,16 +7673,6 @@ export async function closeSupportChat(payload: {
     payload.closedBy === 'admin'
       ? `Chat cerrado por ${payload.actorName}. La IA de ayuda se reactivó.`
       : `Chat cerrado por ${payload.actorName}.`;
-  await addDoc(collection(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId, COLLECTIONS.SUPPORT_MESSAGES), {
-    chat_id: payload.chatId,
-    owner_uid: payload.ownerUid,
-    vendedor_uid: payload.ownerUid,
-    remitente_uid: user.uid,
-    remitente_rol: 'system',
-    remitente_nombre: 'Sistema AlExpressVE',
-    texto: closingText,
-    created_at: serverTimestamp(),
-  });
   await updateDoc(doc(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId), {
     estado: 'closed',
     ia_desconectada: false,
@@ -7685,6 +7681,20 @@ export async function closeSupportChat(payload: {
     ultimo_mensaje: closingText,
     updated_at: serverTimestamp(),
   });
+  if (!isStaticNoBackendHost()) {
+    try {
+      await apiFetch(`/api/support-chats/${encodeURIComponent(payload.chatId)}/system-message`, {
+        method: 'POST',
+        body: JSON.stringify({
+          event: 'chat_closed',
+          closedBy: payload.closedBy,
+          actorName: payload.actorName,
+        }),
+      });
+    } catch {
+      // Non-blocking system notice; chat already closed.
+    }
+  }
   if (payload.closedBy === 'admin') {
     void sendNotification({
       targetUid: payload.ownerUid,
@@ -9597,15 +9607,16 @@ export async function openOrGetPinRecoveryRequest(payload: {
       15000
     );
 
-    await addDoc(collection(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, reqRef.id, COLLECTIONS.PIN_RECOVERY_MESSAGES), {
-      request_id: reqRef.id,
-      owner_uid: user.uid,
-      remitente_uid: user.uid,
-      remitente_rol: 'system',
-      remitente_nombre: 'Sistema AlExpressVE',
-      texto: welcomeText,
-      created_at: serverTimestamp(),
-    });
+    if (!isStaticNoBackendHost()) {
+      try {
+        await apiFetch(`/api/pin-recovery/${encodeURIComponent(reqRef.id)}/system-message`, {
+          method: 'POST',
+          body: JSON.stringify({ event: 'request_opened' }),
+        });
+      } catch {
+        // Non-blocking system notice; request document already created.
+      }
+    }
 
     void notifyAdminsBroadcast({
       eventKey: 'soporte_tickets',
@@ -9822,23 +9833,16 @@ export async function adminSetPinRecoveryCodes(payload: {
       updated_at: serverTimestamp(),
     });
 
-    await addDoc(
-      collection(
-        db,
-        COLLECTIONS.PIN_RECOVERY_REQUESTS,
-        payload.requestId,
-        COLLECTIONS.PIN_RECOVERY_MESSAGES
-      ),
-      {
-        request_id: payload.requestId,
-        owner_uid: payload.ownerUid,
-        remitente_uid: user.uid,
-        remitente_rol: 'system',
-        remitente_nombre: 'Sistema AlExpressVE',
-        texto: noticeText,
-        created_at: serverTimestamp(),
+    if (!isStaticNoBackendHost()) {
+      try {
+        await apiFetch(`/api/pin-recovery/${encodeURIComponent(payload.requestId)}/system-message`, {
+          method: 'POST',
+          body: JSON.stringify({ event: 'codes_configured', actorName: payload.adminName }),
+        });
+      } catch {
+        // Non-blocking system notice; codes already configured.
       }
-    );
+    }
 
     void sendNotification({
       targetUid: payload.ownerUid,
@@ -9903,19 +9907,6 @@ export async function verifyPinRecoveryCodesAndClose(payload: {
     'Códigos de Número (WhatsApp) y Correo verificados correctamente. Chat cerrado automáticamente para crear tu nuevo PIN de 6 dígitos.';
 
   try {
-    await addDoc(
-      collection(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, request.id, COLLECTIONS.PIN_RECOVERY_MESSAGES),
-      {
-        request_id: request.id,
-        owner_uid: request.ownerUid,
-        remitente_uid: user.uid,
-        remitente_rol: 'system',
-        remitente_nombre: 'Sistema AlExpressVE',
-        texto: closedMsg,
-        created_at: serverTimestamp(),
-      }
-    );
-
     await updateDoc(doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, request.id), {
       estado: 'verificado_cerrado',
       verificado_at: nowIso,
@@ -9923,6 +9914,16 @@ export async function verifyPinRecoveryCodesAndClose(payload: {
       ultimo_mensaje: closedMsg.slice(0, 380),
       updated_at: serverTimestamp(),
     });
+    if (!isStaticNoBackendHost()) {
+      try {
+        await apiFetch(`/api/pin-recovery/${encodeURIComponent(request.id)}/system-message`, {
+          method: 'POST',
+          body: JSON.stringify({ event: 'codes_verified_closed' }),
+        });
+      } catch {
+        // Non-blocking system notice; request already verified and closed.
+      }
+    }
     return true;
   } catch (err) {
     if (isPermissionDenied(err)) {
@@ -9946,24 +9947,22 @@ export async function adminClosePinRecoveryRequest(
   const nowIso = new Date().toISOString();
   const closedMsg = `Chat de recuperación PIN cerrado por ${adminName}.`;
   try {
-    await addDoc(
-      collection(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, requestId, COLLECTIONS.PIN_RECOVERY_MESSAGES),
-      {
-        request_id: requestId,
-        owner_uid: ownerUid,
-        remitente_uid: user.uid,
-        remitente_rol: 'system',
-        remitente_nombre: 'Sistema AlExpressVE',
-        texto: closedMsg,
-        created_at: serverTimestamp(),
-      }
-    );
     await updateDoc(doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, requestId), {
       estado: 'cerrado_admin',
       cerrado_at: nowIso,
       ultimo_mensaje: closedMsg,
       updated_at: serverTimestamp(),
     });
+    if (!isStaticNoBackendHost()) {
+      try {
+        await apiFetch(`/api/pin-recovery/${encodeURIComponent(requestId)}/system-message`, {
+          method: 'POST',
+          body: JSON.stringify({ event: 'closed_admin', actorName: adminName }),
+        });
+      } catch {
+        // Non-blocking system notice; request already closed.
+      }
+    }
   } catch (err) {
     if (isPermissionDenied(err)) {
       handleFirestoreError(

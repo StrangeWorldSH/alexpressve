@@ -1451,3 +1451,430 @@ test('verified default admin can bind up to seven console devices, but not eight
     updated_at: serverTimestamp(),
   }));
 });
+
+test('soporte_chats/mensajes strictly enforces sender roles and forbids system from every client (buyer, merchant, admin)', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const nowTs = Timestamp.now();
+    await setDoc(doc(db, 'comercios_alexpress', 'merchant_role_test'), {
+      vendedor_uid: 'merchant_role_test',
+      nombre_tienda: 'Tienda Test',
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+    await setDoc(doc(db, 'soporte_chats', 'sup_buyer_chat'), {
+      user_uid: 'buyer_role_test',
+      vendedor_uid: '',
+      user_rol: 'comprador',
+      estado: 'waiting_admin',
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+    await setDoc(doc(db, 'soporte_chats', 'sup_merchant_chat'), {
+      user_uid: 'merchant_role_test',
+      vendedor_uid: 'merchant_role_test',
+      user_rol: 'vendedor',
+      estado: 'waiting_admin',
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+  });
+
+  const buyer = testEnv.authenticatedContext('buyer_role_test').firestore();
+  const merchant = testEnv.authenticatedContext('merchant_role_test').firestore();
+  const admin = testEnv.authenticatedContext('admin_role_test', { admin: true, email_verified: true }).firestore();
+
+  // 1. Comprador -> mensaje soporte como system: DENEGADO
+  await assertFails(
+    setDoc(doc(buyer, 'soporte_chats', 'sup_buyer_chat', 'mensajes', 'm_b_sys'), {
+      remitente_uid: 'buyer_role_test',
+      remitente_rol: 'system',
+      remitente_nombre: 'Sistema AlExpressVE',
+      texto: 'Falso mensaje de sistema',
+      created_at: serverTimestamp(),
+    })
+  );
+  // Extra: Comprador -> spoof merchant role: DENEGADO
+  await assertFails(
+    setDoc(doc(buyer, 'soporte_chats', 'sup_buyer_chat', 'mensajes', 'm_b_merch'), {
+      remitente_uid: 'buyer_role_test',
+      remitente_rol: 'merchant',
+      remitente_nombre: 'Tienda Falsa',
+      texto: 'Me hago pasar por vendedor',
+      created_at: serverTimestamp(),
+    })
+  );
+  // Extra: Comprador -> forge vendedor_uid al crear soporte_chats: DENEGADO
+  await assertFails(
+    setDoc(doc(buyer, 'soporte_chats', 'sup_buyer_spoof_vendor'), {
+      user_uid: 'buyer_role_test',
+      vendedor_uid: 'buyer_role_test',
+      user_rol: 'vendedor',
+      estado: 'waiting_admin',
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+  // Extra: Comprador -> update ultimo_remitente_rol a system sin tocar timestamp de cliente: DENEGADO
+  await assertFails(
+    updateDoc(doc(buyer, 'soporte_chats', 'sup_buyer_chat'), {
+      ultimo_mensaje: 'Falso sistema',
+      ultimo_remitente_rol: 'system',
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // 2. Vendedor -> mensaje soporte como system: DENEGADO
+  await assertFails(
+    setDoc(doc(merchant, 'soporte_chats', 'sup_merchant_chat', 'mensajes', 'm_m_sys'), {
+      remitente_uid: 'merchant_role_test',
+      remitente_rol: 'system',
+      remitente_nombre: 'Sistema AlExpressVE',
+      texto: 'Falso sistema vendedor',
+      created_at: serverTimestamp(),
+    })
+  );
+  // Extra: Vendedor -> spoof comprador role: DENEGADO
+  await assertFails(
+    setDoc(doc(merchant, 'soporte_chats', 'sup_merchant_chat', 'mensajes', 'm_m_buyer'), {
+      remitente_uid: 'merchant_role_test',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador Falso',
+      texto: 'Me hago pasar por comprador',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // 3. Administrador -> mensaje soporte como system: DENEGADO
+  await assertFails(
+    setDoc(doc(admin, 'soporte_chats', 'sup_buyer_chat', 'mensajes', 'm_a_sys'), {
+      remitente_uid: 'admin_role_test',
+      remitente_rol: 'system',
+      remitente_nombre: 'Sistema AlExpressVE',
+      texto: 'Falso sistema desde cliente admin',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // 4. Comprador -> mensaje soporte legítimo (comprador): PERMITIDO
+  await assertSucceeds(
+    setDoc(doc(buyer, 'soporte_chats', 'sup_buyer_chat', 'mensajes', 'm_b_ok'), {
+      chat_id: 'sup_buyer_chat',
+      owner_uid: 'buyer_role_test',
+      vendedor_uid: '',
+      remitente_uid: 'buyer_role_test',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador Legit',
+      texto: 'Consulta legítima de comprador',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // 5. Vendedor -> mensaje soporte legítimo (merchant): PERMITIDO
+  await assertSucceeds(
+    setDoc(doc(merchant, 'soporte_chats', 'sup_merchant_chat', 'mensajes', 'm_m_ok'), {
+      chat_id: 'sup_merchant_chat',
+      owner_uid: 'merchant_role_test',
+      vendedor_uid: 'merchant_role_test',
+      remitente_uid: 'merchant_role_test',
+      remitente_rol: 'merchant',
+      remitente_nombre: 'Tienda Legit',
+      texto: 'Consulta legítima de vendedor',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // 6. Administrador -> mensaje soporte legítimo (admin): PERMITIDO
+  await assertSucceeds(
+    setDoc(doc(admin, 'soporte_chats', 'sup_buyer_chat', 'mensajes', 'm_a_ok'), {
+      chat_id: 'sup_buyer_chat',
+      owner_uid: 'buyer_role_test',
+      vendedor_uid: '',
+      remitente_uid: 'admin_role_test',
+      remitente_rol: 'admin',
+      remitente_nombre: 'Soporte Admin',
+      texto: 'Respuesta legítima de administración',
+      created_at: serverTimestamp(),
+    })
+  );
+});
+
+test('notificaciones_alexpress blocks ADMIN_BROADCAST, spoofed admin notifications, injected fields, and unverified cross-user targets', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await setDoc(doc(db, 'subpedidos_alexpress', 'sub_notif_1'), {
+      comprador_uid: 'buyer_notif',
+      vendedor_uid: 'merchant_notif',
+      estado: 'En camino',
+    });
+  });
+
+  const user = testEnv.authenticatedContext('buyer_notif').firestore();
+  const admin = testEnv.authenticatedContext('admin_notif', { admin: true, email_verified: true }).firestore();
+
+  // 7. Usuario -> crear ADMIN_BROADCAST: DENEGADO
+  await assertFails(
+    setDoc(doc(user, 'notificaciones_alexpress', 'n_broadcast_spoof'), {
+      target_uid: 'ADMIN_BROADCAST',
+      target_rol: 'admin',
+      evento: 'soporte_tickets',
+      titulo: 'Alerta falsa',
+      mensaje: 'Intento de broadcast desde cliente',
+      modulo: 'admin',
+      referencia_id: 'ref_1',
+      remitente_uid: 'buyer_notif',
+      leida: false,
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // 8. Usuario -> fabricar notificaciones administrativas o eventos sensibles: DENEGADO
+  await assertFails(
+    setDoc(doc(user, 'notificaciones_alexpress', 'n_admin_spoof'), {
+      target_uid: 'buyer_notif',
+      target_rol: 'comprador',
+      evento: 'pago_verificado_rechazado',
+      titulo: 'Pago aprobado falsamente',
+      mensaje: 'Tu pago fue aprobado',
+      modulo: 'compradores',
+      remitente_uid: 'buyer_notif',
+      leida: false,
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(user, 'notificaciones_alexpress', 'n_phish_other'), {
+      target_uid: 'victim_uid',
+      target_rol: 'comprador',
+      evento: 'pedido_confirmado',
+      titulo: 'Phishing sin pedido',
+      mensaje: 'Haz clic en este enlace',
+      modulo: 'compradores',
+      referencia_id: 'fake_sub',
+      remitente_uid: 'buyer_notif',
+      leida: false,
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    setDoc(doc(user, 'notificaciones_alexpress', 'n_extra_field'), {
+      target_uid: 'buyer_notif',
+      target_rol: 'comprador',
+      evento: 'pago_recibido',
+      titulo: 'Con campo extra',
+      mensaje: 'Inyección de campo',
+      es_oficial: true,
+      leida: false,
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // Legítimo: contraparte real de subpedido y notificación propia
+  await assertSucceeds(
+    setDoc(doc(user, 'notificaciones_alexpress', 'n_order_ok'), {
+      target_uid: 'merchant_notif',
+      target_rol: 'vendedor',
+      evento: 'pedido_cancelado',
+      titulo: 'Pedido cancelado',
+      mensaje: 'El comprador canceló su pedido.',
+      modulo: 'comercios',
+      referencia_id: 'sub_notif_1',
+      remitente_uid: 'buyer_notif',
+      leida: false,
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertSucceeds(
+    setDoc(doc(admin, 'notificaciones_alexpress', 'n_admin_ok'), {
+      target_uid: 'buyer_notif',
+      target_rol: 'comprador',
+      evento: 'pago_verificado_rechazado',
+      titulo: 'Pago verificado',
+      mensaje: 'Administración verificó tu pago.',
+      modulo: 'compradores',
+      referencia_id: 'sub_notif_1',
+      remitente_uid: 'admin_notif',
+      leida: false,
+      created_at: serverTimestamp(),
+    })
+  );
+});
+
+test('seguridad_pin_recuperacion/mensajes forbids system from owner and admin clients, while allowing legitimate usuario/admin messages', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const nowTs = Timestamp.now();
+    await setDoc(doc(db, 'seguridad_pin_recuperacion', 'pin_req_1'), {
+      owner_uid: 'pin_owner',
+      owner_nombre: 'Usuario PIN',
+      owner_email: 'pin@example.com',
+      owner_telefono: '04121234567',
+      owner_rol: 'comprador',
+      estado: 'en_chat',
+      codigos_configurados: false,
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+  });
+
+  const owner = testEnv.authenticatedContext('pin_owner').firestore();
+  const admin = testEnv.authenticatedContext('pin_admin', { admin: true, email_verified: true }).firestore();
+
+  // 9. Usuario -> mensaje recuperación PIN como system: DENEGADO
+  await assertFails(
+    setDoc(doc(owner, 'seguridad_pin_recuperacion', 'pin_req_1', 'mensajes', 'pm_u_sys'), {
+      request_id: 'pin_req_1',
+      owner_uid: 'pin_owner',
+      remitente_uid: 'pin_owner',
+      remitente_rol: 'system',
+      remitente_nombre: 'Sistema AlExpressVE',
+      texto: 'Falso mensaje de sistema PIN',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // 10. Administrador -> mensaje recuperación PIN como system: DENEGADO
+  await assertFails(
+    setDoc(doc(admin, 'seguridad_pin_recuperacion', 'pin_req_1', 'mensajes', 'pm_a_sys'), {
+      request_id: 'pin_req_1',
+      owner_uid: 'pin_owner',
+      remitente_uid: 'pin_admin',
+      remitente_rol: 'system',
+      remitente_nombre: 'Sistema AlExpressVE',
+      texto: 'Falso sistema desde cliente admin',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // 11. Propietario -> mensaje recuperación PIN legítimo (usuario): PERMITIDO
+  await assertSucceeds(
+    setDoc(doc(owner, 'seguridad_pin_recuperacion', 'pin_req_1', 'mensajes', 'pm_u_ok'), {
+      request_id: 'pin_req_1',
+      owner_uid: 'pin_owner',
+      remitente_uid: 'pin_owner',
+      remitente_rol: 'usuario',
+      remitente_nombre: 'Usuario PIN',
+      texto: 'Ya envié mis datos por correo.',
+      created_at: serverTimestamp(),
+    })
+  );
+
+  // 12. Administrador -> mensaje recuperación PIN legítimo (admin): PERMITIDO
+  await assertSucceeds(
+    setDoc(doc(admin, 'seguridad_pin_recuperacion', 'pin_req_1', 'mensajes', 'pm_a_ok'), {
+      request_id: 'pin_req_1',
+      owner_uid: 'pin_owner',
+      remitente_uid: 'pin_admin',
+      remitente_rol: 'admin',
+      remitente_nombre: 'Admin Soporte',
+      texto: 'Verificaremos tus códigos ahora.',
+      created_at: serverTimestamp(),
+    })
+  );
+});
+
+test('Red-Team isolation: private user data, roles/privileges, payments/payouts/refunds, and audit logs are strictly protected', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const nowTs = Timestamp.now();
+    await setDoc(doc(db, 'compradores_alexpress', 'victim_buyer'), {
+      uid: 'victim_buyer',
+      nombre: 'Victima',
+      email: 'victima@example.com',
+      telefono: '04120000000',
+      suspendido: false,
+      kyc_verificado: false,
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+    await setDoc(doc(db, 'seguridad_pin_usuarios', 'victim_buyer'), {
+      owner_uid: 'victim_buyer',
+      pin_hash: 'a'.repeat(64),
+      pin_salt: 'b'.repeat(32),
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+    await setDoc(doc(db, 'liquidaciones_tiendas', 'liq_1'), {
+      vendedor_uid: 'merchant_1',
+      nombre_tienda: 'Tienda 1',
+      subpedidos_ids: ['s1'],
+      neto_tienda_usd: 100,
+      estado: 'pendiente',
+      created_at: nowTs,
+      updated_at: nowTs,
+    });
+    await setDoc(doc(db, 'audit_logs', 'log_1'), {
+      accion: 'ADMIN_LOGIN',
+      actor_uid: 'admin_1',
+      created_at: nowTs,
+    });
+  });
+
+  const attacker = testEnv.authenticatedContext('attacker_uid').firestore();
+
+  // 13. Usuario -> acceder a info privada de otro usuario: DENEGADO
+  await assertFails(getDoc(doc(attacker, 'compradores_alexpress', 'victim_buyer')));
+  await assertFails(getDoc(doc(attacker, 'seguridad_pin_usuarios', 'victim_buyer')));
+
+  // 14. Usuario -> modificar roles/privilegios: DENEGADO
+  await assertFails(
+    setDoc(doc(attacker, 'admins_alexpress', 'attacker_uid'), {
+      uid: 'attacker_uid',
+      email: 'attacker@example.com',
+      role: 'super_admin',
+      activo: true,
+    })
+  );
+  await assertFails(
+    setDoc(doc(attacker, 'administradores', 'attacker_uid'), {
+      admin_uid: 'attacker_uid',
+      admin_email: 'attacker@example.com',
+      max_dispositivos: 7,
+      dispositivos_autorizados: [],
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    })
+  );
+
+  // 15. Usuario -> alterar pagos, comisiones, transferencias o reservas de comprobante: DENEGADO
+  await assertFails(
+    updateDoc(doc(attacker, 'liquidaciones_tiendas', 'liq_1'), {
+      neto_tienda_usd: 999999,
+      estado: 'pagado',
+    })
+  );
+  await assertFails(
+    setDoc(doc(attacker, 'referencias_pago_usadas', 'ref_hash_1'), {
+      reference: '123456',
+    })
+  );
+  await assertFails(
+    setDoc(doc(attacker, 'comprobantes_pago_usados', 'proof_hash_1'), {
+      url: 'https://example.com/fake.png',
+    })
+  );
+
+  // 16. Usuario -> modificar o crear auditorías: DENEGADO
+  await assertFails(
+    setDoc(doc(attacker, 'audit_logs', 'fake_log'), {
+      accion: 'FAKE',
+      actor_uid: 'attacker_uid',
+      created_at: serverTimestamp(),
+    })
+  );
+  await assertFails(
+    updateDoc(doc(attacker, 'audit_logs', 'log_1'), {
+      accion: 'TAMPERED',
+    })
+  );
+  await assertFails(deleteDoc(doc(attacker, 'audit_logs', 'log_1')));
+});
+
