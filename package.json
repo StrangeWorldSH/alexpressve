@@ -14,7 +14,7 @@
     "clean": "node -e \"const fs=require('fs'); for(const p of ['dist','server.js']) fs.rmSync(p,{recursive:true,force:true});\"",
     "lint": "tsc --noEmit",
     "lint:rules": "eslint --no-ignore firestore.rules",
-    "test": "tsx --test tests/domain.test.ts tests/network-recovery.test.ts tests/app-updates.test.ts",
+    "test": "tsx --test tests/domain.test.ts tests/network-recovery.test.ts tests/app-updates.test.ts tests/chunk-recovery.test.ts",
     "test:security": "tsx --test tests/admin-devices-access.test.ts tests/moderation-system.test.ts tests/adaptive-ai-cleanup-cart.test.ts tests/security-transactions.test.ts tests/turnstile-seniat-fiscal.test.ts tests/audit-security-e2e.test.ts tests/geo-ssrf-hardening.test.ts tests/phase2-despensa-identity-nogeo.test.ts tests/auto-cleanup-platform-rif.test.ts",
     "test:emulator": "tsx --test tests/firebase-emulator/firestore.rules.test.ts && tsx --test tests/firebase-emulator/storage.rules.test.ts",
     "verify:dist": "node scripts/verify-dist-safety.mjs",
