@@ -27,8 +27,12 @@ function hasActiveUserInput(): boolean {
 
 function isSafeToReload(): boolean {
   if (document.visibilityState !== 'visible' || hasActiveUserInput()) return false;
-  const lastActivity = Number(sessionStorage.getItem(LAST_ACTIVITY_KEY) || 0);
-  return Date.now() - lastActivity >= MIN_IDLE_BEFORE_RELOAD_MS;
+  try {
+    const lastActivity = Number(sessionStorage.getItem(LAST_ACTIVITY_KEY) || 0);
+    return Date.now() - lastActivity >= MIN_IDLE_BEFORE_RELOAD_MS;
+  } catch {
+    return false;
+  }
 }
 
 export function startAppUpdateMonitor(): void {
