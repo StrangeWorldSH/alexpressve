@@ -1797,6 +1797,8 @@ export async function executeAdminResolveModerationAppealTransaction(
       respuesta_admin: cleanResp,
       revisado_por_uid: params.actorUid,
       revisado_por_nombre: params.actorEmail.slice(0, 120),
+      resolved_at: FieldValue.serverTimestamp(),
+      resolved_at_ms: Date.now(),
       updated_at: FieldValue.serverTimestamp(),
     });
 

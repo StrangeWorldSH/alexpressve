@@ -975,6 +975,7 @@ service cloud.firestore {
           'estado', 'codigos_configurados', 'codigo_salt', 'codigo_numero_hash',
           'codigo_correo_hash', 'codigos_configurados_por_uid', 'codigos_configurados_por_nombre',
           'codigos_configurados_at', 'verificado_at', 'cerrado_at', 'ultimo_mensaje',
+          'resolved_at', 'resolved_at_ms',
           'created_at', 'updated_at'
         ])
         && isValidId(data.owner_uid)
@@ -993,6 +994,8 @@ service cloud.firestore {
         && (!('verificado_at' in data) || (data.verificado_at is string && data.verificado_at.size() <= 60))
         && (!('cerrado_at' in data) || (data.cerrado_at is string && data.cerrado_at.size() <= 60))
         && (!('ultimo_mensaje' in data) || (data.ultimo_mensaje is string && data.ultimo_mensaje.size() <= 400))
+        && (!('resolved_at' in data) || data.resolved_at == null || data.resolved_at is timestamp)
+        && (!('resolved_at_ms' in data) || data.resolved_at_ms == null || data.resolved_at_ms is int)
         && data.created_at is timestamp
         && data.updated_at is timestamp;
     }
@@ -1097,7 +1100,8 @@ service cloud.firestore {
 
     // 0b. Platform Configuration (public safe config + restricted admin payment security vault)
     match /configuracion_alexpress/{configId} {
-      allow get: if configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'ia_local', 'aviso_global']
+      // plataforma_legal & limpieza_automatica are STRICTLY backend Admin SDK write-only.
+      allow get: if configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'plataforma_legal', 'ia_local', 'aviso_global']
         || (isSignedIn() && configId == 'soporte_estado')
         || isAdmin();
       allow list: if isAdmin();
@@ -1118,6 +1122,11 @@ service cloud.firestore {
         )
       );
       allow delete: if false;
+
+      match /versiones/{versionId} {
+        allow get, list: if configId == 'plataforma_legal' && isAdmin();
+        allow create, update, delete: if false;
+      }
     }
 
     // AI provider configuration metadata. Secret API keys stay in backend secrets, never in Firestore.
@@ -2198,6 +2207,11 @@ service cloud.firestore {
     }
 
     match /limpieza_archivos_pendientes/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /limpieza_automatica_ejecuciones/{runId} {
       allow get, list: if isAdmin();
       allow create, update, delete: if false;
     }

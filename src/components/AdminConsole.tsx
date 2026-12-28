@@ -170,6 +170,8 @@ import { ApiKeysSettingsPanel } from './ApiKeysSettingsPanel';
 import { AdminModerationPanel, type ModerationSubTab } from './AdminModerationPanel';
 import { AdminAdaptiveAiPanel } from './AdminAdaptiveAiPanel';
 import { AdminFiscalPanel } from './FiscalPanels';
+import { AdminAutoCleanupPanel } from './AdminAutoCleanupPanel';
+import { AdminPlatformRifPanel } from './AdminPlatformRifPanel';
 import { LocalAiConsolePanel } from './LocalAiConsolePanel';
 import { PaymentSettingsPanel } from './PaymentSettingsPanel';
 import { VerificationBadge } from './VerificationBadge';
@@ -208,6 +210,8 @@ type AdminSection =
   | 'notificaciones'
   | 'pin'
   | 'fiscal'
+  | 'rif_plataforma'
+  | 'limpieza_auto'
   | 'configuracion';
 
 export const AdminConsole: React.FC<AdminConsoleProps> = ({
@@ -750,6 +754,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'notificaciones', label: '15. Notificaciones', icon: <Bell className="w-4 h-4 shrink-0" /> },
     { id: 'pin', label: '16. PIN', icon: <KeyRound className="w-4 h-4 shrink-0" />, badge: pendingPinRecoveriesCount },
     { id: 'fiscal', label: '16b. Gestión fiscal', icon: <FileText className="w-4 h-4 shrink-0" /> },
+    { id: 'rif_plataforma', label: '16c. RIF de plataforma', icon: <FileText className="w-4 h-4 shrink-0" /> },
+    { id: 'limpieza_auto', label: '16d. Limpieza automática', icon: <Trash2 className="w-4 h-4 shrink-0" /> },
     { id: 'configuracion', label: '17. Config y Auditoría', icon: <Settings className="w-4 h-4 shrink-0" /> },
   ];
 
@@ -4296,6 +4302,16 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                   : ''
               }
             />
+          )}
+
+          {/* 16c. RIF DE PLATAFORMA Y VERSIONADO LEGAL */}
+          {section === 'rif_plataforma' && (
+            <AdminPlatformRifPanel adminRole={adminRole} onNotify={showToast} />
+          )}
+
+          {/* 16d. LIMPIEZA AUTOMÁTICA CONFIGURABLE */}
+          {section === 'limpieza_auto' && (
+            <AdminAutoCleanupPanel adminRole={adminRole} onNotify={showToast} />
           )}
 
           {/* 17. CONFIGURACIÓN, TASA BCV, ROLES ADMIN, AUDITORÍA Y ARCHIVO LEGAL */}

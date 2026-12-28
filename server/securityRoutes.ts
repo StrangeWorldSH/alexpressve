@@ -3781,6 +3781,8 @@ export async function executeAdminReviewAccountRequestTransaction(
       revisado_por_uid: params.actorUid,
       revisado_por_nombre: actorLabel,
       motivo_rechazo: params.decision === 'rejected' ? cleanReason : '',
+      resolved_at: FieldValue.serverTimestamp(),
+      resolved_at_ms: Date.now(),
       updated_at: FieldValue.serverTimestamp(),
     });
 
@@ -5475,6 +5477,13 @@ export function registerPhase2SecurityRoutes(deps: {
         texto: systemText.slice(0, 2000),
         created_at: FieldValue.serverTimestamp(),
       });
+      if ((event === 'codes_verified_closed' || event === 'closed_admin') && !reqData.resolved_at_ms) {
+        await reqRef.update({
+          resolved_at: FieldValue.serverTimestamp(),
+          resolved_at_ms: Date.now(),
+          updated_at: FieldValue.serverTimestamp(),
+        }).catch(() => undefined);
+      }
       res.json({ ok: true, id: msgRef.id, text: systemText });
     } catch (err) {
       const e = err as HttpStatusError;

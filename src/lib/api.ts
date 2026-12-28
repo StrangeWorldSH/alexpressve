@@ -8129,12 +8129,22 @@ export async function adminUpdateTicketStatus(
   status: TicketStatus,
   admin: { uid: string; name: string }
 ): Promise<void> {
-  await updateDoc(doc(db, COLLECTIONS.TICKETS, ticket.id), {
-    estado: status,
-    admin_uid: admin.uid,
-    admin_nombre: admin.name,
-    updated_at: serverTimestamp(),
-  });
+  if (!isStaticNoBackendHost()) {
+    await apiFetch(`/api/admin/support/tickets/${encodeURIComponent(ticket.id)}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    });
+  } else {
+    const isResolved = status === 'cerrado';
+    await updateDoc(doc(db, COLLECTIONS.TICKETS, ticket.id), {
+      estado: status,
+      admin_uid: admin.uid,
+      admin_nombre: admin.name,
+      resolved_at: isResolved ? serverTimestamp() : null,
+      ...(isResolved ? {} : { resolved_at_ms: null }),
+      updated_at: serverTimestamp(),
+    });
+  }
   void sendNotification({
     targetUid: ticket.ownerUid,
     targetRole: ticket.ownerRole,
@@ -10237,21 +10247,26 @@ export async function adminClosePinRecoveryRequest(
   const nowIso = new Date().toISOString();
   const closedMsg = `Chat de recuperación PIN cerrado por ${adminName}.`;
   try {
-    await updateDoc(doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, requestId), {
-      estado: 'cerrado_admin',
-      cerrado_at: nowIso,
-      ultimo_mensaje: closedMsg,
-      updated_at: serverTimestamp(),
-    });
     if (!isStaticNoBackendHost()) {
+      await apiFetch(`/api/admin/pin-recovery/${encodeURIComponent(requestId)}/status`, {
+        method: 'POST',
+        body: JSON.stringify({ status: 'cerrado_admin' }),
+      });
       try {
         await apiFetch(`/api/pin-recovery/${encodeURIComponent(requestId)}/system-message`, {
           method: 'POST',
           body: JSON.stringify({ event: 'closed_admin', actorName: adminName }),
         });
       } catch {
-        // Non-blocking system notice; request already closed.
+        // Non-blocking system notice; request already closed on server.
       }
+    } else {
+      await updateDoc(doc(db, COLLECTIONS.PIN_RECOVERY_REQUESTS, requestId), {
+        estado: 'cerrado_admin',
+        cerrado_at: nowIso,
+        ultimo_mensaje: closedMsg,
+        updated_at: serverTimestamp(),
+      });
     }
   } catch (err) {
     if (isPermissionDenied(err)) {

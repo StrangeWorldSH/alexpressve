@@ -61,6 +61,7 @@ import {
   type GeminiModerationCallResult,
 } from './server/moderationEngine.ts';
 import { registerModerationRoutes } from './server/moderationService.ts';
+import { registerPlatformAdminRoutes, startAutoCleanupScheduler } from './server/platformAdminRoutes.ts';
 import {
   AdaptiveKnowledgeManager,
   FirestoreKnowledgeRepository,
@@ -8224,6 +8225,9 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     fetchExchangeRate,
   });
 
+  // Configurable auto-cleanup, server-side ticket/PIN resolution timestamps, and platform RIF/versioning
+  registerPlatformAdminRoutes(app);
+
   // Intelligent moderation routes (chats, infractions, 30-day sanctions, product moderation, appeals)
   registerModerationRoutes(app, {
     ensureAdminSdk: (res: Response) => {
@@ -8867,6 +8871,13 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       console.log('[startup] Programador automático de limpieza de chats inactivos (>7 días) activado (cada 6h).');
     } else {
       console.log('[startup] Limpieza automática de chats inactivos en modo seguro (ENABLE_CHAT_CLEANUP_SCHEDULER!=true; solo vista previa/dry-run).');
+    }
+
+    // Configurable automatic cleanup scheduler (AI conversations, resolved tickets, resolved security requests).
+    // Respects Firestore `configuracion_alexpress/limpieza_automatica.globalEnabled` at runtime.
+    if (process.env.DISABLE_AUTO_CLEANUP_SCHEDULER !== 'true' && isFirebaseAdminReady(adminState) && adminState.db) {
+      startAutoCleanupScheduler(adminState.db);
+      console.log('[startup] Programador centralizado de limpieza automática activado (cada 60 min; controlado desde Admin Console).');
     }
   });
 }
