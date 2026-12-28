@@ -1304,7 +1304,6 @@ export interface AdminChatSummary {
   merchantUid: string;
   storeSlug: string;
   storeName: string;
-  lastMessagePreview: string;
   lastSenderRole: string;
   unreadBuyer: number;
   unreadMerchant: number;

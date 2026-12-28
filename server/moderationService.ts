@@ -41,7 +41,7 @@ export const MODERATION_COLLECTIONS = {
   AUDIT_LOGS: 'audit_logs',
 } as const;
 
-const OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED = new Set([
+export const OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED = new Set([
   'OW4vJvAiEIhCycMJUrwOIO1KWP62',
   'nLLDUkOjrpSQbDPUzpr6yjG1f0B2',
 ]);
@@ -657,7 +657,10 @@ export async function executeSendModeratedChatMessage(
         { merge: true }
       );
 
-      if (nextCount >= CHAT_INFRACTION_SANCTION_THRESHOLD) {
+      if (
+        nextCount >= CHAT_INFRACTION_SANCTION_THRESHOLD &&
+        !OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED.has(params.callerUid)
+      ) {
         sanctionApplied = true;
         const startIso = new Date(nowMs).toISOString();
         const endMs = nowMs + MESSAGING_SANCTION_DURATION_MS;
@@ -1051,7 +1054,10 @@ export async function executeAdminReviewHeldMessageTransaction(
         },
         { merge: true }
       );
-      if (nextCount >= CHAT_INFRACTION_SANCTION_THRESHOLD) {
+      if (
+        nextCount >= CHAT_INFRACTION_SANCTION_THRESHOLD &&
+        !OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED.has(senderUid)
+      ) {
         sanctionApplied = true;
         const startIso = new Date(nowMs).toISOString();
         const endMs = nowMs + MESSAGING_SANCTION_DURATION_MS;
@@ -1451,6 +1457,15 @@ export async function executeAdminResolveChatReportTransaction(
     const reporterRole: 'comprador' | 'vendedor' =
       rd.reportante_rol === 'vendedor' ? 'vendedor' : 'comprador';
 
+    if (
+      params.decision === 'resolved' &&
+      reportedUid &&
+      (wantsPermanent || wantsDays > 0) &&
+      OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED.has(reportedUid)
+    ) {
+      throw httpError('Los superadministradores permanentes no pueden ser restringidos.', 403);
+    }
+
     tx.update(ref, {
       estado: params.decision,
       respuesta_admin: cleanResp,
@@ -1488,8 +1503,7 @@ export async function executeAdminResolveChatReportTransaction(
   if (
     params.decision === 'resolved' &&
     result.reportedUid &&
-    (wantsPermanent || wantsDays > 0) &&
-    !OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED.has(result.reportedUid)
+    (wantsPermanent || wantsDays > 0)
   ) {
     await executeAdminApplyMessagingRestrictionTransaction(db, {
       targetUid: result.reportedUid,
@@ -1565,6 +1579,127 @@ export async function executeAdminSendChatSystemMessageTransaction(
 
     return { ok: true, messageId: msgRef.id };
   });
+}
+
+export interface AdminChatMetadata {
+  id: string;
+  buyerUid: string;
+  buyerName: string;
+  merchantUid: string;
+  storeSlug: string;
+  storeName: string;
+  lastSenderRole: string;
+  unreadBuyer: number;
+  unreadMerchant: number;
+  underInvestigation: boolean;
+  updatedAt: string;
+  createdAt: string;
+}
+
+function toAdminChatMetadata(id: string, x: Record<string, unknown>): AdminChatMetadata {
+  return {
+    id,
+    buyerUid: String(x.comprador_uid || ''),
+    buyerName: String(x.comprador_nombre || 'Comprador'),
+    merchantUid: String(x.vendedor_uid || ''),
+    storeSlug: String(x.slug_tienda || ''),
+    storeName: String(x.nombre_tienda || 'Tienda'),
+    lastSenderRole: String(x.ultimo_remitente_rol || ''),
+    unreadBuyer: Math.max(0, Number(x.no_leidos_comprador || 0)),
+    unreadMerchant: Math.max(0, Number(x.no_leidos_comercio || 0)),
+    underInvestigation: Boolean(x.bajo_investigacion),
+    updatedAt: toIsoSafe(x.updated_at),
+    createdAt: toIsoSafe(x.created_at),
+  };
+}
+
+export async function executeAdminListChats(
+  db: Firestore,
+  queryText = ''
+): Promise<{ chats: AdminChatMetadata[] }> {
+  const q = String(queryText || '').trim().toLowerCase();
+  const snap = await db.collection(MODERATION_COLLECTIONS.STORE_CHATS).limit(150).get();
+  let chats = snap.docs
+    .map((d) => toAdminChatMetadata(d.id, (d.data() || {}) as Record<string, unknown>))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+  if (q) {
+    chats = chats.filter((c) =>
+      [c.id, c.buyerUid, c.buyerName, c.merchantUid, c.storeSlug, c.storeName]
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    );
+  }
+  return { chats: chats.slice(0, 100) };
+}
+
+export async function executeAdminInspectChat(
+  db: Firestore,
+  params: {
+    chatId: string;
+    reasonCategory: string;
+    reason: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+) {
+  const chatId = String(params.chatId || '').trim();
+  if (!parseStoreChatId(chatId)) {
+    throw httpError('Identificador de conversación inválido.', 400);
+  }
+  const reasonCategory = String(params.reasonCategory || '').trim();
+  const reason = String(params.reason || '').trim().slice(0, 400);
+  if (!ALLOWED_INSPECT_CATEGORIES.has(reasonCategory)) {
+    throw httpError('Selecciona una categoría de revisión válida.', 400);
+  }
+  if (reason.length < 8) {
+    throw httpError('Indica el motivo legítimo de inspección (mínimo 8 caracteres).', 400);
+  }
+
+  const chatRef = db.collection(MODERATION_COLLECTIONS.STORE_CHATS).doc(chatId);
+  const [chatSnap, msgsSnap] = await Promise.all([
+    chatRef.get(),
+    chatRef.collection(MODERATION_COLLECTIONS.STORE_CHAT_MESSAGES).limit(200).get(),
+  ]);
+  if (!chatSnap.exists) {
+    throw httpError('Conversación no encontrada.', 404);
+  }
+
+  const chat = toAdminChatMetadata(chatSnap.id, (chatSnap.data() || {}) as Record<string, unknown>);
+  const messages = msgsSnap.docs
+    .map((d) => {
+      const m = d.data() || {};
+      return {
+        id: d.id,
+        chatId,
+        senderUid: String(m.remitente_uid || ''),
+        senderRole: String(m.remitente_rol || 'comprador'),
+        senderName: String(m.remitente_nombre || ''),
+        text: String(m.texto || ''),
+        createdAt: toIsoSafe(m.created_at),
+      };
+    })
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+  await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
+    actor_uid: params.actorUid,
+    actor_name: params.actorEmail || 'Administración',
+    actor_role: params.actorRole,
+    action: 'CHAT_INSPECTED_BY_ADMIN',
+    target_type: 'mensajes_tiendas',
+    target_id: chatId,
+    details: `[${reasonCategory}] ${reason}`,
+    created_at: FieldValue.serverTimestamp(),
+  });
+
+  return {
+    chat,
+    messages,
+    auditReasonCategory: reasonCategory,
+    auditReason: reason,
+  };
 }
 
 export async function executeSubmitModerationAppealTransaction(
@@ -2026,127 +2161,40 @@ export function registerModerationRoutes(
     }
   });
 
-  // 5b) Admin list & search chats (metadata only for privacy)
+  // 5b) Admin list & search chats (metadata only — no message preview or content)
   app.get('/api/admin/moderation/chats', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
-    const q = String(req.query.q || '').trim().toLowerCase();
+    const q = String(req.query.q || '').trim();
     try {
-      const snap = await db.collection(MODERATION_COLLECTIONS.STORE_CHATS).limit(150).get();
-      let chats = snap.docs
-        .map((d) => {
-          const x = d.data() || {};
-          return {
-            id: d.id,
-            buyerUid: String(x.comprador_uid || ''),
-            buyerName: String(x.comprador_nombre || 'Comprador'),
-            merchantUid: String(x.vendedor_uid || ''),
-            storeSlug: String(x.slug_tienda || ''),
-            storeName: String(x.nombre_tienda || 'Tienda'),
-            lastMessagePreview: String(x.ultimo_mensaje || ''),
-            lastSenderRole: String(x.ultimo_remitente_rol || ''),
-            unreadBuyer: Math.max(0, Number(x.no_leidos_comprador || 0)),
-            unreadMerchant: Math.max(0, Number(x.no_leidos_comercio || 0)),
-            underInvestigation: Boolean(x.bajo_investigacion),
-            updatedAt: toIsoSafe(x.updated_at),
-            createdAt: toIsoSafe(x.created_at),
-          };
-        })
-        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-
-      if (q) {
-        chats = chats.filter((c) =>
-          [c.id, c.buyerUid, c.buyerName, c.merchantUid, c.storeSlug, c.storeName]
-            .join(' ')
-            .toLowerCase()
-            .includes(q)
-        );
-      }
-      res.json({ chats: chats.slice(0, 100) });
+      const result = await executeAdminListChats(db, q);
+      res.json(result);
     } catch {
       res.status(500).json({ error: 'No se pudo cargar la lista de conversaciones.' });
     }
   });
 
-  // 5c) Admin audited chat inspection (requires legitimate reason, logs to audit_logs)
+  // 5c) Admin audited chat inspection (requires legitimate reason & category, logs to audit_logs)
   app.post('/api/admin/moderation/chats/:chatId/inspect', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
-    const chatId = String(req.params.chatId || '').trim();
-    if (!parseStoreChatId(chatId)) {
-      res.status(400).json({ error: 'Identificador de conversación inválido.' });
-      return;
-    }
-    const reasonCategory = String(req.body?.reasonCategory || '').trim();
-    const reason = String(req.body?.reason || '').trim().slice(0, 400);
-    if (!ALLOWED_INSPECT_CATEGORIES.has(reasonCategory)) {
-      res.status(400).json({ error: 'Selecciona una categoría de revisión válida.' });
-      return;
-    }
-    if (reason.length < 8) {
-      res.status(400).json({ error: 'Indica el motivo legítimo de inspección (mínimo 8 caracteres).' });
-      return;
-    }
     try {
       const actorRole = await resolveActorRole(db, req);
-      const chatRef = db.collection(MODERATION_COLLECTIONS.STORE_CHATS).doc(chatId);
-      const [chatSnap, msgsSnap] = await Promise.all([
-        chatRef.get(),
-        chatRef.collection(MODERATION_COLLECTIONS.STORE_CHAT_MESSAGES).limit(200).get(),
-      ]);
-      if (!chatSnap.exists) {
-        res.status(404).json({ error: 'Conversación no encontrada.' });
+      const outcome = await executeAdminInspectChat(db, {
+        chatId: String(req.params.chatId || ''),
+        reasonCategory: typeof req.body?.reasonCategory === 'string' ? req.body.reasonCategory : '',
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole,
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      if (e.status && e.status >= 400 && e.status < 500) {
+        res.status(e.status).json({ error: e.message });
         return;
       }
-      const x = chatSnap.data() || {};
-      const chat = {
-        id: chatSnap.id,
-        buyerUid: String(x.comprador_uid || ''),
-        buyerName: String(x.comprador_nombre || 'Comprador'),
-        merchantUid: String(x.vendedor_uid || ''),
-        storeSlug: String(x.slug_tienda || ''),
-        storeName: String(x.nombre_tienda || 'Tienda'),
-        lastMessagePreview: String(x.ultimo_mensaje || ''),
-        lastSenderRole: String(x.ultimo_remitente_rol || ''),
-        unreadBuyer: Math.max(0, Number(x.no_leidos_comprador || 0)),
-        unreadMerchant: Math.max(0, Number(x.no_leidos_comercio || 0)),
-        underInvestigation: Boolean(x.bajo_investigacion),
-        updatedAt: toIsoSafe(x.updated_at),
-        createdAt: toIsoSafe(x.created_at),
-      };
-      const messages = msgsSnap.docs
-        .map((d) => {
-          const m = d.data() || {};
-          return {
-            id: d.id,
-            chatId,
-            senderUid: String(m.remitente_uid || ''),
-            senderRole: String(m.remitente_rol || 'comprador'),
-            senderName: String(m.remitente_nombre || ''),
-            text: String(m.texto || ''),
-            createdAt: toIsoSafe(m.created_at),
-          };
-        })
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-
-      await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
-        actor_uid: req.uid!,
-        actor_name: req.claims?.email || 'Administración',
-        actor_role: actorRole,
-        action: 'CHAT_INSPECTED_BY_ADMIN',
-        target_type: 'mensajes_tiendas',
-        target_id: chatId,
-        details: `[${reasonCategory}] ${reason}`,
-        created_at: FieldValue.serverTimestamp(),
-      });
-
-      res.json({
-        chat,
-        messages,
-        auditReasonCategory: reasonCategory,
-        auditReason: reason,
-      });
-    } catch {
       res.status(500).json({ error: 'No se pudo inspeccionar la conversación.' });
     }
   });

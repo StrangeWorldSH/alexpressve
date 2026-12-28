@@ -202,7 +202,6 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({
         merchantUid: '',
         storeSlug: '',
         storeName: 'Tienda',
-        lastMessagePreview: '',
         lastSenderRole: '',
         unreadBuyer: 0,
         unreadMerchant: 0,

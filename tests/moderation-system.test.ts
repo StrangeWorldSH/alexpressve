@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   ModerationCoordinator,
   buildSanitizedChatModerationPrompt,
@@ -13,8 +14,11 @@ import {
   CHAT_INFRACTION_SANCTION_THRESHOLD,
   MESSAGING_SANCTION_DURATION_MS,
   MODERATION_COLLECTIONS,
+  OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED,
   executeAdminApplyMessagingRestrictionTransaction,
+  executeAdminInspectChat,
   executeAdminLiftMessagingSanctionTransaction,
+  executeAdminListChats,
   executeAdminResolveChatReportTransaction,
   executeAdminResolveModerationAppealTransaction,
   executeAdminReviewHeldMessageTransaction,
@@ -64,6 +68,12 @@ class MockCollectionRef {
   doc(id?: string): MockDocRef {
     const docId = id || `auto_${++this.db.seq}`;
     return new MockDocRef(this.db, `${this.path}/${docId}`);
+  }
+
+  async add(data: DocData): Promise<MockDocRef> {
+    const ref = this.doc();
+    this.db.store.set(ref.path, structuredClone(data));
+    return ref;
   }
 
   orderBy(_field: string, _dir?: 'asc' | 'desc') {
@@ -1005,4 +1015,189 @@ test('ModerationCoordinator preserves exact Gemini (gemini-3.5-flash-lite) and G
     text: 'Sí, tenemos stock en color azul.',
   });
   assert.equal(groqOut.model, 'openai/gpt-oss-20b');
+});
+
+test('Admin chat listing hides message content, inspection requires reason+category and audits access', async () => {
+  const db = new MockFirestore();
+  seedChatParticipants(db);
+  const coord = new ModerationCoordinator({ hasGeminiKeys: () => false });
+  const secretPhrase = 'DATO_CONFIDENCIAL_NO_LISTAR_9911';
+
+  await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: `Hola, este contenido es privado: ${secretPhrase}`,
+    idempotencyKey: 'idem_privacy_list_01',
+  });
+
+  // 1) Listing returns metadata ONLY (no lastMessagePreview, no message text)
+  const listed = await executeAdminListChats(db as never);
+  assert.equal(listed.chats.length, 1);
+  const item = listed.chats[0] as unknown as Record<string, unknown>;
+  assert.equal('lastMessagePreview' in item, false);
+  assert.equal('ultimo_mensaje' in item, false);
+  assert.equal(JSON.stringify(listed).includes(secretPhrase), false);
+  assert.equal(item.buyerUid, 'buyer_01');
+  assert.equal(item.merchantUid, 'merch_01');
+  assert.equal(item.storeName, 'Bodega Central');
+
+  // 2) Searching by message content MUST NOT match
+  const searchBySecret = await executeAdminListChats(db as never, secretPhrase);
+  assert.equal(searchBySecret.chats.length, 0);
+
+  // 3) Inspection without valid category is rejected and writes NO audit log
+  await assert.rejects(
+    () =>
+      executeAdminInspectChat(db as never, {
+        chatId: 'buyer_01__merch_01',
+        reasonCategory: 'invalid_category',
+        reason: 'Revisión legítima de denuncia reportada.',
+        actorUid: 'admin_01',
+        actorEmail: 'admin@alexpressve.com',
+        actorRole: 'admin',
+      }),
+    /categoría/i
+  );
+
+  // 4) Inspection without valid reason (< 8 chars) is rejected and writes NO audit log
+  await assert.rejects(
+    () =>
+      executeAdminInspectChat(db as never, {
+        chatId: 'buyer_01__merch_01',
+        reasonCategory: 'moderation',
+        reason: 'corto',
+        actorUid: 'admin_01',
+        actorEmail: 'admin@alexpressve.com',
+        actorRole: 'admin',
+      }),
+    /motivo/i
+  );
+
+  const auditBefore = Array.from(db.store.entries()).filter(
+    ([k, v]) =>
+      k.startsWith(`${MODERATION_COLLECTIONS.AUDIT_LOGS}/`) &&
+      v.action === 'CHAT_INSPECTED_BY_ADMIN'
+  );
+  assert.equal(auditBefore.length, 0);
+
+  // 5) Authorized inspection returns messages (no lastMessagePreview) and writes audit entry
+  const inspected = await executeAdminInspectChat(db as never, {
+    chatId: 'buyer_01__merch_01',
+    reasonCategory: 'report_investigation',
+    reason: 'Investigación de denuncia #REP-102 por reporte de usuario.',
+    actorUid: 'admin_01',
+    actorEmail: 'admin@alexpressve.com',
+    actorRole: 'admin',
+  });
+  assert.equal('lastMessagePreview' in (inspected.chat as unknown as Record<string, unknown>), false);
+  assert.equal(inspected.messages.length, 1);
+  assert.equal(inspected.messages[0].text.includes(secretPhrase), true);
+
+  const auditAfter = Array.from(db.store.entries()).filter(
+    ([k, v]) =>
+      k.startsWith(`${MODERATION_COLLECTIONS.AUDIT_LOGS}/`) &&
+      v.action === 'CHAT_INSPECTED_BY_ADMIN'
+  );
+  assert.equal(auditAfter.length, 1);
+  const auditDoc = auditAfter[0][1];
+  assert.equal(auditDoc.actor_uid, 'admin_01');
+  assert.equal(auditDoc.actor_name, 'admin@alexpressve.com');
+  assert.equal(auditDoc.actor_role, 'admin');
+  assert.equal(auditDoc.target_type, 'mensajes_tiendas');
+  assert.equal(auditDoc.target_id, 'buyer_01__merch_01');
+  assert.equal(String(auditDoc.details).includes('[report_investigation]'), true);
+  assert.equal(String(auditDoc.details).includes('REP-102'), true);
+  assert.ok(auditDoc.created_at);
+
+  // 6) Static contract: admin chat listing route & AdminChatSummary type do not expose lastMessagePreview
+  const modServiceCode = fs.readFileSync('server/moderationService.ts', 'utf8');
+  assert.equal(modServiceCode.includes('lastMessagePreview'), false);
+  const typesCode = fs.readFileSync('src/types.ts', 'utf8');
+  const summaryMatch = typesCode.match(/export interface AdminChatSummary \{[\s\S]*?\}/);
+  assert.ok(summaryMatch);
+  assert.equal(summaryMatch[0].includes('lastMessagePreview'), false);
+});
+
+test('Ordinary admins cannot sanction official super admins via any path, and UIDs match across layers', async () => {
+  const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
+  const uidBlockMatch = apiCode.match(/export const OFFICIAL_SUPER_ADMIN_UIDS = Object\.freeze\(\[([\s\S]*?)\]/);
+  assert.ok(uidBlockMatch);
+  const frontendUids = Array.from(uidBlockMatch[1].matchAll(/'([^']+)'/g)).map((m) => m[1]);
+  const backendUids = Array.from(OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED);
+  assert.deepEqual([...frontendUids].sort(), [...backendUids].sort());
+
+  const [superUid1, superUid2] = backendUids;
+  const db = new MockFirestore();
+  seedChatParticipants(db, superUid1, 'merch_01');
+  seedChatParticipants(db, 'buyer_01', superUid2);
+
+  // A) Direct manual restriction by ordinary admin -> 403
+  for (const protectedUid of backendUids) {
+    await assert.rejects(
+      () =>
+        executeAdminApplyMessagingRestrictionTransaction(db as never, {
+          targetUid: protectedUid,
+          durationDays: 1,
+          permanent: false,
+          reason: 'Intento no autorizado de restringir a superadmin.',
+          actorUid: 'ordinary_admin',
+          actorEmail: 'mod@alexpressve.com',
+          actorRole: 'admin',
+        }),
+      /superadministradores permanentes/i
+    );
+  }
+
+  // B) Report resolution attempting to restrict an official super admin -> 403 (report stays pending)
+  const reportRef = `${MODERATION_COLLECTIONS.CHAT_REPORTS}/rep_prot_01`;
+  db.seed(reportRef, {
+    chat_id: `buyer_01__${superUid2}`,
+    reportante_uid: 'buyer_01',
+    reportante_rol: 'comprador',
+    reportado_uid: superUid2,
+    estado: 'pending_review',
+  });
+  await assert.rejects(
+    () =>
+      executeAdminResolveChatReportTransaction(db as never, {
+        reportId: 'rep_prot_01',
+        decision: 'resolved',
+        response: 'Intento de sanción mediante resolución de denuncia.',
+        restrictReportedDays: 7,
+        actorUid: 'ordinary_admin',
+        actorEmail: 'mod@alexpressve.com',
+        actorRole: 'admin',
+      }),
+    /superadministradores permanentes/i
+  );
+  assert.equal(db.store.get(reportRef)?.estado, 'pending_review');
+  assert.equal(db.store.get(`${MODERATION_COLLECTIONS.MESSAGING_SANCTIONS}/${superUid2}`), undefined);
+
+  // C) Held-message rejection hitting 5th infraction cannot sanction an official super admin
+  db.seed(`${MODERATION_COLLECTIONS.CHAT_INFRACTION_COUNTERS}/${superUid1}__merch_01__${superUid1}`, {
+    chat_id: `${superUid1}__merch_01`,
+    usuario_uid: superUid1,
+    total_confirmadas: 4,
+  });
+  db.seed(`${MODERATION_COLLECTIONS.HELD_MESSAGES}/held_prot_01`, {
+    chat_id: `${superUid1}__merch_01`,
+    comprador_uid: superUid1,
+    vendedor_uid: 'merch_01',
+    remitente_uid: superUid1,
+    remitente_rol: 'comprador',
+    remitente_nombre: 'Super Admin',
+    texto: 'Mensaje retenido de prueba',
+    estado: 'pending_review',
+  });
+  const rev = await executeAdminReviewHeldMessageTransaction(db as never, {
+    heldId: 'held_prot_01',
+    decision: 'rejected',
+    reason: 'Rechazo administrativo de prueba',
+    confirmInfraction: true,
+    actorUid: 'ordinary_admin',
+    actorEmail: 'mod@alexpressve.com',
+    actorRole: 'admin',
+  });
+  assert.equal(rev.sanctionApplied, false);
+  assert.equal(db.store.get(`${MODERATION_COLLECTIONS.MESSAGING_SANCTIONS}/${superUid1}`), undefined);
 });
