@@ -13,11 +13,15 @@ import {
   CHAT_INFRACTION_SANCTION_THRESHOLD,
   MESSAGING_SANCTION_DURATION_MS,
   MODERATION_COLLECTIONS,
+  executeAdminApplyMessagingRestrictionTransaction,
   executeAdminLiftMessagingSanctionTransaction,
+  executeAdminResolveChatReportTransaction,
   executeAdminResolveModerationAppealTransaction,
   executeAdminReviewHeldMessageTransaction,
+  executeAdminSendChatSystemMessageTransaction,
   executeApplyProductModerationTransaction,
   executeSendModeratedChatMessage,
+  executeSubmitChatReportTransaction,
   executeSubmitModerationAppealTransaction,
 } from '../server/moderationService.ts';
 
@@ -161,7 +165,7 @@ test('Product moderation: Gemini primary approves legitimate product and rejects
   const approveCoord = new ModerationCoordinator({
     hasGeminiKeys: () => true,
     callGeminiProduct: async () => ({
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-3.5-flash-lite',
       rawText: JSON.stringify({
         decision: 'approved',
         confidence: 0.96,
@@ -186,7 +190,7 @@ test('Product moderation: Gemini primary approves legitimate product and rejects
   const rejectCoord = new ModerationCoordinator({
     hasGeminiKeys: () => true,
     callGeminiProduct: async () => ({
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-3.5-flash-lite',
       rawText: JSON.stringify({
         decision: 'rejected',
         confidence: 0.98,
@@ -224,7 +228,7 @@ test('Product moderation: Gemini failover to local engine and automatic circuit-
         throw new Error('GEMINI_429: quota exceeded');
       }
       return {
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-3.5-flash-lite',
         rawText: JSON.stringify({
           decision: 'approved',
           confidence: 0.95,
@@ -278,7 +282,7 @@ test('Product moderation: invalid JSON from Gemini fails over to local engine', 
   const coord = new ModerationCoordinator({
     hasGeminiKeys: () => true,
     callGeminiProduct: async () => ({
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-3.5-flash-lite',
       rawText: 'NOT_VALID_JSON{{{',
     }),
   });
@@ -505,7 +509,7 @@ test('Chat moderation: Gemini failure -> local fallback -> recovery, and double 
       calls += 1;
       if (failMode === 'fail') throw new Error('GEMINI_503: unavailable');
       return {
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-3.5-flash-lite',
         rawText: JSON.stringify({
           decision: 'approved',
           infractionConfirmed: false,
@@ -694,7 +698,7 @@ test('Admin held-message review, appeal resolution, and sanction lift work atomi
   const coord = new ModerationCoordinator({
     hasGeminiKeys: () => true,
     callGeminiChat: async () => ({
-      model: 'gemini-4-hydrogen',
+      model: 'gemini-3.5-flash-lite',
       rawText: JSON.stringify({
         decision: 'pending_review',
         infractionConfirmed: false,
@@ -774,4 +778,231 @@ test('Admin held-message review, appeal resolution, and sanction lift work atomi
     actorRole: 'admin',
   });
   assert.equal(lifted.activa, false);
+  const histDocs = Array.from(db.store.entries()).filter(([k]) =>
+    k.startsWith(`${MODERATION_COLLECTIONS.RESTRICTION_HISTORY}/`)
+  );
+  assert.equal(histDocs.length >= 1, true);
+});
+
+test('Managed chat reports: participant allowed, non-participant rejected, admin role limits enforced on resolve', async () => {
+  const db = new MockFirestore();
+  seedChatParticipants(db);
+  const coord = new ModerationCoordinator({ hasGeminiKeys: () => false });
+
+  await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: 'Hola, quiero consultar por el producto publicado.',
+    idempotencyKey: 'idem_report_seed_01',
+  });
+
+  // Non-participant cannot report
+  await assert.rejects(
+    () =>
+      executeSubmitChatReportTransaction(db as never, {
+        chatId: 'buyer_01__merch_01',
+        callerUid: 'intruder_99',
+        reasonCategory: 'harassment',
+        description: 'Intento de denuncia externa sin ser parte del chat.',
+      }),
+    /participante/i
+  );
+
+  // Participant submits report
+  const rep = await executeSubmitChatReportTransaction(db as never, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    reasonCategory: 'scam',
+    description: 'El usuario intentó solicitar pagos fuera del sistema.',
+  });
+  assert.equal(rep.ok, true);
+  assert.equal(rep.status, 'pending_review');
+  assert.ok(db.store.get(`${MODERATION_COLLECTIONS.CHAT_REPORTS}/${rep.reportId}`));
+  assert.equal(db.store.get('mensajes_tiendas/buyer_01__merch_01')?.bajo_investigacion, true);
+
+  // Ordinary admin cannot apply > 30 day restriction
+  await assert.rejects(
+    () =>
+      executeAdminResolveChatReportTransaction(db as never, {
+        reportId: rep.reportId,
+        decision: 'resolved',
+        response: 'Sanción prolongada de prueba',
+        restrictReportedDays: 45,
+        actorUid: 'admin_01',
+        actorEmail: 'admin@alexpressve.com',
+        actorRole: 'admin',
+      }),
+    /30 día/i
+  );
+
+  // Ordinary admin cannot apply permanent restriction
+  await assert.rejects(
+    () =>
+      executeAdminResolveChatReportTransaction(db as never, {
+        reportId: rep.reportId,
+        decision: 'resolved',
+        response: 'Intento de sanción permanente',
+        restrictPermanent: true,
+        actorUid: 'admin_01',
+        actorEmail: 'admin@alexpressve.com',
+        actorRole: 'admin',
+      }),
+    /superadministrador/i
+  );
+
+  // Super admin can resolve with permanent restriction
+  const resolved = await executeAdminResolveChatReportTransaction(db as never, {
+    reportId: rep.reportId,
+    decision: 'resolved',
+    response: 'Evidencia confirmada de intento de fraude.',
+    restrictPermanent: true,
+    actorUid: 'OW4vJvAiEIhCycMJUrwOIO1KWP62',
+    actorEmail: 'carlosescalonash@gmail.com',
+    actorRole: 'super_admin',
+  });
+  assert.equal(resolved.sanctionApplied, true);
+  const sanc = db.store.get(`${MODERATION_COLLECTIONS.MESSAGING_SANCTIONS}/merch_01`)!;
+  assert.equal(sanc.activa, true);
+  assert.equal(sanc.permanente, true);
+});
+
+test('Admin messaging restrictions protect official super admins, log immutable history, and block permanently restricted users', async () => {
+  const db = new MockFirestore();
+  seedChatParticipants(db);
+  const coord = new ModerationCoordinator({ hasGeminiKeys: () => false });
+
+  // Official super admin UIDs cannot be restricted
+  for (const protectedUid of ['OW4vJvAiEIhCycMJUrwOIO1KWP62', 'nLLDUkOjrpSQbDPUzpr6yjG1f0B2']) {
+    await assert.rejects(
+      () =>
+        executeAdminApplyMessagingRestrictionTransaction(db as never, {
+          targetUid: protectedUid,
+          durationDays: 1,
+          permanent: false,
+          reason: 'Prueba de protección de superadministradores oficiales.',
+          actorUid: 'admin_01',
+          actorEmail: 'admin@alexpressve.com',
+          actorRole: 'super_admin',
+        }),
+      /superadministradores permanentes/i
+    );
+  }
+
+  // Ordinary admin restricts buyer for 7 days
+  const r7 = await executeAdminApplyMessagingRestrictionTransaction(db as never, {
+    targetUid: 'buyer_01',
+    durationDays: 7,
+    permanent: false,
+    reason: 'Lenguaje inapropiado reiterado en chat interno.',
+    actorUid: 'admin_01',
+    actorEmail: 'admin@alexpressve.com',
+    actorRole: 'admin',
+  });
+  assert.equal(r7.activa, true);
+  assert.equal(r7.permanent, false);
+
+  // Super admin escalates to permanent
+  const rPerm = await executeAdminApplyMessagingRestrictionTransaction(db as never, {
+    targetUid: 'buyer_01',
+    durationDays: 0,
+    permanent: true,
+    reason: 'Reincidencia grave de fraude comprobado.',
+    actorUid: 'OW4vJvAiEIhCycMJUrwOIO1KWP62',
+    actorEmail: 'carlosescalonash@gmail.com',
+    actorRole: 'super_admin',
+  });
+  assert.equal(rPerm.permanent, true);
+
+  const histEntries = Array.from(db.store.entries()).filter(([k]) =>
+    k.startsWith(`${MODERATION_COLLECTIONS.RESTRICTION_HISTORY}/`)
+  );
+  assert.equal(histEntries.length, 2);
+
+  // Permanently restricted user is blocked from sending messages
+  const blocked = await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: 'Hola, ¿hay stock disponible?',
+    idempotencyKey: 'idem_perm_blocked_01',
+  });
+  assert.equal(blocked.status, 'sanctioned');
+  assert.equal(blocked.ok, false);
+});
+
+test('Admin system messages write official system role, bump unread counters, and record audit logs', async () => {
+  const db = new MockFirestore();
+  seedChatParticipants(db);
+  const coord = new ModerationCoordinator({ hasGeminiKeys: () => false });
+
+  await executeSendModeratedChatMessage(db as never, coord, {
+    chatId: 'buyer_01__merch_01',
+    callerUid: 'buyer_01',
+    text: 'Hola, consulta inicial sobre envío.',
+    idempotencyKey: 'idem_sysmsg_seed_01',
+  });
+
+  const before = db.store.get('mensajes_tiendas/buyer_01__merch_01')!;
+  const beforeBuyerUnread = Number(before.no_leidos_comprador || 0);
+  const beforeMerchUnread = Number(before.no_leidos_comercio || 0);
+
+  const sysRes = await executeAdminSendChatSystemMessageTransaction(db as never, {
+    chatId: 'buyer_01__merch_01',
+    text: 'Aviso oficial: recuerda mantener todos los pagos dentro de AlExpressVE.',
+    reason: 'Recordatorio preventivo de seguridad',
+    actorUid: 'OW4vJvAiEIhCycMJUrwOIO1KWP62',
+    actorEmail: 'carlosescalonash@gmail.com',
+    actorRole: 'super_admin',
+  });
+  assert.equal(sysRes.ok, true);
+  assert.ok(sysRes.messageId);
+
+  const savedMsg = db.store.get(`mensajes_tiendas/buyer_01__merch_01/mensajes/${sysRes.messageId}`)!;
+  assert.equal(savedMsg.remitente_rol, 'system');
+  assert.equal(savedMsg.remitente_uid, 'system');
+  assert.equal(savedMsg.origen_admin_uid, 'OW4vJvAiEIhCycMJUrwOIO1KWP62');
+
+  const after = db.store.get('mensajes_tiendas/buyer_01__merch_01')!;
+  assert.equal(Number(after.no_leidos_comprador), beforeBuyerUnread + 1);
+  assert.equal(Number(after.no_leidos_comercio), beforeMerchUnread + 1);
+});
+
+test('ModerationCoordinator preserves exact Gemini (gemini-3.5-flash-lite) and Groq (openai/gpt-oss-20b) model identifiers', async () => {
+  const geminiCoord = new ModerationCoordinator({
+    hasGeminiKeys: () => true,
+    callGeminiChat: async () => ({
+      model: 'gemini-3.5-flash-lite',
+      rawText: JSON.stringify({
+        decision: 'approved',
+        infractionConfirmed: false,
+        confidence: 0.92,
+        reason: 'Consulta válida.',
+        suggestions: [],
+      }),
+    }),
+  });
+  const gemOut = await geminiCoord.moderateChatMessage({
+    senderRole: 'comprador',
+    text: '¿Tienen talla M disponible?',
+  });
+  assert.equal(gemOut.provider, 'gemini');
+  assert.equal(gemOut.model, 'gemini-3.5-flash-lite');
+
+  const groqCoord = new ModerationCoordinator({
+    hasGeminiKeys: () => true,
+    callGeminiChat: async () => ({
+      model: 'openai/gpt-oss-20b',
+      rawText: JSON.stringify({
+        decision: 'approved',
+        infractionConfirmed: false,
+        confidence: 0.9,
+        reason: 'Evaluado con modelo Groq.',
+        suggestions: [],
+      }),
+    }),
+  });
+  const groqOut = await groqCoord.moderateChatMessage({
+    senderRole: 'vendedor',
+    text: 'Sí, tenemos stock en color azul.',
+  });
+  assert.equal(groqOut.model, 'openai/gpt-oss-20b');
 });

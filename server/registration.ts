@@ -238,7 +238,6 @@ export interface RegistrationAuthAdapter {
   }): Promise<{ uid: string }>;
   deleteUser(uid: string): Promise<void>;
   getUser?(uid: string): Promise<{ uid: string } | null>;
-  setCustomUserClaims?(uid: string, claims: Record<string, unknown>): Promise<void>;
 }
 
 export interface BaseSignupInput {

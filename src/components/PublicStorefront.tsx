@@ -7,7 +7,6 @@ import {
   Globe2,
   Loader2,
   MapPin,
-  MessageCircle,
   MessageSquare,
   Package,
   ShieldCheck,
@@ -44,7 +43,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [store, setStore] = useState<PublicStorePreview | null>(null);
   const [merchantId, setMerchantId] = useState('');
-  const [merchantPhone, setMerchantPhone] = useState('');
   const [reviews, setReviews] = useState<VerifiedReview[]>([]);
   const [categoryFilter, setCategoryFilter] = useState('Todas');
   const [failedImgs, setFailedImgs] = useState<Record<string, boolean>>({});
@@ -64,7 +62,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
         }
         setStore(res.preview);
         setMerchantId(res.merchantId);
-        setMerchantPhone(res.phone);
       })
       .catch((err) => {
         if (active) {
@@ -98,15 +95,6 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
   }, [store, categoryFilter]);
 
   const resolveImg = (url: string) => resolveProductImageSrc(url);
-
-  const whatsappHref = (product?: Product) => {
-    const cleanDigits = merchantPhone.replace(/\D/g, '');
-    if (!cleanDigits) return '#';
-    const text = product
-      ? `Hola ${store?.storeName || ''}, vi "${product.name}" en AlExpressVE.`
-      : `Hola ${store?.storeName || ''}, visité tu tienda en AlExpressVE.`;
-    return `https://wa.me/${cleanDigits}?text=${encodeURIComponent(text)}`;
-  };
 
   const storeDeliveryOk = useMemo(
     () => Boolean(store && isStoreDeliveryAvailable(store.deliveryEnabled, store.deliveryConfig)),
@@ -340,17 +328,14 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                   Ver ubicación de la tienda
                   <ExternalLink className="w-3 h-3 text-amber-700" />
                 </a>
-                {merchantPhone && (
-                  <a
-                    href={whatsappHref()}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-xs font-bold text-white whitespace-nowrap"
-                  >
-                    <MessageCircle className="w-3.5 h-3.5" />
-                    WhatsApp
-                  </a>
-                )}
+                <button
+                  type="button"
+                  onClick={() => onRequireBuyerLogin(store.slug)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-xs font-extrabold text-amber-300 whitespace-nowrap cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  Chatear en AlExpressVE
+                </button>
                 <button
                   type="button"
                   disabled={downloadingPoster}
@@ -527,17 +512,15 @@ export const PublicStorefront: React.FC<PublicStorefrontProps> = ({
                             Solo ver (sin delivery)
                           </button>
                         )}
-                        {merchantPhone && (
-                          <a
-                            href={whatsappHref(p)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="py-2.5 px-3 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-bold rounded-xl inline-flex items-center justify-center shrink-0"
-                            title="Consultar por WhatsApp"
-                          >
-                            <MessageCircle className="w-4 h-4" />
-                          </a>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => onRequireBuyerLogin(store.slug)}
+                          className="py-2.5 px-3 bg-slate-950 hover:bg-slate-800 text-amber-300 text-xs font-bold rounded-xl inline-flex items-center justify-center shrink-0 cursor-pointer"
+                          title="Consultar por chat interno en AlExpressVE"
+                          aria-label={`Consultar por chat interno sobre ${p.name}`}
+                        >
+                          <MessageSquare className="w-4 h-4" />
+                        </button>
                       </div>
                     </article>
                   );

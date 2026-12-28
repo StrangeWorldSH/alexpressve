@@ -24,10 +24,6 @@ export interface AdminRevokedDeviceRecord {
 
 export type AdminDeviceLockErrorCode =
   | 'ADMIN_UNAUTHORIZED'
-  | 'ADMIN_EMAIL_UNVERIFIED'
-  | 'ADMIN_CLAIMS_OUTDATED'
-  | 'ADMIN_UID_NOT_CONFIGURED'
-  | 'ADMIN_UID_MISMATCH'
   | 'ADMIN_DEVICE_LOCKED'
   | 'ADMIN_DEVICE_REVOKED'
   | 'ADMIN_DEVICE_NOT_BOUND'

@@ -375,7 +375,10 @@ test('AI vision endpoints prioritize Groq with automatic Gemini AI fallback on s
   assert.equal(serverCode.includes('getVisionProviderOrder'), true);
   assert.equal(serverCode.includes('GEMINI_API_KEY'), true);
   assert.equal(serverCode.includes('@google/genai'), true);
-  assert.equal(serverCode.includes('gemini-4-hydrogen'), true);
+  assert.equal(serverCode.includes('gemini-3.5-flash-lite'), true);
+  assert.equal(serverCode.includes('openai/gpt-oss-20b'), true);
+  assert.equal(serverCode.includes('gemini-4-hydrogen'), false);
+  assert.equal(serverCode.includes('llama-3.3-70b-versatile'), false);
   assert.equal(serverCode.includes('SIN OBSERVACIÓN DE PANTALLA'), true);
   assert.equal(serverCode.includes('loadImageBase64ForVision(rawImageInput)'), true);
 
@@ -386,6 +389,9 @@ test('AI vision endpoints prioritize Groq with automatic Gemini AI fallback on s
 
   const apiCode = fs.readFileSync('src/lib/api.ts', 'utf8');
   assert.equal(apiCode.includes('e?.status === 503'), false);
+  assert.equal(apiCode.includes("whatsappPublic: ''"), true);
+  assert.equal(apiCode.includes('wa.me/'), false);
+  assert.equal(apiCode.includes('api.whatsapp.com'), false);
 });
 
 test('Admin up-to-7 device limit is enforced in Firestore rules, server API, App gate, and AdminConsole', () => {

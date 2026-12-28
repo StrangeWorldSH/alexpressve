@@ -29,6 +29,8 @@ export const MODERATION_COLLECTIONS = {
   CHAT_INFRACTIONS: 'infracciones_chat',
   CHAT_INFRACTION_COUNTERS: 'infracciones_chat_contadores',
   MESSAGING_SANCTIONS: 'sanciones_mensajeria',
+  RESTRICTION_HISTORY: 'sanciones_mensajeria_historial',
+  CHAT_REPORTS: 'denuncias_chat',
   CHAT_IDEMPOTENCY: 'idempotencias_chat',
   APPEALS: 'apelaciones_moderacion',
   PRODUCTS: 'productos_alexpress',
@@ -38,6 +40,27 @@ export const MODERATION_COLLECTIONS = {
   NOTIFICATIONS: 'notificaciones_alexpress',
   AUDIT_LOGS: 'audit_logs',
 } as const;
+
+const OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED = new Set([
+  'OW4vJvAiEIhCycMJUrwOIO1KWP62',
+  'nLLDUkOjrpSQbDPUzpr6yjG1f0B2',
+]);
+
+const ALLOWED_REPORT_CATEGORIES = new Set([
+  'scam',
+  'harassment',
+  'threats',
+  'spam',
+  'off_platform',
+  'inappropriate',
+  'other',
+]);
+
+const ALLOWED_INSPECT_CATEGORIES = new Set([
+  'moderation',
+  'support',
+  'report_investigation',
+]);
 
 interface HttpStatusError extends Error {
   status: number;
@@ -171,9 +194,17 @@ export interface SendModeratedChatResult {
 function isSanctionCurrentlyActive(
   sanctionData: Record<string, unknown> | undefined,
   nowMs: number
-): { active: boolean; untilIso: string | null; reason: string } {
-  if (!sanctionData) return { active: false, untilIso: null, reason: '' };
-  if (sanctionData.activa !== true) return { active: false, untilIso: null, reason: '' };
+): { active: boolean; untilIso: string | null; permanent: boolean; reason: string } {
+  if (!sanctionData) return { active: false, untilIso: null, permanent: false, reason: '' };
+  if (sanctionData.activa !== true) return { active: false, untilIso: null, permanent: false, reason: '' };
+  if (sanctionData.permanente === true) {
+    return {
+      active: true,
+      untilIso: null,
+      permanent: true,
+      reason: String(sanctionData.motivo || 'Suspensión permanente de mensajería.'),
+    };
+  }
   const endMs = Number(sanctionData.fecha_fin_ms || 0);
   if (Number.isFinite(endMs) && endMs > nowMs) {
     return {
@@ -182,10 +213,11 @@ function isSanctionCurrentlyActive(
         typeof sanctionData.fecha_fin === 'string' && sanctionData.fecha_fin
           ? sanctionData.fecha_fin
           : new Date(endMs).toISOString(),
+      permanent: false,
       reason: String(sanctionData.motivo || 'Restricción temporal de mensajería por infracciones reiteradas.'),
     };
   }
-  return { active: false, untilIso: null, reason: '' };
+  return { active: false, untilIso: null, permanent: false, reason: '' };
 }
 
 function toIsoSafe(val: unknown): string {
@@ -1117,7 +1149,421 @@ export async function executeAdminLiftMessagingSanctionTransaction(
       details: cleanReason,
     });
 
+    const histRef = db.collection(MODERATION_COLLECTIONS.RESTRICTION_HISTORY).doc();
+    tx.set(histRef, {
+      target_uid: cleanUid,
+      action: 'lifted',
+      duration_days: 0,
+      permanent: false,
+      reason: cleanReason,
+      actor_uid: params.actorUid,
+      actor_role: params.actorRole,
+      actor_name: params.actorEmail.slice(0, 120),
+      created_at: FieldValue.serverTimestamp(),
+    });
+
     return { ok: true, targetUid: cleanUid, activa: false };
+  });
+}
+
+export async function executeSubmitChatReportTransaction(
+  db: Firestore,
+  params: {
+    chatId: string;
+    callerUid: string;
+    messageId?: string;
+    reasonCategory: string;
+    description: string;
+  }
+): Promise<{ ok: boolean; reportId: string; status: string }> {
+  const parsed = parseStoreChatId(params.chatId);
+  if (!parsed) throw httpError('Identificador de conversación inválido.', 400);
+  const { buyerUid, merchantUid } = parsed;
+  if (params.callerUid !== buyerUid && params.callerUid !== merchantUid) {
+    throw httpError('No eres participante de esta conversación.', 403);
+  }
+  const reporterRole: 'comprador' | 'vendedor' =
+    params.callerUid === buyerUid ? 'comprador' : 'vendedor';
+  const reportedUid = reporterRole === 'comprador' ? merchantUid : buyerUid;
+
+  const cleanCategory = String(params.reasonCategory || '').trim().toLowerCase();
+  if (!ALLOWED_REPORT_CATEGORIES.has(cleanCategory)) {
+    throw httpError('Categoría de denuncia inválida.', 400);
+  }
+  const cleanDesc = String(params.description || '').trim().slice(0, 800);
+  if (cleanDesc.length < 8) {
+    throw httpError('Describe el motivo de la denuncia (mínimo 8 caracteres).', 400);
+  }
+  const cleanMsgId = typeof params.messageId === 'string' ? params.messageId.trim().slice(0, 128) : '';
+
+  return db.runTransaction(async (tx) => {
+    const chatRef = db.collection(MODERATION_COLLECTIONS.STORE_CHATS).doc(params.chatId);
+    const [chatSnap, buyerSnap, merchSnap] = await Promise.all([
+      tx.get(chatRef),
+      tx.get(db.collection(MODERATION_COLLECTIONS.BUYERS).doc(buyerUid)),
+      tx.get(db.collection(MODERATION_COLLECTIONS.MERCHANTS).doc(merchantUid)),
+    ]);
+    if (!chatSnap.exists) {
+      throw httpError('La conversación no existe o aún no tiene mensajes.', 404);
+    }
+    const chatData = chatSnap.data() || {};
+    const buyerName = String(chatData.comprador_nombre || buyerSnap.data()?.nombre_completo || 'Comprador');
+    const storeName = String(chatData.nombre_tienda || merchSnap.data()?.nombre_tienda || 'Tienda');
+    const reporterName = reporterRole === 'comprador' ? buyerName : storeName;
+    const reportedName = reporterRole === 'comprador' ? storeName : buyerName;
+
+    const reportRef = db.collection(MODERATION_COLLECTIONS.CHAT_REPORTS).doc();
+    tx.set(reportRef, {
+      chat_id: params.chatId,
+      mensaje_id: cleanMsgId,
+      reportante_uid: params.callerUid,
+      reportante_rol: reporterRole,
+      reportante_nombre: reporterName.slice(0, 120),
+      reportado_uid: reportedUid,
+      reportado_nombre: reportedName.slice(0, 120),
+      nombre_tienda: storeName.slice(0, 120),
+      categoria: cleanCategory,
+      descripcion: cleanDesc,
+      estado: 'pending_review',
+      respuesta_admin: '',
+      resuelto_por_uid: '',
+      resuelto_por_nombre: '',
+      created_at: FieldValue.serverTimestamp(),
+      resolved_at: null,
+    });
+
+    tx.update(chatRef, {
+      bajo_investigacion: true,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    writeModAudit(tx, db, {
+      actorUid: params.callerUid,
+      actorName: reporterName,
+      actorRole: reporterRole,
+      action: 'CHAT_REPORT_SUBMITTED',
+      targetType: 'denuncia_chat',
+      targetId: reportRef.id,
+      details: `Chat ${params.chatId} (${cleanCategory}) contra ${reportedUid}`,
+    });
+
+    writeChatNotification(tx, db, {
+      targetUid: 'admins',
+      targetRole: 'admin',
+      evento: 'denuncia_chat',
+      titulo: 'Nueva denuncia en chat interno',
+      mensaje: `${reporterName} reportó una conversación (${cleanCategory}) en ${storeName}.`,
+      linkModule: 'admin',
+      referenceId: reportRef.id,
+    });
+
+    return { ok: true, reportId: reportRef.id, status: 'pending_review' };
+  });
+}
+
+export async function executeAdminApplyMessagingRestrictionTransaction(
+  db: Firestore,
+  params: {
+    targetUid: string;
+    durationDays: number;
+    permanent: boolean;
+    reason: string;
+    sourceChatId?: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+    nowMs?: number;
+  }
+): Promise<{
+  ok: boolean;
+  targetUid: string;
+  activa: boolean;
+  permanent: boolean;
+  endDate: string;
+}> {
+  const cleanUid = String(params.targetUid || '').trim();
+  const cleanReason = String(params.reason || '').trim().slice(0, 400);
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanUid)) {
+    throw httpError('UID de usuario inválido.', 400);
+  }
+  if (OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED.has(cleanUid)) {
+    throw httpError('Los superadministradores permanentes no pueden ser restringidos.', 403);
+  }
+  if (cleanReason.length < 8) {
+    throw httpError('Indica un motivo detallado para la restricción (mínimo 8 caracteres).', 400);
+  }
+
+  const isSuperAdmin = params.actorRole === 'super_admin';
+  const wantsPermanent = Boolean(params.permanent);
+  if (wantsPermanent && !isSuperAdmin) {
+    throw httpError('Solo un superadministrador puede aplicar restricciones permanentes.', 403);
+  }
+
+  const maxDays = isSuperAdmin ? 365 : 30;
+  const rawDays = Math.floor(Number(params.durationDays || 0));
+  const durationDays = wantsPermanent ? 0 : Math.min(maxDays, Math.max(1, rawDays));
+  if (!wantsPermanent && rawDays > maxDays) {
+    throw httpError(
+      `Tu rol permite restringir hasta ${maxDays} día(s). Para sanciones mayores requiere un superadministrador.`,
+      403
+    );
+  }
+
+  const nowMs = params.nowMs ?? Date.now();
+  const endMs = wantsPermanent ? 0 : nowMs + durationDays * 24 * 60 * 60 * 1000;
+  const startIso = new Date(nowMs).toISOString();
+  const endIso = wantsPermanent ? '' : new Date(endMs).toISOString();
+
+  return db.runTransaction(async (tx) => {
+    const [buyerSnap, merchSnap] = await Promise.all([
+      tx.get(db.collection(MODERATION_COLLECTIONS.BUYERS).doc(cleanUid)),
+      tx.get(db.collection(MODERATION_COLLECTIONS.MERCHANTS).doc(cleanUid)),
+    ]);
+    const userRole: 'comprador' | 'vendedor' = merchSnap.exists ? 'vendedor' : 'comprador';
+    const userName = String(
+      merchSnap.data()?.nombre_tienda ||
+        buyerSnap.data()?.nombre_completo ||
+        cleanUid
+    ).slice(0, 120);
+
+    const sancRef = db.collection(MODERATION_COLLECTIONS.MESSAGING_SANCTIONS).doc(cleanUid);
+    tx.set(
+      sancRef,
+      {
+        usuario_uid: cleanUid,
+        usuario_rol: userRole,
+        usuario_nombre: userName,
+        activa: true,
+        permanente: wantsPermanent,
+        duracion_dias: durationDays,
+        chat_id_origen: String(params.sourceChatId || '').slice(0, 200),
+        motivo: cleanReason,
+        fecha_inicio: startIso,
+        fecha_inicio_ms: nowMs,
+        fecha_fin: endIso,
+        fecha_fin_ms: endMs,
+        aplicada_por_uid: params.actorUid,
+        aplicada_por_nombre: params.actorEmail.slice(0, 120),
+        aplicada_por_rol: params.actorRole,
+        updated_at: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    const histRef = db.collection(MODERATION_COLLECTIONS.RESTRICTION_HISTORY).doc();
+    tx.set(histRef, {
+      target_uid: cleanUid,
+      action: 'applied',
+      duration_days: durationDays,
+      permanent: wantsPermanent,
+      reason: cleanReason,
+      actor_uid: params.actorUid,
+      actor_role: params.actorRole,
+      actor_name: params.actorEmail.slice(0, 120),
+      created_at: FieldValue.serverTimestamp(),
+    });
+
+    writeModAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: params.actorEmail,
+      actorRole: params.actorRole,
+      action: wantsPermanent ? 'MESSAGING_SANCTION_PERMANENT' : 'MESSAGING_SANCTION_APPLIED',
+      targetType: 'sancion_mensajeria',
+      targetId: cleanUid,
+      details: wantsPermanent
+        ? `Suspensión permanente de mensajería. Motivo: ${cleanReason}`
+        : `Restricción por ${durationDays} día(s). Motivo: ${cleanReason}`,
+    });
+
+    writeChatNotification(tx, db, {
+      targetUid: cleanUid,
+      targetRole: userRole,
+      evento: 'sancion_mensajeria',
+      titulo: wantsPermanent
+        ? 'Mensajería suspendida permanentemente'
+        : `Mensajería restringida por ${durationDays} día(s)`,
+      mensaje: cleanReason,
+      linkModule: userRole === 'vendedor' ? 'merchant' : 'marketplace',
+      referenceId: cleanUid,
+    });
+
+    return {
+      ok: true,
+      targetUid: cleanUid,
+      activa: true,
+      permanent: wantsPermanent,
+      endDate: endIso,
+    };
+  });
+}
+
+export async function executeAdminResolveChatReportTransaction(
+  db: Firestore,
+  params: {
+    reportId: string;
+    decision: 'resolved' | 'dismissed' | 'escalated';
+    response: string;
+    restrictReportedDays?: number;
+    restrictPermanent?: boolean;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+    nowMs?: number;
+  }
+): Promise<{ ok: boolean; reportId: string; status: string; sanctionApplied: boolean }> {
+  const cleanId = String(params.reportId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(cleanId)) {
+    throw httpError('Identificador de denuncia inválido.', 400);
+  }
+  if (
+    params.decision !== 'resolved' &&
+    params.decision !== 'dismissed' &&
+    params.decision !== 'escalated'
+  ) {
+    throw httpError('Decisión inválida (usa resolved, dismissed o escalated).', 400);
+  }
+  const cleanResp = String(params.response || '').trim().slice(0, 600);
+  if (cleanResp.length < 4) {
+    throw httpError('Indica una respuesta o motivo de resolución (mínimo 4 caracteres).', 400);
+  }
+
+  const wantsDays = Math.max(0, Math.floor(Number(params.restrictReportedDays || 0)));
+  const wantsPermanent = Boolean(params.restrictPermanent);
+  if (wantsPermanent && params.actorRole !== 'super_admin') {
+    throw httpError('Solo un superadministrador puede aplicar restricciones permanentes.', 403);
+  }
+  const maxDays = params.actorRole === 'super_admin' ? 365 : 30;
+  if (!wantsPermanent && wantsDays > maxDays) {
+    throw httpError(
+      `Tu rol permite restringir hasta ${maxDays} día(s). Para sanciones mayores requiere un superadministrador.`,
+      403
+    );
+  }
+
+  const result = await db.runTransaction(async (tx) => {
+    const ref = db.collection(MODERATION_COLLECTIONS.CHAT_REPORTS).doc(cleanId);
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw httpError('Denuncia no encontrada.', 404);
+    const rd = snap.data() || {};
+    const reportedUid = String(rd.reportado_uid || '');
+    const chatId = String(rd.chat_id || '');
+    const reporterUid = String(rd.reportante_uid || '');
+    const reporterRole: 'comprador' | 'vendedor' =
+      rd.reportante_rol === 'vendedor' ? 'vendedor' : 'comprador';
+
+    tx.update(ref, {
+      estado: params.decision,
+      respuesta_admin: cleanResp,
+      resuelto_por_uid: params.actorUid,
+      resuelto_por_nombre: params.actorEmail.slice(0, 120),
+      resolved_at: FieldValue.serverTimestamp(),
+    });
+
+    writeModAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: params.actorEmail,
+      actorRole: params.actorRole,
+      action: `CHAT_REPORT_${params.decision.toUpperCase()}`,
+      targetType: 'denuncia_chat',
+      targetId: cleanId,
+      details: `Chat ${chatId}: ${cleanResp}`,
+    });
+
+    if (reporterUid) {
+      writeChatNotification(tx, db, {
+        targetUid: reporterUid,
+        targetRole: reporterRole,
+        evento: 'denuncia_chat_resuelta',
+        titulo: 'Actualización sobre tu denuncia',
+        mensaje: cleanResp,
+        linkModule: reporterRole === 'vendedor' ? 'merchant' : 'marketplace',
+        referenceId: cleanId,
+      });
+    }
+
+    return { reportedUid, chatId };
+  });
+
+  let sanctionApplied = false;
+  if (
+    params.decision === 'resolved' &&
+    result.reportedUid &&
+    (wantsPermanent || wantsDays > 0) &&
+    !OFFICIAL_SUPER_ADMIN_UIDS_PROTECTED.has(result.reportedUid)
+  ) {
+    await executeAdminApplyMessagingRestrictionTransaction(db, {
+      targetUid: result.reportedUid,
+      durationDays: wantsDays,
+      permanent: wantsPermanent,
+      reason: `Denuncia resuelta (${cleanId}): ${cleanResp}`,
+      sourceChatId: result.chatId,
+      actorUid: params.actorUid,
+      actorEmail: params.actorEmail,
+      actorRole: params.actorRole,
+      nowMs: params.nowMs,
+    });
+    sanctionApplied = true;
+  }
+
+  return { ok: true, reportId: cleanId, status: params.decision, sanctionApplied };
+}
+
+export async function executeAdminSendChatSystemMessageTransaction(
+  db: Firestore,
+  params: {
+    chatId: string;
+    text: string;
+    reason?: string;
+    actorUid: string;
+    actorEmail: string;
+    actorRole: 'admin' | 'super_admin';
+  }
+): Promise<{ ok: boolean; messageId: string }> {
+  const parsed = parseStoreChatId(params.chatId);
+  if (!parsed) throw httpError('Identificador de conversación inválido.', 400);
+  const cleanText = String(params.text || '').trim().slice(0, 1200);
+  if (cleanText.length < 4) {
+    throw httpError('El mensaje del sistema debe tener al menos 4 caracteres.', 400);
+  }
+  const cleanReason = String(params.reason || 'Notificación administrativa oficial').trim().slice(0, 300);
+
+  return db.runTransaction(async (tx) => {
+    const chatRef = db.collection(MODERATION_COLLECTIONS.STORE_CHATS).doc(params.chatId);
+    const chatSnap = await tx.get(chatRef);
+    if (!chatSnap.exists) {
+      throw httpError('Conversación no encontrada.', 404);
+    }
+    const cd = chatSnap.data() || {};
+    const msgRef = chatRef.collection(MODERATION_COLLECTIONS.STORE_CHAT_MESSAGES).doc();
+    tx.set(msgRef, {
+      chat_id: params.chatId,
+      remitente_uid: 'system',
+      remitente_rol: 'system',
+      remitente_nombre: 'Administración AlExpressVE',
+      texto: cleanText,
+      origen_admin_uid: params.actorUid,
+      origen_admin_rol: params.actorRole,
+      created_at: FieldValue.serverTimestamp(),
+    });
+    tx.update(chatRef, {
+      ultimo_mensaje: `[AlExpressVE] ${cleanText}`.slice(0, 180),
+      ultimo_remitente_rol: 'system',
+      no_leidos_comprador: Math.max(0, Number(cd.no_leidos_comprador || 0)) + 1,
+      no_leidos_comercio: Math.max(0, Number(cd.no_leidos_comercio || 0)) + 1,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+
+    writeModAudit(tx, db, {
+      actorUid: params.actorUid,
+      actorName: params.actorEmail,
+      actorRole: params.actorRole,
+      action: 'CHAT_SYSTEM_MESSAGE_SENT',
+      targetType: 'mensajes_tiendas',
+      targetId: params.chatId,
+      details: `${cleanReason} · msg=${msgRef.id}`,
+    });
+
+    return { ok: true, messageId: msgRef.id };
   });
 }
 
@@ -1396,15 +1842,46 @@ export function registerModerationRoutes(
   });
 
   // 5) Admin moderation overview (held messages, infractions, sanctions, appeals, circuit health)
+  async function resolveActorRole(
+    db: Firestore,
+    req: AuthedRequest
+  ): Promise<'admin' | 'super_admin'> {
+    if (isDefaultSuperAdminEmail(req.claims?.email)) return 'super_admin';
+    const auth = await resolveAdminDirectoryAuthorization(db, req.claims?.email);
+    return auth.isSuperAdmin ? 'super_admin' : 'admin';
+  }
+
+  // 2b) Submit a confidential chat report from buyer or merchant participant
+  app.post('/api/chats/:chatId/reports', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    try {
+      const outcome = await executeSubmitChatReportTransaction(db, {
+        chatId: String(req.params.chatId || ''),
+        callerUid: req.uid!,
+        messageId: typeof req.body?.messageId === 'string' ? req.body.messageId : '',
+        reasonCategory: typeof req.body?.reasonCategory === 'string' ? req.body.reasonCategory : '',
+        description: typeof req.body?.description === 'string' ? req.body.description : '',
+      });
+      res.status(201).json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo enviar la denuncia.' });
+    }
+  });
+
+  // 5) Admin overview (held messages, infractions, sanctions, appeals, reports, restriction history)
   app.get('/api/admin/moderation/overview', requireAdminDirectoryAuth, async (_req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
-      const [heldSnap, infSnap, sancSnap, appSnap] = await Promise.all([
+      const [heldSnap, infSnap, sancSnap, appSnap, repSnap, histSnap] = await Promise.all([
         db.collection(MODERATION_COLLECTIONS.HELD_MESSAGES).limit(100).get(),
         db.collection(MODERATION_COLLECTIONS.CHAT_INFRACTIONS).limit(150).get(),
         db.collection(MODERATION_COLLECTIONS.MESSAGING_SANCTIONS).limit(100).get(),
         db.collection(MODERATION_COLLECTIONS.APPEALS).limit(100).get(),
+        db.collection(MODERATION_COLLECTIONS.CHAT_REPORTS).limit(100).get(),
+        db.collection(MODERATION_COLLECTIONS.RESTRICTION_HISTORY).limit(120).get(),
       ]);
 
       const nowMs = Date.now();
@@ -1468,7 +1945,7 @@ export function registerModerationRoutes(
             totalInfractions: Number(x.total_infracciones_chat || 0),
             reason: String(x.motivo || ''),
             startDate: String(x.fecha_inicio || ''),
-            endDate: String(x.fecha_fin || ''),
+            endDate: x.permanente === true ? 'PERMANENTE' : String(x.fecha_fin || ''),
             liftedBy: String(x.levantada_por_nombre || ''),
             liftReason: String(x.motivo_levantamiento || ''),
           };
@@ -1493,15 +1970,251 @@ export function registerModerationRoutes(
         })
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
+      const reports = repSnap.docs
+        .map((d) => {
+          const x = d.data() || {};
+          return {
+            id: d.id,
+            chatId: String(x.chat_id || ''),
+            messageId: String(x.mensaje_id || ''),
+            reporterUid: String(x.reportante_uid || ''),
+            reporterRole: (x.reportante_rol === 'vendedor' ? 'vendedor' : 'comprador') as 'comprador' | 'vendedor',
+            reporterName: String(x.reportante_nombre || ''),
+            reportedUid: String(x.reportado_uid || ''),
+            reportedName: String(x.reportado_nombre || ''),
+            storeName: String(x.nombre_tienda || ''),
+            reasonCategory: String(x.categoria || 'other'),
+            description: String(x.descripcion || ''),
+            status: String(x.estado || 'pending_review'),
+            adminResponse: String(x.respuesta_admin || ''),
+            resolvedBy: String(x.resuelto_por_nombre || ''),
+            createdAt: toIsoSafe(x.created_at),
+            resolvedAt: toIsoSafe(x.resolved_at),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+      const restrictionHistory = histSnap.docs
+        .map((d) => {
+          const x = d.data() || {};
+          return {
+            id: d.id,
+            targetUid: String(x.target_uid || ''),
+            action: String(x.action || 'applied'),
+            durationDays: Number(x.duration_days || 0),
+            permanent: Boolean(x.permanent),
+            reason: String(x.reason || ''),
+            actorUid: String(x.actor_uid || ''),
+            actorRole: String(x.actor_role || 'admin'),
+            actorName: String(x.actor_name || ''),
+            createdAt: toIsoSafe(x.created_at),
+          };
+        })
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
       res.json({
         circuit: coordinator.getStatus(),
         heldMessages,
         infractions,
         sanctions,
         appeals,
+        reports,
+        restrictionHistory,
       });
     } catch {
       res.status(500).json({ error: 'No se pudo cargar el panel de moderación.' });
+    }
+  });
+
+  // 5b) Admin list & search chats (metadata only for privacy)
+  app.get('/api/admin/moderation/chats', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const q = String(req.query.q || '').trim().toLowerCase();
+    try {
+      const snap = await db.collection(MODERATION_COLLECTIONS.STORE_CHATS).limit(150).get();
+      let chats = snap.docs
+        .map((d) => {
+          const x = d.data() || {};
+          return {
+            id: d.id,
+            buyerUid: String(x.comprador_uid || ''),
+            buyerName: String(x.comprador_nombre || 'Comprador'),
+            merchantUid: String(x.vendedor_uid || ''),
+            storeSlug: String(x.slug_tienda || ''),
+            storeName: String(x.nombre_tienda || 'Tienda'),
+            lastMessagePreview: String(x.ultimo_mensaje || ''),
+            lastSenderRole: String(x.ultimo_remitente_rol || ''),
+            unreadBuyer: Math.max(0, Number(x.no_leidos_comprador || 0)),
+            unreadMerchant: Math.max(0, Number(x.no_leidos_comercio || 0)),
+            underInvestigation: Boolean(x.bajo_investigacion),
+            updatedAt: toIsoSafe(x.updated_at),
+            createdAt: toIsoSafe(x.created_at),
+          };
+        })
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+
+      if (q) {
+        chats = chats.filter((c) =>
+          [c.id, c.buyerUid, c.buyerName, c.merchantUid, c.storeSlug, c.storeName]
+            .join(' ')
+            .toLowerCase()
+            .includes(q)
+        );
+      }
+      res.json({ chats: chats.slice(0, 100) });
+    } catch {
+      res.status(500).json({ error: 'No se pudo cargar la lista de conversaciones.' });
+    }
+  });
+
+  // 5c) Admin audited chat inspection (requires legitimate reason, logs to audit_logs)
+  app.post('/api/admin/moderation/chats/:chatId/inspect', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const chatId = String(req.params.chatId || '').trim();
+    if (!parseStoreChatId(chatId)) {
+      res.status(400).json({ error: 'Identificador de conversación inválido.' });
+      return;
+    }
+    const reasonCategory = String(req.body?.reasonCategory || '').trim();
+    const reason = String(req.body?.reason || '').trim().slice(0, 400);
+    if (!ALLOWED_INSPECT_CATEGORIES.has(reasonCategory)) {
+      res.status(400).json({ error: 'Selecciona una categoría de revisión válida.' });
+      return;
+    }
+    if (reason.length < 8) {
+      res.status(400).json({ error: 'Indica el motivo legítimo de inspección (mínimo 8 caracteres).' });
+      return;
+    }
+    try {
+      const actorRole = await resolveActorRole(db, req);
+      const chatRef = db.collection(MODERATION_COLLECTIONS.STORE_CHATS).doc(chatId);
+      const [chatSnap, msgsSnap] = await Promise.all([
+        chatRef.get(),
+        chatRef.collection(MODERATION_COLLECTIONS.STORE_CHAT_MESSAGES).limit(200).get(),
+      ]);
+      if (!chatSnap.exists) {
+        res.status(404).json({ error: 'Conversación no encontrada.' });
+        return;
+      }
+      const x = chatSnap.data() || {};
+      const chat = {
+        id: chatSnap.id,
+        buyerUid: String(x.comprador_uid || ''),
+        buyerName: String(x.comprador_nombre || 'Comprador'),
+        merchantUid: String(x.vendedor_uid || ''),
+        storeSlug: String(x.slug_tienda || ''),
+        storeName: String(x.nombre_tienda || 'Tienda'),
+        lastMessagePreview: String(x.ultimo_mensaje || ''),
+        lastSenderRole: String(x.ultimo_remitente_rol || ''),
+        unreadBuyer: Math.max(0, Number(x.no_leidos_comprador || 0)),
+        unreadMerchant: Math.max(0, Number(x.no_leidos_comercio || 0)),
+        underInvestigation: Boolean(x.bajo_investigacion),
+        updatedAt: toIsoSafe(x.updated_at),
+        createdAt: toIsoSafe(x.created_at),
+      };
+      const messages = msgsSnap.docs
+        .map((d) => {
+          const m = d.data() || {};
+          return {
+            id: d.id,
+            chatId,
+            senderUid: String(m.remitente_uid || ''),
+            senderRole: String(m.remitente_rol || 'comprador'),
+            senderName: String(m.remitente_nombre || ''),
+            text: String(m.texto || ''),
+            createdAt: toIsoSafe(m.created_at),
+          };
+        })
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+      await db.collection(MODERATION_COLLECTIONS.AUDIT_LOGS).add({
+        actor_uid: req.uid!,
+        actor_name: req.claims?.email || 'Administración',
+        actor_role: actorRole,
+        action: 'CHAT_INSPECTED_BY_ADMIN',
+        target_type: 'mensajes_tiendas',
+        target_id: chatId,
+        details: `[${reasonCategory}] ${reason}`,
+        created_at: FieldValue.serverTimestamp(),
+      });
+
+      res.json({
+        chat,
+        messages,
+        auditReasonCategory: reasonCategory,
+        auditReason: reason,
+      });
+    } catch {
+      res.status(500).json({ error: 'No se pudo inspeccionar la conversación.' });
+    }
+  });
+
+  // 5d) Admin send official backend-only system message inside a conversation
+  app.post('/api/admin/moderation/chats/:chatId/system-message', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    try {
+      const actorRole = await resolveActorRole(db, req);
+      const outcome = await executeAdminSendChatSystemMessageTransaction(db, {
+        chatId: String(req.params.chatId || ''),
+        text: typeof req.body?.text === 'string' ? req.body.text : '',
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole,
+      });
+      res.status(201).json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo enviar el mensaje oficial.' });
+    }
+  });
+
+  // 5e) Admin resolve chat report (optionally applying restriction respecting role limits)
+  app.post('/api/admin/moderation/reports/:reportId/resolve', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    try {
+      const actorRole = await resolveActorRole(db, req);
+      const outcome = await executeAdminResolveChatReportTransaction(db, {
+        reportId: String(req.params.reportId || ''),
+        decision: req.body?.decision,
+        response: typeof req.body?.response === 'string' ? req.body.response : '',
+        restrictReportedDays: Number(req.body?.restrictReportedDays || 0),
+        restrictPermanent: Boolean(req.body?.restrictPermanent),
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole,
+      });
+      res.json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo resolver la denuncia.' });
+    }
+  });
+
+  // 5f) Admin manually apply messaging restriction (ordinary admin max 30d; super_admin max 365d/permanent)
+  app.post('/api/admin/moderation/sanctions', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    try {
+      const actorRole = await resolveActorRole(db, req);
+      const outcome = await executeAdminApplyMessagingRestrictionTransaction(db, {
+        targetUid: String(req.body?.targetUid || ''),
+        durationDays: Number(req.body?.durationDays || 7),
+        permanent: Boolean(req.body?.permanent),
+        reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
+        sourceChatId: typeof req.body?.sourceChatId === 'string' ? req.body.sourceChatId : '',
+        actorUid: req.uid!,
+        actorEmail: req.claims?.email || 'Administración',
+        actorRole,
+      });
+      res.status(201).json(outcome);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo aplicar la restricción.' });
     }
   });
 
@@ -1510,6 +2223,7 @@ export function registerModerationRoutes(
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
+      const actorRole = await resolveActorRole(db, req);
       const outcome = await executeAdminReviewHeldMessageTransaction(db, {
         heldId: String(req.params.heldId || ''),
         decision: req.body?.decision,
@@ -1517,7 +2231,7 @@ export function registerModerationRoutes(
         confirmInfraction: Boolean(req.body?.confirmInfraction),
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
+        actorRole,
       });
       res.json(outcome);
     } catch (err) {
@@ -1526,17 +2240,18 @@ export function registerModerationRoutes(
     }
   });
 
-  // 7) Admin lift 30-day messaging sanction
+  // 7) Admin lift messaging sanction
   app.post('/api/admin/moderation/sanctions/:targetUid/lift', requireAdminDirectoryAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
+      const actorRole = await resolveActorRole(db, req);
       const outcome = await executeAdminLiftMessagingSanctionTransaction(db, {
         targetUid: String(req.params.targetUid || ''),
         reason: typeof req.body?.reason === 'string' ? req.body.reason : '',
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
+        actorRole,
       });
       res.json(outcome);
     } catch (err) {
@@ -1550,6 +2265,7 @@ export function registerModerationRoutes(
     const db = ensureAdminSdk(res);
     if (!db) return;
     try {
+      const actorRole = await resolveActorRole(db, req);
       const outcome = await executeAdminResolveModerationAppealTransaction(db, {
         appealId: String(req.params.appealId || ''),
         decision: req.body?.decision,
@@ -1557,7 +2273,7 @@ export function registerModerationRoutes(
         liftSanction: Boolean(req.body?.liftSanction),
         actorUid: req.uid!,
         actorEmail: req.claims?.email || 'Administración',
-        actorRole: isDefaultSuperAdminEmail(req.claims?.email) ? 'super_admin' : 'admin',
+        actorRole,
       });
       res.json(outcome);
     } catch (err) {

@@ -336,7 +336,8 @@ function getRotatedGroqKeys(): string[] {
   return getReadyGroqKeys(true);
 }
 
-const GEMINI_FALLBACK_MODEL = 'gemini-4-hydrogen';
+const GEMINI_MODEL = 'gemini-3.5-flash-lite';
+const GEMINI_FALLBACK_MODEL = GEMINI_MODEL;
 let geminiRotationIdx = 0;
 const geminiCooldownUntil = new Map<string, number>();
 const geminiAuthFailedUntil = new Map<string, number>();
@@ -474,7 +475,7 @@ async function probeGeminiKey(
   try {
     const ai = createGeminiClient(key);
     await Promise.race([
-      ai.models.get({ model: GEMINI_FALLBACK_MODEL }),
+      ai.models.get({ model: GEMINI_MODEL }),
       new Promise<never>((_, reject) =>
         setTimeout(() => reject(new Error('GEMINI_PROBE_TIMEOUT')), Math.min(4000, timeoutMs))
       ),
@@ -570,7 +571,7 @@ async function callGeminiChat(params: {
       }
       const resp = await Promise.race([
         ai.models.generateContent({
-          model: GEMINI_FALLBACK_MODEL,
+          model: GEMINI_MODEL,
           contents: params.contents as never,
           ...(Object.keys(config).length > 0 ? { config: config as never } : {}),
         }),
@@ -616,20 +617,10 @@ interface GroqMessage {
   content: string | GroqContentPart[];
 }
 
-const GROQ_TEXT_PREFERRED = [
-  'llama-3.3-70b-versatile',
-  'openai/gpt-oss-120b',
-  'openai/gpt-oss-20b',
-  'meta-llama/llama-4-scout-17b-16e-instruct',
-  'meta-llama/llama-4-maverick-17b-128e-instruct',
-  'qwen/qwen3-32b',
-  'llama-3.1-8b-instant',
-];
-
-const GROQ_VISION_PREFERRED = [
-  'meta-llama/llama-4-scout-17b-16e-instruct',
-  'meta-llama/llama-4-maverick-17b-128e-instruct',
-];
+const GROQ_TEXT_MODEL = 'openai/gpt-oss-20b';
+const GROQ_TEXT_PREFERRED = [GROQ_TEXT_MODEL];
+// openai/gpt-oss-20b does not support image input; do not silently substitute another Groq model.
+const GROQ_VISION_PREFERRED: string[] = [];
 
 const groqModelsCache = new Map<string, { models: string[]; expiresAt: number }>();
 const groqDeadModelsByKey = new Map<string, Set<string>>();
@@ -720,38 +711,11 @@ function buildGroqCandidateModels(
   liveModels: string[],
   deadSet: Set<string>
 ): string[] {
-  const preferred = isVision ? GROQ_VISION_PREFERRED : GROQ_TEXT_PREFERRED;
-  const ordered: string[] = [];
-  const addIfOk = (m: string) => {
-    if (!m || deadSet.has(m) || ordered.includes(m)) return;
-    if (liveModels.length > 0 && !liveModels.includes(m)) return;
-    ordered.push(m);
-  };
-
-  if (requestedModel) addIfOk(requestedModel);
-  for (const m of preferred) addIfOk(m);
-
-  if (liveModels.length > 0) {
-    for (const m of liveModels) {
-      if (isVision ? isVisionCapableGroqModel(m) : isChatCapableGroqModel(m)) {
-        addIfOk(m);
-      }
-    }
-    // If the account's live /models list has zero vision models, don't force dead vision IDs (404)
-    if (ordered.length === 0 && isVision) {
-      return [];
-    }
-  }
-
-  if (ordered.length === 0) {
-    for (const m of [requestedModel || '', ...preferred]) {
-      if (m && !deadSet.has(m) && !ordered.includes(m)) {
-        ordered.push(m);
-      }
-    }
-  }
-
-  return ordered.slice(0, 4);
+  if (isVision) return [];
+  const target = (requestedModel || GROQ_TEXT_MODEL).trim();
+  if (!target || deadSet.has(target)) return [];
+  if (liveModels.length > 0 && !liveModels.includes(target)) return [];
+  return [target];
 }
 
 async function callGroqChat(params: {
@@ -791,8 +755,15 @@ async function callGroqChat(params: {
     groqDeadModelsByKey.set(key, deadSet);
     const candidateModels = buildGroqCandidateModels(params.model, isVision, liveModels, deadSet);
     if (candidateModels.length === 0) {
-      collectedErrors.push(isVision ? 'no_vision_models_on_key' : 'no_models_on_key');
-      lastErr = new Error(isVision ? 'GROQ_NO_VISION_MODELS' : 'GROQ_NO_MODELS');
+      const targetModel = (params.model || GROQ_TEXT_MODEL).trim();
+      collectedErrors.push(
+        isVision ? `vision_unsupported_by_${targetModel}` : `model_unavailable_${targetModel}`
+      );
+      lastErr = new Error(
+        isVision
+          ? `GROQ_VISION_UNSUPPORTED(${targetModel})`
+          : `GROQ_MODEL_UNAVAILABLE(${targetModel})`
+      );
       continue;
     }
 
@@ -985,8 +956,6 @@ const EXTRA_OPENAI_COMPAT_CONFIG: Record<
     probeUrl: () => 'https://openrouter.ai/api/v1/auth/key',
     textModels: [
       'openai/gpt-4o-mini',
-      'meta-llama/llama-3.3-70b-instruct:free',
-      'google/gemini-2.0-flash-exp:free',
     ],
     visionModels: [
       'openai/gpt-4o-mini',
@@ -4491,7 +4460,8 @@ async function createApp() {
       ...(aiProbe.groqErrorMessage && aiProbe.groqHealthyCount === 0
         ? { groqErrorMessage: aiProbe.groqErrorMessage }
         : {}),
-      groqModelsPreferred: GROQ_TEXT_PREFERRED.slice(0, 4),
+      groqModel: GROQ_TEXT_MODEL,
+      groqModelsPreferred: GROQ_TEXT_PREFERRED,
       geminiConfigured: aiProbe.geminiKeys.length > 0,
       geminiKeyCount: aiProbe.geminiKeys.length,
       geminiHealthyCount: aiProbe.geminiHealthyCount,
@@ -4501,6 +4471,7 @@ async function createApp() {
       ...(aiProbe.geminiErrorMessage && aiProbe.geminiHealthyCount === 0
         ? { geminiErrorMessage: aiProbe.geminiErrorMessage }
         : {}),
+      geminiModel: GEMINI_MODEL,
       geminiFallbackModel: GEMINI_FALLBACK_MODEL,
       aiProviders: aiProbe.aiProviders,
       totalHealthyAiProviders: aiProbe.totalHealthyAiProviders,
@@ -5001,7 +4972,7 @@ Responde ÚNICAMENTE JSON válido con estas claves exactas: {"streetAddress","st
           continue;
         } else if (provider === 'groq') {
           const text = await callGroqChat({
-            model: 'llama-3.3-70b-versatile',
+            model: GROQ_TEXT_MODEL,
             jsonMode: true,
             timeoutMs: 7000,
             messages: [
@@ -6958,35 +6929,17 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
 
           let rawReply = '';
           if (groqImages.length > 0) {
-            try {
-              rawReply = await callGroqChat({
-                model: 'meta-llama/llama-4-scout-17b-16e-instruct',
-                jsonMode: false,
-                messages: buildGroqMessages(groqImages),
-                maxTokens: 900,
-                timeoutMs: 18000,
-              });
-            } catch (visionErr) {
-              providerErrors.push(
-                `groq_vision: ${sanitizeAiErrorMessage(visionErr instanceof Error ? visionErr.message : String(visionErr))}`
-              );
-              rawReply = await callGroqChat({
-                model: 'llama-3.3-70b-versatile',
-                jsonMode: false,
-                messages: buildGroqMessages([]),
-                maxTokens: 900,
-                timeoutMs: 12000,
-              });
-            }
-          } else {
-            rawReply = await callGroqChat({
-              model: 'llama-3.3-70b-versatile',
-              jsonMode: false,
-              messages: buildGroqMessages([]),
-              maxTokens: 900,
-              timeoutMs: 12000,
-            });
+            providerErrors.push(
+              `groq_vision: ${GROQ_TEXT_MODEL} no admite imágenes; se continúa con contexto textual.`
+            );
           }
+          rawReply = await callGroqChat({
+            model: GROQ_TEXT_MODEL,
+            jsonMode: false,
+            messages: buildGroqMessages([]),
+            maxTokens: 900,
+            timeoutMs: 12000,
+          });
 
           if (rawReply) {
             const replyAudit = evaluateHelpAiReply({
@@ -7012,6 +6965,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
                   domain: 'help_ai',
                   internalRefId: verifiedUid || 'anon',
                   providerUsed: 'groq',
+                  model: GROQ_TEXT_MODEL,
                   fallbackUsed: true,
                   decision: 'pending_review',
                   reason: replyAudit.reasons.join(' '),
@@ -7039,9 +6993,9 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
                   sampleText: effectiveMessage,
                   category: 'faq_candidata',
                   decision: 'approved',
-                  justification: 'Respuesta general segura generada por Groq (pendiente de validación administrativa).',
+                  justification: `Respuesta general segura generada por Groq (${GROQ_TEXT_MODEL}, pendiente de validación administrativa).`,
                   sourceProvider: 'groq',
-                  sourceModel: 'llama-3.3-70b-versatile',
+                  sourceModel: GROQ_TEXT_MODEL,
                   confidence: replyAudit.confidence,
                   faqAnswer: replyAudit.sanitizedReply,
                 })
@@ -7052,6 +7006,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
                 domain: 'help_ai',
                 internalRefId: verifiedUid || 'anon',
                 providerUsed: 'groq',
+                model: GROQ_TEXT_MODEL,
                 fallbackUsed: false,
                 decision: 'approved',
                 reason: 'Respuesta evaluada y verificada como segura.',
@@ -7154,6 +7109,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
                   domain: 'help_ai',
                   internalRefId: verifiedUid || 'anon',
                   providerUsed: 'gemini',
+                  model: GEMINI_MODEL,
                   fallbackUsed: false,
                   decision: 'pending_review',
                   reason: replyAudit.reasons.join(' '),
@@ -7181,9 +7137,9 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
                   sampleText: effectiveMessage,
                   category: 'faq_candidata',
                   decision: 'approved',
-                  justification: 'Respuesta general segura generada por Gemini (pendiente de validación administrativa).',
+                  justification: `Respuesta general segura generada por Gemini (${GEMINI_MODEL}, pendiente de validación administrativa).`,
                   sourceProvider: 'gemini',
-                  sourceModel: GEMINI_FALLBACK_MODEL,
+                  sourceModel: GEMINI_MODEL,
                   confidence: replyAudit.confidence,
                   faqAnswer: replyAudit.sanitizedReply,
                 })
@@ -7194,6 +7150,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
                 domain: 'help_ai',
                 internalRefId: verifiedUid || 'anon',
                 providerUsed: 'gemini',
+                model: GEMINI_MODEL,
                 fallbackUsed: false,
                 decision: 'approved',
                 reason: 'Respuesta evaluada y verificada como segura.',
@@ -7512,7 +7469,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         const ai = createGeminiClient(key);
         const interaction = await Promise.race([
           ai.interactions.create({
-            model: GEMINI_FALLBACK_MODEL,
+            model: GEMINI_MODEL,
             system_instruction: params.systemInstruction,
             input: inputParts,
             response_mime_type: 'application/json',
@@ -7533,7 +7490,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         geminiAuthFailedUntil.delete(key);
         geminiCooldownUntil.delete(key);
         geminiHealthCache.set(key, { ok: true, status: 200, expiresAt: Date.now() + 3 * 60_000 });
-        return { rawText: rawOutput, model: GEMINI_FALLBACK_MODEL };
+        return { rawText: rawOutput, model: GEMINI_MODEL };
       } catch (err) {
         const parsedErr = parseGeminiErrorDetails(err);
         const isAuthErr =
@@ -7596,7 +7553,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     },
     callGroqProduct: async (promptText) => {
       const rawText = await callGroqChat({
-        model: 'llama-3.3-70b-versatile',
+        model: GROQ_TEXT_MODEL,
         jsonMode: true,
         maxTokens: 600,
         timeoutMs: 10_000,
@@ -7609,11 +7566,11 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           { role: 'user', content: promptText },
         ],
       });
-      return { rawText, model: 'llama-3.3-70b-versatile' };
+      return { rawText, model: GROQ_TEXT_MODEL };
     },
     callGroqChat: async (promptText) => {
       const rawText = await callGroqChat({
-        model: 'llama-3.3-70b-versatile',
+        model: GROQ_TEXT_MODEL,
         jsonMode: true,
         maxTokens: 500,
         timeoutMs: 9_000,
@@ -7626,7 +7583,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           { role: 'user', content: promptText },
         ],
       });
-      return { rawText, model: 'llama-3.3-70b-versatile' };
+      return { rawText, model: GROQ_TEXT_MODEL };
     },
   });
 
@@ -8410,7 +8367,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
             let raw = '';
             if (provider === 'groq') {
               raw = await callGroqChat({
-                model: 'llama-3.3-70b-versatile',
+                model: GROQ_TEXT_MODEL,
                 jsonMode: true,
                 timeoutMs: 4500,
                 messages: [

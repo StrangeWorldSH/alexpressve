@@ -488,7 +488,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ merchant, initialTab
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <label htmlFor="set-phone" className="block text-sm font-semibold text-slate-800">
-                        Teléfono / WhatsApp comercial
+                        Teléfono comercial (uso interno y verificación)
                       </label>
                       <input
                         id="set-phone"

@@ -3070,17 +3070,6 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         Ver ubicación de la tienda
                         <ExternalLink className="w-3 h-3 text-amber-700" />
                       </a>
-                      {activeStore.whatsappPublic && (
-                        <a
-                          href={`https://wa.me/${activeStore.whatsappPublic.replace(/\D/g, '')}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-900"
-                        >
-                          <Phone className="w-3.5 h-3.5 text-emerald-600" />
-                          Contactar tienda
-                        </a>
-                      )}
                       <button
                         type="button"
                         onClick={() => {

@@ -1162,9 +1162,10 @@ export interface StoreChatThread {
   storeLogoUrl?: string;
   lastMessage: string;
   lastSenderUid: string;
-  lastSenderRole: 'comprador' | 'vendedor';
+  lastSenderRole: 'comprador' | 'vendedor' | 'system';
   unreadMerchant: number;
   unreadBuyer: number;
+  underInvestigation?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -1175,7 +1176,7 @@ export interface StoreChatMessage {
   buyerUid: string;
   merchantId: string;
   senderUid: string;
-  senderRole: 'comprador' | 'vendedor';
+  senderRole: 'comprador' | 'vendedor' | 'system';
   senderName: string;
   text: string;
   createdAt: string;
@@ -1264,6 +1265,61 @@ export interface ModerationAppealRecord {
   createdAt: string;
 }
 
+export interface ChatReportRecord {
+  id: string;
+  chatId: string;
+  messageId: string;
+  reporterUid: string;
+  reporterRole: 'comprador' | 'vendedor';
+  reporterName: string;
+  reportedUid: string;
+  reportedName: string;
+  storeName: string;
+  reasonCategory: 'scam' | 'harassment' | 'threats' | 'spam' | 'off_platform' | 'inappropriate' | 'other';
+  description: string;
+  status: 'pending_review' | 'resolved' | 'dismissed' | 'escalated' | string;
+  adminResponse: string;
+  resolvedBy: string;
+  createdAt: string;
+  resolvedAt: string;
+}
+
+export interface RestrictionHistoryEntry {
+  id: string;
+  targetUid: string;
+  action: 'applied' | 'lifted' | string;
+  durationDays: number;
+  permanent: boolean;
+  reason: string;
+  actorUid: string;
+  actorRole: string;
+  actorName: string;
+  createdAt: string;
+}
+
+export interface AdminChatSummary {
+  id: string;
+  buyerUid: string;
+  buyerName: string;
+  merchantUid: string;
+  storeSlug: string;
+  storeName: string;
+  lastMessagePreview: string;
+  lastSenderRole: string;
+  unreadBuyer: number;
+  unreadMerchant: number;
+  underInvestigation: boolean;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface AdminChatInspectionResult {
+  chat: AdminChatSummary;
+  messages: StoreChatMessage[];
+  auditReasonCategory: 'moderation' | 'support' | 'report_investigation';
+  auditReason: string;
+}
+
 export interface ModerationOverviewPayload {
   circuit: {
     state: 'closed' | 'open' | 'half_open';
@@ -1278,6 +1334,8 @@ export interface ModerationOverviewPayload {
   infractions: ChatInfractionRecord[];
   sanctions: MessagingSanctionRecord[];
   appeals: ModerationAppealRecord[];
+  reports?: ChatReportRecord[];
+  restrictionHistory?: RestrictionHistoryEntry[];
 }
 
 export type PinRecoveryStatus =

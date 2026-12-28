@@ -3189,7 +3189,7 @@ export async function updateProfile(payload: {
     const normalized = normalizePhoneVE(payload.phone);
     if (!normalized) throw new Error('Número de teléfono venezolano inválido.');
     updates.telefono = normalized;
-    publicUpdates.whatsapp_publico = normalized;
+    // All buyer-seller communication goes through the internal AlExpressVE chat; do not publish WhatsApp externally.
   }
   if (typeof payload.description === 'string') {
     const cleanDesc = payload.description.trim().slice(0, 500);
@@ -4684,7 +4684,7 @@ export async function listActivePublicStores(): Promise<PublicStoreDirectoryItem
           scheduleSummary: String(data.horarios_resumen || 'Lun - Sáb: 8:00 AM - 6:00 PM'),
           schedule: parseStoreSchedule(data),
           logoUrl: String(data.foto_perfil || ''),
-          whatsappPublic: String(data.whatsapp_publico || ''),
+          whatsappPublic: '',
           verified: Boolean(data.verificado),
           strikes: Math.max(0, Math.floor(Number(data.strikes || 0))),
           website: String(data.pagina_web || ''),
@@ -4719,7 +4719,7 @@ export async function loadPublicStoreBySlug(slug: string): Promise<{
 
   return {
     merchantId: vendedorUid,
-    phone: String(data.whatsapp_publico || ''),
+    phone: '',
     preview: {
       merchantId: vendedorUid,
       storeName: String(data.nombre_tienda || 'Tienda'),
@@ -4738,7 +4738,7 @@ export async function loadPublicStoreBySlug(slug: string): Promise<{
       scheduleSummary: String(data.horarios_resumen || 'Lun - Sáb: 8:00 AM - 6:00 PM'),
       schedule: parseStoreSchedule(data),
       logoUrl: String(data.foto_perfil || ''),
-      whatsappPublic: String(data.whatsapp_publico || ''),
+      whatsappPublic: '',
       verified: Boolean(data.verificado),
       suspended: Boolean(data.cuenta_suspendida),
       strikes: Math.max(0, Math.floor(Number(data.strikes || 0))),
@@ -4770,7 +4770,7 @@ export async function getPublicStorePreview(
     scheduleSummary: merchant.scheduleSummary,
     schedule: merchant.schedule,
     logoUrl: merchant.logoUrl,
-    whatsappPublic: merchant.phone,
+    whatsappPublic: '',
     verified: merchant.verified,
     suspended: merchant.suspended,
     strikes: merchant.strikes ?? 0,
@@ -9497,6 +9497,102 @@ export async function adminResolveModerationAppeal(payload: {
       decision: payload.decision,
       response: payload.response,
       liftSanction: Boolean(payload.liftSanction),
+    }),
+  });
+}
+
+export const OFFICIAL_SUPER_ADMIN_UIDS = Object.freeze([
+  'OW4vJvAiEIhCycMJUrwOIO1KWP62',
+  'nLLDUkOjrpSQbDPUzpr6yjG1f0B2',
+] as const);
+
+export function isOfficialSuperAdminUid(uid: string | null | undefined): boolean {
+  const clean = String(uid || '').trim();
+  return OFFICIAL_SUPER_ADMIN_UIDS.includes(clean as (typeof OFFICIAL_SUPER_ADMIN_UIDS)[number]);
+}
+
+export async function submitChatReport(payload: {
+  chatId: string;
+  messageId?: string;
+  reasonCategory: 'scam' | 'harassment' | 'threats' | 'spam' | 'off_platform' | 'inappropriate' | 'other';
+  description: string;
+}): Promise<{ ok: boolean; reportId: string; status: string }> {
+  return apiFetch(`/api/chats/${encodeURIComponent(payload.chatId)}/reports`, {
+    method: 'POST',
+    body: JSON.stringify({
+      messageId: payload.messageId || '',
+      reasonCategory: payload.reasonCategory,
+      description: payload.description,
+    }),
+  });
+}
+
+export async function adminListChats(
+  queryText = ''
+): Promise<{ chats: import('../types').AdminChatSummary[] }> {
+  const qs = queryText.trim() ? `?q=${encodeURIComponent(queryText.trim())}` : '';
+  return apiFetch(`/api/admin/moderation/chats${qs}`, { method: 'GET' });
+}
+
+export async function adminInspectChat(payload: {
+  chatId: string;
+  reasonCategory: 'moderation' | 'support' | 'report_investigation';
+  reason: string;
+}): Promise<import('../types').AdminChatInspectionResult> {
+  return apiFetch(`/api/admin/moderation/chats/${encodeURIComponent(payload.chatId)}/inspect`, {
+    method: 'POST',
+    body: JSON.stringify({
+      reasonCategory: payload.reasonCategory,
+      reason: payload.reason,
+    }),
+  });
+}
+
+export async function adminSendChatSystemMessage(payload: {
+  chatId: string;
+  text: string;
+  reason?: string;
+}): Promise<{ ok: boolean; messageId: string }> {
+  return apiFetch(`/api/admin/moderation/chats/${encodeURIComponent(payload.chatId)}/system-message`, {
+    method: 'POST',
+    body: JSON.stringify({
+      text: payload.text,
+      reason: payload.reason || '',
+    }),
+  });
+}
+
+export async function adminResolveChatReport(payload: {
+  reportId: string;
+  decision: 'resolved' | 'dismissed' | 'escalated';
+  response: string;
+  restrictReportedDays?: number;
+  restrictPermanent?: boolean;
+}): Promise<{ ok: boolean; reportId: string; status: string; sanctionApplied: boolean }> {
+  return apiFetch(`/api/admin/moderation/reports/${encodeURIComponent(payload.reportId)}/resolve`, {
+    method: 'POST',
+    body: JSON.stringify({
+      decision: payload.decision,
+      response: payload.response,
+      restrictReportedDays: Number(payload.restrictReportedDays || 0),
+      restrictPermanent: Boolean(payload.restrictPermanent),
+    }),
+  });
+}
+
+export async function adminApplyMessagingRestriction(payload: {
+  targetUid: string;
+  durationDays?: number;
+  permanent?: boolean;
+  reason: string;
+}): Promise<{ ok: boolean; targetUid: string; activa: boolean; permanent: boolean; endDate: string }> {
+  return apiFetch('/api/admin/moderation/sanctions', {
+    method: 'POST',
+    body: JSON.stringify({
+      targetUid: payload.targetUid,
+      durationDays: Number(payload.durationDays || 7),
+      permanent: Boolean(payload.permanent),
+      reason: payload.reason,
     }),
   });
 }
