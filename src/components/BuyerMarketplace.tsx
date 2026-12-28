@@ -122,6 +122,7 @@ import { loadPublicPaymentMethods, type PaymentMethodsConfig } from './PaymentSe
 import { QuantityAddModal } from './QuantityAddModal';
 import { StoreChatModal, type StoreChatTarget } from './StoreChatModal';
 import { TermsModal } from './TermsModal';
+import { CookieConsent } from './CookieConsent';
 import { VenezuelaMapPicker } from './VenezuelaMapPicker';
 import { VerificationBadge } from './VerificationBadge';
 import {
@@ -5303,6 +5304,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         audience="buyer"
         onClose={() => setShowBuyerTermsModal(false)}
       />
+      <CookieConsent />
 
       {/* Buyer Barcode Scanner Modal */}
       {barcodeScannerOpen && (
