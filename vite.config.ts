@@ -4,14 +4,31 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { defineConfig } from 'vite';
+import { readFileSync } from 'node:fs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const packageVersion = JSON.parse(readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')).version as string;
+const buildId = `${packageVersion}-${Date.now().toString(36)}`;
 
 export default defineConfig(() => {
   return {
     base: './',
+    define: {
+      __AEV_BUILD_ID__: JSON.stringify(buildId),
+    },
     plugins: [
+      {
+        name: 'alexpressve-build-version',
+        apply: 'build',
+        generateBundle() {
+          this.emitFile({
+            type: 'asset',
+            fileName: 'version.json',
+            source: JSON.stringify({ version: buildId, builtAt: new Date().toISOString() }),
+          });
+        },
+      },
       react(),
       tailwindcss(),
       // Copies src/assets into dist/ so root-relative URLs like

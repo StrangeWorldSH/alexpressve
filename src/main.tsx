@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+import { startAppUpdateMonitor } from './lib/appUpdates';
 
 // Tier 1 Google Maps Platform quota / auth defense
 (window as unknown as { gm_authFailure?: () => void }).gm_authFailure = () => {
@@ -92,6 +93,8 @@ class AppErrorBoundary extends React.Component<
     return this.props.children;
   }
 }
+
+startAppUpdateMonitor();
 
 createRoot(document.getElementById('root')!).render(
   <AppErrorBoundary>
