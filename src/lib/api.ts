@@ -705,7 +705,7 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     }
   }
 
-  const contentType = resp?.headers.get('content-type') || '';
+  let contentType = resp?.headers.get('content-type') || '';
   const needsFallback =
     retrySafeRead && url.startsWith('/api/') &&
     (!resp || !contentType.includes('application/json') || [404, 405, 500, 502, 503, 504].includes(resp.status));
@@ -726,6 +726,7 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
         if (retryCt.includes('application/json') && ![404, 405, 500, 502, 503, 504].includes(retryResp.status)) {
           discoveredBackendBaseUrl = candidate;
           resp = retryResp;
+          contentType = retryCt;
           fetchErr = null;
           break;
         }
@@ -751,11 +752,9 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   }
 
   if (!contentType.includes('application/json')) {
-    if (resp.status === 404 || resp.status === 405 || resp.ok) {
-      if (isTransientApiStatus(resp.status)) {
-        backendOfflineUntil = Date.now() + 15_000;
-        dispatchNetworkStatus('backend-unavailable');
-      }
+    if (isTransientApiStatus(resp.status)) {
+      backendOfflineUntil = Date.now() + 15_000;
+      dispatchNetworkStatus('backend-unavailable');
     }
     const fallbackMessage =
       resp.status === 405 || resp.status === 404 || resp.ok
