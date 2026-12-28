@@ -871,6 +871,7 @@ test('mensajes_tiendas blocks direct client writes, allows participant reads and
   const merchantA = testEnv.authenticatedContext('merchant_a').firestore();
   const outsider = testEnv.authenticatedContext('buyer_b').firestore();
   const admin = testEnv.authenticatedContext('admin_1', { email: 'admin@test.com' }).firestore();
+  const superAdmin = testEnv.authenticatedContext('official_carlos_uid', { email: 'carlosescalonash@gmail.com' }).firestore();
 
   // Direct client creates into mensajes_tiendas or mensajes subcollection MUST fail (moderation bypass protection)
   await assertFails(
@@ -980,18 +981,34 @@ test('mensajes_tiendas blocks direct client writes, allows participant reads and
   await assertFails(deleteDoc(doc(buyerA, 'mensajes_tiendas', chatId)));
   await assertFails(deleteDoc(doc(buyerA, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
 
-  // Participants & admin CAN read thread and messages; outsider & unauth CANNOT
+  // ONLY participants CAN read thread and messages; outsider, unauth, admin & superAdmin CANNOT bypass backend audit
   await assertSucceeds(getDoc(doc(buyerA, 'mensajes_tiendas', chatId)));
   await assertSucceeds(getDoc(doc(merchantA, 'mensajes_tiendas', chatId)));
-  await assertSucceeds(getDoc(doc(admin, 'mensajes_tiendas', chatId)));
+  await assertFails(getDoc(doc(admin, 'mensajes_tiendas', chatId)));
+  await assertFails(getDoc(doc(superAdmin, 'mensajes_tiendas', chatId)));
   await assertFails(getDoc(doc(outsider, 'mensajes_tiendas', chatId)));
   await assertFails(getDoc(doc(unauth, 'mensajes_tiendas', chatId)));
 
   await assertSucceeds(getDoc(doc(buyerA, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
   await assertSucceeds(getDoc(doc(merchantA, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
-  await assertSucceeds(getDoc(doc(admin, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
+  await assertFails(getDoc(doc(admin, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
+  await assertFails(getDoc(doc(superAdmin, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
   await assertFails(getDoc(doc(outsider, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
   await assertFails(getDoc(doc(unauth, 'mensajes_tiendas', chatId, 'mensajes', 'msg_1')));
+
+  // Admin & superAdmin also cannot forge messages to impersonate buyer or seller
+  await assertFails(
+    setDoc(doc(superAdmin, 'mensajes_tiendas', chatId, 'mensajes', 'msg_spoof_sa'), {
+      chat_id: chatId,
+      comprador_uid: 'buyer_a',
+      vendedor_uid: 'merchant_a',
+      remitente_uid: 'buyer_a',
+      remitente_rol: 'comprador',
+      remitente_nombre: 'Comprador A',
+      texto: 'spoof attempt',
+      created_at: serverTimestamp(),
+    })
+  );
 
   // Participants CAN reset ONLY their own unread counter to 0
   await assertSucceeds(

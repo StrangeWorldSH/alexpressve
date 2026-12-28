@@ -1197,6 +1197,9 @@ test('Store-buyer messaging schema, rules, API helpers, and UI components are wi
   assert.equal(rules.includes('isStoreChatParticipantId(chatId, request.auth.uid)'), true);
   assert.equal(rules.includes('allow create: if false;'), true);
   assert.equal(rules.includes('allow create, update, delete: if false;'), true);
+  const storeChatRuleBlock = rules.match(/match \/mensajes_tiendas\/\{chatId\} \{[\s\S]*?\n    \}/);
+  assert.ok(storeChatRuleBlock, 'mensajes_tiendas rule block must exist');
+  assert.equal(storeChatRuleBlock[0].includes('isAdmin()'), false, 'mensajes_tiendas & mensajes must not grant direct client-side isAdmin() reads');
   assert.equal(rules.includes('match /mensajes_retenidos/{heldId}'), true);
   assert.equal(rules.includes('match /infracciones_chat/{infId}'), true);
   assert.equal(rules.includes('match /infracciones_chat_contadores/{cntId}'), true);
@@ -2173,8 +2176,11 @@ test('Phase 2 hardening: email-directory admins, raffles fully removed, backend-
   // 5) Electron rejects remote hostname in file:// URLs
   assert.equal(electronMain.includes("parsed.protocol !== 'file:' || parsed.hostname"), true);
 
-  // 6) Emulator suites remain; obsolete claims tooling is removed.
+  // 6) Emulator suites remain; obsolete Custom Claims tooling is removed.
   assert.equal(fs.existsSync('scripts/sync-admin-claims.mjs'), false);
+  assert.equal(fs.existsSync('scripts/admin-claims-planner.mjs'), false);
+  assert.equal(rules.includes('request.auth.token.admin'), false);
+  assert.equal(rules.includes("request.auth.token.role == 'super_admin'"), false);
   assert.equal(fs.existsSync('tests/firebase-emulator/firestore.rules.test.ts'), true);
   assert.equal(fs.existsSync('tests/firebase-emulator/storage.rules.test.ts'), true);
 });

@@ -2041,6 +2041,8 @@ service cloud.firestore {
     // (/api/chats/:chatId/messages) after moderation (Gemini -> local engine -> admin review).
     // Direct client writes to mensajes or unmoderated thread previews are strictly forbidden.
     match /mensajes_tiendas/{chatId} {
+      // Strictly participants only on client SDK; prevents bypassing audited backend inspection
+      // (parent doc holds ultimo_mensaje preview). Admin inspection uses Firebase Admin SDK on backend.
       allow get: if isSignedIn() && isValidId(chatId) && (
         isStoreChatParticipantId(chatId, request.auth.uid)
         || (
@@ -2050,12 +2052,10 @@ service cloud.firestore {
             || existing().vendedor_uid == request.auth.uid
           )
         )
-        || isAdmin()
       );
       allow list: if isSignedIn() && (
         existing().comprador_uid == request.auth.uid
         || existing().vendedor_uid == request.auth.uid
-        || isAdmin()
       );
       allow create: if false;
       allow update: if isSignedIn()
@@ -2083,6 +2083,8 @@ service cloud.firestore {
       allow delete: if false;
 
       match /mensajes/{msgId} {
+        // Strictly participants only on client SDK; admins & super admins MUST use the audited
+        // backend endpoint (/api/admin/moderation/chats/:chatId/inspect) via Firebase Admin SDK.
         allow get, list: if isSignedIn() && isValidId(chatId) && (
           isStoreChatParticipantId(chatId, request.auth.uid)
           || (
@@ -2092,7 +2094,6 @@ service cloud.firestore {
               || get(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.vendedor_uid == request.auth.uid
             )
           )
-          || isAdmin()
         );
         // Strictly backend Admin SDK only: prevents bypassing moderation, infractions, and sanctions.
         allow create, update, delete: if false;
