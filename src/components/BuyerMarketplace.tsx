@@ -248,6 +248,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [filterFreeDelivery, setFilterFreeDelivery] = useState(false);
   const [filterTopRated, setFilterTopRated] = useState(false);
   const [filterZeroStrikes, setFilterZeroStrikes] = useState(false);
+  const [filterOnPromotion, setFilterOnPromotion] = useState(false);
 
   // Favorites
   const [favorites, setFavorites] = useState<FavoriteItemRecord[]>([]);
@@ -1028,6 +1029,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         if (hasCategory && normalizeSearchText(p.category) !== cleanCategory) return false;
         const st = storeByMerchantMap.get(p.merchantId);
         if (!storePassesQuickFilters(st)) return false;
+        if (filterOnPromotion && !(p.isOffer && p.offerPriceUsd && p.offerPriceUsd > 0 && p.offerPriceUsd < effectiveUnitPriceUsd({ ...p, isOffer: false }))) return false;
         return true;
       })
       .map((p) => ({
@@ -1071,6 +1073,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     filterFreeDelivery,
     filterTopRated,
     filterZeroStrikes,
+    filterOnPromotion,
   ]);
 
   const trendingProducts = useMemo(
@@ -1083,14 +1086,38 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     [visibleProducts]
   );
 
-  const hasQuickFilters = filterOpenNow || filterFreeDelivery || filterTopRated || filterZeroStrikes;
+  const hasQuickFilters = filterOpenNow || filterFreeDelivery || filterTopRated || filterZeroStrikes || filterOnPromotion;
   const isFilteringCatalog = Boolean(
     searchQuery.trim() || selectedCategory !== 'Todas' || sortBy !== 'featured' || hasQuickFilters
   );
-  const recommendedProducts = useMemo(
-    () => (isFilteringCatalog ? visibleProducts : visibleProducts.slice(0, 16)),
-    [visibleProducts, isFilteringCatalog]
-  );
+  useEffect(() => {
+    const query = normalizeSearchText(searchQuery);
+    if (!query) return;
+    const consent = document.cookie.split('; ').find((item) => item.startsWith('aev_cookie_preferences='))?.split('=')[1];
+    if (consent !== 'accepted') return;
+    const matching = products.filter((product) => scoreProductSearchMatch(product, searchQuery) > 0);
+    if (!matching.length) return;
+    const key = `aev_recommendation_interests_${buyer.id}`;
+    try {
+      const interests = JSON.parse(localStorage.getItem(key) || '{}') as Record<string, number>;
+      matching.forEach((product) => { const category = normalizeSearchText(product.category); interests[category] = Math.min(50, (interests[category] || 0) + 1); });
+      localStorage.setItem(key, JSON.stringify(interests));
+    } catch { /* preference storage is optional */ }
+  }, [searchQuery, products, buyer.id]);
+
+  const recommendedProducts = useMemo(() => {
+    if (isFilteringCatalog) return visibleProducts;
+    const interestKey = `aev_recommendation_interests_${buyer.id}`;
+    let interests: Record<string, number> = {};
+    try {
+      const consent = document.cookie.split('; ').find((item) => item.startsWith('aev_cookie_preferences='))?.split('=')[1];
+      if (consent === 'accepted') interests = JSON.parse(localStorage.getItem(interestKey) || '{}') as Record<string, number>;
+    } catch { interests = {}; }
+    const favoriteCategories = favorites.filter((f) => f.kind === 'producto').map((f) => products.find((p) => p.id === f.targetId)?.category).filter((v): v is string => Boolean(v));
+    const scores = { ...interests };
+    favoriteCategories.forEach((category) => { const key = normalizeSearchText(category); scores[key] = (scores[key] || 0) + 3; });
+    return [...visibleProducts].sort((a, b) => ((scores[normalizeSearchText(b.category)] || 0) + (b.salesCount || 0) * 0.01) - ((scores[normalizeSearchText(a.category)] || 0) + (a.salesCount || 0) * 0.01)).slice(0, 16);
+  }, [visibleProducts, isFilteringCatalog, buyer.id, favorites, products]);
 
   const barcodeComparisonMatches = useMemo(() => {
     const clean = normalizeBarcodeValue(searchQuery);
@@ -2419,6 +2446,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         setSearchQuery('');
                         setSelectedCategory('Todas');
                         setSortBy('featured');
+                        setFilterOnPromotion(false);
                       }}
                       className="text-xs font-bold text-amber-800 hover:underline cursor-pointer"
                     >
@@ -2515,6 +2543,16 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                   </button>
                   <button
                     type="button"
+                    onClick={() => setFilterOnPromotion((v) => !v)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
+                      filterOnPromotion ? 'bg-red-600 border-red-700 text-white' : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <Tag className="w-3.5 h-3.5" />
+                    En promoción
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setFilterZeroStrikes((v) => !v)}
                     className={`px-3 py-1.5 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 cursor-pointer ${
                       filterZeroStrikes
@@ -2533,6 +2571,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         setFilterFreeDelivery(false);
                         setFilterTopRated(false);
                         setFilterZeroStrikes(false);
+                        setFilterOnPromotion(false);
                       }}
                       className="text-xs font-bold text-slate-500 hover:text-slate-900 underline cursor-pointer"
                     >
@@ -3418,6 +3457,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                         setFilterFreeDelivery(false);
                         setFilterTopRated(false);
                         setFilterZeroStrikes(false);
+                        setFilterOnPromotion(false);
                       }}
                       className="px-4 py-2 rounded-xl aev-btn-primary text-xs cursor-pointer"
                     >
