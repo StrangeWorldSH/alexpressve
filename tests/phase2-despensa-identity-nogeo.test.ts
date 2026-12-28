@@ -756,7 +756,7 @@ test('Geo-blocking by IP/country is completely removed while Turnstile, SSRF, ru
   // Registration & auth remain independent of IP/country while Turnstile stays enforced
   assert.equal(serverCode.includes('TURNSTILE_SECRET'), true);
   assert.equal(authPortalCode.includes('TurnstileCaptcha'), true);
-  assert.equal(serverCode.includes("Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS'"), true);
+  assert.equal(serverCode.includes("Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS'"), true, 'CORS must retain DELETE while preserving the existing PUT method');
 
   // ventas_despensa rules lock direct client create/delete and protect idempotencias_despensa
   const rules = fs.readFileSync('firestore.rules', 'utf8');
