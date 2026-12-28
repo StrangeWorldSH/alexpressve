@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 import { startAppUpdateMonitor } from './lib/appUpdates';
+import { attemptChunkRecovery } from './lib/chunkRecovery';
 
 // Tier 1 Google Maps Platform quota / auth defense
 (window as unknown as { gm_authFailure?: () => void }).gm_authFailure = () => {
@@ -72,13 +73,20 @@ class AppErrorBoundary extends React.Component<
     return { hasError: true, message: error?.message || 'Error inesperado en la interfaz.' };
   }
 
+  componentDidCatch(error: Error) {
+    if (attemptChunkRecovery(error?.message || '')) {
+      window.setTimeout(() => window.location.reload(), 250);
+    }
+  }
+
   render() {
     if (this.state.hasError) {
       return (
         <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
           <div className="max-w-md w-full bg-white border border-slate-200 rounded-2xl p-6 space-y-3 shadow-sm text-center">
             <h1 className="text-lg font-bold text-slate-900">AlExpressVE</h1>
-            <p className="text-sm text-red-700">{this.state.message}</p>
+            <p className="text-sm text-red-700">No pudimos cargar correctamente esta pantalla. Tu sesión no se borrará.</p>
+            <p className="text-xs text-slate-600 break-words">{this.state.message}</p>
             <button
               type="button"
               onClick={() => window.location.reload()}
@@ -93,6 +101,13 @@ class AppErrorBoundary extends React.Component<
     return this.props.children;
   }
 }
+
+window.addEventListener('vite:preloadError', (event: Event) => {
+  event.preventDefault();
+  if (attemptChunkRecovery('vite:preloadError')) {
+    window.setTimeout(() => window.location.reload(), 250);
+  }
+});
 
 startAppUpdateMonitor();
 
