@@ -9,7 +9,7 @@ import {
   Save,
   Trash2,
 } from 'lucide-react';
-import { auth } from '../lib/firebase';
+import { adminApiRequest } from '../lib/api';
 import { validateVenezuelanRifClient } from '../lib/platformLegal';
 
 interface PlatformLegalStateDTO {
@@ -37,21 +37,6 @@ interface Props {
   onNotify: (type: 'success' | 'error', text: string) => void;
 }
 
-async function authedJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
-  const resp = await fetch(url, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers || {}),
-    },
-  });
-  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
-  if (!resp.ok) throw new Error(data.error || `Error HTTP ${resp.status}`);
-  return data;
-}
-
 export const AdminPlatformRifPanel: React.FC<Props> = ({ adminRole, onNotify }) => {
   const [state, setState] = useState<PlatformLegalStateDTO | null>(null);
   const [versions, setVersions] = useState<VersionEntryDTO[]>([]);
@@ -68,7 +53,7 @@ export const AdminPlatformRifPanel: React.FC<Props> = ({ adminRole, onNotify }) 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await authedJson<{
+      const data = await adminApiRequest<{
         state: PlatformLegalStateDTO;
         versions: VersionEntryDTO[];
       }>('/api/admin/platform-legal/overview');
@@ -89,7 +74,7 @@ export const AdminPlatformRifPanel: React.FC<Props> = ({ adminRole, onNotify }) 
   const commitSave = async (targetRif: string) => {
     setSaving(true);
     try {
-      const res = await authedJson<{
+      const res = await adminApiRequest<{
         ok: boolean;
         unchanged: boolean;
         versionCreated?: string;

@@ -790,6 +790,23 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   return data;
 }
 
+
+/**
+ * Centralized authenticated request helper for administrative panels.
+ * Accepts only same-backend admin API paths; apiFetch resolves GitHub Pages,
+ * Capacitor and Render origins and attaches the Firebase/admin-device headers.
+ */
+export function adminApiRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
+  if (!path.startsWith('/api/admin/') || path.startsWith('//') || /^https?:\/\//i.test(path)) {
+    return Promise.reject(new Error('Ruta administrativa inválida.'));
+  }
+  const method = (options.method || 'GET').toUpperCase();
+  if (!['GET', 'POST', 'PUT', 'DELETE'].includes(method)) {
+    return Promise.reject(new Error('Método HTTP no permitido para esta solicitud administrativa.'));
+  }
+  return apiFetch<T>(path, { ...options, method });
+}
+
 function computeClientSeniatCheckDigit(letter: string, eightDigits: string): number {
   const letterValues: Record<string, number> = { V: 4, E: 8, J: 12, C: 12, P: 16, G: 20 };
   const weights = [3, 2, 7, 6, 5, 4, 3, 2];

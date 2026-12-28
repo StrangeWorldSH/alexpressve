@@ -10,7 +10,7 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import { auth } from '../lib/firebase';
+import { adminApiRequest } from '../lib/api';
 
 interface CategoryCfg {
   enabled: boolean;
@@ -47,21 +47,6 @@ interface Props {
   onNotify: (type: 'success' | 'error', text: string) => void;
 }
 
-async function authedJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const token = auth.currentUser ? await auth.currentUser.getIdToken() : '';
-  const resp = await fetch(url, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers || {}),
-    },
-  });
-  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
-  if (!resp.ok) throw new Error(data.error || `Error HTTP ${resp.status}`);
-  return data;
-}
-
 function fmtDate(iso: string | null): string {
   if (!iso) return 'Sin ejecutar todavía';
   const d = new Date(iso);
@@ -83,7 +68,7 @@ export const AdminAutoCleanupPanel: React.FC<Props> = ({ adminRole, onNotify }) 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const data = await authedJson<{
+      const data = await adminApiRequest<{
         config: AutoCleanupConfigDTO;
         protectedCollections: string[];
       }>('/api/admin/auto-cleanup/overview');
@@ -106,7 +91,7 @@ export const AdminAutoCleanupPanel: React.FC<Props> = ({ adminRole, onNotify }) 
     setSaving(true);
     setSavedFlag(false);
     try {
-      const res = await authedJson<{ ok: boolean; config: AutoCleanupConfigDTO }>(
+      const res = await adminApiRequest<{ ok: boolean; config: AutoCleanupConfigDTO }>(
         '/api/admin/auto-cleanup/config',
         {
           method: 'PUT',
@@ -133,7 +118,7 @@ export const AdminAutoCleanupPanel: React.FC<Props> = ({ adminRole, onNotify }) 
     setRunning(true);
     setPreviewSummary(null);
     try {
-      const res = await authedJson<{
+      const res = await adminApiRequest<{
         deletedTotal: number;
         skippedGlobalDisabled: boolean;
         skippedProtected: number;
