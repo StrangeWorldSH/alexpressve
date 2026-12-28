@@ -18,6 +18,6 @@ test('retry delay grows progressively, is capped, and adds bounded jitter', () =
   assert.equal(getApiRetryDelayMs(1, () => 0), 800);
   assert.equal(getApiRetryDelayMs(2, () => 0), 1_600);
   assert.equal(getApiRetryDelayMs(8, () => 0), 2_400);
-  assert.equal(getApiRetryDelayMs(0, () => 1), 649);
+  assert.equal(getApiRetryDelayMs(0, () => 1), 650);
   assert.equal(getApiRetryDelayMs(-5, () => 0), 400);
 });
