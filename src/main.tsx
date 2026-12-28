@@ -34,7 +34,10 @@ function NetworkRecoveryNotice() {
     const onOnline = () => show({ message: 'Internet disponible. Comprobando conexión con AlExpressVE…', tone: 'neutral' });
     const onNetworkStatus = (event: Event) => {
       const status = (event as CustomEvent<string>).detail;
-      if (status === 'online') show({ message: 'Conexión recuperada.', tone: 'success' }, true);
+      if (status === 'online') {
+        if (dismissTimer) clearTimeout(dismissTimer);
+        setNotice(null);
+      }
       else if (status === 'reconnecting') show({ message: 'Reconectando con el servidor…', tone: 'neutral' });
       else if (status === 'offline') show({ message: 'No se pudo conectar con el servidor. Reintentaremos cuando sea posible.', tone: 'warning' });
       else if (status === 'backend-unavailable') show({ message: 'El servidor está temporalmente ocupado o no disponible. Inténtalo de nuevo en unos momentos.', tone: 'warning' });
