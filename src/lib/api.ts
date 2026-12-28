@@ -1,4 +1,5 @@
 import emailjs from '@emailjs/browser';
+import { getApiRetryDelayMs, isRetryableApiMethod, isTransientApiStatus } from './networkRecovery';
 import {
   EmailAuthProvider,
   confirmPasswordReset,
@@ -631,6 +632,11 @@ export function resolveProductImageSrc(url: string): string {
   return trimmed;
 }
 
+type ApiNetworkStatus = 'online' | 'offline' | 'reconnecting' | 'backend-unavailable';
+function dispatchNetworkStatus(status: ApiNetworkStatus): void {
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent<ApiNetworkStatus>('aev:network-status', { detail: status }));
+}
+
 async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body) {
@@ -669,69 +675,62 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
           ? 10_000
           : 8_000;
 
+  const method = (options.method || 'GET').toUpperCase();
+  const retrySafeRead = isRetryableApiMethod(method);
+  const maxReadRetries = 2;
   let resp: Response | null = null;
   let fetchErr: unknown = null;
-  const primarySig = buildTimeoutSignal(options.signal, requestTimeoutMs);
-  try {
-    resp = await fetch(resolveApiUrl(url), { ...options, headers, signal: primarySig.signal });
-  } catch (err) {
-    fetchErr = err;
-  } finally {
-    primarySig.cleanup();
+
+  // Retry only idempotent reads. Never replay writes whose response may be lost.
+  for (let attempt = 0; attempt <= (retrySafeRead ? maxReadRetries : 0); attempt++) {
+    if (attempt > 0) {
+      dispatchNetworkStatus('reconnecting');
+      await new Promise<void>((resolve) => globalThis.setTimeout(resolve, getApiRetryDelayMs(attempt - 1)));
+      if (options.signal?.aborted) break;
+    }
+    const requestSig = buildTimeoutSignal(options.signal, requestTimeoutMs);
+    try {
+      const attemptResp = await fetch(resolveApiUrl(url), { ...options, method, headers, signal: requestSig.signal });
+      resp = attemptResp;
+      fetchErr = null;
+      if (!retrySafeRead || !isTransientApiStatus(attemptResp.status) || attempt === maxReadRetries) break;
+      dispatchNetworkStatus('reconnecting');
+    } catch (err) {
+      fetchErr = err;
+      resp = null;
+      if (!retrySafeRead || options.signal?.aborted || attempt === maxReadRetries) break;
+      dispatchNetworkStatus('reconnecting');
+    } finally {
+      requestSig.cleanup();
+    }
   }
 
-  let contentType = resp?.headers.get('content-type') || '';
+  const contentType = resp?.headers.get('content-type') || '';
   const needsFallback =
-    url.startsWith('/api/') &&
-    (!resp ||
-      !contentType.includes('application/json') ||
-      resp.status === 404 ||
-      resp.status === 405 ||
-      resp.status === 500 ||
-      resp.status === 502 ||
-      resp.status === 503 ||
-      resp.status === 504);
+    retrySafeRead && url.startsWith('/api/') &&
+    (!resp || !contentType.includes('application/json') || [404, 405, 500, 502, 503, 504].includes(resp.status));
 
-  // Auto-failover to Railway / same-origin backend if primary origin failed, 404'd, 5xx'd, or served static HTML
+  // Fail over only for GET/HEAD; never replay mutations against another host.
   if (needsFallback) {
     const currentOrigin = discoveredBackendBaseUrl || API_BASE_URL;
     const host = typeof window !== 'undefined' ? window.location.hostname : '';
-    const isStaticOrigin =
-      isPackagedAppOrigin() ||
-      host.endsWith('github.io') ||
-      host.endsWith('web.app') ||
-      host.endsWith('firebaseapp.com');
-    const candidates = [
-      ...FALLBACK_BACKEND_CANDIDATES,
-      ...(!isStaticOrigin && currentOrigin !== '' ? [''] : []),
-    ];
+    const isStaticOrigin = isPackagedAppOrigin() || host.endsWith('github.io') ||
+      host.endsWith('web.app') || host.endsWith('firebaseapp.com');
+    const candidates = [...FALLBACK_BACKEND_CANDIDATES, ...(!isStaticOrigin && currentOrigin !== '' ? [''] : [])];
     for (const candidate of candidates) {
       if (candidate === currentOrigin) continue;
       const retrySig = buildTimeoutSignal(options.signal, requestTimeoutMs);
       try {
-        const retryResp = await fetch(`${candidate}${url}`, {
-          ...options,
-          headers,
-          signal: retrySig.signal,
-        });
+        const retryResp = await fetch(`${candidate}${url}`, { ...options, method, headers, signal: retrySig.signal });
         const retryCt = retryResp.headers.get('content-type') || '';
-        if (
-          retryCt.includes('application/json') &&
-          retryResp.status !== 404 &&
-          retryResp.status !== 405 &&
-          retryResp.status !== 500 &&
-          retryResp.status !== 502 &&
-          retryResp.status !== 503 &&
-          retryResp.status !== 504
-        ) {
+        if (retryCt.includes('application/json') && ![404, 405, 500, 502, 503, 504].includes(retryResp.status)) {
           discoveredBackendBaseUrl = candidate;
           resp = retryResp;
-          contentType = retryCt;
           fetchErr = null;
           break;
         }
       } catch {
-        // try next candidate
+        // Try the next configured backend candidate.
       } finally {
         retrySig.cleanup();
       }
@@ -740,6 +739,7 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
 
   if (!resp) {
     backendOfflineUntil = Date.now() + 15_000;
+    dispatchNetworkStatus('offline');
     const netErr = new Error(
       fetchErr instanceof Error && fetchErr.message
         ? 'No se pudo conectar con el servidor backend configurado.'
@@ -752,7 +752,10 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
 
   if (!contentType.includes('application/json')) {
     if (resp.status === 404 || resp.status === 405 || resp.ok) {
-      backendOfflineUntil = Date.now() + 15_000;
+      if (isTransientApiStatus(resp.status)) {
+        backendOfflineUntil = Date.now() + 15_000;
+        dispatchNetworkStatus('backend-unavailable');
+      }
     }
     const fallbackMessage =
       resp.status === 405 || resp.status === 404 || resp.ok
@@ -767,12 +770,18 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     err.isBackendOffline = resp.status === 404 || resp.status === 405 || resp.ok;
     throw err;
   }
-  backendOfflineUntil = 0;
   const data = (await resp.json().catch(() => ({}))) as T & {
     error?: string;
     seniat?: SeniatVerificationResult;
   };
   if (!resp.ok) {
+    if (isTransientApiStatus(resp.status)) {
+      backendOfflineUntil = Date.now() + 15_000;
+      dispatchNetworkStatus('backend-unavailable');
+    }
+    if (resp.status === 401 && headers.has('Authorization') && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('aev:session-expired'));
+    }
     const fallbackMessage =
       resp.status === 405 || resp.status === 404
         ? 'El servidor actual no tiene habilitado este endpoint de backend.'
@@ -787,6 +796,8 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     if (data.seniat) err.seniat = data.seniat;
     throw err;
   }
+  backendOfflineUntil = 0;
+  dispatchNetworkStatus('online');
   return data;
 }
 
