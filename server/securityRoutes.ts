@@ -4565,38 +4565,61 @@ export function registerPhase2SecurityRoutes(deps: {
     try {
       const subRef = db.collection('subpedidos_alexpress').doc(subOrderId);
       const buyerRef = db.collection('compradores_alexpress').doc(uid);
-      const [subSnap, buyerSnap] = await Promise.all([subRef.get(), buyerRef.get()]);
-      if (!subSnap.exists || !buyerSnap.exists) { res.status(404).json({ error: 'Pedido o perfil no encontrado.' }); return; }
-      const sub = subSnap.data() || {};
-      if (String(sub.comprador_uid || '') !== uid) { res.status(403).json({ error: 'No eres titular de este pedido.' }); return; }
-      if (!['En camino', 'Pedido recibido por la tienda', 'Preparando pedido'].includes(String(sub.estado || sub.status || ''))) {
-        res.status(409).json({ error: 'El pedido no está en una etapa válida para autorizar la recepción.' }); return;
-      }
-      const buyer = buyerSnap.data() || {};
-      let recipient: Record<string, unknown> = { id: 'buyer', nombre: String(buyer.nombre_completo || buyer.nombre || ''), parentesco: 'Titular' };
-      if (recipientId !== 'buyer') {
-        const list = Array.isArray(buyer.family_recipients) ? buyer.family_recipients as Record<string, unknown>[] : [];
-        const found = list.find((item) => item.id === recipientId && item.active !== false);
-        if (!found) { res.status(400).json({ error: 'El familiar no está activo en tu lista.' }); return; }
-        recipient = found;
-      }
       const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
       const codeHash = crypto.createHash('sha256').update(code).digest('hex');
-      const expiresAt = Date.now() + 15 * 60 * 1000;
-      await subRef.set({
-        delivery_authorization: {
-          code_hash: codeHash, expires_at: expiresAt, attempts: 0, used: false,
-          recipient_id: recipientId,
-          recipient_name: String(recipient.nombre || '').slice(0, 100),
-          recipient_relationship: String(recipient.parentesco || 'Titular').slice(0, 40),
-          created_at: FieldValue.serverTimestamp(),
-        },
-        updated_at: FieldValue.serverTimestamp(),
-      }, { merge: true });
+      const now = Date.now();
+      const expiresAt = now + 15 * 60 * 1000;
+      const recipientName = await db.runTransaction(async (tx) => {
+        const [subSnap, buyerSnap] = await Promise.all([tx.get(subRef), tx.get(buyerRef)]);
+        if (!subSnap.exists || !buyerSnap.exists) throw httpError('Pedido o perfil no encontrado.', 404);
+        const sub = subSnap.data() || {};
+        if (String(sub.comprador_uid || '') !== uid) throw httpError('No eres titular de este pedido.', 403);
+        if (!['En camino', 'Pedido recibido por la tienda', 'Preparando pedido'].includes(String(sub.estado || sub.status || ''))) {
+          throw httpError('El pedido no está en una etapa válida para autorizar la recepción.', 409);
+        }
+        const buyer = buyerSnap.data() || {};
+        let recipient: Record<string, unknown> = { id: 'buyer', nombre: String(buyer.nombre_completo || buyer.nombre || ''), parentesco: 'Titular' };
+        if (recipientId !== 'buyer') {
+          const list = Array.isArray(buyer.family_recipients) ? buyer.family_recipients as Record<string, unknown>[] : [];
+          const found = list.find((item) => item.id === recipientId && item.active !== false && item.consentimiento_declarado === true);
+          if (!found) throw httpError('El familiar no está activo o no consta su consentimiento declarado.', 400);
+          recipient = found;
+        }
+        const previousWindow = Number(sub.delivery_authorization_window_started_at_ms || 0);
+        const windowStartedAt = previousWindow > 0 && now - previousWindow < 60 * 60 * 1000 ? previousWindow : now;
+        const issueCount = previousWindow > 0 && now - previousWindow < 60 * 60 * 1000
+          ? Number(sub.delivery_authorization_issue_count || 0) : 0;
+        if (issueCount >= 5) throw httpError('Se alcanzó el límite de cinco códigos por hora para este pedido.', 429);
+        const lastIssued = Number(sub.delivery_authorization_issued_at_ms || 0);
+        if (lastIssued > 0 && now - lastIssued < 30 * 1000) {
+          throw httpError('Espera 30 segundos antes de solicitar otro código.', 429);
+        }
+        tx.set(subRef, {
+          delivery_authorization: {
+            code_hash: codeHash, expires_at: expiresAt, attempts: 0, used: false,
+            recipient_id: recipientId,
+            recipient_name: String(recipient.nombre || '').slice(0, 100),
+            recipient_relationship: String(recipient.parentesco || 'Titular').slice(0, 40),
+            created_at: FieldValue.serverTimestamp(),
+          },
+          delivery_authorization_issued_at_ms: now,
+          delivery_authorization_window_started_at_ms: windowStartedAt,
+          delivery_authorization_issue_count: issueCount + 1,
+          updated_at: FieldValue.serverTimestamp(),
+        }, { merge: true });
+        writeServerAudit(tx, db, {
+          actorUid: uid, actorName: String(buyer.nombre_completo || buyer.nombre || 'Comprador'),
+          actorRole: 'comprador', action: 'DELIVERY_AUTHORIZATION_ISSUED',
+          targetType: 'subpedido', targetId: subOrderId,
+          details: 'Código de un solo uso emitido para autorizar la recepción de este pedido. No se registra el código en auditoría.',
+        });
+        return String(recipient.nombre || 'Titular');
+      });
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ ok: true, code, expiresInSeconds: 900, recipientName: String(recipient.nombre || 'Titular') });
-    } catch {
-      res.status(500).json({ error: 'No se pudo generar la autorización de entrega.' });
+      res.json({ ok: true, code, expiresInSeconds: 900, recipientName });
+    } catch (error) {
+      const e = error as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo generar la autorización de entrega.' });
     }
   });
 
@@ -4607,7 +4630,7 @@ export function registerPhase2SecurityRoutes(deps: {
     const uid = String(req.uid || '');
     const subOrderId = String((req.body || {}).subOrderId || '').trim();
     const code = String((req.body || {}).code || '').trim();
-    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(subOrderId) || !/^\\d{6}$/.test(code)) {
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(subOrderId) || !/^\d{6}$/.test(code)) {
       res.status(400).json({ error: 'Pedido o código inválido.' }); return;
     }
     try {
@@ -4626,6 +4649,11 @@ export function registerPhase2SecurityRoutes(deps: {
         const match = expected.length === actual.length && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(actual));
         if (!match) {
           tx.update(subRef, { 'delivery_authorization.attempts': attempts + 1, updated_at: FieldValue.serverTimestamp() });
+          writeServerAudit(tx, db, {
+            actorUid: uid, actorName: String(sub.nombre_tienda || 'Vendedor'), actorRole: 'vendedor',
+            action: 'DELIVERY_AUTHORIZATION_FAILED', targetType: 'subpedido', targetId: subOrderId,
+            details: 'Intento fallido de verificación del código de autorización de entrega.',
+          });
           return { ok: false as const };
         }
         tx.update(subRef, {
@@ -4634,10 +4662,16 @@ export function registerPhase2SecurityRoutes(deps: {
           'delivery_authorization.verified_by': uid,
           'delivery_authorization.code_hash': FieldValue.delete(),
           delivery_recipient_name: String(auth.recipient_name || '').slice(0, 100),
-          delivery_recipient_relationship: String(auth.recipient_relationship || '').slice(0, 40),
+          delivery_recipient_relationship: String(auth.recipient_relationship || 'Titular').slice(0, 40),
           delivery_recipient_id: String(auth.recipient_id || ''),
           delivery_recipient_verified: true,
           updated_at: FieldValue.serverTimestamp(),
+        });
+        writeServerAudit(tx, db, {
+          actorUid: uid, actorName: String(sub.nombre_tienda || 'Vendedor'), actorRole: 'vendedor',
+          action: 'DELIVERY_AUTHORIZATION_VERIFIED', targetType: 'subpedido', targetId: subOrderId,
+          details: 'Código de autorización verificado y consumido una sola vez. La evidencia de entrega y la revisión administrativa siguen siendo obligatorias.',
+          evidencePresent: true,
         });
         return { ok: true as const, recipientName: String(auth.recipient_name || 'Titular'), relationship: String(auth.recipient_relationship || 'Titular') };
       });
