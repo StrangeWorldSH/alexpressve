@@ -3425,7 +3425,9 @@ export async function submitMerchantVerificationToAdmin(payload: {
           documentType: item.documentType,
           documentImage: item.documentImage,
           declaredNumber: item.declaredNumber,
-          declaredFullName: payload.merchant.sellerName,
+          declaredFullName: payload.merchant.docType === 'RIF'
+            ? (payload.merchant.seniatTaxpayerName || payload.merchant.storeName)
+            : payload.merchant.sellerName,
         }),
       });
       if (aiResult.reviewSummary || aiResult.summary) {
