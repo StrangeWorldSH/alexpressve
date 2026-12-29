@@ -641,6 +641,15 @@ export interface DeliveryProofRecord {
   mediaUrl: string;
   mediaType: DeliveryProofMediaType;
   notes?: string;
+  recipientName?: string;
+  recipientRelationship?: string;
+  aiPrecheckStatus?: 'clear' | 'pending_human_review' | 'inconclusive';
+  aiPrecheckConfidence?: number;
+  aiPrecheckFlags?: string[];
+  aiReviewSummary?: string;
+  aiPrecheckDetails?: string[];
+  aiEvidenceType?: 'image' | 'video_frame';
+  aiRequiresHumanReview?: boolean;
   totalUsd?: number;
   adminReviewed: boolean;
   reviewedByUid?: string;
