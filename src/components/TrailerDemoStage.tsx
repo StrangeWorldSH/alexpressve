@@ -54,7 +54,7 @@ function SceneContent({ scene }: { scene: TrailerScene }) {
         {scene.action === 'show_categories' && (
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             {CATEGORY_TILES.map((item, index) => (
-              <div key={item} className={\`rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition duration-500 \${pulse && index === 0 ? 'ring-4 ring-amber-300' : ''}\`}>
+              <div key={item} className={`rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition duration-500 ${pulse && index === 0 ? 'ring-4 ring-amber-300' : ''}`}>
                 <div className="mb-4 grid h-14 place-items-center rounded-xl bg-amber-50 text-2xl">{['🥫', '📱', '🏠', '👕'][index]}</div>
                 <p className="text-sm font-bold">{item}</p>
               </div>
@@ -65,8 +65,8 @@ function SceneContent({ scene }: { scene: TrailerScene }) {
         {(scene.action === 'show_products' || scene.action === 'show_offers') && (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             {PRODUCT_TILES.map((item, index) => (
-              <div key={item.name} className={\`rounded-2xl border border-slate-200 bg-white p-3 shadow-sm \${pulse && index === 1 ? 'ring-4 ring-amber-300' : ''}\`}>
-                <div className={\`grid h-28 place-items-center rounded-xl text-4xl \${item.tone}\`}>📦</div>
+              <div key={item.name} className={`rounded-2xl border border-slate-200 bg-white p-3 shadow-sm ${pulse && index === 1 ? 'ring-4 ring-amber-300' : ''}`}>
+                <div className={`grid h-28 place-items-center rounded-xl text-4xl ${item.tone}`}>📦</div>
                 <p className="mt-3 text-sm font-bold">{item.name}</p>
                 <p className="mt-1 text-xs text-slate-500">{item.price}</p>
               </div>
@@ -97,7 +97,7 @@ function SceneContent({ scene }: { scene: TrailerScene }) {
           <div className="mx-auto max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <p className="font-bold">Seguimiento ilustrativo</p>
             <div className="mt-5 grid grid-cols-3 gap-2 text-center text-xs">
-              {['Recibido', 'En proceso', 'Entregado'].map((step, index) => <div key={step}><div className={\`mx-auto mb-2 grid h-8 w-8 place-items-center rounded-full \${index === 0 ? 'bg-amber-400 text-slate-950' : 'bg-slate-100 text-slate-400'}\`}>{index + 1}</div><span className="font-semibold text-slate-600">{step}</span></div>)}
+              {['Recibido', 'En proceso', 'Entregado'].map((step, index) => <div key={step}><div className={`mx-auto mb-2 grid h-8 w-8 place-items-center rounded-full ${index === 0 ? 'bg-amber-400 text-slate-950' : 'bg-slate-100 text-slate-400'}`}>{index + 1}</div><span className="font-semibold text-slate-600">{step}</span></div>)}
             </div>
             <p className="mt-5 rounded-xl bg-slate-50 p-3 text-center text-xs text-slate-500">Estados ficticios para esta demostración.</p>
           </div>
@@ -296,7 +296,7 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
         <div key={scene.id} className="overflow-hidden rounded-[28px] border border-white/10 bg-white p-1 shadow-2xl" style={{ aspectRatio: plan.aspectRatio, maxHeight: 'min(68vh, 760px)', animation: scene.transition === 'fade' ? 'trailerFade .55s ease both' : scene.transition === 'slide' ? 'trailerSlide .55s ease both' : scene.transition === 'zoom' ? 'trailerZoom .55s ease both' : 'none' }}>
           <SceneContent scene={scene} />
         </div>
-        <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-white/15"><div className="h-full rounded-full bg-amber-400 transition-[width] duration-100" style={{ width: \`\${progress}%\` }} /></div>
+        <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-white/15"><div className="h-full rounded-full bg-amber-400 transition-[width] duration-100" style={{ width: `${progress}%` }} /></div>
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0"><p className="truncate text-sm font-bold">{scene.title || 'Demostración visual'}</p><p className="text-xs text-slate-400">{scene.transition} · {scene.emphasis}</p></div>
           <div className="flex flex-wrap items-center gap-2">
