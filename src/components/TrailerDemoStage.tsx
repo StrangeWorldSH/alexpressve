@@ -151,6 +151,18 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
   const progress = totalMs > 0 ? Math.min(100, (elapsedMs / totalMs) * 100) : 0;
 
   useEffect(() => {
+    return () => {
+      cancelledRecordingRef.current = true;
+      const recorder = recorderRef.current;
+      if (recorder && recorder.state !== 'inactive') recorder.stop();
+      captureStreamRef.current?.getTracks().forEach((track) => track.stop());
+      captureStreamRef.current = null;
+      if (recordedUrlRef.current) URL.revokeObjectURL(recordedUrlRef.current);
+      recordedUrlRef.current = '';
+    };
+  }, []);
+
+  useEffect(() => {
     setSceneIndex(0);
     setRemainingMs(plan.scenes[0]?.durationMs ?? 1000);
     setPlaying(true);
@@ -200,6 +212,7 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
       return;
     }
     if (recording) return;
+    setRecording(true);
     try {
       cancelledRecordingRef.current = false;
       recordingChunksRef.current = [];
@@ -276,10 +289,10 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
   };
 
   useEffect(() => {
-    if (!playing && sceneIndex === plan.scenes.length - 1 && recording && recorderRef.current?.state === 'recording') {
+    if (!playing && remainingMs <= 0 && sceneIndex === plan.scenes.length - 1 && recording && recorderRef.current?.state === 'recording') {
       recorderRef.current.stop();
     }
-  }, [playing, sceneIndex, plan.scenes.length, recording]);
+  }, [playing, remainingMs, sceneIndex, plan.scenes.length, recording]);
 
   if (!scene) return null;
 
