@@ -4752,7 +4752,7 @@ export function registerPhase2SecurityRoutes(deps: {
         status: safeStatus,
         confidence: Math.max(0, Math.min(1, Number(assessment.confidence) || 0)),
         flags: Array.isArray(assessment.flags) ? assessment.flags.filter((v): v is string => typeof v === 'string').slice(0, 12) : ['ai_unavailable'],
-        summary: String(assessment.summary || 'La evidencia requiere revisión humana.').replace(/[\\u0000-\\u001f]/g, ' ').slice(0, 400),
+        summary: String(assessment.summary || 'La evidencia requiere revisión humana.').replace(/[\u0000-\u001f]/g, ' ').slice(0, 400),
         details: Array.isArray(assessment.details) ? assessment.details.filter((v): v is string => typeof v === 'string').slice(0, 8).map((v) => v.slice(0, 240)) : [],
         evidence_sha256: evidenceHash,
         evidence_type: evidenceType,
