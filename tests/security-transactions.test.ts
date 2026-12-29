@@ -308,8 +308,8 @@ test('Scenario 1: Admin payment approval reads master + all suborders before wri
     comprobante_url: 'https://firebasestorage.googleapis.com/v0/b/x/proof.jpg',
     referencia_pago: 'REF998877',
   });
-  mock.seed('subpedidos_alexpress/sub1', { compra_general_id: 'mp1', estado_pago: 'submitted', estado: 'Comprobante enviado' });
-  mock.seed('subpedidos_alexpress/sub2', { compra_general_id: 'mp1', estado_pago: 'submitted', estado: 'Comprobante enviado' });
+  mock.seed('subpedidos_alexpress/sub1', { compra_general_id: 'mp1', vendedor_uid: 'seller1', total_cobro_usd: 12.5, estado_pago: 'submitted', estado: 'Comprobante enviado' });
+  mock.seed('subpedidos_alexpress/sub2', { compra_general_id: 'mp1', vendedor_uid: 'seller2', total_cobro_usd: 8, estado_pago: 'submitted', estado: 'Comprobante enviado' });
 
   // Without confirmBankVerified checkbox -> must reject
   await assert.rejects(
@@ -347,6 +347,11 @@ test('Scenario 1: Admin payment approval reads master + all suborders before wri
   const audits = mock.listCollection('audit_logs');
   assert.equal(audits.length, 1);
   assert.equal(audits[0].data.accion, 'PAGO_COMPRA_APROBADO_ADMIN');
+  const notifications = mock.listCollection('notificaciones_alexpress');
+  assert.equal(notifications.length, 3, 'buyer and both sellers must be notified in the same transaction');
+  assert.equal(mock.getDocData('notificaciones_alexpress/pago_revision_comprador_mp1')?.target_uid, 'buyer1');
+  assert.equal(mock.getDocData('notificaciones_alexpress/pago_revision_vendedor_sub1')?.target_uid, 'seller1');
+  assert.equal(mock.getDocData('notificaciones_alexpress/pago_revision_vendedor_sub2')?.target_uid, 'seller2');
 });
 
 test('Scenario 1b: rejected payment creates one authoritative antifraud alert after the second rejection', async () => {
