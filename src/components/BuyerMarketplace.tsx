@@ -320,6 +320,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [payReference, setPayReference] = useState('');
   const [payDateTime, setPayDateTime] = useState(() => formatLocalDateTimeInput());
   const [proofFile, setProofFile] = useState<File | null>(null);
+  const [paymentAiConsentAccepted, setPaymentAiConsentAccepted] = useState(false);
   const [fiadoNotes, setFiadoNotes] = useState('');
   const [pendingFiadoConfirm, setPendingFiadoConfirm] = useState(false);
   const [fiadoConfirmAck, setFiadoConfirmAck] = useState(false);
@@ -350,6 +351,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [resubRef, setResubRef] = useState('');
   const [resubDate, setResubDate] = useState(() => formatLocalDateTimeInput());
   const [resubFile, setResubFile] = useState<File | null>(null);
+  const [resubmitAiConsentAccepted, setResubmitAiConsentAccepted] = useState(false);
 
   // Profile editor
   const [editPhone, setEditPhone] = useState(buyer.phone);
@@ -1574,6 +1576,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       setCheckoutError('Adjunta la captura o comprobante de tu pago.');
       return;
     }
+    if (!paymentAiConsentAccepted) {
+      setCheckoutError('Debes aceptar el análisis asistido por IA del comprobante para continuar.');
+      return;
+    }
 
     setSubmittingCheckout(true);
     try {
@@ -1586,12 +1592,14 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         paymentReference: payReference,
         paymentDateTime: payDateTime,
         proofFile,
+        paymentAiConsentAccepted,
         exchangeRate,
         storeGroups: groupedCart,
       });
       setCart([]);
       setPayReference('');
       setProofFile(null);
+      setPaymentAiConsentAccepted(false);
       setPayDateTime(formatLocalDateTimeInput());
       setCheckoutStarted(false);
       setCheckoutSuccess(
@@ -1858,6 +1866,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       showToast('Adjunta la nueva captura del comprobante de pago.');
       return;
     }
+    if (!resubmitAiConsentAccepted) {
+      showToast('Debes aceptar el análisis asistido por IA del comprobante.');
+      return;
+    }
     setActionBusy(true);
     try {
       const linked = subOrders.filter((s) => s.masterPurchaseId === resubmitTarget.id);
@@ -1870,9 +1882,11 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
         paymentReference: resubRef,
         paymentDateTime: resubDate,
         proofFile: resubFile,
+        paymentAiConsentAccepted: resubmitAiConsentAccepted,
       });
       setResubmitTarget(null);
       setResubFile(null);
+      setResubmitAiConsentAccepted(false);
       setResubRef('');
       showToast('Comprobante reenviado correctamente. Administración lo revisará pronto.');
     } catch (err) {
@@ -4128,6 +4142,12 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                                 className="sr-only"
                               />
                             </label>
+                            {!isGuest && (
+                              <label className="mt-2 flex items-start gap-2 rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-[11px] text-indigo-950 cursor-pointer">
+                                <input type="checkbox" checked={paymentAiConsentAccepted} onChange={(e) => setPaymentAiConsentAccepted(e.target.checked)} className="mt-0.5 accent-indigo-600" />
+                                <span>Autorizo el análisis asistido por Gemini de este comprobante para extraer y comparar banco, referencia, importe y fecha, y revisar metadatos disponibles. Entiendo que no confirma el abono ni aprueba el pago; Administración conserva la decisión final. Si no hay análisis, el comprobante queda para revisión humana.</span>
+                              </label>
+                            )}
                           </div>
                         </>
                       )}
@@ -5146,6 +5166,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                 onChange={(e) => setResubFile(e.target.files?.[0] || null)}
                 className="sr-only"
               />
+            </label>
+            <label className="flex items-start gap-2 rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-[11px] text-indigo-950 cursor-pointer">
+              <input type="checkbox" checked={resubmitAiConsentAccepted} onChange={(e) => setResubmitAiConsentAccepted(e.target.checked)} className="mt-0.5 accent-indigo-600" />
+              <span>Autorizo el análisis asistido por Gemini de este comprobante y la revisión de metadatos disponibles. No es una confirmación bancaria ni una aprobación automática; Administración decide.</span>
             </label>
             <div className="flex justify-end gap-2 pt-1">
               <button type="button" onClick={() => setResubmitTarget(null)} className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer">
