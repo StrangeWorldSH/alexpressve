@@ -3395,12 +3395,22 @@ export async function submitMerchantVerificationToAdmin(payload: {
   // Gemini performs document-only checks. Any uncertainty remains pending for a human administrator.
   const aiReviewSummaries: string[] = [];
   let aiUnavailable = false;
-  const documentsToAssess = [
-    { documentType: 'CEDULA', documentImage: payload.cedulaImage, declaredNumber: payload.merchant.docNumber },
-    ...(payload.merchant.docType === 'RIF' && payload.rifImage
-      ? [{ documentType: 'RIF', documentImage: payload.rifImage, declaredNumber: payload.merchant.docNumber }]
-      : []),
-  ];
+  const documentsToAssess = payload.merchant.docType === 'RIF'
+    ? [
+        {
+          documentType: 'CEDULA',
+          documentImage: payload.cedulaImage,
+          declaredNumber: payload.merchant.representativeCedula || '',
+        },
+        ...(payload.rifImage
+          ? [{ documentType: 'RIF', documentImage: payload.rifImage, declaredNumber: payload.merchant.docNumber }]
+          : []),
+      ]
+    : [{
+        documentType: 'CEDULA',
+        documentImage: payload.cedulaImage,
+        declaredNumber: payload.merchant.docNumber,
+      }];
   for (const item of documentsToAssess) {
     try {
       const aiResult = await apiFetch<{
