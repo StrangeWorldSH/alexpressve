@@ -1402,11 +1402,8 @@ export async function executeAdminReviewPaymentTransaction(
     }
 
     if (currentPayState === 'approved' && params.decision === 'approve') {
-      writePaymentReviewNotifications(
-        tx, db, params.masterPurchaseId, md,
-        subSnap.docs.map((doc) => ({ id: doc.id, data: doc.data() || {} })),
-        'approve', params.reason
-      );
+      // The original approval transaction also committed its deterministic notifications.
+      // A replay must not reset an already-read notification to unread.
       return {
         ok: true,
         idempotentReplay: true,
