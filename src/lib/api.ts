@@ -5638,6 +5638,9 @@ export async function updateSubOrderFulfillment(
     });
   } else {
     if (nextStatus === 'Entregado') {
+      if (deliveryProof?.recipientAuthorizationVerified !== true || !String(deliveryProof.recipientName || '').trim()) {
+        throw new Error('Debes verificar el código de autorización del receptor antes de confirmar la entrega.');
+      }
       if (cleanProofUrl.length < 5) {
         throw new Error('Debes capturar una foto o adjuntar una imagen/video obligatorio para confirmar la entrega.');
       }
@@ -5679,6 +5682,9 @@ export async function updateSubOrderFulfillment(
           evidencia_url: cleanProofUrl,
           evidencia_tipo: proofType,
           ...(cleanProofNotes ? { notas: cleanProofNotes } : {}),
+          receptor_nombre: String(deliveryProof?.recipientName || '').trim().slice(0, 100),
+          receptor_parentesco: String(deliveryProof?.recipientRelationship || 'Titular').trim().slice(0, 40),
+          autorizacion_receptor_verificada: true,
           total_usd: round2(subOrder.totalChargeUsd || 0),
           revisada_admin: false,
           entregado_at: deliveredAt,
