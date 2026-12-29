@@ -3,11 +3,6 @@ import { AlertCircle, Download, Pause, Play, SkipForward, Square, Video, X } fro
 import type { TrailerDirectorPlan, TrailerScene } from '../../server/trailerDirector';
 import type { CategoryRecord, Product } from '../types';
 
-interface TrailerDemoStageProps {
-  plan: TrailerDirectorPlan;
-  onClose: () => void;
-}
-
 interface TrailerCatalogSnapshot {
   products: Product[];
   categories: CategoryRecord[];
