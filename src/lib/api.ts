@@ -665,8 +665,6 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
 
   const requestTimeoutMs = url === '/api/orders/create' || url === '/api/orders/payment/resubmit'
     ? 35_000
-    : url === '/api/admin/trailer/plan'
-    ? 35_000
     : url.startsWith('/api/help-ai')
       ? 22_000
       : url.startsWith('/api/auth/register-')
