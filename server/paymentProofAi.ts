@@ -80,6 +80,7 @@ export function normalizePaymentProofAiOutput(
     details: value.details,
     summary: value.summary,
   }, { domain: 'payment', provider: 'gemini', model: 'gemini', now });
+  assessment.requiresHumanReview = true;
   const comparableAmount = Number.isFinite(input.declaredAmount) && input.declaredAmount! > 0;
   const safeClear = assessment.status === 'clear' && proofReadable &&
     referenceMatches === true && bankMatches === true &&
