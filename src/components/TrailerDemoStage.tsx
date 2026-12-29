@@ -182,6 +182,7 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
 
   return (
     <div className="fixed inset-0 z-[100] flex flex-col bg-slate-950/95 p-3 text-white backdrop-blur-sm sm:p-6" role="dialog" aria-modal="true" aria-label="Escenario de demostración del tráiler">
+      <style>{'@keyframes trailerFade{from{opacity:0}to{opacity:1}}@keyframes trailerSlide{from{opacity:0;transform:translateX(3%)}to{opacity:1;transform:translateX(0)}}@keyframes trailerZoom{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:scale(1)}}'}</style>
       <header className="mx-auto flex w-full max-w-6xl items-center justify-between gap-3 pb-4">
         <div className="min-w-0"><p className="truncate text-sm font-extrabold">{plan.title}</p><p className="text-xs text-slate-400">Escenario aislado · datos ficticios · sin operaciones reales</p></div>
         <button type="button" onClick={onClose} className="rounded-xl border border-white/15 p-2 text-slate-300 transition hover:bg-white/10" aria-label="Cerrar escenario"><X className="h-5 w-5" /></button>
@@ -189,7 +190,7 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
 
       <main className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col justify-center">
         <div className="mb-3 flex items-center justify-between text-xs text-slate-400"><span>ESCENA {sceneIndex + 1} / {plan.scenes.length}</span><span>{Math.ceil(remainingMs / 1000)} s</span></div>
-        <div className="overflow-hidden rounded-[28px] border border-white/10 bg-white p-1 shadow-2xl" style={{ aspectRatio: plan.aspectRatio, maxHeight: 'min(68vh, 760px)' }}>
+        <div key={scene.id} className="overflow-hidden rounded-[28px] border border-white/10 bg-white p-1 shadow-2xl" style={{ aspectRatio: plan.aspectRatio, maxHeight: 'min(68vh, 760px)', animation: scene.transition === 'fade' ? 'trailerFade .55s ease both' : scene.transition === 'slide' ? 'trailerSlide .55s ease both' : scene.transition === 'zoom' ? 'trailerZoom .55s ease both' : 'none' }}>
           <SceneContent scene={scene} />
         </div>
         <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-white/15"><div className="h-full rounded-full bg-amber-400 transition-[width] duration-100" style={{ width: \`\${progress}%\` }} /></div>
