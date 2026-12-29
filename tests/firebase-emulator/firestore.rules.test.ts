@@ -418,6 +418,32 @@ test('merchant cannot self-release payout status or archive subpedido; non-admin
   );
 });
 
+test('seller cannot mark a suborder delivered until a one-time recipient authorization is verified', async (t) => {
+  if (skipIfNoEmulator(t)) return;
+  const db = testEnv.authenticatedContext('merchant_a').firestore();
+  const proofUpdate = {
+    estado: 'Entregado',
+    evidencia_entrega_url: 'https://cdn.example.com/delivery-proof.jpg',
+    evidencia_entrega_tipo: 'image',
+    evidencia_entrega_at: new Date().toISOString(),
+    updated_at: serverTimestamp(),
+  };
+
+  // A seller cannot bypass the backend authorization endpoint by writing delivery evidence directly.
+  await assertFails(updateDoc(doc(db, 'subpedidos_alexpress', 'sub_a'), proofUpdate));
+
+  // Simulate the trusted backend consuming a valid one-time code and recording the recipient.
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await updateDoc(doc(ctx.firestore(), 'subpedidos_alexpress', 'sub_a'), {
+      delivery_recipient_verified: true,
+      delivery_recipient_name: 'Comprador A',
+      delivery_recipient_relationship: 'Titular',
+    });
+  });
+
+  await assertSucceeds(updateDoc(doc(db, 'subpedidos_alexpress', 'sub_a'), proofUpdate));
+});
+
 test('legacy raffle collections are completely inaccessible from clients via default deny', async (t) => {
   if (skipIfNoEmulator(t)) return;
   const unauth = testEnv.unauthenticatedContext().firestore();
