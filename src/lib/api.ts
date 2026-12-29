@@ -5661,6 +5661,10 @@ export async function updateSubOrderFulfillment(
       if (deliveryProof?.recipientAuthorizationVerified !== true || !String(deliveryProof.recipientName || '').trim()) {
         throw new Error('Debes verificar el código de autorización del receptor antes de confirmar la entrega.');
       }
+      const aiPrecheck = deliveryProof.aiPrecheck;
+      if (!aiPrecheck || !['clear', 'pending_human_review', 'inconclusive'].includes(aiPrecheck.status) || !/^[a-f0-9]{64}$/.test(aiPrecheck.evidenceHash)) {
+        throw new Error('Debes completar el preanálisis de evidencia con IA o registrar su resultado inconcluso antes de confirmar la entrega.');
+      }
       if (cleanProofUrl.length < 5) {
         throw new Error('Debes capturar una foto o adjuntar una imagen/video obligatorio para confirmar la entrega.');
       }
@@ -5705,6 +5709,16 @@ export async function updateSubOrderFulfillment(
           receptor_nombre: String(deliveryProof?.recipientName || '').trim().slice(0, 100),
           receptor_parentesco: String(deliveryProof?.recipientRelationship || 'Titular').trim().slice(0, 40),
           autorizacion_receptor_verificada: true,
+          ai_precheck_estado: aiPrecheck.status,
+          ai_precheck_confianza: Math.max(0, Math.min(1, Number(aiPrecheck.confidence) || 0)),
+          ai_precheck_flags: aiPrecheck.flags.slice(0, 12),
+          ai_review_summary: aiPrecheck.summary.slice(0, 400),
+          ai_precheck_details: aiPrecheck.details.slice(0, 8),
+          ai_evidence_sha256: aiPrecheck.evidenceHash,
+          ai_evidence_type: aiPrecheck.evidenceType,
+          ai_requires_human_review: true,
+          ai_final_decision_allowed: false,
+          ai_money_release_allowed: false,
           total_usd: round2(subOrder.totalChargeUsd || 0),
           revisada_admin: false,
           entregado_at: deliveredAt,
