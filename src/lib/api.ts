@@ -5215,6 +5215,7 @@ export async function submitMultiStoreCheckout(payload: {
   paymentReference: string;
   paymentDateTime: string;
   proofFile: File;
+  paymentAiConsentAccepted: boolean;
   exchangeRate: ExchangeRateInfo;
   idempotencyKey?: string;
   storeGroups: Array<{
@@ -5236,6 +5237,7 @@ export async function submitMultiStoreCheckout(payload: {
     throw new Error('Tu identidad debe estar verificada y aprobada antes de comprar.');
   }
   if (payload.storeGroups.length === 0) throw new Error('El carrito está vacío.');
+  if (payload.paymentAiConsentAccepted !== true) throw new Error('Debes aceptar el análisis asistido del comprobante para continuar con el pago.');
   if (!payload.paymentBankOrigin.trim() || payload.paymentReference.trim().length < 4) {
     throw new Error('Ingresa el banco emisor y el número de referencia del pago.');
   }
@@ -5289,6 +5291,7 @@ export async function submitMultiStoreCheckout(payload: {
       paymentDateTime: payload.paymentDateTime.trim().slice(0, 60),
       proofUrl,
       proofImageDataUrl,
+      paymentAiConsentAccepted: true,
       groups: payload.storeGroups.map((g) => ({
         merchantId: g.merchantId,
         storeSlug: g.storeSlug,
@@ -5366,6 +5369,7 @@ export async function resubmitRejectedMasterPayment(payload: {
   paymentReference: string;
   paymentDateTime: string;
   proofFile: File;
+  paymentAiConsentAccepted: boolean;
 }): Promise<void> {
   const user = auth.currentUser;
   if (!user || user.uid !== payload.purchase.buyerUid) {
@@ -5392,6 +5396,7 @@ export async function resubmitRejectedMasterPayment(payload: {
       paymentDateTime: payload.paymentDateTime.trim().slice(0, 60),
       proofUrl,
       proofImageDataUrl,
+      paymentAiConsentAccepted: true,
     }),
   });
 
