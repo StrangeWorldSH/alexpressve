@@ -7870,9 +7870,9 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       reason:
         'Tus documentos y capturas faciales fueron recibidos correctamente y enviados a la Consola de Administración para verificación manual por un administrador.',
       checklist: {
-        cedulaMatch: true,
-        rifMatch: true,
-        livenessMatch: true,
+        cedulaMatch: false,
+        rifMatch: false,
+        livenessMatch: false,
       },
     });
   });
