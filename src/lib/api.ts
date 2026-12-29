@@ -2559,7 +2559,15 @@ export async function assessMerchantDeliveryProof(
   evidenceHash: string;
   evidenceType: 'image' | 'video_frame';
 }> {
-  return apiFetch('/api/merchant/delivery-proofs/assess', {
+  return apiFetch<{
+    status: 'clear' | 'pending_human_review' | 'inconclusive';
+    confidence: number;
+    flags: string[];
+    summary: string;
+    details: string[];
+    evidenceHash: string;
+    evidenceType: 'image' | 'video_frame';
+  }>('/api/merchant/delivery-proofs/assess', {
     method: 'POST',
     body: JSON.stringify({ subOrderId, evidenceImageDataUrl, evidenceType, aiConsentAccepted }),
   });
