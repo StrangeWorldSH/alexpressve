@@ -63,6 +63,7 @@ import {
 import { registerModerationRoutes } from './server/moderationService.ts';
 import { buildIdentityDocumentAiPrompt, normalizeIdentityDocumentAiOutput } from './server/identityDocumentAi.ts';
 import { buildPaymentProofAiPrompt, inspectPaymentImageMetadata, normalizePaymentProofAiOutput } from './server/paymentProofAi.ts';
+import { buildDeliveryProofAiPrompt, normalizeDeliveryProofAiOutput } from './server/deliveryProofAi.ts';
 import { createInconclusiveVerificationAssessment, buildVerificationReviewSummary } from './server/verificationAiCore.ts';
 import { registerPlatformAdminRoutes, startAutoCleanupScheduler } from './server/platformAdminRoutes.ts';
 import {
@@ -8457,6 +8458,63 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     app,
     requireFirebaseAuth,
     fetchExchangeRate,
+    assessDeliveryProof: async (input) => {
+      const image = parseFlexibleImageDataUrl(input.evidenceImageDataUrl);
+      if (!image) {
+        const fallback = createInconclusiveVerificationAssessment({ domain: 'delivery', provider: 'unavailable', model: GEMINI_MODEL });
+        return {
+          ...fallback,
+          flags: ['invalid_or_missing_delivery_evidence_sample'],
+          summary: 'No se pudo leer la muestra de evidencia. Administración debe revisar la foto o el video completo.',
+          requiresHumanReview: true,
+          finalDecisionAllowed: false,
+          moneyReleaseAllowed: false,
+        };
+      }
+      try {
+        const rawText = await callGeminiChat({
+          systemInstruction: 'Responde únicamente JSON válido. Evalúas calidad técnica y señales visuales; nunca verificas una entrega ni identificas personas.',
+          contents: [{
+            role: 'user',
+            parts: [
+              { text: buildDeliveryProofAiPrompt({ evidenceType: input.evidenceType }) },
+              { inlineData: { mimeType: image.mimeType, data: image.data } },
+            ],
+          }],
+          jsonMode: true,
+          timeoutMs: 20_000,
+        });
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText.replace(/^\x60\x60\x60(?:json)?\s*/i, '').replace(/\s*\x60\x60\x60$/, ''));
+        } catch {
+          parsed = null;
+        }
+        const normalized = normalizeDeliveryProofAiOutput(parsed, { evidenceType: input.evidenceType });
+        return {
+          status: normalized.assessment.status,
+          confidence: normalized.assessment.confidence,
+          flags: normalized.assessment.flags,
+          summary: normalized.assessment.summary,
+          details: normalized.assessment.details,
+          evidenceReadable: normalized.evidenceReadable,
+          visibleSceneSummary: normalized.visibleSceneSummary,
+          requiresHumanReview: true,
+          finalDecisionAllowed: false,
+          moneyReleaseAllowed: false,
+        };
+      } catch {
+        const fallback = createInconclusiveVerificationAssessment({ domain: 'delivery', provider: 'unavailable', model: GEMINI_MODEL });
+        return {
+          ...fallback,
+          flags: ['ai_unavailable'],
+          summary: 'Gemini no estuvo disponible. Administración debe revisar manualmente la evidencia completa.',
+          requiresHumanReview: true,
+          finalDecisionAllowed: false,
+          moneyReleaseAllowed: false,
+        };
+      }
+    },
     assessPaymentProof: async (input) => {
       const image = parseFlexibleImageDataUrl(input.proofImageDataUrl);
       if (!image) {
