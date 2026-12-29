@@ -379,6 +379,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
     setEditPmDoc(buyer.refundPagoMovil.documentId);
     setEditPmHolder(buyer.refundPagoMovil.holderName);
     if (switchedAccount) {
+      setDeliveryAuthorization(null);
+      setDeliveryRecipientSelections({});
+      setDeliveryAuthorizationBusyId(null);
       setCheckoutAddress(buyer.address);
       setCheckoutLoc(buyer.location);
       setChatModalOpen(false);
@@ -4779,7 +4782,10 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                                 <span className="font-semibold text-sky-950">Persona que recibirá</span>
                                 <select
                                   value={deliveryRecipientSelections[so.id] || 'buyer'}
-                                  onChange={(event) => setDeliveryRecipientSelections((current) => ({ ...current, [so.id]: event.target.value }))}
+                                  onChange={(event) => {
+                                    setDeliveryRecipientSelections((current) => ({ ...current, [so.id]: event.target.value }));
+                                    setDeliveryAuthorization((current) => current?.subOrderId === so.id ? null : current);
+                                  }}
                                   className="w-full rounded-lg border border-sky-200 bg-white px-3 py-2 text-xs"
                                   disabled={deliveryAuthorizationBusyId === so.id}
                                 >
