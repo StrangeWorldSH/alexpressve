@@ -8020,19 +8020,67 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       ? body.instructions.map((s) => String(s).trim().slice(0, 120)).filter(Boolean).slice(0, 5)
       : [];
 
-    // La IA nunca verifica identidades ni biometría; todo pasa exclusivamente a los administradores humanos.
+    // Gemini reviews document readability/field consistency only. It never matches faces or approves identity.
+    let documentAssessment = createInconclusiveVerificationAssessment({
+      domain: 'identity',
+      provider: 'unavailable',
+      model: GEMINI_MODEL,
+    });
+    let aiEvaluated = false;
+    try {
+      const promptInput = {
+        domain: 'identity' as const,
+        documentType: 'CEDULA' as const,
+        declaredNumber: String(body.cedula || '').slice(0, 40),
+        declaredFullName: String(body.fullName || '').slice(0, 120),
+      };
+      const rawText = await callGeminiChat({
+        systemInstruction: 'Responde únicamente con JSON válido siguiendo el esquema solicitado. No realices reconocimiento facial ni tomes decisiones finales.',
+        contents: [{
+          role: 'user',
+          parts: [
+            { text: buildIdentityDocumentAiPrompt(promptInput) },
+            { inlineData: { mimeType: parsedCedula.mimeType, data: parsedCedula.data } },
+          ],
+        }],
+        jsonMode: true,
+        timeoutMs: 20_000,
+      });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText.replace(/^\`\`\`(?:json)?\\s*/i, '').replace(/\\s*\`\`\`$/, ''));
+      } catch {
+        parsed = null;
+      }
+      const normalized = normalizeIdentityDocumentAiOutput(parsed, promptInput);
+      documentAssessment = normalized.assessment;
+      aiEvaluated = true;
+    } catch {
+      documentAssessment = createInconclusiveVerificationAssessment({
+        domain: 'identity',
+        provider: 'unavailable',
+        model: GEMINI_MODEL,
+      });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       verified: false,
       requiresHumanReview: true,
-      aiEvaluated: false,
-      provider: 'human_admin_review',
+      aiEvaluated,
+      aiStatus: documentAssessment.status,
+      aiConfidence: documentAssessment.confidence,
+      aiFlags: documentAssessment.flags,
+      aiReviewSummary: buildVerificationReviewSummary(documentAssessment),
+      provider: documentAssessment.provider,
       cedulaOk: true,
       rifOk: true,
       faceVideoOk: true,
       instructionsFollowed: instructions.length > 0,
-      summary: 'Recaudos recibidos · En cola de verificación manual por Administración',
-      reason:
-        'Tu fotografía de cédula y capturas faciales se enviaron a la Consola de Administración. Un administrador humano verificará tu identidad.',
+      summary: aiEvaluated
+        ? buildVerificationReviewSummary(documentAssessment)
+        : 'La evaluación automática no estuvo disponible; expediente enviado a revisión humana.',
+      reason: 'La IA solo revisó legibilidad y coherencia documental. La identidad y las evidencias faciales serán decididas por un administrador humano.',
       checklist: {
         cedulaMatch: true,
         rifMatch: true,
