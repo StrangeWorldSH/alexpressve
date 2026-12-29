@@ -1,8 +1,24 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Clapperboard, Loader2, ShieldCheck, Sparkles, Video } from 'lucide-react';
 import { adminApiRequest } from '../lib/api';
 import { TrailerDemoStage } from './TrailerDemoStage';
 import type { TrailerDirectorPlan } from '../../server/trailerDirector';
+import type { CategoryRecord, Product } from '../types';
+
+interface TrailerStoreSnapshot {
+  id: string;
+  storeName: string;
+  logoUrl: string;
+  description: string;
+}
+
+interface AdminTrailerGeneratorPanelProps {
+  products: Product[];
+  categories: CategoryRecord[];
+  stores: TrailerStoreSnapshot[];
+}
+
+const MIN_PRODUCTION_MS = 5 * 60 * 1000;
 
 type TrailerDuration = 15 | 30 | 45 | 60 | 90;
 type TrailerAspectRatio = '16:9' | '9:16' | '1:1';
@@ -12,7 +28,7 @@ interface TrailerPlanResponse {
   plan: TrailerDirectorPlan;
 }
 
-export const AdminTrailerGeneratorPanel: React.FC = () => {
+export const AdminTrailerGeneratorPanel: React.FC<AdminTrailerGeneratorPanelProps> = ({ products, categories, stores }) => {
   const [prompt, setPrompt] = useState('');
   const [durationSeconds, setDurationSeconds] = useState<TrailerDuration>(30);
   const [aspectRatio, setAspectRatio] = useState<TrailerAspectRatio>('16:9');
@@ -22,6 +38,14 @@ export const AdminTrailerGeneratorPanel: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [plan, setPlan] = useState<TrailerDirectorPlan | null>(null);
+  const [productionStartedAt, setProductionStartedAt] = useState<number | null>(null);
+  const [productionElapsedMs, setProductionElapsedMs] = useState(0);
+
+  useEffect(() => {
+    if (!loading || productionStartedAt === null) return;
+    const timer = window.setInterval(() => setProductionElapsedMs(Date.now() - productionStartedAt), 500);
+    return () => window.clearInterval(timer);
+  }, [loading, productionStartedAt]);
 
   const generate = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -31,6 +55,9 @@ export const AdminTrailerGeneratorPanel: React.FC = () => {
       setError('Describe el tráiler con al menos 8 caracteres.');
       return;
     }
+    const startedAt = Date.now();
+    setProductionStartedAt(startedAt);
+    setProductionElapsedMs(0);
     setLoading(true);
     setError('');
     setPlan(null);
@@ -44,11 +71,19 @@ export const AdminTrailerGeneratorPanel: React.FC = () => {
           includeText,
           includeCaptions,
           includeEffects,
+          catalogContext: {
+            categories: categories.map((category) => category.name).slice(0, 12),
+            stores: stores.map((store) => ({ name: store.storeName, description: store.description.slice(0, 180) })).slice(0, 8),
+            products: products.map((product) => ({ name: product.name, category: product.category, store: product.storeName, price: product.price, currency: product.currency, isOffer: product.isOffer })).slice(0, 18),
+          },
         }),
       });
       if (!result?.ok || !result.plan || !Array.isArray(result.plan.scenes) || result.plan.scenes.length < 3) {
         throw new Error('Gemini devolvió un guion incompleto. Inténtalo nuevamente.');
       }
+      const remainingProductionMs = Math.max(0, MIN_PRODUCTION_MS - (Date.now() - startedAt));
+      if (remainingProductionMs > 0) await new Promise<void>((resolve) => window.setTimeout(resolve, remainingProductionMs));
+      setProductionElapsedMs(Date.now() - startedAt);
       setPlan(result.plan);
     } catch (err) {
       const status = (err as Error & { status?: number }).status;
@@ -56,6 +91,7 @@ export const AdminTrailerGeneratorPanel: React.FC = () => {
       setError(status === 429 ? 'Alcanzaste el límite temporal de generación. Espera un minuto.' : message);
     } finally {
       setLoading(false);
+      setProductionStartedAt(null);
     }
   };
 
@@ -70,7 +106,7 @@ export const AdminTrailerGeneratorPanel: React.FC = () => {
               <h2 className="text-xl font-black sm:text-2xl">Generar tráiler con Gemini</h2>
             </div>
           </div>
-          <p className="mt-4 max-w-2xl text-sm leading-6 text-slate-300">Escribe la idea y Gemini organizará una secuencia de escenas visuales. Después podrás previsualizarla y grabar la pestaña desde el escenario.</p>
+          <p className="mt-4 max-w-2xl text-sm leading-6 text-slate-300">Gemini prepara una dirección creativa basada en el catálogo real aprobado de AlExpressVEN. El estudio reserva un mínimo de cinco minutos para la fase de producción antes de habilitar la vista previa.</p>
         </div>
 
         <form onSubmit={generate} className="space-y-5 p-5 sm:p-8">
@@ -119,9 +155,11 @@ export const AdminTrailerGeneratorPanel: React.FC = () => {
           <div className="flex flex-col gap-3 border-t border-slate-100 pt-5 sm:flex-row sm:items-center sm:justify-between">
             <p className="flex items-center gap-2 text-xs text-slate-500"><ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" />Gemini genera un guion visual; no ejecuta operaciones comerciales.</p>
             <button type="submit" disabled={loading || prompt.trim().length < 8} className="inline-flex items-center justify-center gap-2 rounded-xl bg-amber-400 px-5 py-3 text-sm font-extrabold text-slate-950 transition hover:bg-amber-300 disabled:cursor-not-allowed disabled:opacity-50">
-              {loading ? <><Loader2 className="h-4 w-4 animate-spin" />Generando guion...</> : <><Sparkles className="h-4 w-4" />Generar con Gemini</>}
+              {loading ? <><Loader2 className="h-4 w-4 animate-spin" />Produciendo tráiler...</> : <><Sparkles className="h-4 w-4" />Generar con Gemini</>}
             </button>
           </div>
+
+          {loading && <div className="space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-4"><div className="flex items-center justify-between gap-3 text-xs font-bold text-amber-950"><span>Producción extendida · dirección y control de calidad</span><span>{Math.min(100, Math.floor((productionElapsedMs / MIN_PRODUCTION_MS) * 100))}%</span></div><div className="h-2 overflow-hidden rounded-full bg-amber-100"><div className="h-full rounded-full bg-amber-500 transition-[width] duration-500" style={{ width: `${Math.min(100, (productionElapsedMs / MIN_PRODUCTION_MS) * 100)}%` }} /></div><p className="text-xs leading-5 text-amber-900">Tiempo mínimo: 5 minutos. El resultado no se habilita antes de completar esta fase. No cierres esta pantalla durante la producción.</p></div>}
 
           {error && <div role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-semibold text-rose-800">{error}</div>}
         </form>
@@ -133,7 +171,7 @@ export const AdminTrailerGeneratorPanel: React.FC = () => {
         <div className="rounded-2xl border border-slate-200 bg-white p-4"><Clapperboard className="mb-2 h-5 w-5 text-sky-600" /><p className="text-sm font-extrabold text-slate-900">Grabación local</p><p className="mt-1 text-xs leading-5 text-slate-500">La captura se realiza desde el navegador y se descarga en tu equipo.</p></div>
       </section>
 
-      {plan && <TrailerDemoStage plan={plan} onClose={() => setPlan(null)} />}
+      {plan && <TrailerDemoStage plan={plan} catalog={{ products, categories, stores }} onClose={() => setPlan(null)} />}
     </div>
   );
 };
