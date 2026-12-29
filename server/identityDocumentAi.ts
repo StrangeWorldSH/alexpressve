@@ -71,15 +71,23 @@ export function normalizeIdentityDocumentAiOutput(
   const nameMatches = typeof value.nameMatches === 'boolean' ? value.nameMatches : null;
 
   // A mismatch is a review flag, never an automated rejection.
-  if (!documentReadable || numberMatches === false || nameMatches === false) {
+  const nameComparisonRequired = Boolean(input.declaredFullName?.trim());
+  const incompleteComparison =
+    numberMatches !== true || (nameComparisonRequired && nameMatches !== true);
+  if (!documentReadable || incompleteComparison || numberMatches === false || nameMatches === false) {
     assessment.status = 'pending_human_review';
     assessment.requiresHumanReview = true;
-    if (!assessment.flags.includes('document_field_mismatch')) {
-      assessment.flags.push(!documentReadable ? 'document_not_readable' : 'document_field_mismatch');
-    }
+    const flag = !documentReadable
+      ? 'document_not_readable'
+      : numberMatches === false || nameMatches === false
+        ? 'document_field_mismatch'
+        : 'document_comparison_incomplete';
+    if (!assessment.flags.includes(flag)) assessment.flags.push(flag);
     assessment.summary = !documentReadable
       ? 'El documento no pudo leerse con suficiente claridad; requiere revisión humana.'
-      : 'Hay campos del documento que no coinciden con los datos declarados; requiere revisión humana.';
+      : numberMatches === false || nameMatches === false
+        ? 'Hay campos del documento que no coinciden con los datos declarados; requiere revisión humana.'
+        : 'No fue posible comparar todos los campos necesarios; requiere revisión humana.';
   }
   return {
     assessment,
