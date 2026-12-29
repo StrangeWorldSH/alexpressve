@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -567,10 +567,10 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     [pinRecoveries, selectedPinReqId]
   );
 
-  const showToast = (type: 'success' | 'error', text: string) => {
+  const showToast = useCallback((type: 'success' | 'error', text: string) => {
     setFeedback({ type, text });
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  }, []);
 
   // Actions
   const handleVerifyPayment = async (p: MasterPurchase, approve: boolean) => {

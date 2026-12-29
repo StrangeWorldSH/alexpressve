@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -24,6 +24,8 @@ interface AutoCleanupConfigDTO {
     aiConversations: CategoryCfg;
     supportTickets: CategoryCfg;
     securityRequests: CategoryCfg;
+    storeChats: CategoryCfg;
+    supportChats: CategoryCfg;
   };
   updatedAt: string | null;
   updatedByEmail: string;
@@ -64,6 +66,10 @@ export const AdminAutoCleanupPanel: React.FC<Props> = ({ adminRole, onNotify }) 
   const [previewSummary, setPreviewSummary] = useState<string | null>(null);
 
   const canModify = adminRole === 'super_admin';
+  const onNotifyRef = useRef(onNotify);
+  useEffect(() => {
+    onNotifyRef.current = onNotify;
+  }, [onNotify]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -76,11 +82,11 @@ export const AdminAutoCleanupPanel: React.FC<Props> = ({ adminRole, onNotify }) 
       setDraft(structuredClone(data.config));
       setProtectedCols(data.protectedCollections || []);
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'No se pudo cargar la configuración.');
+      onNotifyRef.current('error', err instanceof Error ? err.message : 'No se pudo cargar la configuración.');
     } finally {
       setLoading(false);
     }
-  }, [onNotify]);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -177,6 +183,18 @@ export const AdminAutoCleanupPanel: React.FC<Props> = ({ adminRole, onNotify }) 
       title: 'Solicitudes de seguridad resueltas',
       description:
         'Incluye recuperación de PIN, apelaciones y solicitudes de cuenta resueltas, contando desde su fecha real de resolución. Nunca elimina pendientes ni cuentas creadas.',
+    },
+    {
+      key: 'storeChats',
+      title: 'Chats inactivos entre compradores y tiendas',
+      description:
+        'Elimina conversaciones inactivas en mensajes_tiendas y sus adjuntos seguros tras las horas configuradas (predeterminado: 24h, desactivado por seguridad hasta activarlo). Omite chats activos, en disputa, retenidos o con apelaciones.',
+    },
+    {
+      key: 'supportChats',
+      title: 'Chats de soporte inactivos',
+      description:
+        'Elimina hilos inactivos en soporte_chats y sus mensajes/adjuntos seguros tras las horas configuradas (predeterminado: 24h, desactivado por seguridad hasta activarlo). Protege hilos en investigación o retención legal.',
     },
   ];
 

@@ -641,11 +641,11 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
                   <div>
                     <h4 className="text-sm font-extrabold text-slate-900 flex items-center gap-1.5">
                       <Trash2 className="w-4 h-4 text-slate-700" />
-                      Limpieza automática de conversaciones inactivas ({cleanupData?.retentionDays ?? 7} días)
+                      Limpieza automática de conversaciones inactivas ({cleanupData?.retentionDays ?? 1} día(s) · configurable)
                     </h4>
                     <p className="text-xs text-slate-500 mt-0.5">
                       Programador automático:{' '}
-                      <strong>{cleanupData?.schedulerEnabled ? 'ACTIVO' : 'MODO SEGURO (solo vista previa)'}</strong>
+                      <strong>{cleanupData?.schedulerEnabled ? 'ACTIVO (configuración central)' : 'MODO SEGURO (desactivado en Limpieza automática)'}</strong>
                       {' · '}
                       Candado concurrente: <strong>{cleanupData?.lockActive ? 'En ejecución' : 'Libre'}</strong>
                       {' · '}

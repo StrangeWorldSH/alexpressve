@@ -63,13 +63,15 @@ Esta guía sirve para validar el flujo completo en un entorno de pruebas control
 - [ ] Confirmar que los eventos de auditoría contienen actor, acción, objetivo y resultado, pero no documentos, teléfonos, códigos ni comprobantes completos.
 - [ ] Revisar logs del backend y alertas de seguridad. No aceptar errores de permisos, claves ausentes, escrituras duplicadas o fallos silenciosos.
 
-## 7. Limpieza y retención — bloqueo de auditoría detectado
+## 7. Limpieza y retención — unificada en configuración central
 
-La limpieza de conversaciones IA ya tiene configuración administrativa por categoría y una retención predeterminada de 24 horas. Sin embargo, el limpiador separado de conversaciones de comercios/soporte todavía usa una constante fija de **7 días** y su scheduler depende de `ENABLE_CHAT_CLEANUP_SCHEDULER=true`; no está integrado en los controles configurables del panel administrativo.
+La limpieza de conversaciones IA, tickets resueltos, solicitudes de seguridad resueltas, chats entre compradores y tiendas (`mensajes_tiendas`) y chats de soporte (`soporte_chats`) ahora utiliza una **única fuente de verdad**: `configuracion_alexpress/limpieza_automatica`, administrada desde la sección **«Limpieza automática»** del panel administrativo.
 
-Por tanto:
+- Se eliminó el programador paralelo de 7 días dependiente de `ENABLE_CHAT_CLEANUP_SCHEDULER=true`.
+- Las categorías `storeChats` y `supportChats` tienen retención predeterminada de **24 horas** y arrancan **desactivadas por seguridad** hasta que un superadministrador las active explícitamente en el panel administrativo.
 
-- [ ] No ejecutar limpieza destructiva de chats en producción hasta unificar esa ruta con la configuración administrada y validar la retención solicitada de 24 horas.
+Antes de habilitar la limpieza de chats en producción:
+
 - [ ] Ejecutar primero una vista previa (dry-run) en el entorno aislado.
 - [ ] Confirmar que nunca se eliminan pedidos, pagos, comprobantes, reembolsos, evidencias, cuentas, verificaciones KYC ni registros de auditoría.
 - [ ] Confirmar que conversaciones activas, pendientes, retenidas o con apelación/reembolso se conservan.

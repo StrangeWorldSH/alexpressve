@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -49,6 +49,10 @@ export const AdminPlatformRifPanel: React.FC<Props> = ({ adminRole, onNotify }) 
 
   const canModify = adminRole === 'super_admin';
   const validation = validateVenezuelanRifClient(rifInput);
+  const onNotifyRef = useRef(onNotify);
+  useEffect(() => {
+    onNotifyRef.current = onNotify;
+  }, [onNotify]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -61,11 +65,11 @@ export const AdminPlatformRifPanel: React.FC<Props> = ({ adminRole, onNotify }) 
       setVersions(data.versions || []);
       setRifInput(data.state.platformRif || '');
     } catch (err) {
-      onNotify('error', err instanceof Error ? err.message : 'No se pudo cargar el RIF de plataforma.');
+      onNotifyRef.current('error', err instanceof Error ? err.message : 'No se pudo cargar el RIF de plataforma.');
     } finally {
       setLoading(false);
     }
-  }, [onNotify]);
+  }, []);
 
   useEffect(() => {
     void load();

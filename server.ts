@@ -73,8 +73,6 @@ import {
   evaluateHelpAiQuestion,
   evaluateHelpAiReply,
 } from './server/adaptiveKnowledge.ts';
-import { runInactiveChatCleanup } from './server/chatCleanupService.ts';
-import { createSafeAttachmentCleanupHandler, retryPendingAttachmentCleanups } from './server/cleanupAttachments.ts';
 import {
   InMemoryTurnstileReplayCache,
   parseAllowedHostnames,
@@ -2950,6 +2948,12 @@ async function createApp() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
+
+  // Lightweight public health check for Render (no auth, no DB/Firebase, no Gemini, no writes)
+  app.get('/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({ status: 'ok' });
+  });
 
   app.use((req, res, next) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
@@ -9073,8 +9077,22 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
   app.get(['/apple-touch-icon.png', '*/apple-touch-icon.png'], sendFaviconAsset('apple-touch-icon.png', 'image/png'));
 
   if (isProd) {
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        setHeaders(res, filePath) {
+          const base = path.basename(filePath);
+          if (base === 'index.html' || base === 'sw.js' || base === 'version.json') {
+            res.setHeader('Cache-Control', 'no-store');
+          }
+        },
+      })
+    );
+    app.all('/api/*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).json({ error: 'Ruta API no encontrada.' });
+    });
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
@@ -9111,38 +9129,14 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       );
     }
 
-    // Opt-in scheduled cleanup of inactive conversations (>7 days without real customer activity).
-    // Disabled by default so local runs never delete real production data unexpectedly.
-    if (process.env.ENABLE_CHAT_CLEANUP_SCHEDULER === 'true' && isFirebaseAdminReady(adminState) && adminState.db) {
-      const cleanupDb = adminState.db;
-      const intervalMs = 6 * 60 * 60 * 1000;
-      const timer = setInterval(() => {
-        const attachmentHandler = createSafeAttachmentCleanupHandler(cleanupDb);
-        void (async () => {
-          await runInactiveChatCleanup(cleanupDb, {
-            dryRun: false,
-            actorUid: 'scheduler',
-            pageSize: 20,
-            maxDocsPerCollection: 40,
-            usePersistentCursor: true,
-            attachments: attachmentHandler,
-          });
-          await retryPendingAttachmentCleanups(cleanupDb, attachmentHandler, { maxItems: 15 });
-        })().catch((err) => {
-          console.warn('[cleanup] Error en limpieza programada de chats:', err instanceof Error ? err.message : String(err));
-        });
-      }, intervalMs);
-      if (typeof timer.unref === 'function') timer.unref();
-      console.log('[startup] Programador automático de limpieza de chats inactivos (>7 días) activado (cada 6h).');
-    } else {
-      console.log('[startup] Limpieza automática de chats inactivos en modo seguro (ENABLE_CHAT_CLEANUP_SCHEDULER!=true; solo vista previa/dry-run).');
-    }
-
-    // Configurable automatic cleanup scheduler (AI conversations, resolved tickets, resolved security requests).
-    // Respects Firestore `configuracion_alexpress/limpieza_automatica.globalEnabled` at runtime.
+    // Unified configurable automatic cleanup scheduler (AI conversations, resolved tickets,
+    // resolved security requests, and managed store/support chats).
+    // Strictly obeys Firestore `configuracion_alexpress/limpieza_automatica` at runtime.
     if (process.env.DISABLE_AUTO_CLEANUP_SCHEDULER !== 'true' && isFirebaseAdminReady(adminState) && adminState.db) {
       startAutoCleanupScheduler(adminState.db);
-      console.log('[startup] Programador centralizado de limpieza automática activado (cada 60 min; controlado desde Admin Console).');
+      console.log('[startup] Programador unificado de limpieza automática activado (cada 60 min; controlado desde configuracion_alexpress/limpieza_automatica).');
+    } else if (process.env.DISABLE_AUTO_CLEANUP_SCHEDULER === 'true') {
+      console.log('[startup] Programador unificado de limpieza automática deshabilitado por DISABLE_AUTO_CLEANUP_SCHEDULER=true.');
     }
   });
 }

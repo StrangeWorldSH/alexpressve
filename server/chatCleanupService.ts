@@ -21,6 +21,7 @@
 import crypto from 'node:crypto';
 import type { Firestore, DocumentData, QueryDocumentSnapshot } from 'firebase-admin/firestore';
 import { FieldValue } from 'firebase-admin/firestore';
+import { getAutoCleanupConfig } from './autoCleanupService.ts';
 
 export const INACTIVE_CHAT_DAYS = 7;
 export const INACTIVE_CHAT_MAX_AGE_MS = INACTIVE_CHAT_DAYS * 24 * 60 * 60 * 1000;
@@ -70,6 +71,7 @@ export interface CleanupRunResult {
   startedAt: string;
   finishedAt: string;
   skippedDueToLock: boolean;
+  skippedGlobalDisabled?: boolean;
   scannedCount: number;
   eligibleCount: number;
   deletedCount: number;
@@ -404,12 +406,17 @@ export async function runInactiveChatCleanup(
     resetCursors?: boolean;
     actorUid?: string;
     attachments?: CleanupAttachmentHandler;
+    /** When true, reads `configuracion_alexpress/limpieza_automatica` as the single source of truth. */
+    useManagedConfig?: boolean;
+    /** Restrict cleanup to a subset of collections (e.g., avoid double-processing tickets_soporte). */
+    includeCollections?: CleanupCollectionKind[];
+    /** Explicit per-collection retention overrides in hours (takes precedence over default 7 days). */
+    retentionHoursByCollection?: Partial<Record<CleanupCollectionKind, number>>;
   } = {}
 ): Promise<CleanupRunResult> {
   const dryRun = opts.dryRun !== false;
   const nowMs = opts.nowMs ?? Date.now();
   const currentNowMs = opts.nowMs === undefined ? () => Date.now() : () => nowMs;
-  const cutoffMs = nowMs - INACTIVE_CHAT_MAX_AGE_MS;
   const pageSize = Math.max(1, Math.min(25, opts.pageSize ?? 20));
   const maxPerCol = Math.max(1, Math.min(100, opts.maxDocsPerCollection ?? 40));
   const usePersistentCursor = opts.usePersistentCursor ?? !dryRun;
@@ -438,6 +445,54 @@ export async function runInactiveChatCleanup(
     errors: [],
   };
 
+  const allTargets: Array<{
+    collection: CleanupCollectionKind;
+    subcollection: string;
+  }> = [
+    { collection: CLEANUP_COLLECTIONS.STORE_CHATS, subcollection: CLEANUP_COLLECTIONS.STORE_CHAT_MESSAGES },
+    { collection: CLEANUP_COLLECTIONS.SUPPORT_CHATS, subcollection: CLEANUP_COLLECTIONS.SUPPORT_MESSAGES },
+    { collection: CLEANUP_COLLECTIONS.TICKETS, subcollection: CLEANUP_COLLECTIONS.TICKET_REPLIES },
+  ];
+
+  const allowedSet = opts.includeCollections ? new Set(opts.includeCollections) : null;
+  const retentionMsByCollection: Record<CleanupCollectionKind, number> = {
+    mensajes_tiendas: INACTIVE_CHAT_MAX_AGE_MS,
+    soporte_chats: INACTIVE_CHAT_MAX_AGE_MS,
+    tickets_soporte: INACTIVE_CHAT_MAX_AGE_MS,
+  };
+  let targets = allTargets.filter((t) => !allowedSet || allowedSet.has(t.collection));
+
+  if (opts.useManagedConfig) {
+    const managed = await getAutoCleanupConfig(db);
+    if (!managed.globalEnabled) {
+      result.skippedGlobalDisabled = true;
+      result.finishedAt = new Date(Date.now()).toISOString();
+      return result;
+    }
+    const enabledMap: Record<CleanupCollectionKind, boolean> = {
+      mensajes_tiendas: managed.categories.storeChats.enabled,
+      soporte_chats: managed.categories.supportChats.enabled,
+      tickets_soporte: managed.categories.supportTickets.enabled,
+    };
+    retentionMsByCollection.mensajes_tiendas = managed.categories.storeChats.retentionHours * 60 * 60 * 1000;
+    retentionMsByCollection.soporte_chats = managed.categories.supportChats.retentionHours * 60 * 60 * 1000;
+    retentionMsByCollection.tickets_soporte = managed.categories.supportTickets.retentionHours * 60 * 60 * 1000;
+    targets = targets.filter((t) => enabledMap[t.collection]);
+    if (targets.length === 0) {
+      result.finishedAt = new Date(Date.now()).toISOString();
+      return result;
+    }
+  }
+
+  if (opts.retentionHoursByCollection) {
+    for (const k of ['mensajes_tiendas', 'soporte_chats', 'tickets_soporte'] as CleanupCollectionKind[]) {
+      const h = opts.retentionHoursByCollection[k];
+      if (typeof h === 'number' && Number.isFinite(h) && h >= 1) {
+        retentionMsByCollection[k] = Math.floor(h) * 60 * 60 * 1000;
+      }
+    }
+  }
+
   if (!dryRun) {
     const locked = await acquireCleanupLock(db, runId, nowMs);
     if (!locked) {
@@ -454,17 +509,15 @@ export async function runInactiveChatCleanup(
         ? await loadCleanupCursors(db)
         : { cursors: {}, wrappedCount: 0 };
 
-  const targets: Array<{
-    collection: CleanupCollectionKind;
-    subcollection: string;
-  }> = [
-    { collection: CLEANUP_COLLECTIONS.STORE_CHATS, subcollection: CLEANUP_COLLECTIONS.STORE_CHAT_MESSAGES },
-    { collection: CLEANUP_COLLECTIONS.SUPPORT_CHATS, subcollection: CLEANUP_COLLECTIONS.SUPPORT_MESSAGES },
-    { collection: CLEANUP_COLLECTIONS.TICKETS, subcollection: CLEANUP_COLLECTIONS.TICKET_REPLIES },
-  ];
-
   try {
     for (const target of targets) {
+      const targetMaxAgeMs = retentionMsByCollection[target.collection];
+      const cutoffMs = nowMs - targetMaxAgeMs;
+      const targetHours = Math.max(1, Math.round(targetMaxAgeMs / (60 * 60 * 1000)));
+      const inactivityReason =
+        targetMaxAgeMs === INACTIVE_CHAT_MAX_AGE_MS
+          ? 'inactividad_mayor_7_dias'
+          : `inactividad_mayor_${targetHours}h`;
       let processedInCol = 0;
       const startCursorId = usePersistentCursor ? (cursorState.cursors[target.collection] ?? null) : null;
       result.cursorsUsed[target.collection] = startCursorId;
@@ -673,7 +726,7 @@ export async function runInactiveChatCleanup(
                   status: 'deleted',
                   last_client_activity_iso: new Date(claim.lastMs).toISOString(),
                   inactive_days: inactiveDays,
-                  reason: 'inactividad_mayor_7_dias',
+                  reason: inactivityReason,
                   deferred_external_attachments: 0,
                   deleted_at: FieldValue.serverTimestamp(),
                 });
@@ -783,10 +836,13 @@ export async function runInactiveChatCleanup(
 }
 
 export async function getCleanupOverview(db: Firestore) {
-  const [preview, logsSnap, lockSnap, cursorState, pendingAttSnap] = await Promise.all([
+  const [managedConfig, preview, logsSnap, lockSnap, cursorState, pendingAttSnap] = await Promise.all([
+    getAutoCleanupConfig(db),
     runInactiveChatCleanup(db, {
       dryRun: true,
       usePersistentCursor: true,
+      useManagedConfig: true,
+      includeCollections: ['mensajes_tiendas', 'soporte_chats'],
       maxDocsPerCollection: 40,
       pageSize: 20,
     }),
@@ -813,10 +869,26 @@ export async function getCleanupOverview(db: Firestore) {
   const lockData = lockSnap?.exists ? lockSnap.data() || {} : null;
   const nowMs = Date.now();
   const lockActive = Boolean(lockData && (toEpochMs(lockData.expires_at_ms) ?? 0) > nowMs);
+  const storeRetentionHours = managedConfig.categories.storeChats.retentionHours;
+  const supportRetentionHours = managedConfig.categories.supportChats.retentionHours;
 
   return {
-    retentionDays: INACTIVE_CHAT_DAYS,
-    schedulerEnabled: process.env.ENABLE_CHAT_CLEANUP_SCHEDULER === 'true',
+    retentionDays: Number((storeRetentionHours / 24).toFixed(2)),
+    retentionHoursByCollection: {
+      mensajes_tiendas: storeRetentionHours,
+      soporte_chats: supportRetentionHours,
+      tickets_soporte: managedConfig.categories.supportTickets.retentionHours,
+    },
+    enabledByCollection: {
+      mensajes_tiendas: managedConfig.categories.storeChats.enabled,
+      soporte_chats: managedConfig.categories.supportChats.enabled,
+      tickets_soporte: managedConfig.categories.supportTickets.enabled,
+    },
+    managedConfigEnabled: managedConfig.globalEnabled,
+    schedulerEnabled:
+      process.env.DISABLE_AUTO_CLEANUP_SCHEDULER !== 'true' &&
+      managedConfig.globalEnabled &&
+      (managedConfig.categories.storeChats.enabled || managedConfig.categories.supportChats.enabled),
     lockActive,
     cursors: cursorState.cursors,
     cursorWrappedCount: cursorState.wrappedCount,

@@ -5,7 +5,7 @@ services:
     plan: free
     buildCommand: test -f bun.lock && bun install --frozen-lockfile && bun run build
     startCommand: npm start
-    healthCheckPath: /api/health
+    healthCheckPath: /health
     envVars:
       - key: NODE_ENV
         value: production

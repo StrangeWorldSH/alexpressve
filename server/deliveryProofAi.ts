@@ -42,7 +42,7 @@ export function buildDeliveryProofAiPrompt(input: DeliveryProofAiInput): string 
       : 'La imagen es una fotografía fija.',
     'Devuelve exclusivamente JSON: status (clear|pending_human_review|inconclusive), confidence (0..1), flags (string[]), details (string[]), summary (string), evidenceReadable (boolean), visibleSceneSummary (string).',
     'Mantén el resumen breve y no incluyas datos personales.',
-  ].join('\\n');
+  ].join('\n');
 }
 
 export function normalizeDeliveryProofAiOutput(

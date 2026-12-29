@@ -2595,6 +2595,8 @@ export function registerModerationRoutes(
         pageSize: 20,
         maxDocsPerCollection: 40,
         usePersistentCursor: true,
+        useManagedConfig: true,
+        includeCollections: ['mensajes_tiendas', 'soporte_chats'],
         attachments: attachmentHandler,
       });
       let pendingRetry: { attempted: number; deleted: number; deferred: number; skipped: number } | undefined;

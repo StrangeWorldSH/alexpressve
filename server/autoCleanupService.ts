@@ -8,6 +8,8 @@
  *   - supportTickets: `tickets_soporte` (+ `respuestas` subcollection) — default enabled, 12h after resolved_at
  *   - securityRequests: `seguridad_pin_recuperacion` (+ `mensajes`), `apelaciones_moderacion`,
  *     `solicitudes_cuentas` — default enabled, 12h after resolved_at
+ *   - storeChats: `mensajes_tiendas` (+ `mensajes`) — default disabled, 24h (managed via unified chat cleanup)
+ *   - supportChats: `soporte_chats` (+ `mensajes`) — default disabled, 24h (managed via unified chat cleanup)
  *
  * NEVER deletes: orders, suborders, payments, receipts, refunds, payouts, delivery proofs,
  * accounting records, audit logs, sanction history, identity/KYC verifications, buyer/merchant
@@ -79,6 +81,8 @@ export interface AutoCleanupConfig {
     aiConversations: AutoCleanupCategoryConfig;
     supportTickets: AutoCleanupCategoryConfig;
     securityRequests: AutoCleanupCategoryConfig;
+    storeChats: AutoCleanupCategoryConfig;
+    supportChats: AutoCleanupCategoryConfig;
   };
   updatedAt: string | null;
   updatedByUid: string;
@@ -106,6 +110,8 @@ export const DEFAULT_AUTO_CLEANUP_CONFIG: AutoCleanupConfig = {
     aiConversations: { enabled: true, retentionHours: 24 },
     supportTickets: { enabled: true, retentionHours: 12 },
     securityRequests: { enabled: true, retentionHours: 12 },
+    storeChats: { enabled: false, retentionHours: 24 },
+    supportChats: { enabled: false, retentionHours: 24 },
   },
   updatedAt: null,
   updatedByUid: '',
@@ -275,6 +281,26 @@ function normalizeConfig(data: DocumentData | undefined): AutoCleanupConfig {
           DEFAULT_AUTO_CLEANUP_CONFIG.categories.securityRequests.retentionHours
         ),
       },
+      storeChats: {
+        enabled:
+          typeof cats.storeChats?.enabled === 'boolean'
+            ? cats.storeChats.enabled
+            : DEFAULT_AUTO_CLEANUP_CONFIG.categories.storeChats.enabled,
+        retentionHours: clampRetentionHours(
+          cats.storeChats?.retentionHours,
+          DEFAULT_AUTO_CLEANUP_CONFIG.categories.storeChats.retentionHours
+        ),
+      },
+      supportChats: {
+        enabled:
+          typeof cats.supportChats?.enabled === 'boolean'
+            ? cats.supportChats.enabled
+            : DEFAULT_AUTO_CLEANUP_CONFIG.categories.supportChats.enabled,
+        retentionHours: clampRetentionHours(
+          cats.supportChats?.retentionHours,
+          DEFAULT_AUTO_CLEANUP_CONFIG.categories.supportChats.retentionHours
+        ),
+      },
     },
     updatedAt: toIsoSafe(d.updated_at),
     updatedByUid: String(d.updated_by_uid || ''),
@@ -310,6 +336,8 @@ export async function getAutoCleanupConfig(db: Firestore): Promise<AutoCleanupCo
         aiConversations: { ...DEFAULT_AUTO_CLEANUP_CONFIG.categories.aiConversations },
         supportTickets: { ...DEFAULT_AUTO_CLEANUP_CONFIG.categories.supportTickets },
         securityRequests: { ...DEFAULT_AUTO_CLEANUP_CONFIG.categories.securityRequests },
+        storeChats: { ...DEFAULT_AUTO_CLEANUP_CONFIG.categories.storeChats },
+        supportChats: { ...DEFAULT_AUTO_CLEANUP_CONFIG.categories.supportChats },
       },
       lastErrors: [],
       lastBreakdown: { ...DEFAULT_AUTO_CLEANUP_CONFIG.lastBreakdown },
@@ -325,6 +353,8 @@ export interface UpdateAutoCleanupConfigInput {
     aiConversations?: Partial<AutoCleanupCategoryConfig>;
     supportTickets?: Partial<AutoCleanupCategoryConfig>;
     securityRequests?: Partial<AutoCleanupCategoryConfig>;
+    storeChats?: Partial<AutoCleanupCategoryConfig>;
+    supportChats?: Partial<AutoCleanupCategoryConfig>;
   };
   actorUid: string;
   actorEmail: string;
@@ -406,6 +436,28 @@ export async function updateAutoCleanupConfig(
           current.categories.securityRequests.retentionHours
         ),
       },
+      storeChats: {
+        enabled:
+          typeof input.categories?.storeChats?.enabled === 'boolean'
+            ? input.categories.storeChats.enabled
+            : current.categories.storeChats.enabled,
+        retentionHours: validateHours(
+          input.categories?.storeChats?.retentionHours,
+          'chats de tiendas',
+          current.categories.storeChats.retentionHours
+        ),
+      },
+      supportChats: {
+        enabled:
+          typeof input.categories?.supportChats?.enabled === 'boolean'
+            ? input.categories.supportChats.enabled
+            : current.categories.supportChats.enabled,
+        retentionHours: validateHours(
+          input.categories?.supportChats?.retentionHours,
+          'chats de soporte',
+          current.categories.supportChats.retentionHours
+        ),
+      },
     };
 
     const nextRunIso = nextGlobal ? new Date(nowMs + nextInterval * 60 * 1000).toISOString() : null;
@@ -432,7 +484,7 @@ export async function updateAutoCleanupConfig(
       action: 'AUTO_CLEANUP_CONFIG_UPDATED',
       target_type: 'configuracion_alexpress',
       target_id: AUTO_CLEANUP_COLLECTIONS.CONFIG_DOC,
-      details: `global=${nextGlobal}, interval=${nextInterval}m, IA=${nextCategories.aiConversations.enabled}/${nextCategories.aiConversations.retentionHours}h, tickets=${nextCategories.supportTickets.enabled}/${nextCategories.supportTickets.retentionHours}h, seguridad=${nextCategories.securityRequests.enabled}/${nextCategories.securityRequests.retentionHours}h`,
+      details: `global=${nextGlobal}, interval=${nextInterval}m, IA=${nextCategories.aiConversations.enabled}/${nextCategories.aiConversations.retentionHours}h, tickets=${nextCategories.supportTickets.enabled}/${nextCategories.supportTickets.retentionHours}h, seguridad=${nextCategories.securityRequests.enabled}/${nextCategories.securityRequests.retentionHours}h, chatsTiendas=${nextCategories.storeChats.enabled}/${nextCategories.storeChats.retentionHours}h, chatsSoporte=${nextCategories.supportChats.enabled}/${nextCategories.supportChats.retentionHours}h`,
       created_at: FieldValue.serverTimestamp(),
     });
 
@@ -495,31 +547,33 @@ async function deleteSubcollectionInBatches(
   dryRun: boolean
 ): Promise<number> {
   const subRef = db.collection(parentCollection).doc(parentId).collection(subcollection);
-  const snap = await subRef.limit(BATCH_DELETE_LIMIT).get();
-  if (snap.empty) return 0;
-  if (dryRun) return snap.docs.length;
+  if (dryRun) {
+    const snap = await subRef.limit(BATCH_DELETE_LIMIT).get();
+    return snap.empty ? 0 : snap.docs.length;
+  }
 
-  if (typeof (db as { batch?: unknown }).batch === 'function') {
-    let deleted = 0;
-    for (let i = 0; i < snap.docs.length; i += BATCH_DELETE_LIMIT) {
-      const chunk = snap.docs.slice(i, i + BATCH_DELETE_LIMIT);
+  let totalDeleted = 0;
+  const maxPasses = 20;
+  for (let pass = 0; pass < maxPasses; pass++) {
+    const snap = await subRef.limit(BATCH_DELETE_LIMIT).get();
+    if (snap.empty) break;
+
+    if (typeof (db as { batch?: unknown }).batch === 'function') {
       const batch = db.batch();
-      for (const docSnap of chunk) {
+      for (const docSnap of snap.docs) {
         batch.delete(docSnap.ref);
       }
       await batch.commit();
-      deleted += chunk.length;
+      totalDeleted += snap.docs.length;
+    } else {
+      for (const docSnap of snap.docs) {
+        await db.collection(parentCollection).doc(parentId).collection(subcollection).doc(docSnap.id).delete();
+        totalDeleted += 1;
+      }
     }
-    return deleted;
+    if (snap.docs.length < BATCH_DELETE_LIMIT) break;
   }
-
-  // Fallback for minimal mock DBs without batch()
-  let deleted = 0;
-  for (const docSnap of snap.docs) {
-    await db.collection(parentCollection).doc(parentId).collection(subcollection).doc(docSnap.id).delete();
-    deleted += 1;
-  }
-  return deleted;
+  return totalDeleted;
 }
 
 async function hasActiveRefundForTicket(db: Firestore, ticketData: DocumentData): Promise<boolean> {

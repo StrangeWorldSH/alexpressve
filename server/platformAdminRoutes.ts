@@ -29,6 +29,8 @@ import {
   getPlatformLegalState,
   updatePlatformRifTransaction,
 } from './platformLegalService.ts';
+import { runInactiveChatCleanup } from './chatCleanupService.ts';
+import { createSafeAttachmentCleanupHandler, retryPendingAttachmentCleanups } from './cleanupAttachments.ts';
 
 interface AuthedRequest extends Request {
   uid?: string;
@@ -254,9 +256,23 @@ export function registerPlatformAdminRoutes(app: Express): void {
 }
 
 export function startAutoCleanupScheduler(db: Firestore): () => void {
-  const intervalMs = 60 * 60 * 1000; // Hourly backend pass; obeys Firestore globalEnabled toggle
+  const intervalMs = 60 * 60 * 1000; // Hourly unified backend pass; obeys configuracion_alexpress/limpieza_automatica
   const timer = setInterval(() => {
-    void runAutoCleanup(db, { dryRun: false, actorUid: 'scheduler' }).catch((err) => {
+    void (async () => {
+      await runAutoCleanup(db, { dryRun: false, actorUid: 'scheduler' });
+      const attachmentHandler = createSafeAttachmentCleanupHandler(db);
+      await runInactiveChatCleanup(db, {
+        dryRun: false,
+        actorUid: 'scheduler',
+        pageSize: 20,
+        maxDocsPerCollection: 40,
+        usePersistentCursor: true,
+        useManagedConfig: true,
+        includeCollections: ['mensajes_tiendas', 'soporte_chats'],
+        attachments: attachmentHandler,
+      });
+      await retryPendingAttachmentCleanups(db, attachmentHandler, { maxItems: 15 });
+    })().catch((err) => {
       console.warn(
         '[auto-cleanup] Error en ejecución programada:',
         err instanceof Error ? err.message : String(err)
