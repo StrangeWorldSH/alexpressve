@@ -922,6 +922,116 @@ export async function executeCreateOrderTransaction(
   });
 }
 
+export async function executeResubmitMasterPaymentTransaction(
+  db: Firestore,
+  params: {
+    masterPurchaseId: string;
+    uid: string;
+    paymentMethod: 'pago_movil' | 'transferencia';
+    paymentBankOrigin: string;
+    paymentReference: string;
+    paymentDateTime: string;
+    proofUrl: string;
+  }
+) {
+  const cleanBank = params.paymentBankOrigin.trim().slice(0, 80);
+  const cleanRef = params.paymentReference.trim().slice(0, 60);
+  if (cleanBank.length < 2 || cleanRef.length < 4) {
+    throw httpError('Banco y referencia de pago son obligatorios.', 400);
+  }
+  if (!isSafeProofUrl(params.proofUrl)) {
+    throw httpError('El comprobante no tiene un formato o URL seguro.', 400);
+  }
+
+  const refUsageKey = computePaymentReferenceKey(params.paymentMethod, cleanBank, cleanRef);
+  const proofUsageKey = computeProofUrlKey(params.proofUrl);
+  return db.runTransaction(async (tx) => {
+    const masterRef = db.collection('compras_generales').doc(params.masterPurchaseId);
+    const masterSnap = await tx.get(masterRef);
+    if (!masterSnap.exists) throw httpError('Compra no encontrada.', 404);
+    const md = masterSnap.data() || {};
+    if (String(md.comprador_uid || '') !== params.uid) {
+      throw httpError('No tienes permiso para reenviar este comprobante.', 403);
+    }
+    const state = String(md.estado_pago || '');
+    if (state !== 'rejected' && state !== 'pending_proof') {
+      throw httpError('La compra no admite reenvío de comprobante en su estado actual.', 409);
+    }
+
+    const subSnap = await tx.get(
+      db.collection('subpedidos_alexpress').where('compra_general_id', '==', params.masterPurchaseId)
+    );
+    const refUsageRef = db.collection('referencias_pago_usadas').doc(refUsageKey);
+    const proofUsageRef = db.collection('comprobantes_pago_usados').doc(proofUsageKey);
+    const [refUsageSnap, proofUsageSnap] = await Promise.all([
+      tx.get(refUsageRef),
+      tx.get(proofUsageRef),
+    ]);
+    const refOwner = String(refUsageSnap.data()?.master_purchase_id || '');
+    const proofOwner = String(proofUsageSnap.data()?.master_purchase_id || '');
+    if (refUsageSnap.exists && refOwner !== params.masterPurchaseId) {
+      throw httpError('Esta referencia bancaria ya está asociada a otra compra. El comprobante queda sin enviar y requiere revisión humana.', 409);
+    }
+    if (proofUsageSnap.exists && proofOwner !== params.masterPurchaseId) {
+      throw httpError('Este archivo de comprobante ya fue utilizado en otra compra. No se puede reutilizar.', 409);
+    }
+
+    tx.update(masterRef, {
+      metodo_pago: params.paymentMethod,
+      banco_origen: cleanBank,
+      referencia_pago: cleanRef,
+      fecha_hora_pago: params.paymentDateTime.trim().slice(0, 60) || new Date().toISOString().slice(0, 16),
+      comprobante_url: params.proofUrl,
+      estado_pago: 'submitted',
+      motivo_rechazo_pago: '',
+      verificacion_bancaria_automatica: false,
+      verificacion_manual_admin: false,
+      payment_reference_conflict: false,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+    for (const subDoc of subSnap.docs) {
+      const sd = subDoc.data() || {};
+      if (sd.estado_pago === 'rejected' || sd.estado_pago === 'pending_proof') {
+        tx.update(subDoc.ref, {
+          estado: 'Comprobante enviado',
+          estado_pago: 'submitted',
+          updated_at: FieldValue.serverTimestamp(),
+        });
+      }
+    }
+    if (!refUsageSnap.exists) {
+      tx.create(refUsageRef, {
+        master_purchase_id: params.masterPurchaseId,
+        buyer_uid: params.uid,
+        metodo_pago: params.paymentMethod,
+        banco_origen: cleanBank,
+        reference_last4: cleanRef.replace(/[^A-Za-z0-9]/g, '').slice(-4),
+        created_at: FieldValue.serverTimestamp(),
+        source: 'payment_resubmission',
+      });
+    }
+    if (!proofUsageSnap.exists) {
+      tx.create(proofUsageRef, {
+        master_purchase_id: params.masterPurchaseId,
+        buyer_uid: params.uid,
+        created_at: FieldValue.serverTimestamp(),
+        source: 'payment_resubmission',
+      });
+    }
+    writeServerAudit(tx, db, {
+      actorUid: params.uid,
+      actorName: String(md.nombre_comprador || 'Comprador'),
+      actorRole: 'comprador',
+      action: 'PAYMENT_PROOF_RESUBMITTED_SERVER',
+      targetType: 'compra_general',
+      targetId: params.masterPurchaseId,
+      details: 'Nuevo comprobante enviado; referencia y archivo reservados transaccionalmente para revisión manual.',
+      evidencePresent: true,
+    });
+    return { ok: true as const, paymentStatus: 'submitted' as const };
+  });
+}
+
 export async function executeCreateFiadoTransaction(
   db: Firestore,
   params: {
@@ -4374,6 +4484,45 @@ export function registerPhase2SecurityRoutes(deps: {
       const e = err as HttpStatusError;
       const status = e.status && e.status >= 400 && e.status < 600 ? e.status : 500;
       res.status(status).json({ error: e.message || 'No se pudo procesar la compra.' });
+    }
+  });
+
+  // Buyer resubmission: payment reference and proof are reserved atomically on the server.
+  app.post('/api/orders/payment/resubmit', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const body = (req.body || {}) as {
+      masterPurchaseId?: string;
+      paymentMethod?: string;
+      paymentBankOrigin?: string;
+      paymentReference?: string;
+      paymentDateTime?: string;
+      proofUrl?: string;
+    };
+    const masterPurchaseId = String(body.masterPurchaseId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(masterPurchaseId)) {
+      res.status(400).json({ error: 'Identificador de compra inválido.' });
+      return;
+    }
+    if (body.paymentMethod !== 'pago_movil' && body.paymentMethod !== 'transferencia') {
+      res.status(400).json({ error: 'Método de pago inválido.' });
+      return;
+    }
+    try {
+      const result = await executeResubmitMasterPaymentTransaction(db, {
+        masterPurchaseId,
+        uid: req.uid!,
+        paymentMethod: body.paymentMethod,
+        paymentBankOrigin: String(body.paymentBankOrigin || ''),
+        paymentReference: String(body.paymentReference || ''),
+        paymentDateTime: String(body.paymentDateTime || ''),
+        proofUrl: String(body.proofUrl || ''),
+      });
+      res.json(result);
+    } catch (err) {
+      const e = err as HttpStatusError;
+      const status = e.status && e.status >= 400 && e.status < 600 ? e.status : 500;
+      res.status(status).json({ error: e.message || 'No se pudo reenviar el comprobante.' });
     }
   });
 
