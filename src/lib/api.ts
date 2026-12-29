@@ -2545,6 +2545,26 @@ export async function verifyMerchantDeliveryAuthorization(subOrderId: string, co
   });
 }
 
+export async function assessMerchantDeliveryProof(
+  subOrderId: string,
+  evidenceImageDataUrl: string,
+  evidenceType: 'image' | 'video_frame',
+  aiConsentAccepted: boolean,
+): Promise<{
+  status: 'clear' | 'pending_human_review' | 'inconclusive';
+  confidence: number;
+  flags: string[];
+  summary: string;
+  details: string[];
+  evidenceHash: string;
+  evidenceType: 'image' | 'video_frame';
+}> {
+  return apiFetch('/api/merchant/delivery-proofs/assess', {
+    method: 'POST',
+    body: JSON.stringify({ subOrderId, evidenceImageDataUrl, evidenceType, aiConsentAccepted }),
+  });
+}
+
 export interface BuyerFamilyRecipient {
   id: string;
   name: string;
