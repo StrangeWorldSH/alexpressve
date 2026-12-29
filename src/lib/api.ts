@@ -2602,9 +2602,9 @@ export async function submitBuyerKycVerification(payload: {
     summary: fallbackSummary,
     reason: fallbackSummary,
     checklist: {
-      cedulaMatch: hasCedula,
-      rifMatch: true,
-      livenessMatch: hasFrames,
+      cedulaMatch: false,
+      rifMatch: false,
+      livenessMatch: false,
     },
   };
 
@@ -3461,9 +3461,9 @@ export async function submitMerchantVerificationToAdmin(payload: {
     summary: reviewSummary,
     reason: 'La IA revisó únicamente legibilidad y coherencia documental. La decisión final corresponde a Administración.',
     checklist: {
-      cedulaMatch: hasCedula,
-      rifMatch: hasRif,
-      livenessMatch: hasFrames,
+      cedulaMatch: false,
+      rifMatch: false,
+      livenessMatch: false,
     },
   };
 
