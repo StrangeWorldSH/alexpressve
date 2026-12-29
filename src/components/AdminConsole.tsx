@@ -3849,7 +3849,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
           {section === 'ia_local' && <LocalAiConsolePanel onNotify={showToast} />}
 
           {/* 15. GENERADOR VISUAL DE TRÁILER */}
-          {section === 'trailer' && <AdminTrailerGeneratorPanel />}
+          {section === 'trailer' && <AdminTrailerGeneratorPanel products={products.filter((product) => product.available && product.adminApproved === true && !product.moderatedBlocked).slice(0, 24)} categories={categories.filter((category) => category.active).slice(0, 12)} stores={merchants.filter((merchant) => merchant.verified && !merchant.suspended).slice(0, 8).map((merchant) => ({ id: merchant.id, storeName: merchant.storeName, logoUrl: merchant.logoUrl, description: merchant.description }))} />}
 
           {/* 16. NOTIFICACIONES Y BANNER GLOBAL */}
           {section === 'notificaciones' && (
