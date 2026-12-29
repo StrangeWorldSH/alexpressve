@@ -16,7 +16,13 @@ export interface DeliveryProofAiOutput {
 
 function cleanText(value: unknown, max = 240): string {
   if (typeof value !== 'string') return '';
-  return value.replace(/[<>\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+  return value
+    .replace(/[<>\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b/g, '[correo oculto]')
+    .replace(/\+?\d[\d\s().-]{5,}\d/g, '[número oculto]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, max);
 }
 
 /** The model checks only evidence quality and visible technical inconsistencies, never delivery truth or identity. */
@@ -49,7 +55,13 @@ export function normalizeDeliveryProofAiOutput(
     : {};
   const evidenceReadable = value.evidenceReadable === true;
   const visibleSceneSummary = cleanText(value.visibleSceneSummary, 240);
-  const assessment = normalizeVerificationAiAssessment(value, {
+  const safeValue = {
+    ...value,
+    summary: cleanText(value.summary, 400),
+    flags: Array.isArray(value.flags) ? value.flags.map((item) => cleanText(item, 100)) : [],
+    details: Array.isArray(value.details) ? value.details.map((item) => cleanText(item, 240)) : [],
+  };
+  const assessment = normalizeVerificationAiAssessment(safeValue, {
     domain: 'delivery',
     provider: 'gemini',
     model: 'gemini',
