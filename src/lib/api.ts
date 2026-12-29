@@ -3403,6 +3403,7 @@ export async function submitMerchantVerificationToAdmin(payload: {
   const aiReviewFlags: string[] = [];
   let aiReviewConfidence = 0;
   let aiUnavailable = false;
+  let aiNeedsHumanReview = false;
   const documentsToAssess = payload.documentAiConsentAccepted === true && payload.merchant.docType === 'RIF'
     ? [
         {
@@ -3448,6 +3449,7 @@ export async function submitMerchantVerificationToAdmin(payload: {
         aiReviewSummaries.push(String(aiResult.reviewSummary || aiResult.summary).slice(0, 500));
       }
       if (aiResult.status !== 'clear' || aiResult.requiresHumanReview) {
+        aiNeedsHumanReview = true;
         aiUnavailable = aiUnavailable || aiResult.status === 'inconclusive';
       }
     } catch {
@@ -3467,7 +3469,9 @@ export async function submitMerchantVerificationToAdmin(payload: {
     provider: payload.documentAiConsentAccepted !== true || aiUnavailable ? 'human_admin_review' : 'gemini_document_review',
     aiUnavailable,
     aiEvaluated: payload.documentAiConsentAccepted === true && !aiUnavailable && aiReviewSummaries.length > 0,
-    aiStatus: payload.documentAiConsentAccepted !== true ? 'inconclusive' : aiUnavailable ? 'inconclusive' : 'pending_human_review',
+    aiStatus: payload.documentAiConsentAccepted !== true || aiUnavailable
+      ? 'inconclusive'
+      : aiNeedsHumanReview ? 'pending_human_review' : 'clear',
     aiConfidence: aiReviewConfidence,
     aiFlags: [...new Set(aiReviewFlags)].slice(0, 12),
     aiReviewSummary: reviewSummary,
@@ -3507,7 +3511,7 @@ export async function submitMerchantVerificationToAdmin(payload: {
       estado: 'pending_review',
       proveedor: result.provider || 'human_admin_review',
       ai_precheck_aprobado: false,
-      ai_precheck_estado: payload.documentAiConsentAccepted !== true ? 'not_consented' : aiUnavailable ? 'inconclusive' : 'pending_human_review',
+      ai_precheck_estado: payload.documentAiConsentAccepted !== true ? 'not_consented' : aiUnavailable ? 'inconclusive' : aiNeedsHumanReview ? 'pending_human_review' : 'clear',
       ai_precheck_confianza: aiReviewConfidence,
       ai_precheck_flags: [...new Set(aiReviewFlags)].slice(0, 12),
       ai_review_summary: reviewSummary,
