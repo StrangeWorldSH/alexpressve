@@ -852,6 +852,11 @@ export interface IdentityVerificationResult {
   provider?: string;
   externalSessionId?: string;
   aiUnavailable?: boolean;
+  aiEvaluated?: boolean;
+  aiStatus?: 'clear' | 'pending_human_review' | 'inconclusive';
+  aiConfidence?: number;
+  aiFlags?: string[];
+  aiReviewSummary?: string;
   cedulaOk: boolean;
   rifOk: boolean;
   faceVideoOk: boolean;
