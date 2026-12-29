@@ -610,6 +610,9 @@ export interface DeliveryProofPayload {
   url: string;
   mediaType: DeliveryProofMediaType;
   notes?: string;
+  recipientName?: string;
+  recipientRelationship?: string;
+  recipientAuthorizationVerified?: boolean;
 }
 
 export interface DeliveryProofRecord {
