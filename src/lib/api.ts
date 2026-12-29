@@ -5105,6 +5105,8 @@ function mapMasterPurchase(id: string, d: Record<string, unknown>): MasterPurcha
     paymentAiReferenceMatches: typeof d.ai_reference_matches === 'boolean' ? d.ai_reference_matches : null,
     paymentAiBankMatches: typeof d.ai_bank_matches === 'boolean' ? d.ai_bank_matches : null,
     paymentAiAmountMatches: typeof d.ai_amount_matches === 'boolean' ? d.ai_amount_matches : null,
+    paymentAiMetadataPresent: d.ai_metadata_present === true,
+    paymentAiMetadataSoftware: Array.isArray(d.ai_metadata_software) ? d.ai_metadata_software.map(String).slice(0, 12) : [],
     paymentRejectionReason:
       typeof d.motivo_rechazo_pago === 'string' && d.motivo_rechazo_pago
         ? d.motivo_rechazo_pago
