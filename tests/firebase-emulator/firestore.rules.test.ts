@@ -429,8 +429,36 @@ test('seller cannot mark a suborder delivered until a one-time recipient authori
     updated_at: serverTimestamp(),
   };
 
+  const proofRecord = {
+    tipo_origen: 'subpedido',
+    referencia_id: 'sub_a',
+    compra_general_id: 'compra_a',
+    vendedor_uid: 'merchant_a',
+    nombre_tienda: 'Tienda A',
+    comprador_uid: 'buyer_a',
+    nombre_comprador: 'Comprador A',
+    direccion_entrega: 'Av. Principal Caracas',
+    evidencia_url: 'https://cdn.example.com/delivery-proof.jpg',
+    evidencia_tipo: 'image',
+    receptor_nombre: 'Comprador A',
+    receptor_parentesco: 'Titular',
+    autorizacion_receptor_verificada: true,
+    revisada_admin: false,
+    entregado_at: new Date().toISOString(),
+    created_at: serverTimestamp(),
+    updated_at: serverTimestamp(),
+  };
+
+  // The seller cannot create an admin-facing proof record before backend verification.
+  await assertFails(setDoc(doc(db, 'evidencias_entrega', 'subpedido_sub_a'), proofRecord));
+
   // A seller cannot bypass the backend authorization endpoint by writing delivery evidence directly.
   await assertFails(updateDoc(doc(db, 'subpedidos_alexpress', 'sub_a'), proofUpdate));
+  await assertFails(updateDoc(doc(db, 'subpedidos_alexpress', 'sub_a'), {
+    ...proofUpdate,
+    delivery_recipient_verified: true,
+    delivery_recipient_name: 'Comprador A',
+  }));
 
   // Simulate the trusted backend consuming a valid one-time code and recording the recipient.
   await testEnv.withSecurityRulesDisabled(async (ctx) => {
@@ -442,6 +470,7 @@ test('seller cannot mark a suborder delivered until a one-time recipient authori
   });
 
   await assertSucceeds(updateDoc(doc(db, 'subpedidos_alexpress', 'sub_a'), proofUpdate));
+  await assertSucceeds(setDoc(doc(db, 'evidencias_entrega', 'subpedido_sub_a'), proofRecord));
 });
 
 test('legacy raffle collections are completely inaccessible from clients via default deny', async (t) => {
