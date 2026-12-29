@@ -219,9 +219,11 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
         if (event.data.size > 0) recordingChunksRef.current.push(event.data);
       };
       recorder.onerror = () => {
+        cancelledRecordingRef.current = true;
         setRecordingError('La grabación tuvo un problema. Inténtalo de nuevo.');
         setPlaying(false);
-        releaseCapture();
+        if (recorder.state !== 'inactive') recorder.stop();
+        captureStreamRef.current?.getTracks().forEach((track) => track.stop());
       };
       recorder.onstop = () => {
         const tracks = captureStreamRef.current?.getTracks() ?? [];
