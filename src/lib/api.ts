@@ -3392,21 +3392,58 @@ export async function submitMerchantVerificationToAdmin(payload: {
     throw new Error('Completa la foto de Cédula, comprobante RIF (si aplica) y la captura facial en video antes de enviar.');
   }
 
-  // La IA no verifica identidades ni RIF: los recaudos pasan directamente a revisión de los administradores humanos.
-  const reviewSummary =
-    'Recaudos documentales y captura facial enviados a revisión manual en la Consola de Administración.';
+  // Gemini performs document-only checks. Any uncertainty remains pending for a human administrator.
+  const aiReviewSummaries: string[] = [];
+  let aiUnavailable = false;
+  const documentsToAssess = [
+    { documentType: 'CEDULA', documentImage: payload.cedulaImage, declaredNumber: payload.merchant.docNumber },
+    ...(payload.merchant.docType === 'RIF' && payload.rifImage
+      ? [{ documentType: 'RIF', documentImage: payload.rifImage, declaredNumber: payload.merchant.docNumber }]
+      : []),
+  ];
+  for (const item of documentsToAssess) {
+    try {
+      const aiResult = await apiFetch<{
+        ok?: boolean;
+        status?: string;
+        requiresHumanReview?: boolean;
+        reviewSummary?: string;
+        summary?: string;
+      }>('/api/identity/assess-document', {
+        method: 'POST',
+        body: JSON.stringify({
+          documentType: item.documentType,
+          documentImage: item.documentImage,
+          declaredNumber: item.declaredNumber,
+          declaredFullName: payload.merchant.sellerName,
+        }),
+      });
+      if (aiResult.reviewSummary || aiResult.summary) {
+        aiReviewSummaries.push(String(aiResult.reviewSummary || aiResult.summary).slice(0, 500));
+      }
+      if (aiResult.status !== 'clear' || aiResult.requiresHumanReview) {
+        aiUnavailable = aiUnavailable || aiResult.status === 'inconclusive';
+      }
+    } catch {
+      aiUnavailable = true;
+      aiReviewSummaries.push('La evaluación automática no estuvo disponible; requiere revisión humana.');
+    }
+  }
+  const reviewSummary = aiReviewSummaries.length
+    ? aiReviewSummaries.join(' · ').slice(0, 500)
+    : 'Documentos recibidos; la evaluación automática no produjo una conclusión y el expediente requiere revisión humana.';
 
   const result: IdentityVerificationResult = {
     verified: false,
     requiresHumanReview: true,
-    provider: 'human_admin_review',
-    aiUnavailable: false,
+    provider: aiUnavailable ? 'human_admin_review' : 'gemini_document_review',
+    aiUnavailable,
     cedulaOk: hasCedula,
     rifOk: hasRif,
     faceVideoOk: hasFrames,
     instructionsFollowed: followedInstructions,
     summary: reviewSummary,
-    reason: 'Tu verificación fue enviada a la Consola de Administración para revisión y aprobación manual.',
+    reason: 'La IA revisó únicamente legibilidad y coherencia documental. La decisión final corresponde a Administración.',
     checklist: {
       cedulaMatch: hasCedula,
       rifMatch: hasRif,
@@ -3435,8 +3472,9 @@ export async function submitMerchantVerificationToAdmin(payload: {
       seniat_status: safeSeniatStatus,
       seniat_razon_social: (payload.merchant.seniatTaxpayerName || '').slice(0, 200),
       estado: 'pending_review',
-      proveedor: 'human_admin_review',
+      proveedor: result.provider || 'human_admin_review',
       ai_precheck_aprobado: false,
+      ai_precheck_estado: aiUnavailable ? 'inconclusive' : 'pending_human_review',
       precheck_resumen: reviewSummary,
       precheck_checklist: {
         cedulaOk: Boolean(result.cedulaOk),
