@@ -4350,6 +4350,19 @@ export function registerPhase2SecurityRoutes(deps: {
 }) {
   const { app, requireFirebaseAuth, fetchExchangeRate, assessPaymentProof } = deps;
 
+  const paymentAiRateBuckets = new Map<string, { count: number; resetAt: number }>();
+  const allowPaymentAiAssessment = (uid: string): boolean => {
+    const now = Date.now();
+    const current = paymentAiRateBuckets.get(uid);
+    if (!current || current.resetAt <= now) {
+      paymentAiRateBuckets.set(uid, { count: 1, resetAt: now + 60_000 });
+      return true;
+    }
+    if (current.count >= 6) return false;
+    current.count += 1;
+    return true;
+  };
+
   const requireAdminClaimAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
     await requireFirebaseAuth(req, res, async () => {
       const db = ensureAdminSdk(res);
@@ -4508,7 +4521,7 @@ export function registerPhase2SecurityRoutes(deps: {
         rateSource,
         groups: body.groups,
       });
-      if (!result.idempotentReplay && assessPaymentProof && typeof body.proofImageDataUrl === 'string') {
+      if (!result.idempotentReplay && assessPaymentProof && typeof body.proofImageDataUrl === 'string' && allowPaymentAiAssessment(uid)) {
         try {
           const completedAssessment = await assessPaymentProof({
             proofImageDataUrl: body.proofImageDataUrl,
@@ -4574,12 +4587,16 @@ export function registerPhase2SecurityRoutes(deps: {
       return;
     }
     const existingPurchaseData = existingPurchaseSnap.data() || {};
+    if (!['rejected', 'pending_proof'].includes(String(existingPurchaseData.estado_pago || ''))) {
+      res.status(409).json({ error: 'La compra no admite reenvío de comprobante en su estado actual.' });
+      return;
+    }
     let paymentAiAssessment: Record<string, unknown> = {
       status: 'inconclusive', confidence: 0, flags: ['ai_not_available'],
       summary: 'No fue posible analizar el comprobante; Administración debe revisarlo.',
       requiresHumanReview: true, finalDecisionAllowed: false, moneyReleaseAllowed: false,
     };
-    if (assessPaymentProof && typeof body.proofImageDataUrl === 'string') {
+    if (assessPaymentProof && typeof body.proofImageDataUrl === 'string' && allowPaymentAiAssessment(req.uid!)) {
       try {
         paymentAiAssessment = await assessPaymentProof({
           proofImageDataUrl: body.proofImageDataUrl,
