@@ -4461,14 +4461,14 @@ export function registerPhase2SecurityRoutes(deps: {
       const buyerRef = db.collection('compradores_alexpress').doc(uid);
       const result = await db.runTransaction(async (tx) => {
         const snap = await tx.get(buyerRef);
-        if (!snap.exists) throw new HttpStatusError(404, 'No se encontró el perfil del comprador.');
+        if (!snap.exists) throw Object.assign(new Error('No se encontró el perfil del comprador.'), { status: 404 });
         const raw = snap.data() || {};
         const existing = Array.isArray(raw.family_recipients) ? raw.family_recipients as Record<string, unknown>[] : [];
         const now = new Date().toISOString();
         let next: Record<string, unknown>[];
         let changedId = id;
         if (operation === 'revoke') {
-          if (!existing.some((item) => item.id === id)) throw new HttpStatusError(404, 'No se encontró el familiar.');
+          if (!existing.some((item) => item.id === id)) throw Object.assign(new Error('No se encontró el familiar.'), { status: 404 });
           next = existing.map((item) => item.id === id ? { ...item, active: false, revoked_at: now } : item);
         } else {
           changedId = crypto.randomUUID();
