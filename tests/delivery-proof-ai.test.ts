@@ -40,6 +40,21 @@ test('video frame samples always require human review of the full video', () => 
   assert.ok(result.assessment.requiresHumanReview);
 });
 
+test('model output containing personal contact data is redacted before storage', () => {
+  const result = normalizeDeliveryProofAiOutput({
+    status: 'pending_human_review',
+    confidence: 0.7,
+    flags: ['contact_visible'],
+    details: ['Se observa el teléfono 04141234567 y correo buyer@example.com.'],
+    summary: 'Se observa el teléfono 04141234567 y correo buyer@example.com.',
+    evidenceReadable: true,
+    visibleSceneSummary: 'Contacto 04141234567 visible.',
+  }, { evidenceType: 'image' });
+  assert.doesNotMatch(result.assessment.summary, /04141234567|buyer@example.com/);
+  assert.doesNotMatch(result.assessment.details.join(' '), /04141234567|buyer@example.com/);
+  assert.doesNotMatch(result.visibleSceneSummary, /04141234567/);
+});
+
 test('unreadable, malformed or uncertain evidence fails closed', () => {
   const result = normalizeDeliveryProofAiOutput(null, { evidenceType: 'image' });
   assert.equal(result.assessment.status, 'pending_human_review');
