@@ -4400,8 +4400,9 @@ export function registerPhase2SecurityRoutes(deps: {
   requireFirebaseAuth: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void>;
   fetchExchangeRate: (forceFresh: boolean) => Promise<{ rate: number; source: string }>;
   assessPaymentProof?: (input: { proofImageDataUrl: string; paymentMethod: 'pago_movil' | 'transferencia'; declaredBank: string; declaredReference: string; declaredAmount?: number; declaredDateTime?: string }) => Promise<Record<string, unknown>>;
+  assessDeliveryProof?: (input: { evidenceImageDataUrl: string; evidenceType: 'image' | 'video_frame' }) => Promise<Record<string, unknown>>;
 }) {
-  const { app, requireFirebaseAuth, fetchExchangeRate, assessPaymentProof } = deps;
+  const { app, requireFirebaseAuth, fetchExchangeRate, assessPaymentProof, assessDeliveryProof } = deps;
 
   const paymentAiRateBuckets = new Map<string, { count: number; resetAt: number }>();
   const allowPaymentAiAssessment = (uid: string): boolean => {
@@ -4686,6 +4687,107 @@ export function registerPhase2SecurityRoutes(deps: {
     } catch (error) {
       const e = error as HttpStatusError;
       res.status(e.status || 500).json({ error: e.message || 'No se pudo verificar el código.' });
+    }
+  });
+
+
+  // AI delivery-evidence precheck: quality hints only; human review remains mandatory.
+  const deliveryAiRateBuckets = new Map<string, { count: number; resetAt: number }>();
+  app.post('/api/merchant/delivery-proofs/assess', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const uid = String(req.uid || '');
+    const body = (req.body || {}) as {
+      subOrderId?: string;
+      evidenceImageDataUrl?: string;
+      evidenceType?: string;
+      aiConsentAccepted?: boolean;
+    };
+    const subOrderId = String(body.subOrderId || '').trim();
+    const imageDataUrl = String(body.evidenceImageDataUrl || '');
+    const evidenceType = body.evidenceType === 'video_frame' ? 'video_frame' : body.evidenceType === 'image' ? 'image' : null;
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(subOrderId) || !evidenceType || imageDataUrl.length < 100 || imageDataUrl.length > 500_000) {
+      res.status(400).json({ error: 'Pedido o muestra de evidencia inválida.' }); return;
+    }
+    if (body.aiConsentAccepted !== true) {
+      res.status(403).json({ error: 'Se requiere consentimiento explícito para analizar la evidencia con IA.' }); return;
+    }
+    const now = Date.now();
+    const rate = deliveryAiRateBuckets.get(uid);
+    if (!rate || rate.resetAt <= now) deliveryAiRateBuckets.set(uid, { count: 1, resetAt: now + 60_000 });
+    else if (rate.count >= 4) {
+      res.status(429).json({ error: 'Has alcanzado el límite de análisis de evidencias. Inténtalo más tarde.' }); return;
+    } else rate.count += 1;
+    if (deliveryAiRateBuckets.size > 5000) {
+      for (const [key, value] of deliveryAiRateBuckets) if (value.resetAt <= now) deliveryAiRateBuckets.delete(key);
+    }
+
+    try {
+      const subRef = db.collection('subpedidos_alexpress').doc(subOrderId);
+      const subSnap = await subRef.get();
+      if (!subSnap.exists) { res.status(404).json({ error: 'Subpedido no encontrado.' }); return; }
+      const sub = subSnap.data() || {};
+      if (String(sub.vendedor_uid || '') !== uid) { res.status(403).json({ error: 'No eres el vendedor de este subpedido.' }); return; }
+      if (String(sub.estado || '') !== 'En camino' || sub.delivery_recipient_verified !== true) {
+        res.status(409).json({ error: 'Primero debe verificarse la autorización del receptor y el pedido debe estar en camino.' }); return;
+      }
+
+      const evidenceHash = crypto.createHash('sha256').update(imageDataUrl).digest('hex');
+      let assessment: Record<string, unknown> = {
+        status: 'inconclusive', confidence: 0, flags: ['ai_unavailable'],
+        summary: 'No fue posible analizar la muestra; Administración debe revisar manualmente la evidencia completa.',
+        details: ['El preanálisis no estuvo disponible o no pudo completarse.'],
+        requiresHumanReview: true, finalDecisionAllowed: false, moneyReleaseAllowed: false,
+      };
+      if (assessDeliveryProof) {
+        try {
+          assessment = await assessDeliveryProof({ evidenceImageDataUrl: imageDataUrl, evidenceType });
+        } catch {
+          // Fail closed: the proof remains subject to human review.
+        }
+      }
+      const safeStatus = ['clear', 'pending_human_review', 'inconclusive'].includes(String(assessment.status))
+        ? String(assessment.status) : 'inconclusive';
+      const precheck = {
+        status: safeStatus,
+        confidence: Math.max(0, Math.min(1, Number(assessment.confidence) || 0)),
+        flags: Array.isArray(assessment.flags) ? assessment.flags.filter((v): v is string => typeof v === 'string').slice(0, 12) : ['ai_unavailable'],
+        summary: String(assessment.summary || 'La evidencia requiere revisión humana.').replace(/[\\u0000-\\u001f]/g, ' ').slice(0, 400),
+        details: Array.isArray(assessment.details) ? assessment.details.filter((v): v is string => typeof v === 'string').slice(0, 8).map((v) => v.slice(0, 240)) : [],
+        evidence_sha256: evidenceHash,
+        evidence_type: evidenceType,
+        evaluated_at: FieldValue.serverTimestamp(),
+        requires_human_review: true,
+        final_decision_allowed: false,
+        money_release_allowed: false,
+      };
+      await subRef.set({ delivery_ai_precheck: precheck, updated_at: FieldValue.serverTimestamp() }, { merge: true });
+      await db.runTransaction(async (tx) => {
+        writeServerAudit(tx, db, {
+          actorUid: uid, actorName: 'Vendedor', actorRole: 'vendedor',
+          action: 'DELIVERY_EVIDENCE_AI_PRECHECK_COMPLETED',
+          targetType: 'subpedido', targetId: subOrderId,
+          details: 'Preanálisis IA=' + safeStatus + '; requiere revisión humana; tipo=' + evidenceType + '. No constituye validación de entrega.',
+          evidencePresent: true,
+        });
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        status: precheck.status,
+        confidence: precheck.confidence,
+        flags: precheck.flags,
+        summary: precheck.summary,
+        details: precheck.details,
+        evidenceHash,
+        evidenceType,
+        requiresHumanReview: true,
+        finalDecisionAllowed: false,
+        moneyReleaseAllowed: false,
+      });
+    } catch (error) {
+      const e = error as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo analizar la evidencia.' });
     }
   });
 
