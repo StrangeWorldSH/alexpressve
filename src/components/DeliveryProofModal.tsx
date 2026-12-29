@@ -14,6 +14,7 @@ import {
   mapFirebaseError,
   uploadDeliveryProofAsset,
   uploadDeliveryProofDataUrl,
+  verifyMerchantDeliveryAuthorization,
 } from '../lib/api';
 import {
   captureLitVideoFrame,
@@ -28,6 +29,7 @@ import type { DeliveryProofPayload } from '../types';
 interface DeliveryProofModalProps {
   open: boolean;
   merchantUid: string;
+  subOrderId: string;
   orderLabel: string;
   customerName: string;
   deliveryAddress: string;
@@ -38,6 +40,7 @@ interface DeliveryProofModalProps {
 export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
   open,
   merchantUid,
+  subOrderId,
   orderLabel,
   customerName,
   deliveryAddress,
@@ -58,6 +61,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
   const [fileMediaType, setFileMediaType] = useState<'image' | 'video'>('image');
 
   const [notes, setNotes] = useState('');
+  const [deliveryCode, setDeliveryCode] = useState('');
   const [confirmedTerms, setConfirmedTerms] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -203,9 +207,14 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
       return;
     }
 
+    if (!/^\\d{6}$/.test(deliveryCode.trim())) {
+      setError('Ingresa el código de autorización de 6 dígitos generado por el comprador.');
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
+      const authorization = await verifyMerchantDeliveryAuthorization(subOrderId, deliveryCode.trim());
       const uploaded = capturedPhotoDataUrl
         ? await uploadDeliveryProofDataUrl(capturedPhotoDataUrl, merchantUid)
         : await uploadDeliveryProofAsset(selectedFile as File, merchantUid);
@@ -214,6 +223,9 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
         url: uploaded.url,
         mediaType: uploaded.mediaType,
         notes: notes.trim() || undefined,
+        recipientName: authorization.recipientName,
+        recipientRelationship: authorization.relationship,
+        recipientAuthorizationVerified: true,
       });
       stopCamera();
       clearSelection();
@@ -234,6 +246,11 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
     >
       <form
         onSubmit={handleSubmit}
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-2">
+          <label className="block text-xs font-bold text-slate-800" htmlFor="delivery-authorization-code">Código de autorización del comprador</label>
+          <input id="delivery-authorization-code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} pattern="[0-9]{6}" required value={deliveryCode} onChange={(event) => setDeliveryCode(event.target.value.replace(/\\D/g, '').slice(0, 6))} placeholder="••••••" className="w-full rounded-lg border border-amber-300 bg-white px-3 py-2 text-center text-lg tracking-[0.4em] font-bold" />
+          <p className="text-[11px] text-slate-600">El titular debe generar un código para este pedido y compartirlo con quien realiza la entrega. Vence en 15 minutos y solo puede utilizarse una vez.</p>
+        </div>
         className="w-full max-w-lg bg-white rounded-3xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]"
       >
         <header className="px-5 py-4 bg-slate-950 text-white flex items-center justify-between gap-3 shrink-0">
