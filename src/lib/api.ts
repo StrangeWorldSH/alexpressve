@@ -3430,7 +3430,6 @@ export async function submitMerchantVerificationToAdmin(payload: {
         summary?: string;
         flags?: string[];
         confidence?: number;
-        status?: string;
       }>('/api/identity/assess-document', {
         method: 'POST',
         body: JSON.stringify({
