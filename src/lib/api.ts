@@ -5172,6 +5172,20 @@ function mapSubOrder(id: string, d: Record<string, unknown>): SubOrder {
   };
 }
 
+async function paymentProofImageDataUrl(file: File): Promise<string> {
+  if (!file.type.toLowerCase().startsWith('image/')) return '';
+  if (file.size > 3_500_000) return '';
+  return await new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const value = typeof reader.result === 'string' ? reader.result : '';
+      resolve(value.length <= 5_000_000 ? value : '');
+    };
+    reader.onerror = () => resolve('');
+    reader.readAsDataURL(file);
+  });
+}
+
 function makeClientIdempotencyKey(prefix: string): string {
   const rand =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -5235,7 +5249,10 @@ export async function submitMultiStoreCheckout(payload: {
     }
   }
 
-  const proofUrl = await uploadAsset(payload.proofFile, user.uid, 'comprobante');
+  const [proofUrl, proofImageDataUrl] = await Promise.all([
+    uploadAsset(payload.proofFile, user.uid, 'comprobante'),
+    paymentProofImageDataUrl(payload.proofFile),
+  ]);
   const idemKey =
     payload.idempotencyKey && /^[a-zA-Z0-9_-]{8,128}$/.test(payload.idempotencyKey)
       ? payload.idempotencyKey
@@ -5259,6 +5276,7 @@ export async function submitMultiStoreCheckout(payload: {
       paymentReference: payload.paymentReference.trim().slice(0, 60),
       paymentDateTime: payload.paymentDateTime.trim().slice(0, 60),
       proofUrl,
+      proofImageDataUrl,
       groups: payload.storeGroups.map((g) => ({
         merchantId: g.merchantId,
         storeSlug: g.storeSlug,
@@ -5347,7 +5365,10 @@ export async function resubmitRejectedMasterPayment(payload: {
   const cleanRef = payload.paymentReference.trim().slice(0, 60);
   if (cleanRef.length < 4) throw new Error('Ingresa el número de referencia bancaria.');
   if (!payload.paymentBankOrigin.trim()) throw new Error('Selecciona el banco emisor.');
-  const proofUrl = await uploadAsset(payload.proofFile, user.uid, 'comprobante');
+  const [proofUrl, proofImageDataUrl] = await Promise.all([
+    uploadAsset(payload.proofFile, user.uid, 'comprobante'),
+    paymentProofImageDataUrl(payload.proofFile),
+  ]);
 
   await apiFetch<{ ok: boolean; paymentStatus: string }>('/api/orders/payment/resubmit', {
     method: 'POST',
@@ -5358,6 +5379,7 @@ export async function resubmitRejectedMasterPayment(payload: {
       paymentReference: cleanRef,
       paymentDateTime: payload.paymentDateTime.trim().slice(0, 60),
       proofUrl,
+      proofImageDataUrl,
     }),
   });
 
