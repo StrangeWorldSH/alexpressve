@@ -4438,6 +4438,64 @@ export function registerPhase2SecurityRoutes(deps: {
     });
   });
 
+  // Buyer-managed family recipients: declared contacts only; no biometric templates.
+  app.post('/api/buyer/family-recipients', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const uid = String(req.uid || '');
+    const body = (req.body || {}) as Record<string, unknown>;
+    const operation = body.operation === 'revoke' ? 'revoke' : 'save';
+    const id = String(body.id || '').trim();
+    const name = String(body.name || '').trim().replace(/\\s+/g, ' ');
+    const relationship = String(body.relationship || '').trim().slice(0, 40);
+    const phone = String(body.phone || '').trim().replace(/[^0-9+]/g, '');
+    if (operation === 'save' && (name.length < 3 || name.length > 100 || relationship.length < 2 || phone.length < 8 || phone.length > 16 || body.consentAccepted !== true)) {
+      res.status(400).json({ error: 'Completa nombre, parentesco, teléfono y confirma que la persona autorizó ser registrada.' });
+      return;
+    }
+    if (operation === 'revoke' && !/^[a-zA-Z0-9_-]{8,80}$/.test(id)) {
+      res.status(400).json({ error: 'Familiar inválido.' });
+      return;
+    }
+    try {
+      const buyerRef = db.collection('compradores_alexpress').doc(uid);
+      const result = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(buyerRef);
+        if (!snap.exists) throw new HttpStatusError(404, 'No se encontró el perfil del comprador.');
+        const raw = snap.data() || {};
+        const existing = Array.isArray(raw.family_recipients) ? raw.family_recipients as Record<string, unknown>[] : [];
+        const now = new Date().toISOString();
+        let next: Record<string, unknown>[];
+        let changedId = id;
+        if (operation === 'revoke') {
+          if (!existing.some((item) => item.id === id)) throw new HttpStatusError(404, 'No se encontró el familiar.');
+          next = existing.map((item) => item.id === id ? { ...item, active: false, revoked_at: now } : item);
+        } else {
+          changedId = crypto.randomUUID();
+          next = [...existing.filter((item) => item.active !== false), {
+            id: changedId, nombre: name, parentesco: relationship, telefono: phone,
+            active: true, authorization_status: 'declared_unverified',
+            consentimiento_declarado: true, consentimiento_fecha: now,
+            created_at: now, updated_at: now,
+          }].slice(-20);
+        }
+        tx.update(buyerRef, { family_recipients: next, updated_at: FieldValue.serverTimestamp() });
+        writeServerAudit(tx, db, {
+          actorUid: uid, actorName: String(raw.nombre_completo || raw.nombre || 'Comprador'),
+          actorRole: 'comprador', action: operation === 'revoke' ? 'BUYER_FAMILY_RECIPIENT_REVOKED' : 'BUYER_FAMILY_RECIPIENT_ADDED',
+          targetType: 'comprador_familiar', targetId: changedId,
+          details: operation === 'revoke' ? 'El comprador revocó un receptor familiar.' : 'El comprador registró un receptor familiar; identidad y consentimiento aún no verificados.',
+        });
+        return { recipients: next, changedId };
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, recipients: result.recipients, id: result.changedId });
+    } catch (error) {
+      const e = error as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo actualizar la lista familiar.' });
+    }
+  });
+
   // 1) Authoritative server-side order creation
   app.post('/api/orders/create', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
