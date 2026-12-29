@@ -4454,6 +4454,7 @@ export function registerPhase2SecurityRoutes(deps: {
       paymentDateTime?: string;
       proofUrl?: string;
       proofImageDataUrl?: string;
+      paymentAiConsentAccepted?: boolean;
       groups?: CheckoutGroupInput[];
     };
 
@@ -4521,7 +4522,7 @@ export function registerPhase2SecurityRoutes(deps: {
         rateSource,
         groups: body.groups,
       });
-      if (!result.idempotentReplay && assessPaymentProof && typeof body.proofImageDataUrl === 'string' && allowPaymentAiAssessment(uid)) {
+      if (!result.idempotentReplay && body.paymentAiConsentAccepted === true && assessPaymentProof && typeof body.proofImageDataUrl === 'string' && allowPaymentAiAssessment(uid)) {
         try {
           const completedAssessment = await assessPaymentProof({
             proofImageDataUrl: body.proofImageDataUrl,
@@ -4571,6 +4572,7 @@ export function registerPhase2SecurityRoutes(deps: {
       paymentDateTime?: string;
       proofUrl?: string;
       proofImageDataUrl?: string;
+      paymentAiConsentAccepted?: boolean;
     };
     const masterPurchaseId = String(body.masterPurchaseId || '').trim();
     if (!/^[a-zA-Z0-9_-]{8,128}$/.test(masterPurchaseId)) {
@@ -4596,7 +4598,7 @@ export function registerPhase2SecurityRoutes(deps: {
       summary: 'No fue posible analizar el comprobante; Administración debe revisarlo.',
       requiresHumanReview: true, finalDecisionAllowed: false, moneyReleaseAllowed: false,
     };
-    if (assessPaymentProof && typeof body.proofImageDataUrl === 'string' && allowPaymentAiAssessment(req.uid!)) {
+    if (body.paymentAiConsentAccepted === true && assessPaymentProof && typeof body.proofImageDataUrl === 'string' && allowPaymentAiAssessment(req.uid!)) {
       try {
         paymentAiAssessment = await assessPaymentProof({
           proofImageDataUrl: body.proofImageDataUrl,
