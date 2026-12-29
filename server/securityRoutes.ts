@@ -4520,6 +4520,34 @@ export function registerPhase2SecurityRoutes(deps: {
         rateSource,
         groups: body.groups,
       });
+      if (!result.idempotentReplay && assessPaymentProof && typeof body.proofImageDataUrl === 'string') {
+        try {
+          const completedAssessment = await assessPaymentProof({
+            proofImageDataUrl: body.proofImageDataUrl,
+            paymentMethod: paymentMethod as 'pago_movil' | 'transferencia',
+            declaredBank: String(body.paymentBankOrigin || '').slice(0, 80),
+            declaredReference: cleanRef,
+            declaredAmount: Number(result.grandTotalVes),
+            declaredDateTime: String(body.paymentDateTime || '').slice(0, 60),
+          });
+          await db.collection('compras_generales').doc(result.masterPurchaseId).set({
+            ai_precheck_estado: String(completedAssessment.status || 'inconclusive'),
+            ai_precheck_confianza: Number(completedAssessment.confidence || 0),
+            ai_precheck_flags: Array.isArray(completedAssessment.flags) ? completedAssessment.flags : ['ai_not_available'],
+            ai_review_summary: String(completedAssessment.summary || 'Revisión humana requerida.').slice(0, 500),
+            ai_precheck_details: Array.isArray(completedAssessment.details) ? completedAssessment.details : [],
+            ai_extracted_reference: typeof completedAssessment.extractedReference === 'string' ? completedAssessment.extractedReference.slice(0, 80) : '',
+            ai_extracted_bank: typeof completedAssessment.extractedBank === 'string' ? completedAssessment.extractedBank.slice(0, 100) : '',
+            ai_extracted_amount: typeof completedAssessment.extractedAmount === 'number' ? completedAssessment.extractedAmount : null,
+            ai_reference_matches: typeof completedAssessment.referenceMatches === 'boolean' ? completedAssessment.referenceMatches : null,
+            ai_bank_matches: typeof completedAssessment.bankMatches === 'boolean' ? completedAssessment.bankMatches : null,
+            ai_amount_matches: typeof completedAssessment.amountMatches === 'boolean' ? completedAssessment.amountMatches : null,
+            ai_precheck_evaluated_at: FieldValue.serverTimestamp(),
+          }, { merge: true });
+        } catch {
+          // Keep the fail-closed inconclusive assessment written by the order transaction.
+        }
+      }
       res.status(result.idempotentReplay ? 200 : 201).json(result);
     } catch (err) {
       const e = err as HttpStatusError;
