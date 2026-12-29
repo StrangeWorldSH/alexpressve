@@ -74,7 +74,7 @@ export function normalizeIdentityDocumentAiOutput(
   const nameComparisonRequired = Boolean(input.declaredFullName?.trim());
   const incompleteComparison =
     numberMatches !== true || (nameComparisonRequired && nameMatches !== true);
-  if (!documentReadable || incompleteComparison || numberMatches === false || nameMatches === false) {
+  if (!documentReadable || incompleteComparison || nameMatches === false) {
     assessment.status = 'pending_human_review';
     assessment.requiresHumanReview = true;
     const flag = !documentReadable
