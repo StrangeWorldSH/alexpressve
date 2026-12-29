@@ -72,7 +72,7 @@ test('reference and amount comparisons are independently enforced', () => {
 });
 
 test('metadata software signatures are review hints, not a fraud verdict', () => {
-  const bytes = Buffer.from('Exif\\0\\0Software\\0Adobe Photoshop', 'latin1').toString('base64');
+  const bytes = Buffer.from('Exif\0\0Software\0Adobe Photoshop', 'latin1').toString('base64');
   const result = inspectPaymentImageMetadata(bytes, 'image/jpeg');
   assert.equal(result.metadataPresent, true);
   assert.ok(result.software.includes('Adobe Photoshop'));
