@@ -4446,7 +4446,7 @@ export function registerPhase2SecurityRoutes(deps: {
     const body = (req.body || {}) as Record<string, unknown>;
     const operation = body.operation === 'revoke' ? 'revoke' : 'save';
     const id = String(body.id || '').trim();
-    const name = String(body.name || '').trim().replace(/\\s+/g, ' ');
+    const name = String(body.name || '').trim().replace(/\s+/g, ' ');
     const relationship = String(body.relationship || '').trim().slice(0, 40);
     const phone = String(body.phone || '').trim().replace(/[^0-9+]/g, '');
     if (operation === 'save' && (name.length < 3 || name.length > 100 || relationship.length < 2 || phone.length < 8 || phone.length > 16 || body.consentAccepted !== true)) {
