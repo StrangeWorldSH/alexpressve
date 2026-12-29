@@ -2250,6 +2250,7 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.estado == 'Entregado'
           && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_verified', false) == true
           && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_name', '') == incoming().receptor_nombre
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_relationship', '') == incoming().receptor_parentesco
         ))
         && incoming().revisada_admin == false
         && incoming().created_at == request.time
