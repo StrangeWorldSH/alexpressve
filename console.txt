@@ -924,6 +924,7 @@ service cloud.firestore {
           'tipo_origen', 'referencia_id', 'compra_general_id', 'vendedor_uid',
           'nombre_tienda', 'slug_tienda', 'comprador_uid', 'nombre_comprador',
           'telefono_comprador', 'direccion_entrega', 'evidencia_url', 'evidencia_tipo',
+          'receptor_nombre', 'receptor_parentesco', 'autorizacion_receptor_verificada',
           'notas', 'total_usd', 'revisada_admin', 'revisada_por_uid',
           'revisada_por_nombre', 'revisada_at', 'entregado_at', 'created_at', 'updated_at'
         ])
@@ -936,6 +937,9 @@ service cloud.firestore {
         && (!('comprador_uid' in data) || (data.comprador_uid is string && data.comprador_uid.size() <= 128))
         && data.nombre_comprador is string && data.nombre_comprador.size() >= 2 && data.nombre_comprador.size() <= 120
         && (!('telefono_comprador' in data) || (data.telefono_comprador is string && data.telefono_comprador.size() <= 30))
+        && (!('receptor_nombre' in data) || (data.receptor_nombre is string && data.receptor_nombre.size() >= 2 && data.receptor_nombre.size() <= 100))
+        && (!('receptor_parentesco' in data) || (data.receptor_parentesco is string && data.receptor_parentesco.size() <= 40))
+        && (!('autorizacion_receptor_verificada' in data) || data.autorizacion_receptor_verificada is bool)
         && data.direccion_entrega is string && data.direccion_entrega.size() >= 3 && data.direccion_entrega.size() <= 300
         && data.evidencia_url is string && data.evidencia_url.size() >= 5 && data.evidencia_url.size() <= 500000
         && data.evidencia_tipo in ['image', 'video']
@@ -1606,6 +1610,7 @@ service cloud.firestore {
               (
                 incoming().estado == 'Entregado'
                 && existing().estado == 'En camino'
+                && existing().get('delivery_recipient_verified', false) == true
                 && hasValidEmbeddedDeliveryProof(incoming())
               ) || (
                 incoming().estado != 'Entregado'
@@ -2236,6 +2241,17 @@ service cloud.firestore {
         && isValidId(proofId)
         && isValidDeliveryProof(incoming())
         && incoming().vendedor_uid == request.auth.uid
+        && (incoming().tipo_origen != 'subpedido' || (
+          incoming().autorizacion_receptor_verificada == true
+          && incoming().receptor_nombre is string
+          && incoming().receptor_nombre.size() >= 2
+          && exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id))
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.vendedor_uid == request.auth.uid
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.estado == 'Entregado'
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_verified', false) == true
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_name', '') == incoming().receptor_nombre
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_relationship', '') == incoming().receptor_parentesco
+        ))
         && incoming().revisada_admin == false
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
