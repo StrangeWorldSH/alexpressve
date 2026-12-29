@@ -1,20 +1,35 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Download, Pause, Play, SkipForward, Square, Video, X } from 'lucide-react';
 import type { TrailerDirectorPlan, TrailerScene } from '../../server/trailerDirector';
+import type { CategoryRecord, Product } from '../types';
 
 interface TrailerDemoStageProps {
   plan: TrailerDirectorPlan;
   onClose: () => void;
 }
 
-const CATEGORY_TILES = ['Alimentos', 'Tecnología', 'Hogar', 'Moda'];
-const PRODUCT_TILES = [
-  { name: 'Producto destacado', price: 'Vista de demostración', tone: 'bg-amber-100' },
-  { name: 'Selección de tienda', price: 'Información ilustrativa', tone: 'bg-sky-100' },
-  { name: 'Recomendado', price: 'Contenido de muestra', tone: 'bg-emerald-100' },
-];
+interface TrailerCatalogSnapshot {
+  products: Product[];
+  categories: CategoryRecord[];
+  stores: Array<{ id: string; storeName: string; logoUrl: string; description: string }>;
+}
 
-function SceneContent({ scene }: { scene: TrailerScene }) {
+interface TrailerDemoStageProps {
+  plan: TrailerDirectorPlan;
+  catalog: TrailerCatalogSnapshot;
+  onClose: () => void;
+}
+
+function moneyLabel(product: Product): string {
+  const currency = product.currency === 'VES' ? 'VES' : 'USD';
+  try {
+    return new Intl.NumberFormat('es-VE', { style: 'currency', currency, maximumFractionDigits: 2 }).format(product.price);
+  } catch {
+    return `${product.price.toFixed(2)} ${currency}`;
+  }
+}
+
+function SceneContent({ scene, catalog }: { scene: TrailerScene; catalog: TrailerCatalogSnapshot }) {
   const [pulse, setPulse] = useState(false);
   useEffect(() => {
     setPulse(false);
@@ -22,100 +37,113 @@ function SceneContent({ scene }: { scene: TrailerScene }) {
     return () => window.clearTimeout(id);
   }, [scene.id]);
 
+  const products = catalog.products.filter((product) => product.available && product.adminApproved === true && !product.moderatedBlocked);
+  const featuredProducts = scene.action === 'show_offers'
+    ? products.filter((product) => product.isOffer).slice(0, 3)
+    : products.slice(0, 3);
   const heading =
     scene.action === 'show_categories' ? 'Explora por categorías'
-      : scene.action === 'show_stores' ? 'Tiendas en un solo lugar'
-        : scene.action === 'show_products' ? 'Descubre productos'
-          : scene.action === 'show_offers' ? 'Encuentra tus favoritos'
+      : scene.action === 'show_stores' ? 'Comercios de la plataforma'
+        : scene.action === 'show_products' ? 'Productos reales del catálogo'
+          : scene.action === 'show_offers' ? 'Ofertas disponibles'
             : scene.action === 'show_cart_preview' ? 'Tu selección, organizada'
-              : scene.action === 'show_order_tracking_preview' ? 'Sigue el estado de tu pedido'
-                : 'Todo lo que buscas, más cerca';
+              : scene.action === 'show_order_tracking_preview' ? 'Seguimiento de pedidos'
+                : 'AlExpressVEN: comercio conectado';
+
+  const ProductCards = () => (
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      {featuredProducts.map((product, index) => (
+        <div key={product.id} className={`overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm transition duration-500 ${pulse && index === 0 ? 'ring-4 ring-amber-300' : ''}`}>
+          <div className="grid h-32 place-items-center overflow-hidden bg-slate-100">
+            {product.imageUrl ? <img src={product.imageUrl} alt={product.name} className="h-full w-full object-contain" /> : <span className="text-4xl">📦</span>}
+          </div>
+          <div className="p-3">
+            <p className="line-clamp-2 text-sm font-extrabold">{product.name}</p>
+            <p className="mt-1 text-[11px] text-slate-500">{product.storeName} · {product.category}</p>
+            <p className="mt-2 text-sm font-black text-amber-700">{moneyLabel(product)}</p>
+            {product.isOffer && <span className="mt-2 inline-flex rounded-full bg-rose-50 px-2 py-1 text-[10px] font-bold text-rose-700">Oferta</span>}
+          </div>
+        </div>
+      ))}
+      {featuredProducts.length === 0 && <div className="col-span-full rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-500">No hay productos aprobados para mostrar en esta categoría.</div>}
+    </div>
+  );
 
   return (
     <div className="relative h-full min-h-[360px] overflow-hidden rounded-[26px] bg-slate-50 text-slate-900">
       <div className="flex items-center justify-between border-b border-slate-200 bg-white px-5 py-3">
         <div className="flex items-center gap-2">
           <div className="grid h-8 w-8 place-items-center rounded-xl bg-amber-400 font-black">A</div>
-          <span className="font-extrabold tracking-tight">AlExpressVEN</span>
+          <span className="font-extrabold tracking-tight">AlExpress<span className="text-amber-500">VE</span>N</span>
         </div>
-        <span className="rounded-full bg-slate-100 px-3 py-1 text-[10px] font-bold text-slate-500">VISTA DE DEMOSTRACIÓN</span>
+        <span className="rounded-full bg-slate-100 px-3 py-1 text-[10px] font-bold text-slate-500">VISTA DE TRÁILER</span>
       </div>
 
       <div className="p-5 sm:p-8">
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <p className="text-xs font-bold uppercase tracking-[.18em] text-amber-600">Compra omnicanal</p>
+            <p className="text-xs font-bold uppercase tracking-[.18em] text-amber-600">Marketplace omnicanal venezolano</p>
             <h2 className="mt-2 text-2xl font-black tracking-tight sm:text-4xl">{heading}</h2>
-            <p className="mt-2 max-w-xl text-sm text-slate-500">Una experiencia comercial sencilla, desde una sola plataforma.</p>
+            <p className="mt-2 max-w-xl text-sm text-slate-500">Contenido basado en información pública y productos aprobados de la plataforma.</p>
           </div>
           <div className="hidden rounded-2xl bg-amber-100 px-4 py-3 text-3xl sm:block">🛍️</div>
         </div>
 
         {scene.action === 'show_categories' && (
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            {CATEGORY_TILES.map((item, index) => (
-              <div key={item} className={`rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition duration-500 ${pulse && index === 0 ? 'ring-4 ring-amber-300' : ''}`}>
-                <div className="mb-4 grid h-14 place-items-center rounded-xl bg-amber-50 text-2xl">{['🥫', '📱', '🏠', '👕'][index]}</div>
-                <p className="text-sm font-bold">{item}</p>
+            {catalog.categories.slice(0, 8).map((item, index) => (
+              <div key={item.id} className={`rounded-2xl border border-slate-200 bg-white p-4 shadow-sm transition duration-500 ${pulse && index === 0 ? 'ring-4 ring-amber-300' : ''}`}>
+                <div className="mb-4 grid h-14 place-items-center rounded-xl bg-amber-50 text-2xl">{['🛒', '📱', '🏠', '👕', '🥫', '🎁', '💻', '✨'][index % 8]}</div>
+                <p className="text-sm font-bold">{item.name}</p>
+                <p className="mt-1 text-[10px] text-slate-500">{item.subcategories.slice(0, 2).join(' · ')}</p>
               </div>
             ))}
+            {catalog.categories.length === 0 && <p className="col-span-full rounded-xl bg-white p-6 text-center text-sm text-slate-500">No hay categorías activas disponibles.</p>}
           </div>
         )}
 
-        {(scene.action === 'show_products' || scene.action === 'show_offers') && (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            {PRODUCT_TILES.map((item, index) => (
-              <div key={item.name} className={`rounded-2xl border border-slate-200 bg-white p-3 shadow-sm ${pulse && index === 1 ? 'ring-4 ring-amber-300' : ''}`}>
-                <div className={`grid h-28 place-items-center rounded-xl text-4xl ${item.tone}`}>📦</div>
-                <p className="mt-3 text-sm font-bold">{item.name}</p>
-                <p className="mt-1 text-xs text-slate-500">{item.price}</p>
-              </div>
-            ))}
-          </div>
-        )}
+        {(scene.action === 'show_products' || scene.action === 'show_offers') && <ProductCards />}
 
         {scene.action === 'show_stores' && (
           <div className="grid gap-3 sm:grid-cols-2">
-            {['Comercio local', 'Tienda participante'].map((name, index) => (
-              <div key={name} className="flex items-center gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
-                <div className="grid h-16 w-16 place-items-center rounded-xl bg-amber-100 text-3xl">{index ? '🏪' : '🛒'}</div>
-                <div><p className="font-bold">{name}</p><p className="mt-1 text-xs text-slate-500">Perfil ilustrativo de tienda</p></div>
+            {catalog.stores.map((store) => (
+              <div key={store.id} className="flex items-center gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+                <div className="grid h-16 w-16 shrink-0 place-items-center overflow-hidden rounded-xl bg-amber-100 text-3xl">
+                  {store.logoUrl ? <img src={store.logoUrl} alt={store.storeName} className="h-full w-full object-cover" /> : '🏪'}
+                </div>
+                <div className="min-w-0"><p className="truncate font-bold">{store.storeName}</p><p className="mt-1 line-clamp-2 text-xs text-slate-500">{store.description || 'Comercio verificado en AlExpressVEN'}</p></div>
               </div>
             ))}
+            {catalog.stores.length === 0 && <p className="col-span-full rounded-xl bg-white p-6 text-center text-sm text-slate-500">No hay comercios verificados disponibles para mostrar.</p>}
           </div>
         )}
 
         {scene.action === 'show_cart_preview' && (
           <div className="mx-auto max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3"><span className="font-bold">Resumen de selección</span><span className="text-xs text-slate-400">Ejemplo visual</span></div>
-            <div className="flex items-center gap-3 py-4"><div className="grid h-12 w-12 place-items-center rounded-xl bg-amber-100">📦</div><div className="flex-1"><p className="text-sm font-bold">Artículo de muestra</p><p className="text-xs text-slate-500">Cantidad ilustrativa: 1</p></div><span className="text-xs font-semibold text-slate-500">Sin cobro</span></div>
-            <div className="rounded-xl bg-slate-50 p-3 text-center text-xs font-bold text-slate-500">Demostración: no se crea ningún pedido ni pago.</div>
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3"><span className="font-bold">Resumen visual del carrito</span><span className="text-xs text-slate-400">Sin operación real</span></div>
+            {products.slice(0, 2).map((product) => <div key={product.id} className="flex items-center gap-3 border-b border-slate-100 py-3"><div className="grid h-12 w-12 shrink-0 place-items-center overflow-hidden rounded-xl bg-amber-50">{product.imageUrl ? <img src={product.imageUrl} alt="" className="h-full w-full object-contain" /> : '📦'}</div><div className="min-w-0 flex-1"><p className="truncate text-sm font-bold">{product.name}</p><p className="text-xs text-slate-500">{product.storeName}</p></div><span className="text-xs font-bold">{moneyLabel(product)}</span></div>)}
+            <div className="mt-3 rounded-xl bg-slate-50 p-3 text-center text-xs font-bold text-slate-500">Previsualización ilustrativa; no crea pedidos ni pagos.</div>
           </div>
         )}
 
         {scene.action === 'show_order_tracking_preview' && (
           <div className="mx-auto max-w-lg rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <p className="font-bold">Seguimiento ilustrativo</p>
+            <p className="font-bold">Etapas de seguimiento</p>
             <div className="mt-5 grid grid-cols-3 gap-2 text-center text-xs">
-              {['Recibido', 'En proceso', 'Entregado'].map((step, index) => <div key={step}><div className={`mx-auto mb-2 grid h-8 w-8 place-items-center rounded-full ${index === 0 ? 'bg-amber-400 text-slate-950' : 'bg-slate-100 text-slate-400'}`}>{index + 1}</div><span className="font-semibold text-slate-600">{step}</span></div>)}
+              {['Pedido recibido', 'Preparación', 'Entrega'].map((step, index) => <div key={step}><div className={`mx-auto mb-2 grid h-8 w-8 place-items-center rounded-full ${index === 0 ? 'bg-amber-400 text-slate-950' : 'bg-slate-100 text-slate-400'}`}>{index + 1}</div><span className="font-semibold text-slate-600">{step}</span></div>)}
             </div>
-            <p className="mt-5 rounded-xl bg-slate-50 p-3 text-center text-xs text-slate-500">Estados ficticios para esta demostración.</p>
+            <p className="mt-5 rounded-xl bg-slate-50 p-3 text-center text-xs text-slate-500">Secuencia explicativa, no representa un pedido real.</p>
           </div>
         )}
 
         {(scene.action === 'show_home' || scene.action === 'overlay_text' || scene.action === 'highlight' || scene.action === 'wait') && (
-          <div className="grid gap-3 sm:grid-cols-[1.2fr_.8fr]">
+          <div className="space-y-4">
             <div className="flex min-h-40 flex-col justify-center rounded-2xl bg-slate-950 p-6 text-white">
               <span className="text-xs font-bold uppercase tracking-[.2em] text-amber-300">AlExpressVEN</span>
               <p className="mt-3 text-2xl font-black sm:text-3xl">Conecta. Explora. Compra.</p>
-              <p className="mt-2 max-w-sm text-sm text-slate-300">El comercio local en una experiencia digital.</p>
+              <p className="mt-2 max-w-sm text-sm text-slate-300">Descubre comercios y productos aprobados en una sola experiencia digital.</p>
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="grid place-items-center rounded-2xl bg-amber-100 text-3xl">🏬</div>
-              <div className="grid place-items-center rounded-2xl bg-sky-100 text-3xl">📦</div>
-              <div className="grid place-items-center rounded-2xl bg-emerald-100 text-3xl">✨</div>
-              <div className="grid place-items-center rounded-2xl bg-violet-100 text-3xl">📍</div>
-            </div>
+            <ProductCards />
           </div>
         )}
       </div>
@@ -133,7 +161,7 @@ function SceneContent({ scene }: { scene: TrailerScene }) {
   );
 }
 
-export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClose }) => {
+export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, catalog, onClose }) => {
   const [sceneIndex, setSceneIndex] = useState(0);
   const [playing, setPlaying] = useState(true);
   const [remainingMs, setRemainingMs] = useState(plan.scenes[0]?.durationMs ?? 1000);
@@ -307,7 +335,7 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
       <main className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col justify-center">
         <div className="mb-3 flex items-center justify-between text-xs text-slate-400"><span>ESCENA {sceneIndex + 1} / {plan.scenes.length}</span><span>{Math.ceil(remainingMs / 1000)} s</span></div>
         <div key={scene.id} className="overflow-hidden rounded-[28px] border border-white/10 bg-white p-1 shadow-2xl" style={{ aspectRatio: plan.aspectRatio, maxHeight: 'min(68vh, 760px)', animation: scene.transition === 'fade' ? 'trailerFade .55s ease both' : scene.transition === 'slide' ? 'trailerSlide .55s ease both' : scene.transition === 'zoom' ? 'trailerZoom .55s ease both' : 'none' }}>
-          <SceneContent scene={scene} />
+          <SceneContent scene={scene} catalog={catalog} />
         </div>
         <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-white/15"><div className="h-full rounded-full bg-amber-400 transition-[width] duration-100" style={{ width: `${progress}%` }} /></div>
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
