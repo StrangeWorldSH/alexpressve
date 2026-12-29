@@ -606,6 +606,16 @@ export type DeliveryProofMediaType = 'image' | 'video';
 
 export type DeliveryProofSourceType = 'subpedido' | 'fiado_despensa';
 
+export interface DeliveryProofAiPrecheck {
+  status: 'clear' | 'pending_human_review' | 'inconclusive';
+  confidence: number;
+  flags: string[];
+  summary: string;
+  details: string[];
+  evidenceHash: string;
+  evidenceType: 'image' | 'video_frame';
+}
+
 export interface DeliveryProofPayload {
   url: string;
   mediaType: DeliveryProofMediaType;
@@ -613,6 +623,7 @@ export interface DeliveryProofPayload {
   recipientName?: string;
   recipientRelationship?: string;
   recipientAuthorizationVerified?: boolean;
+  aiPrecheck?: DeliveryProofAiPrecheck;
 }
 
 export interface DeliveryProofRecord {
