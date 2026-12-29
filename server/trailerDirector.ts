@@ -80,7 +80,7 @@ export function parseTrailerDirectorPlan(
   raw: string,
   request: TrailerDirectorRequest
 ): TrailerDirectorPlan {
-  const source = raw.trim().replace(/^\uFEFF/, '').replace(/^\`\`\`(?:json)?\s*/i, '').replace(/\s*\`\`\`$/, '');
+  const source = raw.trim().replace(/^\uFEFF/, '').replace(/^`{3}(?:json)?\s*/i, '').replace(/\s*`{3}$/, '');
   const parsed: unknown = JSON.parse(source);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('INVALID_TRAILER_PLAN');
