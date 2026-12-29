@@ -663,9 +663,11 @@ async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
     }
   }
 
-  const requestTimeoutMs = url.startsWith('/api/help-ai')
-    ? 22_000
-    : url.startsWith('/api/auth/register-')
+  const requestTimeoutMs = url === '/api/admin/trailer/plan'
+    ? 35_000
+    : url.startsWith('/api/help-ai')
+      ? 22_000
+      : url.startsWith('/api/auth/register-')
       ? 25_000
       : url.startsWith('/api/products/moderate') ||
           url.startsWith('/api/chats/') ||
