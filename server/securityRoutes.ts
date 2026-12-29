@@ -1292,6 +1292,51 @@ export async function executeCreateFiadoTransaction(
   });
 }
 
+function writePaymentReviewNotifications(
+  tx: Transaction,
+  db: Firestore,
+  masterPurchaseId: string,
+  master: Record<string, unknown>,
+  subOrders: Array<{ id: string; data: Record<string, unknown> }>,
+  decision: 'approve' | 'reject',
+  reason: string
+) {
+  const buyerUid = String(master.comprador_uid || '').trim();
+  if (buyerUid) {
+    const buyerNotificationId = `pago_revision_comprador_${masterPurchaseId}`;
+    tx.set(db.collection('notificaciones_alexpress').doc(buyerNotificationId), {
+      target_uid: buyerUid,
+      target_role: 'comprador',
+      event_key: 'pago_verificado_rechazado',
+      titulo: decision === 'approve' ? 'Pago aprobado por AlExpressVE' : 'Comprobante rechazado',
+      cuerpo: decision === 'approve'
+        ? `Tu pago Ref. ${String(master.referencia_pago || '').slice(0, 60)} fue validado. Las tiendas ya recibieron tus subpedidos.`
+        : `Tu comprobante fue rechazado: ${reason || 'Verifica la referencia e intenta de nuevo.'}`,
+      leido: false,
+      link_module: 'compradores',
+      referencia_id: masterPurchaseId,
+      created_at: FieldValue.serverTimestamp(),
+    }, { merge: true });
+  }
+  if (decision !== 'approve') return;
+  for (const sub of subOrders) {
+    const merchantUid = String(sub.data.vendedor_uid || '').trim();
+    if (!merchantUid) continue;
+    const total = Number(sub.data.total_cobro_usd ?? sub.data.total_general_usd ?? sub.data.total_usd ?? 0);
+    tx.set(db.collection('notificaciones_alexpress').doc(`pago_revision_vendedor_${sub.id}`), {
+      target_uid: merchantUid,
+      target_role: 'vendedor',
+      event_key: 'pedido_confirmado',
+      titulo: 'Nuevo subpedido pagado',
+      cuerpo: `AlExpressVE aprobó un pago para tu tienda (${Number.isFinite(total) ? total.toFixed(2) : '0.00'}). Ingresa al panel para aceptarlo y prepararlo.`,
+      leido: false,
+      link_module: 'comercios',
+      referencia_id: sub.id,
+      created_at: FieldValue.serverTimestamp(),
+    }, { merge: true });
+  }
+}
+
 export async function executeAdminReviewPaymentTransaction(
   db: Firestore,
   params: {
@@ -1357,6 +1402,11 @@ export async function executeAdminReviewPaymentTransaction(
     }
 
     if (currentPayState === 'approved' && params.decision === 'approve') {
+      writePaymentReviewNotifications(
+        tx, db, params.masterPurchaseId, md,
+        subSnap.docs.map((doc) => ({ id: doc.id, data: doc.data() || {} })),
+        'approve', params.reason
+      );
       return {
         ok: true,
         idempotentReplay: true,
@@ -1464,6 +1514,12 @@ export async function executeAdminReviewPaymentTransaction(
       });
       antifraudAlertId = antifraudAlertRef.id;
     }
+
+    writePaymentReviewNotifications(
+      tx, db, params.masterPurchaseId, md,
+      subSnap.docs.map((doc) => ({ id: doc.id, data: doc.data() || {} })),
+      params.decision, params.reason
+    );
 
     writeServerAudit(tx, db, {
       actorUid: params.actorUid,
