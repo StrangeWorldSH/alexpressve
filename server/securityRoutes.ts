@@ -4489,20 +4489,6 @@ export function registerPhase2SecurityRoutes(deps: {
       summary: 'No fue posible analizar el comprobante; Administración debe revisarlo.',
       requiresHumanReview: true, finalDecisionAllowed: false, moneyReleaseAllowed: false,
     };
-    if (assessPaymentProof && typeof body.proofImageDataUrl === 'string') {
-      try {
-        paymentAiAssessment = await assessPaymentProof({
-          proofImageDataUrl: body.proofImageDataUrl,
-          paymentMethod: paymentMethod as 'pago_movil' | 'transferencia',
-          declaredBank: String(body.paymentBankOrigin || '').slice(0, 80),
-          declaredReference: cleanRef,
-          declaredDateTime: String(body.paymentDateTime || '').slice(0, 60),
-        });
-      } catch {
-        // Fail closed: payment still goes to mandatory human review.
-      }
-    }
-
     try {
       const result = await executeCreateOrderTransaction(db, {
         uid,
