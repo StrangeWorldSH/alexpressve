@@ -2733,6 +2733,30 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           <p className="text-slate-700 font-bold mt-1 tabular-nums">
                             Total: ${mp.grandTotalUsd.toFixed(2)} USD (Bs. {mp.grandTotalVes.toLocaleString('es-VE')}) · Tasa: {mp.exchangeRate}
                           </p>
+                          <div className="mt-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <strong className="text-indigo-950">Preanálisis IA (orientativo)</strong>
+                              <span className="rounded-md bg-white px-2 py-0.5 font-bold text-indigo-800">
+                                {mp.paymentAiStatus || 'inconclusive'}
+                              </span>
+                              {typeof mp.paymentAiConfidence === 'number' && (
+                                <span className="text-indigo-800">Confianza: {Math.round(mp.paymentAiConfidence * 100)}%</span>
+                              )}
+                            </div>
+                            <p className="text-slate-700">{mp.paymentAiSummary || 'No hay análisis disponible. Revisión manual obligatoria.'}</p>
+                            {mp.paymentAiFlags && mp.paymentAiFlags.length > 0 && (
+                              <p className="text-amber-900">Indicadores: {mp.paymentAiFlags.join(' · ')}</p>
+                            )}
+                            {(mp.paymentAiExtractedReference || mp.paymentAiExtractedBank || typeof mp.paymentAiExtractedAmount === 'number') && (
+                              <p className="text-slate-700">
+                                Extraído: {mp.paymentAiExtractedBank || 'Banco no legible'} · Ref. {mp.paymentAiExtractedReference || 'no legible'}
+                                {typeof mp.paymentAiExtractedAmount === 'number' ? ` · Importe ${mp.paymentAiExtractedAmount}` : ''}
+                              </p>
+                            )}
+                            <p className="text-[10px] font-semibold text-indigo-900">
+                              La IA no confirma el abono, no aprueba pagos y no autoriza liberación de fondos. Verifica el movimiento directamente en el banco.
+                            </p>
+                          </div>
                         </div>
                         {mp.paymentProofUrl && (
                           <button
