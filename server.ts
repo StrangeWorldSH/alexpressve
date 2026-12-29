@@ -61,6 +61,8 @@ import {
   type GeminiModerationCallResult,
 } from './server/moderationEngine.ts';
 import { registerModerationRoutes } from './server/moderationService.ts';
+import { buildIdentityDocumentAiPrompt, normalizeIdentityDocumentAiOutput } from './server/identityDocumentAi.ts';
+import { createInconclusiveVerificationAssessment, buildVerificationReviewSummary } from './server/verificationAiCore.ts';
 import { registerPlatformAdminRoutes, startAutoCleanupScheduler } from './server/platformAdminRoutes.ts';
 import {
   AdaptiveKnowledgeManager,
@@ -7873,6 +7875,84 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         livenessMatch: true,
       },
     });
+  });
+
+  // AI-assisted document review: advisory only; human administrators retain every final decision.
+  app.post('/api/identity/assess-document', requireFirebaseAuth, async (req: FirebaseAuthRequest, res) => {
+    if (!checkSimpleRateLimit('identity-document-ai', req, 8, 60_000)) {
+      res.status(429).json({ ok: false, error: 'Demasiadas evaluaciones documentales. Inténtalo más tarde.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      documentType?: string;
+      documentImage?: string;
+      declaredNumber?: string;
+      declaredFullName?: string;
+    };
+    if (body.documentType !== 'CEDULA' && body.documentType !== 'RIF') {
+      res.status(400).json({ ok: false, error: 'Tipo documental no permitido.' });
+      return;
+    }
+    const image = parseFlexibleImageDataUrl(String(body.documentImage || ''));
+    const declaredNumber = String(body.declaredNumber || '').trim().slice(0, 40);
+    const declaredFullName = String(body.declaredFullName || '').trim().slice(0, 120);
+    if (!image || !declaredNumber) {
+      res.status(400).json({ ok: false, error: 'Adjunta una imagen válida y el número declarado.' });
+      return;
+    }
+    const domain = body.documentType === 'RIF' ? 'fiscal' : 'identity';
+    try {
+      const promptInput = {
+        domain,
+        documentType: body.documentType,
+        declaredNumber,
+        declaredFullName,
+      } as const;
+      const rawText = await callGeminiChat({
+        systemInstruction: 'Responde únicamente con JSON válido siguiendo exactamente el esquema solicitado. La evaluación es orientativa y no toma decisiones finales.',
+        contents: [{
+          role: 'user',
+          parts: [
+            { text: buildIdentityDocumentAiPrompt(promptInput) },
+            { inlineData: { mimeType: image.mimeType, data: image.data } },
+          ],
+        }],
+        jsonMode: true,
+        timeoutMs: 20_000,
+      });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, ''));
+      } catch {
+        parsed = null;
+      }
+      if (!parsed) {
+        const fallback = createInconclusiveVerificationAssessment({ domain, provider: 'gemini', model: GEMINI_MODEL });
+        res.json({ ok: true, aiEvaluated: true, ...fallback, reviewSummary: buildVerificationReviewSummary(fallback), documentReadable: false });
+        return;
+      }
+      const output = normalizeIdentityDocumentAiOutput(parsed, promptInput);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        aiEvaluated: true,
+        ...output.assessment,
+        reviewSummary: buildVerificationReviewSummary(output.assessment),
+        documentReadable: output.documentReadable,
+        numberMatches: output.numberMatches,
+        nameMatches: output.nameMatches,
+      });
+    } catch {
+      const fallback = createInconclusiveVerificationAssessment({ domain, provider: 'unavailable', model: GEMINI_MODEL });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).json({
+        ok: true,
+        aiEvaluated: false,
+        ...fallback,
+        reviewSummary: buildVerificationReviewSummary(fallback),
+        documentReadable: false,
+      });
+    }
   });
 
   // Human Admin Buyer KYC Verification (AI never verifies identity)
