@@ -1929,7 +1929,6 @@ export const MerchantDashboard: React.FC<MerchantDashboardProps> = ({
             <DeliveryProofModal
               open={Boolean(deliveryProofTarget)}
               merchantUid={merchant.id}
-              subOrderId={deliveryProofTarget.id}
               orderLabel={`Subpedido #${deliveryProofTarget.id.slice(0, 8)}`}
               customerName={deliveryProofTarget.buyerName || ''}
               deliveryAddress={
