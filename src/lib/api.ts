@@ -5653,6 +5653,7 @@ export async function updateSubOrderFulfillment(
   const retainedUntil = new Date(Date.now() + 5 * 365 * 24 * 3600 * 1000).toISOString();
   const cleanProofUrl = (deliveryProof?.url || '').trim();
   const cleanProofNotes = (deliveryProof?.notes || '').trim().slice(0, 400);
+  const aiPrecheck = deliveryProof?.aiPrecheck;
   const proofType: DeliveryProofMediaType = deliveryProof?.mediaType === 'video' ? 'video' : 'image';
 
   if (nextStatus === 'Rechazado por tienda') {
@@ -5669,7 +5670,6 @@ export async function updateSubOrderFulfillment(
       if (deliveryProof?.recipientAuthorizationVerified !== true || !String(deliveryProof.recipientName || '').trim()) {
         throw new Error('Debes verificar el código de autorización del receptor antes de confirmar la entrega.');
       }
-      const aiPrecheck = deliveryProof.aiPrecheck;
       if (!aiPrecheck || !['clear', 'pending_human_review', 'inconclusive'].includes(aiPrecheck.status) || !/^[a-f0-9]{64}$/.test(aiPrecheck.evidenceHash)) {
         throw new Error('Debes completar el preanálisis de evidencia con IA o registrar su resultado inconcluso antes de confirmar la entrega.');
       }
