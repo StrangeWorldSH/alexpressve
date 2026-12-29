@@ -5094,6 +5094,17 @@ function mapMasterPurchase(id: string, d: Record<string, unknown>): MasterPurcha
     paymentDateTime: String(d.fecha_hora_pago || ''),
     paymentProofUrl: String(d.comprobante_url || ''),
     paymentStatus: (d.estado_pago as MasterPurchase['paymentStatus']) || 'submitted',
+    paymentAiStatus: d.ai_precheck_estado === 'clear' || d.ai_precheck_estado === 'pending_human_review' || d.ai_precheck_estado === 'inconclusive' ? d.ai_precheck_estado : undefined,
+    paymentAiConfidence: typeof d.ai_precheck_confianza === 'number' ? d.ai_precheck_confianza : undefined,
+    paymentAiFlags: Array.isArray(d.ai_precheck_flags) ? d.ai_precheck_flags.map(String).slice(0, 12) : [],
+    paymentAiSummary: typeof d.ai_review_summary === 'string' ? d.ai_review_summary.slice(0, 500) : undefined,
+    paymentAiDetails: Array.isArray(d.ai_precheck_details) ? d.ai_precheck_details.map(String).slice(0, 8) : [],
+    paymentAiExtractedReference: typeof d.ai_extracted_reference === 'string' ? d.ai_extracted_reference : undefined,
+    paymentAiExtractedBank: typeof d.ai_extracted_bank === 'string' ? d.ai_extracted_bank : undefined,
+    paymentAiExtractedAmount: typeof d.ai_extracted_amount === 'number' ? d.ai_extracted_amount : undefined,
+    paymentAiReferenceMatches: typeof d.ai_reference_matches === 'boolean' ? d.ai_reference_matches : null,
+    paymentAiBankMatches: typeof d.ai_bank_matches === 'boolean' ? d.ai_bank_matches : null,
+    paymentAiAmountMatches: typeof d.ai_amount_matches === 'boolean' ? d.ai_amount_matches : null,
     paymentRejectionReason:
       typeof d.motivo_rechazo_pago === 'string' && d.motivo_rechazo_pago
         ? d.motivo_rechazo_pago
