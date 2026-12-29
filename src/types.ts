@@ -83,7 +83,7 @@ export type NotificationEventKey =
 
 export type NotificationPreferences = Record<NotificationEventKey, boolean>;
 
-export interface BuyerAccount {
+export interface BuyerFamilyRecipient {\n  id: string;\n  name: string;\n  relationship: string;\n  phone: string;\n  active: boolean;\n  authorizationStatus: 'declared_unverified' | 'revoked';\n}\n\nexport interface BuyerAccount {
   id: string;
   role: 'comprador';
   cedula: string;
@@ -100,7 +100,7 @@ export interface BuyerAccount {
   kycRejectionReason?: string;
   kycAttempts: number;
   kycUpdatedAt?: string;
-  biometricConsentAccepted: boolean;
+  familyRecipients?: BuyerFamilyRecipient[];\n  biometricConsentAccepted: boolean;
   biometricConsentAt?: string;
   biometricRetentionUntil?: string;
   suspended: boolean;
