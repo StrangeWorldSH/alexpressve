@@ -948,7 +948,11 @@ service cloud.firestore {
         && (!('ai_precheck_flags' in data) || (data.ai_precheck_flags is list && data.ai_precheck_flags.size() <= 12))
         && (!('ai_review_summary' in data) || (data.ai_review_summary is string && data.ai_review_summary.size() <= 400))
         && (!('ai_precheck_details' in data) || (data.ai_precheck_details is list && data.ai_precheck_details.size() <= 8))
-        && (!('ai_evidence_sha256' in data) || (data.ai_evidence_sha256 is string && data.ai_evidence_sha256.size() == 64 && data.ai_evidence_sha256.matches('^[a-f0-9]+
+        && (!('ai_evidence_sha256' in data) || (data.ai_evidence_sha256 is string && data.ai_evidence_sha256.size() == 64))
+        && (!('ai_evidence_type' in data) || data.ai_evidence_type in ['image', 'video_frame'])
+        && (!('ai_requires_human_review' in data) || data.ai_requires_human_review == true)
+        && (!('ai_final_decision_allowed' in data) || data.ai_final_decision_allowed == false)
+        && (!('ai_money_release_allowed' in data) || data.ai_money_release_allowed == false)
         && data.evidencia_url is string && data.evidencia_url.size() >= 5 && data.evidencia_url.size() <= 500000
         && data.evidencia_tipo in ['image', 'video']
         && (!('notas' in data) || (data.notas is string && data.notas.size() <= 400))
