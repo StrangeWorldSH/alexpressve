@@ -51,6 +51,7 @@ import {
 } from 'lucide-react';
 import {
   cancelSubOrderDirectly,
+  createBuyerDeliveryAuthorization,
   confirmBuyerFiadoRequest,
   listActivePublicStores,
   listAllActiveProducts,
@@ -345,6 +346,9 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
   const [toast, setToast] = useState<string | null>(null);
   const [subError, setSubError] = useState<string | null>(null);
   const [previewReceipt, setPreviewReceipt] = useState<{ url: string; title: string; mediaType?: 'image' | 'video' } | null>(null);
+  const [deliveryAuthorizationBusyId, setDeliveryAuthorizationBusyId] = useState<string | null>(null);
+  const [deliveryAuthorization, setDeliveryAuthorization] = useState<{ subOrderId: string; code: string; recipientName: string; expiresInSeconds: number } | null>(null);
+  const [deliveryRecipientSelections, setDeliveryRecipientSelections] = useState<Record<string, string>>({});
   const [showBuyerTermsModal, setShowBuyerTermsModal] = useState(false);
   const [resubmitTarget, setResubmitTarget] = useState<MasterPurchase | null>(null);
   const [resubMethod, setResubMethod] = useState<'pago_movil' | 'transferencia'>('pago_movil');
@@ -1419,6 +1423,26 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
       showToast(mapFirebaseError(err));
     } finally {
       setConfirmingFiadoId(null);
+    }
+  };
+
+  const handleGenerateDeliveryAuthorization = async (so: SubOrder) => {
+    if (isGuest) return;
+    setDeliveryAuthorizationBusyId(so.id);
+    setDeliveryAuthorization(null);
+    try {
+      const recipientId = deliveryRecipientSelections[so.id] || 'buyer';
+      const result = await createBuyerDeliveryAuthorization(so.id, recipientId);
+      setDeliveryAuthorization({
+        subOrderId: so.id,
+        code: result.code,
+        recipientName: result.recipientName,
+        expiresInSeconds: result.expiresInSeconds,
+      });
+    } catch (err) {
+      showToast(mapFirebaseError(err));
+    } finally {
+      setDeliveryAuthorizationBusyId(null);
     }
   };
 
@@ -4746,6 +4770,46 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                             Solicitud de cancelación en revisión administrativa: {so.cancellationReason}
                           </p>
                         )}
+                        {!isGuest && ['Pedido recibido por la tienda', 'Preparando pedido', 'En camino'].includes(so.status) && (
+                          <div className="p-3 rounded-xl border border-sky-200 bg-sky-50 space-y-2 text-xs">
+                            <div className="font-bold text-sky-950">Autorización de recepción del pedido</div>
+                            <p className="text-sky-900">Genera un código de un solo uso para que el vendedor confirme quién recibió el pedido. El código vence en 15 minutos.</p>
+                            {(buyer.familyRecipients || []).some((recipient) => recipient.active) && (
+                              <label className="block space-y-1">
+                                <span className="font-semibold text-sky-950">Persona que recibirá</span>
+                                <select
+                                  value={deliveryRecipientSelections[so.id] || 'buyer'}
+                                  onChange={(event) => setDeliveryRecipientSelections((current) => ({ ...current, [so.id]: event.target.value }))}
+                                  className="w-full rounded-lg border border-sky-200 bg-white px-3 py-2 text-xs"
+                                  disabled={deliveryAuthorizationBusyId === so.id}
+                                >
+                                  <option value="buyer">Yo, titular del pedido</option>
+                                  {(buyer.familyRecipients || []).filter((recipient) => recipient.active).map((recipient) => (
+                                    <option key={recipient.id} value={recipient.id}>{recipient.name} · {recipient.relationship}</option>
+                                  ))}
+                                </select>
+                              </label>
+                            )}
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={deliveryAuthorizationBusyId === so.id}
+                                onClick={() => void handleGenerateDeliveryAuthorization(so)}
+                                className="px-3 py-2 rounded-lg bg-sky-900 text-white font-bold disabled:opacity-50"
+                              >
+                                {deliveryAuthorizationBusyId === so.id ? 'Generando...' : 'Generar código de recepción'}
+                              </button>
+                              {deliveryAuthorization?.subOrderId === so.id && (
+                                <div className="rounded-lg border border-sky-300 bg-white px-3 py-2">
+                                  <div className="text-[10px] font-semibold text-sky-800">Código para {deliveryAuthorization.recipientName}</div>
+                                  <div className="font-mono text-xl font-extrabold tracking-[0.25em] text-slate-950">{deliveryAuthorization.code}</div>
+                                  <div className="text-[10px] text-slate-600">Vence en {Math.ceil(deliveryAuthorization.expiresInSeconds / 60)} min. Muéstralo al vendedor.</div>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
                         {so.deliveryProofUrl && (
                           <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs">
                             <span className="font-semibold text-emerald-900 inline-flex items-center gap-1.5">
