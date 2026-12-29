@@ -536,6 +536,8 @@ export interface MasterPurchase {
   paymentAiReferenceMatches?: boolean | null;
   paymentAiBankMatches?: boolean | null;
   paymentAiAmountMatches?: boolean | null;
+  paymentAiMetadataPresent?: boolean;
+  paymentAiMetadataSoftware?: string[];
   paymentRejectionReason?: string;
   productsSubtotalUsd: number;
   deliveryTotalUsd: number;
