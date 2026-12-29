@@ -948,7 +948,3101 @@ service cloud.firestore {
         && (!('ai_precheck_flags' in data) || (data.ai_precheck_flags is list && data.ai_precheck_flags.size() <= 12))
         && (!('ai_review_summary' in data) || (data.ai_review_summary is string && data.ai_review_summary.size() <= 400))
         && (!('ai_precheck_details' in data) || (data.ai_precheck_details is list && data.ai_precheck_details.size() <= 8))
-        && (!('ai_evidence_sha256' in data) || (data.ai_evidence_sha256 is string && data.ai_evidence_sha256.matches('^[a-f0-9]{64} is string && data.direccion_entrega.size() >= 3 && data.direccion_entrega.size() <= 300
+        && (!('ai_evidence_sha256' in data) || (data.ai_evidence_sha256 is string && data.ai_evidence_sha256.size() == 64 && data.ai_evidence_sha256.matches('^[a-f0-9]+
+        && data.evidencia_url is string && data.evidencia_url.size() >= 5 && data.evidencia_url.size() <= 500000
+        && data.evidencia_tipo in ['image', 'video']
+        && (!('notas' in data) || (data.notas is string && data.notas.size() <= 400))
+        && (!('total_usd' in data) || ((data.total_usd is int || data.total_usd is float) && data.total_usd >= 0))
+        && data.revisada_admin is bool
+        && (!('revisada_por_uid' in data) || (data.revisada_por_uid is string && data.revisada_por_uid.size() <= 128))
+        && (!('revisada_por_nombre' in data) || (data.revisada_por_nombre is string && data.revisada_por_nombre.size() <= 120))
+        && (!('revisada_at' in data) || (data.revisada_at is string && data.revisada_at.size() <= 60))
+        && data.entregado_at is string && data.entregado_at.size() >= 5 && data.entregado_at.size() <= 60
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
+    function isValidUserPinDoc(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'pin_hash', 'pin_salt', 'pin_version', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'pin_hash', 'pin_salt', 'pin_version', 'created_at', 'updated_at'
+        ])
+        && data.uid is string && data.uid == uid
+        && data.pin_hash is string && data.pin_hash.size() == 64 && data.pin_hash.matches('^[0-9a-f]{64}$')
+        && data.pin_salt is string && data.pin_salt.size() == 32 && data.pin_salt.matches('^[0-9a-f]{32}$')
+        && data.pin_version is int && data.pin_version == 1
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
+    function isValidPinRecoveryRequest(data) {
+      return data.keys().hasAll([
+          'owner_uid', 'owner_nombre', 'owner_email', 'owner_rol',
+          'estado', 'codigos_configurados', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'owner_uid', 'owner_nombre', 'owner_email', 'owner_telefono', 'owner_rol',
+          'estado', 'codigos_configurados', 'codigo_salt', 'codigo_numero_hash',
+          'codigo_correo_hash', 'codigos_configurados_por_uid', 'codigos_configurados_por_nombre',
+          'codigos_configurados_at', 'verificado_at', 'cerrado_at', 'ultimo_mensaje',
+          'resolved_at', 'resolved_at_ms',
+          'created_at', 'updated_at'
+        ])
+        && isValidId(data.owner_uid)
+        && data.owner_nombre is string && data.owner_nombre.size() >= 1 && data.owner_nombre.size() <= 120
+        && data.owner_email is string && data.owner_email.size() >= 3 && data.owner_email.size() <= 160
+        && (!('owner_telefono' in data) || (data.owner_telefono is string && data.owner_telefono.size() <= 40))
+        && data.owner_rol is string && data.owner_rol.size() >= 2 && data.owner_rol.size() <= 40
+        && data.estado in ['abierto', 'en_chat', 'codigos_enviados', 'verificado_cerrado', 'cerrado_admin']
+        && data.codigos_configurados is bool
+        && (!('codigo_salt' in data) || (data.codigo_salt is string && data.codigo_salt.size() == 32 && data.codigo_salt.matches('^[0-9a-f]{32}$')))
+        && (!('codigo_numero_hash' in data) || (data.codigo_numero_hash is string && data.codigo_numero_hash.size() == 64 && data.codigo_numero_hash.matches('^[0-9a-f]{64}$')))
+        && (!('codigo_correo_hash' in data) || (data.codigo_correo_hash is string && data.codigo_correo_hash.size() == 64 && data.codigo_correo_hash.matches('^[0-9a-f]{64}$')))
+        && (!('codigos_configurados_por_uid' in data) || (data.codigos_configurados_por_uid is string && data.codigos_configurados_por_uid.size() <= 128))
+        && (!('codigos_configurados_por_nombre' in data) || (data.codigos_configurados_por_nombre is string && data.codigos_configurados_por_nombre.size() <= 120))
+        && (!('codigos_configurados_at' in data) || (data.codigos_configurados_at is string && data.codigos_configurados_at.size() <= 60))
+        && (!('verificado_at' in data) || (data.verificado_at is string && data.verificado_at.size() <= 60))
+        && (!('cerrado_at' in data) || (data.cerrado_at is string && data.cerrado_at.size() <= 60))
+        && (!('ultimo_mensaje' in data) || (data.ultimo_mensaje is string && data.ultimo_mensaje.size() <= 400))
+        && (!('resolved_at' in data) || data.resolved_at == null || data.resolved_at is timestamp)
+        && (!('resolved_at_ms' in data) || data.resolved_at_ms == null || data.resolved_at_ms is int)
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
+    function isValidPinRecoveryMessage(data, requestId) {
+      return data.keys().hasAll([
+          'request_id', 'owner_uid', 'remitente_uid', 'remitente_rol',
+          'remitente_nombre', 'texto', 'created_at'
+        ])
+        && data.keys().hasOnly([
+          'request_id', 'owner_uid', 'remitente_uid', 'remitente_rol',
+          'remitente_nombre', 'texto', 'created_at'
+        ])
+        && data.request_id is string && data.request_id == requestId
+        && isValidId(data.owner_uid)
+        && isValidId(data.remitente_uid)
+        && data.remitente_rol in ['usuario', 'admin']
+        && data.remitente_nombre is string && data.remitente_nombre.size() >= 1 && data.remitente_nombre.size() <= 120
+        && data.texto is string && data.texto.size() >= 1 && data.texto.size() <= 2000
+        && data.created_at is timestamp;
+    }
+
+    // 0. Admin Roles Directory (email-keyed; up to 7 authorized devices per admin)
+    match /admins_alexpress/{email} {
+      allow get: if (isSignedIn() && normalizedAuthEmail() == email)
+        || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isSuperAdmin()
+        && email is string
+        && email.size() >= 5
+        && email.size() <= 150
+        && email.matches('^[^@]+@[^@]+\\.[^@]+$')
+        && email == email.lower()
+        && !(email in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com'])
+        && isValidAdminDoc(incoming(), email)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if email is string
+        && email == email.lower()
+        && !(email in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com'])
+        && isValidAdminDoc(incoming(), email)
+        && incoming().uid == existing().uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          isSuperAdmin()
+          || (
+            isSignedIn()
+            && normalizedAuthEmail() == email
+            && existing().uid == request.auth.uid
+            && existing().activo == true
+            && existing().rol == 'admin'
+            && incoming().rol == existing().rol
+            && incoming().activo == existing().activo
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'dispositivos_autorizados',
+              'dispositivo_autorizado_id',
+              'dispositivo_autorizado_nombre',
+              'dispositivo_autorizado_ua',
+              'ip_autorizada',
+              'dispositivo_vinculado_at',
+              'ultimo_acceso_ip',
+              'ultimo_ping_at',
+              'updated_at'
+            ])
+          )
+        );
+      allow delete: if isSuperAdmin()
+        && !(email in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com']);
+    }
+
+    // 0a. Per-Admin Authorized Console Devices (administradores/{adminUid}, max 7 devices per admin)
+    match /administradores/{docId} {
+      allow get: if isAdmin() && isValidId(docId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(docId)
+        && docId == request.auth.uid
+        && isValidAdministradorDeviceDoc(incoming())
+        && incoming().admin_uid == request.auth.uid
+        && incoming().dispositivos_autorizados.size() == 1
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isAdmin()
+        && isValidId(docId)
+        && (docId == request.auth.uid || isSuperAdmin())
+        && isValidAdministradorDeviceDoc(incoming())
+        && incoming().admin_uid == existing().admin_uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'admin_email',
+          'admin_nombre',
+          'max_dispositivos',
+          'dispositivos_autorizados',
+          'ultimo_acceso_ip',
+          'ultimo_ping_at',
+          'updated_at'
+        ]);
+      allow delete: if isSuperAdmin() && isValidId(docId) && docId != request.auth.uid;
+    }
+
+    // 0b. Platform Configuration (public safe config + restricted admin payment security vault)
+    match /configuracion_alexpress/{configId} {
+      // plataforma_legal & limpieza_automatica are STRICTLY backend Admin SDK write-only.
+      allow get: if configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'plataforma_legal', 'ia_local', 'aviso_global']
+        || (isSignedIn() && configId == 'soporte_estado')
+        || isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && (
+        (configId in ['metodos_pago', 'plataforma', 'soporte_estado', 'aviso_global'] && incoming().updated_at == request.time)
+        || (
+          configId == 'ia_local'
+          && isValidLocalAiConfigDoc(incoming())
+        )
+        || (
+          configId == 'seguridad_pagos'
+          && incoming().keys().hasAll(['key_hash', 'key_salt', 'configured_by', 'updated_at'])
+          && incoming().keys().hasOnly(['key_hash', 'key_salt', 'configured_by', 'updated_at'])
+          && incoming().key_hash is string && incoming().key_hash.size() == 128
+          && incoming().key_salt is string && incoming().key_salt.size() == 32
+          && incoming().configured_by == request.auth.uid
+          && incoming().updated_at == request.time
+        )
+      );
+      allow delete: if false;
+
+      match /versiones/{versionId} {
+        allow get, list: if configId == 'plataforma_legal' && isAdmin();
+        allow create, update, delete: if false;
+      }
+    }
+
+    // AI provider configuration metadata. Secret API keys stay in backend secrets, never in Firestore.
+    match /configuracion_alexpress/{configId}/Apis/{apiId} {
+      allow get, list: if configId == 'IA' && isAdmin();
+      allow create, update: if configId == 'IA'
+        && apiId == 'groq'
+        && isAdmin()
+        && incoming().keys().hasAll(['provider', 'enabled', 'key_count', 'key_source', 'updated_at', 'updated_by'])
+        && incoming().keys().hasOnly(['provider', 'enabled', 'key_count', 'key_source', 'updated_at', 'updated_by'])
+        && incoming().provider == 'groq'
+        && incoming().enabled is bool
+        && incoming().key_count is int
+        && incoming().key_count >= 0
+        && incoming().key_count <= 50
+        && incoming().key_source == 'server_environment'
+        && incoming().updated_at == request.time
+        && incoming().updated_by == request.auth.uid;
+      allow delete: if false;
+    }
+
+    // Admin-only API Keys subcollection storing Database, Local AI, Google Maps, and AI providers under configuracion_alexpress/plataforma/API Keys
+    match /configuracion_alexpress/{configId}/{apiKeysCol}/{apiKeyId} {
+      allow get, list: if configId == 'plataforma'
+        && apiKeysCol == 'API Keys'
+        && isAdmin();
+      allow create: if configId == 'plataforma'
+        && apiKeysCol == 'API Keys'
+        && isValidId(apiKeyId)
+        && apiKeyId in [
+          'database',
+          'ia_local',
+          'groq',
+          'gemini',
+          'openrouter',
+          'mistral',
+          'cerebras',
+          'google_maps'
+        ]
+        && isAdmin()
+        && isValidPlatformApiKeyEntry(incoming(), apiKeyId);
+      allow update: if configId == 'plataforma'
+        && apiKeysCol == 'API Keys'
+        && isValidId(apiKeyId)
+        && apiKeyId in [
+          'database',
+          'ia_local',
+          'groq',
+          'gemini',
+          'openrouter',
+          'mistral',
+          'cerebras',
+          'google_maps'
+        ]
+        && isAdmin()
+        && isValidPlatformApiKeyEntry(incoming(), apiKeyId)
+        && incoming().provider == existing().provider;
+      allow delete: if false;
+    }
+
+    // 0c. Marketplace Categories (public read, admin write)
+    match /categorias_alexpress/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if existing().activa == true || isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(categoryId)
+        && isValidCategory(incoming())
+        && incoming().updated_at == request.time;
+      allow delete: if isAdmin() && isValidId(categoryId);
+    }
+
+    // 0d. Startup connectivity probe document (read-only get for Firebase client verification)
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
+    // 1. Buyers Private Profiles (owner + admin only; never public)
+    match /compradores_alexpress/{buyerId} {
+      allow get: if (isOwner(buyerId) || isAdmin()) && isValidId(buyerId);
+      allow list: if isAdmin();
+      allow create: if false;
+      allow update: if isOwner(buyerId)
+        && isValidId(buyerId)
+        && incoming().uid == existing().uid
+        && incoming().rol == existing().rol
+        && incoming().cedula == existing().cedula
+        && incoming().get('identidad_verificada_backend', false) == existing().get('identidad_verificada_backend', false)
+        && incoming().get('telefono_verificado', false) == existing().get('telefono_verificado', false)
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && isValidBuyer(incoming(), buyerId)
+        && incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)
+        && incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')
+        && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
+        && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'telefono', 'direccion', 'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
+          'pago_movil_reembolso',
+          'consentimiento_biometrico', 'consentimiento_fecha', 'biometria_retencion_hasta',
+          'notificaciones_preferencias', 'ultimo_ip', 'updated_at'
+        ]);
+      allow delete: if false;
+    }
+
+    // 1c. Zero-PII hashed buyer identifier existence index (point get only, no list)
+    match /identificadores_compradores/{hashId} {
+      allow get: if isValidId(hashId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(hashId)
+        && incoming().keys().hasAll(['tipo', 'existe', 'created_at'])
+        && incoming().keys().hasOnly(['tipo', 'existe', 'created_at'])
+        && incoming().tipo in ['email', 'phone']
+        && incoming().existe == true
+        && incoming().created_at == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(hashId);
+    }
+
+    // 1b. Biometric KYC Sessions (owner + admin only, deletable per privacy policy)
+    match /biometria_verificaciones/{sessionId} {
+      allow get: if isSignedIn() && isValidId(sessionId) && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(sessionId)
+        && isValidBiometricSession(incoming())
+        && incoming().comprador_uid == request.auth.uid
+        && incoming().estado in ['pending_review', 'rejected']
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if false;
+      // Owners may request deletion only after the KYC session is terminal; admins retain controlled cleanup.
+      allow delete: if isSignedIn() && isValidId(sessionId)
+        && (isAdmin() || (existing().comprador_uid == request.auth.uid && existing().estado in ['approved', 'rejected']));
+    }
+
+    // 2. Private Merchant Document
+    match /comercios_alexpress/{merchantId} {
+      allow get: if (isOwner(merchantId) || isAdmin()) && isValidId(merchantId);
+      allow list: if isAdmin();
+      allow create: if false;
+      allow update: if isOwner(merchantId)
+        && isValidId(merchantId)
+        && incoming().get('uid', merchantId) == existing().get('uid', merchantId)
+        && (!('created_at' in existing()) || (('created_at' in incoming()) && incoming().created_at == existing().created_at))
+        && incoming().get('rol', 'vendedor') == existing().get('rol', 'vendedor')
+        && incoming().get('es_administrador', false) == existing().get('es_administrador', false)
+        && incoming().get('rif_cedula', '') == existing().get('rif_cedula', '')
+        && incoming().get('tipo_documento', '') == existing().get('tipo_documento', '')
+        && incoming().get('cedula_representante', '') == existing().get('cedula_representante', '')
+        && incoming().get('identidad_verificada_backend', false) == existing().get('identidad_verificada_backend', false)
+        && incoming().get('telefono_verificado', false) == existing().get('telefono_verificado', false)
+        && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
+        && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
+        && incoming().get('verificado', false) == existing().get('verificado', false)
+        && incoming().get('fecha_verificacion', '') == existing().get('fecha_verificacion', '')
+        && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
+        && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
+        && incoming().get('strikes', 0) == existing().get('strikes', 0)
+        && incoming().get('strike_motivo', '') == existing().get('strike_motivo', '')
+        && incoming().get('strike_historial', []) == existing().get('strike_historial', [])
+        && incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)
+        && incoming().get('estado_cuenta', 'activa') == existing().get('estado_cuenta', 'activa')
+        && incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')
+        && incoming().get('suspension_hasta', '') == existing().get('suspension_hasta', '')
+        && (
+          incoming().get('verificacion_motivo_rechazo', '') == existing().get('verificacion_motivo_rechazo', '')
+          || (incoming().get('verificacion_motivo_rechazo', '') == '' && incoming().get('verificacion_estado', '') == 'pending_review')
+        )
+        && isValidMerchantOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
+        && incoming().get('verificacion_estado', existing().get('verificacion_estado', 'unverified')) in ['unverified', 'pending_review', existing().get('verificacion_estado', 'unverified')]
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'telefono', 'descripcion', 'pagina_web', 'direccion',
+          'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
+          'delivery_habilitado', 'delivery_modo', 'delivery_tarifa_fija_usd',
+          'delivery_gratis_desde_usd', 'delivery_zonas', 'delivery_condiciones',
+          'horarios_resumen', 'horarios_semana',
+          'banco_receptor', 'telefono_pago', 'cedula_titular_pago', 'titular_pago_nombre',
+          'foto_perfil', 'email',
+          'secret_key_hash', 'secret_key_version', 'solicitud_eliminacion',
+          'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
+          'tipo_comercio', 'ultimo_ip', 'updated_at'
+        ])
+        && incoming().updated_at == request.time;
+      allow delete: if false;
+
+      match /seguridad/{docId} {
+        allow get: if isOwner(merchantId) && isValidId(merchantId) && isValidId(docId);
+        allow list: if false;
+        allow create, update: if isOwner(merchantId)
+          && isValidId(merchantId)
+          && docId == 'secretKey'
+          && isValidSecurityDoc(incoming())
+          && incoming().updated_at == request.time
+          && existsAfter(/databases/$(database)/documents/comercios_alexpress/$(merchantId));
+        allow delete: if false;
+      }
+
+      match /dispositivos/{deviceId} {
+        allow get: if isOwner(merchantId) && isValidId(merchantId) && isValidId(deviceId);
+        allow list: if isOwner(merchantId) && isValidId(merchantId);
+        allow create: if isOwner(merchantId)
+          && isValidId(merchantId)
+          && isValidId(deviceId)
+          && isValidDeviceDoc(incoming(), deviceId)
+          && incoming().ultimo_acceso == request.time
+          && incoming().creado_en == request.time
+          && exists(/databases/$(database)/documents/comercios_alexpress/$(merchantId));
+        allow update: if isOwner(merchantId)
+          && isValidId(merchantId)
+          && isValidId(deviceId)
+          && isValidDeviceDoc(incoming(), deviceId)
+          && incoming().id == existing().id
+          && incoming().creado_en == existing().creado_en
+          && incoming().ultimo_acceso == request.time
+          && exists(/databases/$(database)/documents/comercios_alexpress/$(merchantId));
+        allow delete: if isOwner(merchantId) && isValidId(merchantId) && isValidId(deviceId);
+      }
+    }
+
+    // 3. Public Storefront Directory (NO PII)
+    match /tiendas_publicas/{slug} {
+      allow get: if isValidSlug(slug);
+      allow list: if (existing().cuenta_suspendida == false && existing().pais == 'VE')
+        || (isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin()));
+      allow create: if false;
+      allow update: if isSignedIn()
+        && isValidSlug(slug)
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().slug == existing().slug
+        && incoming().get('tipo_documento', '') == existing().get('tipo_documento', '')
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          (
+            existing().vendedor_uid == request.auth.uid
+            && isValidPublicStoreOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
+            && incoming().get('verificado', false) == existing().get('verificado', false)
+            && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
+            && incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)
+            && incoming().get('strikes', 0) == existing().get('strikes', 0)
+            && incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')
+            && incoming().get('suspension_hasta', '') == existing().get('suspension_hasta', '')
+            && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
+            && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'whatsapp_publico', 'descripcion', 'pagina_web', 'direccion',
+              'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
+              'delivery_habilitado', 'delivery_modo', 'delivery_tarifa_fija_usd',
+              'delivery_gratis_desde_usd', 'delivery_condiciones', 'delivery_zonas',
+              'horarios_resumen', 'horarios_semana', 'foto_perfil',
+              'updated_at'
+            ])
+          ) || (
+            isNotSuspendedBuyer(request.auth.uid)
+            && (incoming().calificacion_promedio is int || incoming().calificacion_promedio is float)
+            && incoming().calificacion_promedio >= 0
+            && incoming().calificacion_promedio <= 5
+            && incoming().calificacion_total is int
+            && incoming().calificacion_total == existing().get('calificacion_total', 0) + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['calificacion_promedio', 'calificacion_total', 'updated_at'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 3a. Account Creation Requests (Buyers & Merchants -> Admin Console)
+    match /solicitudes_cuentas/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        requestId == 'comprador_' + request.auth.uid
+        || requestId == 'comercio_' + request.auth.uid
+        || (resource != null && existing().uid == request.auth.uid)
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(requestId)
+        && isValidAccountRequest(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().estado == 'pending_review'
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 3b. Merchant RIF & Identity Verifications (Comercios -> Admin Console)
+    match /verificaciones_rif_comercios/{verificationId} {
+      allow get: if isSignedIn() && isValidId(verificationId) && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(verificationId)
+        && isValidMerchantVerification(incoming())
+        && incoming().vendedor_uid == request.auth.uid
+        && incoming().estado == 'pending_review'
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 4. Catalog Products (Phase 2 Hardening: no client self-approval or forged AI moderation)
+    match /productos_alexpress/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if existing().vendedor_uid is string && existing().vendedor_uid.size() > 0;
+      allow create: if isSignedIn()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && incoming().vendedor_uid == request.auth.uid
+        && incoming().codigo_barras is string
+        && incoming().codigo_barras.size() >= 4
+        && incoming().codigo_barras.size() <= 64
+        && incoming().get('estado_aprobacion', 'pending_review') == 'pending_review'
+        && incoming().get('aprobado_admin', false) == false
+        && incoming().get('bloqueado_admin', false) == false
+        && incoming().get('disponible', false) == false
+        && (!('moderado_por_ia' in incoming()) || incoming().moderado_por_ia == 'human_admin')
+        && incoming().get('revisado_por_uid', '') == ''
+        && incoming().get('revisado_por_nombre', '') == ''
+        && incoming().get('motivo_rechazo_admin', '') == ''
+        && incoming().get('ventas_totales', 0) == 0
+        && incoming().get('calificacion_promedio', 0) == 0
+        && incoming().get('calificacion_total', 0) == 0
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time
+        && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+        && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
+        && (
+          get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('tipo_documento', '') == 'RIF'
+          || incoming().image_source == 'google_preset'
+        );
+      allow update: if isSignedIn()
+        && isValidId(productId)
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && (!('created_at' in existing()) || (('created_at' in incoming()) && incoming().created_at == existing().created_at))
+        && incoming().updated_at == request.time
+        && (
+          (
+            // Full merchant edit: locked admin/sales/rating/inventory fields; stock and availability changes run exclusively via backend Admin SDK.
+            // Substantive edits ALWAYS require pending_review (backend sets disponible=false).
+            existing().vendedor_uid == request.auth.uid
+            && existing().get('bloqueado_admin', false) != true
+            && isValidProduct(incoming())
+            && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+            && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
+            && !incoming().diff(existing()).affectedKeys().hasAny(['stock', 'disponible'])
+            && incoming().get('stock', 0) == existing().get('stock', 0)
+            && incoming().get('disponible', false) == existing().get('disponible', false)
+            && incoming().get('ventas_totales', 0) == existing().get('ventas_totales', 0)
+            && incoming().get('bloqueado_admin', false) == existing().get('bloqueado_admin', false)
+            && incoming().get('revisado_por_uid', '') == existing().get('revisado_por_uid', '')
+            && incoming().get('revisado_por_nombre', '') == existing().get('revisado_por_nombre', '')
+            && incoming().get('motivo_rechazo_admin', '') == existing().get('motivo_rechazo_admin', '')
+            && incoming().get('calificacion_promedio', 0) == existing().get('calificacion_promedio', 0)
+            && incoming().get('calificacion_total', 0) == existing().get('calificacion_total', 0)
+            && (
+              !('moderado_por_ia' in incoming())
+              || incoming().moderado_por_ia == 'human_admin'
+              || incoming().moderado_por_ia == existing().get('moderado_por_ia', 'human_admin')
+            )
+            && (
+              (
+                incoming().get('estado_aprobacion', 'pending_review') == 'pending_review'
+                && incoming().get('aprobado_admin', false) == false
+              )
+              || (
+                !incoming().diff(existing()).affectedKeys().hasAny([
+                  'nombre', 'descripcion', 'codigo_barras', 'categoria',
+                  'subcategoria', 'foto_url', 'imagen_url', 'stock', 'disponible'
+                ])
+                && incoming().get('estado_aprobacion', 'approved') == existing().get('estado_aprobacion', 'approved')
+                && incoming().get('aprobado_admin', false) == existing().get('aprobado_admin', false)
+              )
+            )
+          ) || (
+            // Phase 2: Buyers can ONLY submit rating updates. Stock & ventas_totales are backend Admin SDK exclusive.
+            isNotSuspendedBuyer(request.auth.uid)
+            && existing().get('bloqueado_admin', false) != true
+            && existing().get('estado_aprobacion', 'approved') == 'approved'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['calificacion_promedio', 'calificacion_total', 'updated_at'])
+            && (incoming().calificacion_promedio is int || incoming().calificacion_promedio is float)
+            && incoming().calificacion_promedio >= 0
+            && incoming().calificacion_promedio <= 5
+            && incoming().calificacion_total is int
+            && incoming().calificacion_total == existing().get('calificacion_total', 0) + 1
+          ) || (
+            // Even Admin clients CANNOT mutate stock or disponible directly; use backend Admin SDK routes.
+            isAdmin()
+            && !incoming().diff(existing()).affectedKeys().hasAny(['stock', 'disponible'])
+            && incoming().get('stock', 0) == existing().get('stock', 0)
+            && incoming().get('disponible', false) == existing().get('disponible', false)
+          )
+        );
+      allow delete: if isSignedIn()
+        && isValidId(productId)
+        && (existing().vendedor_uid == request.auth.uid || isAdmin());
+    }
+
+    // 5. Master Purchases (compras_generales) — Phase 2: created exclusively by backend Admin SDK
+    match /compras_generales/{purchaseId} {
+      allow get: if isSignedIn() && isValidId(purchaseId) && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow create: if false;
+      allow update: if isSignedIn()
+        && isValidId(purchaseId)
+        && incoming().comprador_uid == existing().comprador_uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          existing().comprador_uid == request.auth.uid
+          && existing().estado_pago in ['pending_proof', 'rejected']
+          && incoming().estado_pago == 'submitted'
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'metodo_pago', 'banco_origen', 'referencia_pago', 'fecha_hora_pago',
+            'comprobante_url', 'estado_pago', 'motivo_rechazo_pago', 'updated_at'
+          ])
+          && (!('metodo_pago' in incoming()) || (incoming().metodo_pago is string && incoming().metodo_pago.size() <= 60))
+          && (!('banco_origen' in incoming()) || (incoming().banco_origen is string && incoming().banco_origen.size() <= 80))
+          && (!('referencia_pago' in incoming()) || (incoming().referencia_pago is string && incoming().referencia_pago.size() <= 80))
+          && (!('fecha_hora_pago' in incoming()) || (incoming().fecha_hora_pago is string && incoming().fecha_hora_pago.size() <= 60))
+          && (!('comprobante_url' in incoming()) || (incoming().comprobante_url is string && incoming().comprobante_url.size() <= 2000))
+          && (!('motivo_rechazo_pago' in incoming()) || (incoming().motivo_rechazo_pago is string && incoming().motivo_rechazo_pago.size() <= 400))
+        );
+      allow delete: if false;
+    }
+
+    // 5b. Server-side checkout idempotency & payment uniqueness keys (Admin SDK exclusive)
+    match /idempotencias_checkout/{idemId} {
+      allow read, write: if false;
+    }
+
+    match /referencias_pago_usadas/{refKey} {
+      allow read, write: if false;
+    }
+
+    match /comprobantes_pago_usados/{proofKey} {
+      allow read, write: if false;
+    }
+
+    // 6. Per-Store Sub-Orders (subpedidos_alexpress) — Phase 2: created exclusively by backend Admin SDK
+    match /subpedidos_alexpress/{subOrderId} {
+      allow get: if isSignedIn() && isValidId(subOrderId) && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if false;
+      allow update: if isSignedIn()
+        && isValidId(subOrderId)
+        && incoming().comprador_uid == existing().comprador_uid
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().compra_general_id == existing().compra_general_id
+        && incoming().subtotal_productos_usd == existing().subtotal_productos_usd
+        && incoming().costo_delivery_usd == existing().costo_delivery_usd
+        && incoming().comision_alexpress_usd == existing().comision_alexpress_usd
+        && incoming().ganancia_tienda_usd == existing().ganancia_tienda_usd
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          // Seller progresses fulfillment; marking Entregado requires mandatory photo/video evidence
+          // Payout status CANNOT be self-released by the seller: it remains locked until Admin validates evidence.
+          (
+            existing().vendedor_uid == request.auth.uid
+            && existing().estado_pago == 'approved'
+            && incoming().estado in ['Pedido recibido por la tienda', 'Preparando pedido', 'En camino', 'Entregado']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'evidencia_entrega_url', 'evidencia_entrega_tipo',
+              'evidencia_entrega_at', 'evidencia_entrega_notas', 'updated_at'
+            ])
+            && (
+              (
+                incoming().estado == 'Entregado'
+                && existing().estado == 'En camino'
+                && existing().get('delivery_recipient_verified', false) == true
+                && existing().get('delivery_ai_precheck', {}).status in ['clear', 'pending_human_review', 'inconclusive']
+                && existing().get('delivery_ai_precheck', {}).requires_human_review == true
+                && existing().get('delivery_ai_precheck', {}).final_decision_allowed == false
+                && existing().get('delivery_ai_precheck', {}).money_release_allowed == false
+                && hasValidEmbeddedDeliveryProof(incoming())
+              ) || (
+                incoming().estado != 'Entregado'
+              )
+            )
+          ) ||
+          // Buyer can submit proof update, request cancellation after prep, or mark reviewed once Entregado.
+          // Direct cancellations/rejections with stock restoration run exclusively via backend Admin SDK.
+          (
+            existing().comprador_uid == request.auth.uid
+            && (
+              (
+                existing().estado_pago in ['pending_proof', 'rejected']
+                && incoming().estado == 'Comprobante enviado'
+                && incoming().estado_pago == 'submitted'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'estado_pago', 'updated_at'])
+              ) ||
+              (
+                existing().estado in ['Preparando pedido', 'En camino']
+                && incoming().solicitud_cancelacion == true
+                && incoming().estado_cancelacion == 'requested'
+                && (!('motivo_cancelacion' in incoming()) || (incoming().motivo_cancelacion is string && incoming().motivo_cancelacion.size() <= 400))
+                && incoming().diff(existing()).affectedKeys().hasOnly(['solicitud_cancelacion', 'motivo_cancelacion', 'estado_cancelacion', 'updated_at'])
+              ) ||
+              (
+                existing().estado in ['Entregado', 'Recepción confirmada']
+                && incoming().resenado == true
+                && incoming().diff(existing()).affectedKeys().hasOnly(['resenado', 'updated_at'])
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 7. Store Payouts (liquidaciones_tiendas) — Backend Admin SDK exclusive (no direct client writes)
+    match /liquidaciones_tiendas/{payoutId} {
+      allow get: if isSignedIn() && isValidId(payoutId) && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 8. Refunds (reembolsos_alexpress) — Backend Admin SDK exclusive (no direct client writes)
+    match /reembolsos_alexpress/{refundId} {
+      allow get: if isSignedIn() && isValidId(refundId) && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 9. Verified Reviews & No-Delivery Store Ratings (resenas_alexpress)
+    match /resenas_alexpress/{reviewId} {
+      allow get: if isValidId(reviewId);
+      allow list: if existing().vendedor_uid is string && existing().vendedor_uid.size() > 0;
+      allow create: if isSignedIn()
+        && isValidId(reviewId)
+        && isValidReview(incoming())
+        && incoming().comprador_uid == request.auth.uid
+        && incoming().created_at == request.time
+        && (
+          (
+            exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id))
+            && isDeliveredBuyerSubOrderData(get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data, request.auth.uid)
+          ) || (
+            reviewId == 'obs_' + incoming().vendedor_uid + '_' + request.auth.uid
+            && incoming().subpedido_id == 'obs_' + incoming().vendedor_uid
+            && incoming().get('slug_tienda', '') is string
+            && isValidSlug(incoming().slug_tienda)
+            && isNotSuspendedBuyer(request.auth.uid)
+            && exists(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda))
+            && isPublicNoDeliveryStoreData(get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data, incoming().vendedor_uid)
+          )
+        );
+      allow update: if isValidId(reviewId) && (
+        isAdmin()
+        || (
+          isSignedIn()
+          && reviewId == 'obs_' + existing().vendedor_uid + '_' + request.auth.uid
+          && existing().comprador_uid == request.auth.uid
+          && incoming().comprador_uid == existing().comprador_uid
+          && incoming().vendedor_uid == existing().vendedor_uid
+          && incoming().subpedido_id == existing().subpedido_id
+          && incoming().created_at == existing().created_at
+          && isValidReview(incoming())
+        )
+      );
+      allow delete: if isAdmin() && isValidId(reviewId);
+    }
+
+    // 10. Legal Accounting Records (retained upon sub-order confirmation)
+    match /registros_contables/{recordId} {
+      allow get, list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(recordId)
+        && incoming().keys().hasAll([
+          'subpedido_id', 'compra_general_id', 'comprador_uid', 'vendedor_uid',
+          'subtotal_productos_usd', 'costo_delivery_usd', 'comision_alexpress_usd',
+          'ganancia_tienda_usd', 'confirmado_at', 'retencion_hasta', 'created_at'
+        ])
+        && incoming().keys().hasOnly([
+          'subpedido_id', 'compra_general_id', 'comprador_uid', 'vendedor_uid',
+          'nombre_tienda', 'subtotal_productos_usd', 'costo_delivery_usd', 'comision_alexpress_usd',
+          'ganancia_tienda_usd', 'tasa_bcv', 'referencia_pago',
+          'confirmado_at', 'retencion_hasta', 'created_at'
+        ])
+        && (
+          (
+            (incoming().vendedor_uid == request.auth.uid || incoming().comprador_uid == request.auth.uid)
+            && exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id))
+            && isDeliveredSubOrderPartyData(get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data, incoming())
+          )
+          || isAdmin()
+        )
+        && incoming().created_at == request.time;
+      allow update, delete: if false;
+    }
+
+    // 11. Notifications
+    match /notificaciones_alexpress/{notifId} {
+      allow get, list: if isSignedIn() && (
+        existing().target_uid == request.auth.uid
+        || (existing().target_uid == 'ADMIN_BROADCAST' && isAdmin())
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(notifId)
+        && isValidNotification(incoming())
+        && incoming().leida == false
+        && incoming().created_at == request.time
+        && (!('remitente_uid' in incoming()) || incoming().remitente_uid == request.auth.uid)
+        && (
+          isAdmin()
+          || (
+            incoming().target_uid != 'ADMIN_BROADCAST'
+            && incoming().target_rol in ['comprador', 'vendedor']
+            && incoming().get('modulo', 'compradores') in ['compradores', 'comercios']
+            && !(incoming().evento in [
+              'pago_verificado_rechazado',
+              'verificacion_identidad',
+              'reembolso_procesado',
+              'transferencia_comercio',
+              'registro_aprobado_rechazado',
+              'sancion_mensajeria',
+              'alerta_antifraude',
+              'soporte_tickets'
+            ])
+            && (
+              (
+                incoming().target_uid == request.auth.uid
+                && incoming().evento in ['alerta_stock', 'pago_recibido']
+              )
+              || isOrderNotificationCounterparty(incoming(), request.auth.uid)
+            )
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(notifId)
+        && (existing().target_uid == request.auth.uid || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['leida'])
+        && incoming().leida is bool;
+      allow delete: if isSignedIn() && isValidId(notifId) && (existing().target_uid == request.auth.uid || isAdmin());
+    }
+
+    // 12. Immutable Audit Logs (backend Admin SDK exclusive writes; admin read-only)
+    match /audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 13. Support Live Chats (Buyers & Merchants + Admins)
+    match /soporte_chats/{chatId} {
+      allow get: if isSignedIn() && isValidId(chatId) && (
+        existing().get('user_uid', '') == request.auth.uid
+        || existing().get('vendedor_uid', '') == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().user_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(chatId)
+        && (
+          (
+            incoming().get('vendedor_uid', '') == ''
+            && incoming().get('user_uid', '') == request.auth.uid
+            && incoming().get('user_rol', 'comprador') == 'comprador'
+          ) || (
+            incoming().get('vendedor_uid', '') == request.auth.uid
+            && incoming().get('user_uid', request.auth.uid) == request.auth.uid
+            && incoming().get('user_rol', 'vendedor') == 'vendedor'
+            && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+          )
+        )
+        && incoming().estado == 'waiting_admin'
+        && (!('ultima_interaccion_cliente_at' in incoming()) || incoming().ultima_interaccion_cliente_at == request.time)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isSignedIn()
+        && isValidId(chatId)
+        && isNotUnderCleanupLease(existing())
+        && incoming().updated_at == request.time
+        && (
+          !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+          || incoming().ultima_interaccion_cliente_at == request.time
+        )
+        && (
+          isAdmin()
+          || (
+            (
+              existing().get('user_uid', '') == request.auth.uid
+              || existing().get('vendedor_uid', '') == request.auth.uid
+            )
+            && incoming().get('user_uid', '') == existing().get('user_uid', '')
+            && incoming().get('vendedor_uid', '') == existing().get('vendedor_uid', '')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ultimo_mensaje', 'ultimo_remitente_rol', 'no_leidos_admin', 'no_leidos_usuario',
+              'ultima_interaccion_cliente_at', 'estado', 'cerrado_por', 'cerrado_at', 'updated_at'
+            ])
+            && (
+              !incoming().diff(existing()).affectedKeys().hasAny(['ultimo_remitente_rol'])
+              || (
+                (
+                  existing().get('user_uid', '') == request.auth.uid
+                  && existing().get('vendedor_uid', '') != request.auth.uid
+                  && incoming().get('ultimo_remitente_rol', '') == 'comprador'
+                ) || (
+                  existing().get('vendedor_uid', '') == request.auth.uid
+                  && incoming().get('ultimo_remitente_rol', '') == 'merchant'
+                )
+              )
+            )
+            && (
+              !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+              || (
+                incoming().diff(existing()).affectedKeys().hasAny(['ultimo_mensaje'])
+                && incoming().get('ultimo_remitente_rol', '') in ['comprador', 'merchant']
+              )
+            )
+            && (incoming().estado == existing().estado || incoming().estado == 'closed')
+          )
+        );
+      allow delete: if false;
+
+      match /mensajes/{msgId} {
+        allow get, list: if isSignedIn() && isValidId(chatId) && (
+          (
+            exists(/databases/$(database)/documents/soporte_chats/$(chatId))
+            && (
+              get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('user_uid', '') == request.auth.uid
+              || get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('vendedor_uid', '') == request.auth.uid
+            )
+          )
+          || isAdmin()
+        );
+        // System messages (remitente_rol == 'system') are strictly backend Admin SDK exclusive.
+        allow create: if isSignedIn()
+          && isValidId(chatId)
+          && isValidId(msgId)
+          && incoming().keys().hasOnly([
+            'chat_id', 'owner_uid', 'vendedor_uid', 'remitente_uid', 'remitente_rol',
+            'remitente_nombre', 'texto', 'imagen_url', 'archivo_nombre', 'created_at'
+          ])
+          && incoming().remitente_uid == request.auth.uid
+          && incoming().texto is string && incoming().texto.size() >= 1 && incoming().texto.size() <= 2100
+          && incoming().remitente_nombre is string && incoming().remitente_nombre.size() >= 1 && incoming().remitente_nombre.size() <= 120
+          && incoming().created_at == request.time
+          && exists(/databases/$(database)/documents/soporte_chats/$(chatId))
+          && isNotUnderCleanupLease(get(/databases/$(database)/documents/soporte_chats/$(chatId)).data)
+          && (
+            (
+              get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('user_uid', '') == request.auth.uid
+              && get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('vendedor_uid', '') != request.auth.uid
+              && incoming().remitente_rol == 'comprador'
+            ) || (
+              get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('vendedor_uid', '') == request.auth.uid
+              && incoming().remitente_rol == 'merchant'
+            ) || (
+              isAdmin()
+              && incoming().remitente_rol == 'admin'
+            )
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    // 14. Structured Support Tickets
+    match /tickets_soporte/{ticketId} {
+      allow get, list: if isSignedIn() && (existing().owner_uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(ticketId)
+        && incoming().owner_uid == request.auth.uid
+        && incoming().asunto is string && incoming().asunto.size() >= 3 && incoming().asunto.size() <= 160
+        && incoming().estado == 'abierto'
+        && (!('ultima_interaccion_cliente_at' in incoming()) || incoming().ultima_interaccion_cliente_at == request.time)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isSignedIn()
+        && isValidId(ticketId)
+        && isNotUnderCleanupLease(existing())
+        && incoming().owner_uid == existing().owner_uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+          || incoming().ultima_interaccion_cliente_at == request.time
+        )
+        && (
+          isAdmin()
+          || (
+            existing().owner_uid == request.auth.uid
+            && incoming().estado == existing().estado
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ultimo_mensaje', 'no_leidos_admin', 'no_leidos_usuario', 'ultima_interaccion_cliente_at', 'updated_at'
+            ])
+            && (
+              !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+              || incoming().diff(existing()).affectedKeys().hasAny(['ultimo_mensaje'])
+            )
+          )
+        );
+      allow delete: if false;
+
+      match /respuestas/{replyId} {
+        allow get, list: if isSignedIn() && isValidId(ticketId) && (
+          (
+            exists(/databases/$(database)/documents/tickets_soporte/$(ticketId))
+            && get(/databases/$(database)/documents/tickets_soporte/$(ticketId)).data.owner_uid == request.auth.uid
+          )
+          || isAdmin()
+        );
+        allow create: if isSignedIn()
+          && isValidId(ticketId)
+          && isValidId(replyId)
+          && incoming().remitente_uid == request.auth.uid
+          && incoming().texto is string && incoming().texto.size() >= 1 && incoming().texto.size() <= 2100
+          && incoming().remitente_nombre is string && incoming().remitente_nombre.size() >= 1 && incoming().remitente_nombre.size() <= 120
+          && incoming().created_at == request.time
+          && exists(/databases/$(database)/documents/tickets_soporte/$(ticketId))
+          && isNotUnderCleanupLease(get(/databases/$(database)/documents/tickets_soporte/$(ticketId)).data)
+          && (
+            (
+              get(/databases/$(database)/documents/tickets_soporte/$(ticketId)).data.owner_uid == request.auth.uid
+              && incoming().remitente_rol in ['comprador', 'vendedor']
+            ) || (
+              isAdmin()
+              && incoming().remitente_rol == 'admin'
+            )
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    // 15. AI Questions Log (Buyers & Merchants + Admins)
+    match /preguntas_ia_alexpress/{questionId} {
+      allow get: if isSignedIn() && isValidId(questionId) && (
+        existing().get('user_uid', '') == request.auth.uid
+        || existing().get('vendedor_uid', '') == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().user_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(questionId)
+        && (
+          incoming().get('user_uid', '') == request.auth.uid
+          || incoming().get('vendedor_uid', '') == request.auth.uid
+        )
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isAdmin() && isValidId(questionId) && incoming().updated_at == request.time;
+      allow delete: if false;
+    }
+
+    // 16. Legacy Orders Read-Only Archive (non-breaking)
+    match /pedidos_alexpress/{orderId} {
+      allow get, list: if isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 17. Merchant Despensa/Almacén In-Store & Buyer Fiado Sales
+    match /ventas_despensa/{saleId} {
+      allow get: if isSignedIn() && isValidId(saleId) && (
+        existing().vendedor_uid == request.auth.uid
+        || existing().get('comprador_uid', '') == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().vendedor_uid == request.auth.uid
+        || existing().comprador_uid == request.auth.uid
+        || isAdmin()
+      );
+      // ALL Despensa POS & Buyer Fiado sales are created exclusively via backend Admin SDK
+      // (/api/despensa/sales and /api/orders/fiado/create). Direct client create/delete is forbidden.
+      allow create: if false;
+      // Direct client update is strictly limited to delivery tracking/evidence on delivery orders.
+      // Financial fields, pago_verificado, stock_descontado, estado, and items are backend Admin SDK exclusive.
+      allow update: if isSignedIn()
+        && isValidId(saleId)
+        && isValidDespensaSale(incoming())
+        && existing().vendedor_uid == request.auth.uid
+        && existing().get('requiere_entrega', false) == true
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().pago_verificado == existing().pago_verificado
+        && incoming().get('origen_verificacion_pago', '') == existing().get('origen_verificacion_pago', '')
+        && incoming().get('verificacion_bancaria', false) == existing().get('verificacion_bancaria', false)
+        && incoming().get('verificacion_admin', false) == existing().get('verificacion_admin', false)
+        && incoming().stock_descontado == existing().stock_descontado
+        && incoming().estado == existing().estado
+        && incoming().total_usd == existing().total_usd
+        && incoming().total_ves == existing().total_ves
+        && incoming().tasa_bcv == existing().tasa_bcv
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          (
+            incoming().entrega_estado == 'en_camino'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['entrega_estado', 'updated_at'])
+          )
+          || (
+            incoming().entrega_estado == 'entregado'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'entrega_estado', 'evidencia_entrega_url', 'evidencia_entrega_tipo',
+              'evidencia_entrega_at', 'evidencia_entrega_notas', 'updated_at'
+            ])
+            && hasValidEmbeddedDeliveryProof(incoming())
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 17b. Server-side Despensa idempotency keys (Admin SDK exclusive)
+    match /idempotencias_despensa/{idemId} {
+      allow read, write: if false;
+    }
+
+    // 18. Store <-> Buyer Direct Messaging (mensajes_tiendas)
+    // Message publication and thread creation run EXCLUSIVELY through backend Admin SDK
+    // (/api/chats/:chatId/messages) after moderation (Gemini -> local engine -> admin review).
+    // Direct client writes to mensajes or unmoderated thread previews are strictly forbidden.
+    match /mensajes_tiendas/{chatId} {
+      // Strictly participants only on client SDK; prevents bypassing audited backend inspection
+      // (parent doc holds ultimo_mensaje preview). Admin inspection uses Firebase Admin SDK on backend.
+      allow get: if isSignedIn() && isValidId(chatId) && (
+        isStoreChatParticipantId(chatId, request.auth.uid)
+        || (
+          resource != null
+          && (
+            existing().comprador_uid == request.auth.uid
+            || existing().vendedor_uid == request.auth.uid
+          )
+        )
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+      );
+      allow create: if false;
+      allow update: if isSignedIn()
+        && isValidId(chatId)
+        && isNotUnderCleanupLease(existing())
+        && isValidStoreChat(incoming(), chatId)
+        && incoming().chat_id == existing().chat_id
+        && incoming().comprador_uid == existing().comprador_uid
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().slug_tienda == existing().slug_tienda
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          (
+            existing().comprador_uid == request.auth.uid
+            && incoming().no_leidos_comprador == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly(['no_leidos_comprador', 'updated_at'])
+          )
+          || (
+            existing().vendedor_uid == request.auth.uid
+            && incoming().no_leidos_comercio == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly(['no_leidos_comercio', 'updated_at'])
+          )
+        );
+      allow delete: if false;
+
+      match /mensajes/{msgId} {
+        // Strictly participants only on client SDK; admins & super admins MUST use the audited
+        // backend endpoint (/api/admin/moderation/chats/:chatId/inspect) via Firebase Admin SDK.
+        allow get, list: if isSignedIn() && isValidId(chatId) && (
+          isStoreChatParticipantId(chatId, request.auth.uid)
+          || (
+            exists(/databases/$(database)/documents/mensajes_tiendas/$(chatId))
+            && (
+              get(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.comprador_uid == request.auth.uid
+              || get(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.vendedor_uid == request.auth.uid
+            )
+          )
+        );
+        // Strictly backend Admin SDK only: prevents bypassing moderation, infractions, and sanctions.
+        allow create, update, delete: if false;
+      }
+    }
+
+    // 18b. Held Chat Messages pending human admin review (backend Admin SDK exclusive writes)
+    match /mensajes_retenidos/{heldId} {
+      allow get: if isSignedIn() && isValidId(heldId) && (
+        isAdmin() || (resource != null && existing().remitente_uid == request.auth.uid)
+      );
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18c. Per-(user, chat) Confirmed Chat Infractions (backend Admin SDK exclusive writes)
+    match /infracciones_chat/{infId} {
+      allow get: if isSignedIn() && isValidId(infId) && (
+        isAdmin() || (resource != null && existing().usuario_uid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (existing().usuario_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 18d. Per-(user, chat) Atomic Infraction Counters (backend Admin SDK exclusive writes)
+    match /infracciones_chat_contadores/{cntId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18e. 30-Day Messaging Sanctions per offending user (backend Admin SDK exclusive writes)
+    match /sanciones_mensajeria/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18f. Chat moderation idempotency locks (100% backend Admin SDK exclusive)
+    match /idempotencias_chat/{idemId} {
+      allow read, write: if false;
+    }
+
+    // 18g. Moderation Appeals (submitted & resolved via backend Admin SDK only)
+    match /apelaciones_moderacion/{appealId} {
+      allow get: if isSignedIn() && isValidId(appealId) && (
+        isAdmin() || (resource != null && existing().usuario_uid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (existing().usuario_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 18g2. Chat Reports (submitted & resolved via backend Admin SDK only; reporter/admin read)
+    match /denuncias_chat/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && (
+        isAdmin() || (resource != null && existing().reportante_uid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (existing().reportante_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 18g3. Immutable Messaging Restriction History (backend Admin SDK exclusive writes; admin read)
+    match /sanciones_mensajeria_historial/{histId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18h. Unified Adaptive Local AI Knowledge Base (100% backend Admin SDK writes; admin read-only)
+    match /ia_conocimiento_ejemplos/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_reglas_aprendidas/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_evaluaciones_log/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_conocimiento_versiones/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_ayuda_revisiones/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18i. Inactive Chat Cleanup Logs, Tombstones & Lock (100% backend Admin SDK)
+    match /limpieza_chats_ejecuciones/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /limpieza_chats_registro/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /limpieza_archivos_pendientes/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /limpieza_automatica_ejecuciones/{runId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /sistema_mantenimiento/{docId} {
+      allow read, write: if false;
+    }
+
+    // 19. Mandatory Delivery Evidence Proofs (Sellers -> Admin Console)
+    match /evidencias_entrega/{proofId} {
+      allow get: if isSignedIn() && isValidId(proofId) && (
+        existing().vendedor_uid == request.auth.uid
+        || existing().get('comprador_uid', '') == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().vendedor_uid == request.auth.uid
+        || existing().comprador_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(proofId)
+        && isValidDeliveryProof(incoming())
+        && incoming().vendedor_uid == request.auth.uid
+        && (incoming().tipo_origen != 'subpedido' || (
+          incoming().autorizacion_receptor_verificada == true
+          && incoming().receptor_nombre is string
+          && incoming().receptor_nombre.size() >= 2
+          && exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id))
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.vendedor_uid == request.auth.uid
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.estado == 'Entregado'
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_verified', false) == true
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_name', '') == incoming().receptor_nombre
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_relationship', '') == incoming().receptor_parentesco
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_ai_precheck', {}).status == incoming().ai_precheck_estado
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_ai_precheck', {}).confidence == incoming().ai_precheck_confianza
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_ai_precheck', {}).flags == incoming().ai_precheck_flags
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_ai_precheck', {}).summary == incoming().ai_review_summary
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_ai_precheck', {}).details == incoming().ai_precheck_details
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_ai_precheck', {}).evidence_sha256 == incoming().ai_evidence_sha256
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_ai_precheck', {}).evidence_type == incoming().ai_evidence_type
+          && incoming().ai_requires_human_review == true
+          && incoming().ai_final_decision_allowed == false
+          && incoming().ai_money_release_allowed == false
+        ))
+        && incoming().revisada_admin == false
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isAdmin()
+        && isValidId(proofId)
+        && isValidDeliveryProof(incoming())
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().referencia_id == existing().referencia_id
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'revisada_admin', 'revisada_por_uid', 'revisada_por_nombre', 'revisada_at', 'updated_at'
+        ]);
+      allow delete: if false;
+    }
+
+    // 20. Per-User 6-Digit App Security PIN Vault (owner-only salted PBKDF2 hash)
+    match /seguridad_pin_usuarios/{uid} {
+      allow get: if isOwner(uid) && isValidId(uid);
+      allow list: if false;
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserPinDoc(incoming(), uid)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserPinDoc(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time;
+      allow delete: if false;
+    }
+
+    // 21. Forgot PIN Recovery Chats & Dual 4-Digit Verification Codes (Users <-> Admins)
+    match /seguridad_pin_recuperacion/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        existing().owner_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().owner_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(requestId)
+        && isValidPinRecoveryRequest(incoming())
+        && incoming().owner_uid == request.auth.uid
+        && incoming().estado == 'abierto'
+        && incoming().codigos_configurados == false
+        && !('codigo_salt' in incoming())
+        && !('codigo_numero_hash' in incoming())
+        && !('codigo_correo_hash' in incoming())
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isSignedIn()
+        && isValidId(requestId)
+        && isValidPinRecoveryRequest(incoming())
+        && incoming().owner_uid == existing().owner_uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          (
+            existing().owner_uid == request.auth.uid
+            && existing().codigos_configurados == true
+            && existing().estado == 'codigos_enviados'
+            && incoming().estado == 'verificado_cerrado'
+            && incoming().codigos_configurados == existing().codigos_configurados
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'verificado_at', 'cerrado_at', 'ultimo_mensaje', 'updated_at'
+            ])
+          ) || (
+            existing().owner_uid == request.auth.uid
+            && existing().estado in ['abierto', 'en_chat', 'codigos_enviados']
+            && incoming().estado == existing().estado
+            && incoming().codigos_configurados == existing().codigos_configurados
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'owner_telefono', 'ultimo_mensaje', 'updated_at'
+            ])
+          ) || (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'codigos_configurados', 'codigo_salt', 'codigo_numero_hash',
+              'codigo_correo_hash', 'codigos_configurados_por_uid',
+              'codigos_configurados_por_nombre', 'codigos_configurados_at',
+              'cerrado_at', 'ultimo_mensaje', 'updated_at'
+            ])
+          )
+        );
+      allow delete: if false;
+
+      match /mensajes/{msgId} {
+        allow get, list: if isSignedIn() && isValidId(requestId) && (
+          (
+            exists(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId))
+            && get(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId)).data.owner_uid == request.auth.uid
+          )
+          || isAdmin()
+        );
+        // System messages (remitente_rol == 'system') are strictly backend Admin SDK exclusive.
+        allow create: if isSignedIn()
+          && isValidId(requestId)
+          && isValidId(msgId)
+          && isValidPinRecoveryMessage(incoming(), requestId)
+          && incoming().remitente_uid == request.auth.uid
+          && incoming().created_at == request.time
+          && exists(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId))
+          && incoming().owner_uid == get(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId)).data.owner_uid
+          && (
+            (
+              get(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId)).data.owner_uid == request.auth.uid
+              && incoming().remitente_rol == 'usuario'
+            ) || (
+              isAdmin()
+              && incoming().remitente_rol == 'admin'
+            )
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    // 18. Buyer Favorites (no PII)
+    match /favoritos_compradores/{favId} {
+      allow get: if isSignedIn() && isValidId(favId) && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(favId)
+        && incoming().keys().hasAll([
+          'comprador_uid', 'tipo', 'target_id', 'vendedor_uid', 'target_nombre', 'created_at'
+        ])
+        && incoming().keys().hasOnly([
+          'comprador_uid', 'tipo', 'target_id', 'vendedor_uid', 'target_nombre', 'target_slug', 'imagen_url', 'created_at'
+        ])
+        && incoming().comprador_uid == request.auth.uid
+        && incoming().tipo in ['producto', 'tienda']
+        && isValidId(incoming().target_id)
+        && isValidId(incoming().vendedor_uid)
+        && incoming().target_nombre is string && incoming().target_nombre.size() >= 1 && incoming().target_nombre.size() <= 140
+        && incoming().created_at == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(favId) && (existing().comprador_uid == request.auth.uid || isAdmin());
+    }
+
+    // (Legacy raffle collections removed from rules; default deny protects historical data without deletion.)
+
+    // 19b. Fiscal drafts & documents (written exclusively by backend Admin SDK; immutable once issued)
+    match /documentos_fiscales/{docId} {
+      allow get: if isSignedIn() && isValidId(docId) && (
+        existing().comprador_uid == request.auth.uid
+        || (existing().emisor_tipo == 'comercio' && existing().emisor_uid == request.auth.uid)
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || (existing().emisor_tipo == 'comercio' && existing().emisor_uid == request.auth.uid)
+        || isAdmin()
+      );
+      allow create, update, delete: if false;
+    }
+
+    // 19c. RIF fiscal review audit log (append-only via backend Admin SDK; admin read-only)
+    match /auditoria_fiscal_rif/{auditId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 19d. Global HMAC-keyed unique identity registry (100% backend Admin SDK exclusive)
+    match /identidades_registradas/{identityId} {
+      allow read, write: if false;
+    }
+
+    // 19e. Shared Cloudflare Turnstile anti-replay store (100% backend Admin SDK exclusive)
+    match /turnstile_tokens_usados/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    // 19f. Identity release audit log (append-only via backend Admin SDK; admin read-only)
+    match /auditoria_identidades/{auditId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 20. Blocked IPs (Strictly Zero PII — point get allowed so client checks block state immediately)
+    match /seguridad_ips_bloqueadas/{ipId} {
+      allow get: if isValidId(ipId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(ipId)
+        && incoming().keys().hasAll(['ip_key', 'ip_mask', 'activo', 'motivo', 'created_at', 'updated_at'])
+        && incoming().keys().hasOnly([
+          'ip_key', 'ip_mask', 'activo', 'motivo',
+          'bloqueado_por_uid', 'bloqueado_por_nombre',
+          'desbloqueado_por_nombre', 'desbloqueado_at',
+          'created_at', 'updated_at'
+        ])
+        && incoming().ip_key == ipId
+        && incoming().ip_mask is string && incoming().ip_mask.size() >= 3 && incoming().ip_mask.size() <= 80
+        && incoming().activo is bool
+        && incoming().motivo is string && incoming().motivo.size() >= 3 && incoming().motivo.size() <= 350
+        && incoming().updated_at == request.time;
+      allow delete: if isAdmin() && isValidId(ipId);
+    }
+
+    // Per-buyer rejected-payment counters are maintained only by backend transactions.
+    match /contadores_antifraude/{uid} {
+      allow read, write: if false;
+    }
+
+    // 21. Antifraud Security Alerts (admin read-only; every write is backend-only via Firebase Admin SDK)
+    match /alertas_antifraude/{alertId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+  }
+}
+)))
+        && (!('ai_evidence_type' in data) || data.ai_evidence_type in ['image', 'video_frame'])
+        && (!('ai_requires_human_review' in data) || data.ai_requires_human_review == true)
+        && (!('ai_final_decision_allowed' in data) || data.ai_final_decision_allowed == false)
+        && (!('ai_money_release_allowed' in data) || data.ai_money_release_allowed == false)
+        && data.direccion_entrega is string && data.direccion_entrega.size() >= 3 && data.direccion_entrega.size() <= 300
+        && data.evidencia_url is string && data.evidencia_url.size() >= 5 && data.evidencia_url.size() <= 500000
+        && data.evidencia_tipo in ['image', 'video']
+        && (!('notas' in data) || (data.notas is string && data.notas.size() <= 400))
+        && (!('total_usd' in data) || ((data.total_usd is int || data.total_usd is float) && data.total_usd >= 0))
+        && data.revisada_admin is bool
+        && (!('revisada_por_uid' in data) || (data.revisada_por_uid is string && data.revisada_por_uid.size() <= 128))
+        && (!('revisada_por_nombre' in data) || (data.revisada_por_nombre is string && data.revisada_por_nombre.size() <= 120))
+        && (!('revisada_at' in data) || (data.revisada_at is string && data.revisada_at.size() <= 60))
+        && data.entregado_at is string && data.entregado_at.size() >= 5 && data.entregado_at.size() <= 60
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
+    function isValidUserPinDoc(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'pin_hash', 'pin_salt', 'pin_version', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'pin_hash', 'pin_salt', 'pin_version', 'created_at', 'updated_at'
+        ])
+        && data.uid is string && data.uid == uid
+        && data.pin_hash is string && data.pin_hash.size() == 64 && data.pin_hash.matches('^[0-9a-f]{64}$')
+        && data.pin_salt is string && data.pin_salt.size() == 32 && data.pin_salt.matches('^[0-9a-f]{32}$')
+        && data.pin_version is int && data.pin_version == 1
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
+    function isValidPinRecoveryRequest(data) {
+      return data.keys().hasAll([
+          'owner_uid', 'owner_nombre', 'owner_email', 'owner_rol',
+          'estado', 'codigos_configurados', 'created_at', 'updated_at'
+        ])
+        && data.keys().hasOnly([
+          'owner_uid', 'owner_nombre', 'owner_email', 'owner_telefono', 'owner_rol',
+          'estado', 'codigos_configurados', 'codigo_salt', 'codigo_numero_hash',
+          'codigo_correo_hash', 'codigos_configurados_por_uid', 'codigos_configurados_por_nombre',
+          'codigos_configurados_at', 'verificado_at', 'cerrado_at', 'ultimo_mensaje',
+          'resolved_at', 'resolved_at_ms',
+          'created_at', 'updated_at'
+        ])
+        && isValidId(data.owner_uid)
+        && data.owner_nombre is string && data.owner_nombre.size() >= 1 && data.owner_nombre.size() <= 120
+        && data.owner_email is string && data.owner_email.size() >= 3 && data.owner_email.size() <= 160
+        && (!('owner_telefono' in data) || (data.owner_telefono is string && data.owner_telefono.size() <= 40))
+        && data.owner_rol is string && data.owner_rol.size() >= 2 && data.owner_rol.size() <= 40
+        && data.estado in ['abierto', 'en_chat', 'codigos_enviados', 'verificado_cerrado', 'cerrado_admin']
+        && data.codigos_configurados is bool
+        && (!('codigo_salt' in data) || (data.codigo_salt is string && data.codigo_salt.size() == 32 && data.codigo_salt.matches('^[0-9a-f]{32}$')))
+        && (!('codigo_numero_hash' in data) || (data.codigo_numero_hash is string && data.codigo_numero_hash.size() == 64 && data.codigo_numero_hash.matches('^[0-9a-f]{64}$')))
+        && (!('codigo_correo_hash' in data) || (data.codigo_correo_hash is string && data.codigo_correo_hash.size() == 64 && data.codigo_correo_hash.matches('^[0-9a-f]{64}$')))
+        && (!('codigos_configurados_por_uid' in data) || (data.codigos_configurados_por_uid is string && data.codigos_configurados_por_uid.size() <= 128))
+        && (!('codigos_configurados_por_nombre' in data) || (data.codigos_configurados_por_nombre is string && data.codigos_configurados_por_nombre.size() <= 120))
+        && (!('codigos_configurados_at' in data) || (data.codigos_configurados_at is string && data.codigos_configurados_at.size() <= 60))
+        && (!('verificado_at' in data) || (data.verificado_at is string && data.verificado_at.size() <= 60))
+        && (!('cerrado_at' in data) || (data.cerrado_at is string && data.cerrado_at.size() <= 60))
+        && (!('ultimo_mensaje' in data) || (data.ultimo_mensaje is string && data.ultimo_mensaje.size() <= 400))
+        && (!('resolved_at' in data) || data.resolved_at == null || data.resolved_at is timestamp)
+        && (!('resolved_at_ms' in data) || data.resolved_at_ms == null || data.resolved_at_ms is int)
+        && data.created_at is timestamp
+        && data.updated_at is timestamp;
+    }
+
+    function isValidPinRecoveryMessage(data, requestId) {
+      return data.keys().hasAll([
+          'request_id', 'owner_uid', 'remitente_uid', 'remitente_rol',
+          'remitente_nombre', 'texto', 'created_at'
+        ])
+        && data.keys().hasOnly([
+          'request_id', 'owner_uid', 'remitente_uid', 'remitente_rol',
+          'remitente_nombre', 'texto', 'created_at'
+        ])
+        && data.request_id is string && data.request_id == requestId
+        && isValidId(data.owner_uid)
+        && isValidId(data.remitente_uid)
+        && data.remitente_rol in ['usuario', 'admin']
+        && data.remitente_nombre is string && data.remitente_nombre.size() >= 1 && data.remitente_nombre.size() <= 120
+        && data.texto is string && data.texto.size() >= 1 && data.texto.size() <= 2000
+        && data.created_at is timestamp;
+    }
+
+    // 0. Admin Roles Directory (email-keyed; up to 7 authorized devices per admin)
+    match /admins_alexpress/{email} {
+      allow get: if (isSignedIn() && normalizedAuthEmail() == email)
+        || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isSuperAdmin()
+        && email is string
+        && email.size() >= 5
+        && email.size() <= 150
+        && email.matches('^[^@]+@[^@]+\\.[^@]+$')
+        && email == email.lower()
+        && !(email in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com'])
+        && isValidAdminDoc(incoming(), email)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if email is string
+        && email == email.lower()
+        && !(email in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com'])
+        && isValidAdminDoc(incoming(), email)
+        && incoming().uid == existing().uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          isSuperAdmin()
+          || (
+            isSignedIn()
+            && normalizedAuthEmail() == email
+            && existing().uid == request.auth.uid
+            && existing().activo == true
+            && existing().rol == 'admin'
+            && incoming().rol == existing().rol
+            && incoming().activo == existing().activo
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'dispositivos_autorizados',
+              'dispositivo_autorizado_id',
+              'dispositivo_autorizado_nombre',
+              'dispositivo_autorizado_ua',
+              'ip_autorizada',
+              'dispositivo_vinculado_at',
+              'ultimo_acceso_ip',
+              'ultimo_ping_at',
+              'updated_at'
+            ])
+          )
+        );
+      allow delete: if isSuperAdmin()
+        && !(email in ['carlosescalonash@gmail.com', 'strangeworldsh@gmail.com']);
+    }
+
+    // 0a. Per-Admin Authorized Console Devices (administradores/{adminUid}, max 7 devices per admin)
+    match /administradores/{docId} {
+      allow get: if isAdmin() && isValidId(docId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(docId)
+        && docId == request.auth.uid
+        && isValidAdministradorDeviceDoc(incoming())
+        && incoming().admin_uid == request.auth.uid
+        && incoming().dispositivos_autorizados.size() == 1
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isAdmin()
+        && isValidId(docId)
+        && (docId == request.auth.uid || isSuperAdmin())
+        && isValidAdministradorDeviceDoc(incoming())
+        && incoming().admin_uid == existing().admin_uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'admin_email',
+          'admin_nombre',
+          'max_dispositivos',
+          'dispositivos_autorizados',
+          'ultimo_acceso_ip',
+          'ultimo_ping_at',
+          'updated_at'
+        ]);
+      allow delete: if isSuperAdmin() && isValidId(docId) && docId != request.auth.uid;
+    }
+
+    // 0b. Platform Configuration (public safe config + restricted admin payment security vault)
+    match /configuracion_alexpress/{configId} {
+      // plataforma_legal & limpieza_automatica are STRICTLY backend Admin SDK write-only.
+      allow get: if configId in ['metodos_pago', 'tasa_cambio', 'plataforma', 'plataforma_legal', 'ia_local', 'aviso_global']
+        || (isSignedIn() && configId == 'soporte_estado')
+        || isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && (
+        (configId in ['metodos_pago', 'plataforma', 'soporte_estado', 'aviso_global'] && incoming().updated_at == request.time)
+        || (
+          configId == 'ia_local'
+          && isValidLocalAiConfigDoc(incoming())
+        )
+        || (
+          configId == 'seguridad_pagos'
+          && incoming().keys().hasAll(['key_hash', 'key_salt', 'configured_by', 'updated_at'])
+          && incoming().keys().hasOnly(['key_hash', 'key_salt', 'configured_by', 'updated_at'])
+          && incoming().key_hash is string && incoming().key_hash.size() == 128
+          && incoming().key_salt is string && incoming().key_salt.size() == 32
+          && incoming().configured_by == request.auth.uid
+          && incoming().updated_at == request.time
+        )
+      );
+      allow delete: if false;
+
+      match /versiones/{versionId} {
+        allow get, list: if configId == 'plataforma_legal' && isAdmin();
+        allow create, update, delete: if false;
+      }
+    }
+
+    // AI provider configuration metadata. Secret API keys stay in backend secrets, never in Firestore.
+    match /configuracion_alexpress/{configId}/Apis/{apiId} {
+      allow get, list: if configId == 'IA' && isAdmin();
+      allow create, update: if configId == 'IA'
+        && apiId == 'groq'
+        && isAdmin()
+        && incoming().keys().hasAll(['provider', 'enabled', 'key_count', 'key_source', 'updated_at', 'updated_by'])
+        && incoming().keys().hasOnly(['provider', 'enabled', 'key_count', 'key_source', 'updated_at', 'updated_by'])
+        && incoming().provider == 'groq'
+        && incoming().enabled is bool
+        && incoming().key_count is int
+        && incoming().key_count >= 0
+        && incoming().key_count <= 50
+        && incoming().key_source == 'server_environment'
+        && incoming().updated_at == request.time
+        && incoming().updated_by == request.auth.uid;
+      allow delete: if false;
+    }
+
+    // Admin-only API Keys subcollection storing Database, Local AI, Google Maps, and AI providers under configuracion_alexpress/plataforma/API Keys
+    match /configuracion_alexpress/{configId}/{apiKeysCol}/{apiKeyId} {
+      allow get, list: if configId == 'plataforma'
+        && apiKeysCol == 'API Keys'
+        && isAdmin();
+      allow create: if configId == 'plataforma'
+        && apiKeysCol == 'API Keys'
+        && isValidId(apiKeyId)
+        && apiKeyId in [
+          'database',
+          'ia_local',
+          'groq',
+          'gemini',
+          'openrouter',
+          'mistral',
+          'cerebras',
+          'google_maps'
+        ]
+        && isAdmin()
+        && isValidPlatformApiKeyEntry(incoming(), apiKeyId);
+      allow update: if configId == 'plataforma'
+        && apiKeysCol == 'API Keys'
+        && isValidId(apiKeyId)
+        && apiKeyId in [
+          'database',
+          'ia_local',
+          'groq',
+          'gemini',
+          'openrouter',
+          'mistral',
+          'cerebras',
+          'google_maps'
+        ]
+        && isAdmin()
+        && isValidPlatformApiKeyEntry(incoming(), apiKeyId)
+        && incoming().provider == existing().provider;
+      allow delete: if false;
+    }
+
+    // 0c. Marketplace Categories (public read, admin write)
+    match /categorias_alexpress/{categoryId} {
+      allow get: if isValidId(categoryId);
+      allow list: if existing().activa == true || isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(categoryId)
+        && isValidCategory(incoming())
+        && incoming().updated_at == request.time;
+      allow delete: if isAdmin() && isValidId(categoryId);
+    }
+
+    // 0d. Startup connectivity probe document (read-only get for Firebase client verification)
+    match /test/{docId} {
+      allow get: if docId == 'connection';
+      allow list, create, update, delete: if false;
+    }
+
+    // 1. Buyers Private Profiles (owner + admin only; never public)
+    match /compradores_alexpress/{buyerId} {
+      allow get: if (isOwner(buyerId) || isAdmin()) && isValidId(buyerId);
+      allow list: if isAdmin();
+      allow create: if false;
+      allow update: if isOwner(buyerId)
+        && isValidId(buyerId)
+        && incoming().uid == existing().uid
+        && incoming().rol == existing().rol
+        && incoming().cedula == existing().cedula
+        && incoming().get('identidad_verificada_backend', false) == existing().get('identidad_verificada_backend', false)
+        && incoming().get('telefono_verificado', false) == existing().get('telefono_verificado', false)
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && isValidBuyer(incoming(), buyerId)
+        && incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)
+        && incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')
+        && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
+        && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'telefono', 'direccion', 'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
+          'pago_movil_reembolso',
+          'consentimiento_biometrico', 'consentimiento_fecha', 'biometria_retencion_hasta',
+          'notificaciones_preferencias', 'ultimo_ip', 'updated_at'
+        ]);
+      allow delete: if false;
+    }
+
+    // 1c. Zero-PII hashed buyer identifier existence index (point get only, no list)
+    match /identificadores_compradores/{hashId} {
+      allow get: if isValidId(hashId);
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(hashId)
+        && incoming().keys().hasAll(['tipo', 'existe', 'created_at'])
+        && incoming().keys().hasOnly(['tipo', 'existe', 'created_at'])
+        && incoming().tipo in ['email', 'phone']
+        && incoming().existe == true
+        && incoming().created_at == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(hashId);
+    }
+
+    // 1b. Biometric KYC Sessions (owner + admin only, deletable per privacy policy)
+    match /biometria_verificaciones/{sessionId} {
+      allow get: if isSignedIn() && isValidId(sessionId) && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(sessionId)
+        && isValidBiometricSession(incoming())
+        && incoming().comprador_uid == request.auth.uid
+        && incoming().estado in ['pending_review', 'rejected']
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if false;
+      // Owners may request deletion only after the KYC session is terminal; admins retain controlled cleanup.
+      allow delete: if isSignedIn() && isValidId(sessionId)
+        && (isAdmin() || (existing().comprador_uid == request.auth.uid && existing().estado in ['approved', 'rejected']));
+    }
+
+    // 2. Private Merchant Document
+    match /comercios_alexpress/{merchantId} {
+      allow get: if (isOwner(merchantId) || isAdmin()) && isValidId(merchantId);
+      allow list: if isAdmin();
+      allow create: if false;
+      allow update: if isOwner(merchantId)
+        && isValidId(merchantId)
+        && incoming().get('uid', merchantId) == existing().get('uid', merchantId)
+        && (!('created_at' in existing()) || (('created_at' in incoming()) && incoming().created_at == existing().created_at))
+        && incoming().get('rol', 'vendedor') == existing().get('rol', 'vendedor')
+        && incoming().get('es_administrador', false) == existing().get('es_administrador', false)
+        && incoming().get('rif_cedula', '') == existing().get('rif_cedula', '')
+        && incoming().get('tipo_documento', '') == existing().get('tipo_documento', '')
+        && incoming().get('cedula_representante', '') == existing().get('cedula_representante', '')
+        && incoming().get('identidad_verificada_backend', false) == existing().get('identidad_verificada_backend', false)
+        && incoming().get('telefono_verificado', false) == existing().get('telefono_verificado', false)
+        && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
+        && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
+        && incoming().get('verificado', false) == existing().get('verificado', false)
+        && incoming().get('fecha_verificacion', '') == existing().get('fecha_verificacion', '')
+        && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
+        && incoming().get('aprobado_admin', existing().get('aprobado_admin', false)) == existing().get('aprobado_admin', false)
+        && incoming().get('strikes', 0) == existing().get('strikes', 0)
+        && incoming().get('strike_motivo', '') == existing().get('strike_motivo', '')
+        && incoming().get('strike_historial', []) == existing().get('strike_historial', [])
+        && incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)
+        && incoming().get('estado_cuenta', 'activa') == existing().get('estado_cuenta', 'activa')
+        && incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')
+        && incoming().get('suspension_hasta', '') == existing().get('suspension_hasta', '')
+        && (
+          incoming().get('verificacion_motivo_rechazo', '') == existing().get('verificacion_motivo_rechazo', '')
+          || (incoming().get('verificacion_motivo_rechazo', '') == '' && incoming().get('verificacion_estado', '') == 'pending_review')
+        )
+        && isValidMerchantOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
+        && incoming().get('verificacion_estado', existing().get('verificacion_estado', 'unverified')) in ['unverified', 'pending_review', existing().get('verificacion_estado', 'unverified')]
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'telefono', 'descripcion', 'pagina_web', 'direccion',
+          'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
+          'delivery_habilitado', 'delivery_modo', 'delivery_tarifa_fija_usd',
+          'delivery_gratis_desde_usd', 'delivery_zonas', 'delivery_condiciones',
+          'horarios_resumen', 'horarios_semana',
+          'banco_receptor', 'telefono_pago', 'cedula_titular_pago', 'titular_pago_nombre',
+          'foto_perfil', 'email',
+          'secret_key_hash', 'secret_key_version', 'solicitud_eliminacion',
+          'verificacion_estado', 'verificacion_resumen', 'verificacion_motivo_rechazo',
+          'tipo_comercio', 'ultimo_ip', 'updated_at'
+        ])
+        && incoming().updated_at == request.time;
+      allow delete: if false;
+
+      match /seguridad/{docId} {
+        allow get: if isOwner(merchantId) && isValidId(merchantId) && isValidId(docId);
+        allow list: if false;
+        allow create, update: if isOwner(merchantId)
+          && isValidId(merchantId)
+          && docId == 'secretKey'
+          && isValidSecurityDoc(incoming())
+          && incoming().updated_at == request.time
+          && existsAfter(/databases/$(database)/documents/comercios_alexpress/$(merchantId));
+        allow delete: if false;
+      }
+
+      match /dispositivos/{deviceId} {
+        allow get: if isOwner(merchantId) && isValidId(merchantId) && isValidId(deviceId);
+        allow list: if isOwner(merchantId) && isValidId(merchantId);
+        allow create: if isOwner(merchantId)
+          && isValidId(merchantId)
+          && isValidId(deviceId)
+          && isValidDeviceDoc(incoming(), deviceId)
+          && incoming().ultimo_acceso == request.time
+          && incoming().creado_en == request.time
+          && exists(/databases/$(database)/documents/comercios_alexpress/$(merchantId));
+        allow update: if isOwner(merchantId)
+          && isValidId(merchantId)
+          && isValidId(deviceId)
+          && isValidDeviceDoc(incoming(), deviceId)
+          && incoming().id == existing().id
+          && incoming().creado_en == existing().creado_en
+          && incoming().ultimo_acceso == request.time
+          && exists(/databases/$(database)/documents/comercios_alexpress/$(merchantId));
+        allow delete: if isOwner(merchantId) && isValidId(merchantId) && isValidId(deviceId);
+      }
+    }
+
+    // 3. Public Storefront Directory (NO PII)
+    match /tiendas_publicas/{slug} {
+      allow get: if isValidSlug(slug);
+      allow list: if (existing().cuenta_suspendida == false && existing().pais == 'VE')
+        || (isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin()));
+      allow create: if false;
+      allow update: if isSignedIn()
+        && isValidSlug(slug)
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().slug == existing().slug
+        && incoming().get('tipo_documento', '') == existing().get('tipo_documento', '')
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          (
+            existing().vendedor_uid == request.auth.uid
+            && isValidPublicStoreOwnerUpdate(incoming(), incoming().diff(existing()).affectedKeys())
+            && incoming().get('verificado', false) == existing().get('verificado', false)
+            && incoming().get('estado_aprobacion', existing().get('estado_aprobacion', 'approved')) == existing().get('estado_aprobacion', 'approved')
+            && incoming().get('cuenta_suspendida', false) == existing().get('cuenta_suspendida', false)
+            && incoming().get('strikes', 0) == existing().get('strikes', 0)
+            && incoming().get('suspension_motivo', '') == existing().get('suspension_motivo', '')
+            && incoming().get('suspension_hasta', '') == existing().get('suspension_hasta', '')
+            && incoming().get('seniat_status', '') == existing().get('seniat_status', '')
+            && incoming().get('fiscal_estado', '') == existing().get('fiscal_estado', '')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'whatsapp_publico', 'descripcion', 'pagina_web', 'direccion',
+              'ubicacion_lat', 'ubicacion_lng', 'ubicacion_fuente',
+              'delivery_habilitado', 'delivery_modo', 'delivery_tarifa_fija_usd',
+              'delivery_gratis_desde_usd', 'delivery_condiciones', 'delivery_zonas',
+              'horarios_resumen', 'horarios_semana', 'foto_perfil',
+              'updated_at'
+            ])
+          ) || (
+            isNotSuspendedBuyer(request.auth.uid)
+            && (incoming().calificacion_promedio is int || incoming().calificacion_promedio is float)
+            && incoming().calificacion_promedio >= 0
+            && incoming().calificacion_promedio <= 5
+            && incoming().calificacion_total is int
+            && incoming().calificacion_total == existing().get('calificacion_total', 0) + 1
+            && incoming().diff(existing()).affectedKeys().hasOnly(['calificacion_promedio', 'calificacion_total', 'updated_at'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 3a. Account Creation Requests (Buyers & Merchants -> Admin Console)
+    match /solicitudes_cuentas/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        requestId == 'comprador_' + request.auth.uid
+        || requestId == 'comercio_' + request.auth.uid
+        || (resource != null && existing().uid == request.auth.uid)
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (existing().uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(requestId)
+        && isValidAccountRequest(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().estado == 'pending_review'
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 3b. Merchant RIF & Identity Verifications (Comercios -> Admin Console)
+    match /verificaciones_rif_comercios/{verificationId} {
+      allow get: if isSignedIn() && isValidId(verificationId) && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(verificationId)
+        && isValidMerchantVerification(incoming())
+        && incoming().vendedor_uid == request.auth.uid
+        && incoming().estado == 'pending_review'
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    // 4. Catalog Products (Phase 2 Hardening: no client self-approval or forged AI moderation)
+    match /productos_alexpress/{productId} {
+      allow get: if isValidId(productId);
+      allow list: if existing().vendedor_uid is string && existing().vendedor_uid.size() > 0;
+      allow create: if isSignedIn()
+        && isValidId(productId)
+        && isValidProduct(incoming())
+        && incoming().vendedor_uid == request.auth.uid
+        && incoming().codigo_barras is string
+        && incoming().codigo_barras.size() >= 4
+        && incoming().codigo_barras.size() <= 64
+        && incoming().get('estado_aprobacion', 'pending_review') == 'pending_review'
+        && incoming().get('aprobado_admin', false) == false
+        && incoming().get('bloqueado_admin', false) == false
+        && incoming().get('disponible', false) == false
+        && (!('moderado_por_ia' in incoming()) || incoming().moderado_por_ia == 'human_admin')
+        && incoming().get('revisado_por_uid', '') == ''
+        && incoming().get('revisado_por_nombre', '') == ''
+        && incoming().get('motivo_rechazo_admin', '') == ''
+        && incoming().get('ventas_totales', 0) == 0
+        && incoming().get('calificacion_promedio', 0) == 0
+        && incoming().get('calificacion_total', 0) == 0
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time
+        && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+        && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
+        && (
+          get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('tipo_documento', '') == 'RIF'
+          || incoming().image_source == 'google_preset'
+        );
+      allow update: if isSignedIn()
+        && isValidId(productId)
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && (!('created_at' in existing()) || (('created_at' in incoming()) && incoming().created_at == existing().created_at))
+        && incoming().updated_at == request.time
+        && (
+          (
+            // Full merchant edit: locked admin/sales/rating/inventory fields; stock and availability changes run exclusively via backend Admin SDK.
+            // Substantive edits ALWAYS require pending_review (backend sets disponible=false).
+            existing().vendedor_uid == request.auth.uid
+            && existing().get('bloqueado_admin', false) != true
+            && isValidProduct(incoming())
+            && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+            && get(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid)).data.get('cuenta_suspendida', false) != true
+            && !incoming().diff(existing()).affectedKeys().hasAny(['stock', 'disponible'])
+            && incoming().get('stock', 0) == existing().get('stock', 0)
+            && incoming().get('disponible', false) == existing().get('disponible', false)
+            && incoming().get('ventas_totales', 0) == existing().get('ventas_totales', 0)
+            && incoming().get('bloqueado_admin', false) == existing().get('bloqueado_admin', false)
+            && incoming().get('revisado_por_uid', '') == existing().get('revisado_por_uid', '')
+            && incoming().get('revisado_por_nombre', '') == existing().get('revisado_por_nombre', '')
+            && incoming().get('motivo_rechazo_admin', '') == existing().get('motivo_rechazo_admin', '')
+            && incoming().get('calificacion_promedio', 0) == existing().get('calificacion_promedio', 0)
+            && incoming().get('calificacion_total', 0) == existing().get('calificacion_total', 0)
+            && (
+              !('moderado_por_ia' in incoming())
+              || incoming().moderado_por_ia == 'human_admin'
+              || incoming().moderado_por_ia == existing().get('moderado_por_ia', 'human_admin')
+            )
+            && (
+              (
+                incoming().get('estado_aprobacion', 'pending_review') == 'pending_review'
+                && incoming().get('aprobado_admin', false) == false
+              )
+              || (
+                !incoming().diff(existing()).affectedKeys().hasAny([
+                  'nombre', 'descripcion', 'codigo_barras', 'categoria',
+                  'subcategoria', 'foto_url', 'imagen_url', 'stock', 'disponible'
+                ])
+                && incoming().get('estado_aprobacion', 'approved') == existing().get('estado_aprobacion', 'approved')
+                && incoming().get('aprobado_admin', false) == existing().get('aprobado_admin', false)
+              )
+            )
+          ) || (
+            // Phase 2: Buyers can ONLY submit rating updates. Stock & ventas_totales are backend Admin SDK exclusive.
+            isNotSuspendedBuyer(request.auth.uid)
+            && existing().get('bloqueado_admin', false) != true
+            && existing().get('estado_aprobacion', 'approved') == 'approved'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['calificacion_promedio', 'calificacion_total', 'updated_at'])
+            && (incoming().calificacion_promedio is int || incoming().calificacion_promedio is float)
+            && incoming().calificacion_promedio >= 0
+            && incoming().calificacion_promedio <= 5
+            && incoming().calificacion_total is int
+            && incoming().calificacion_total == existing().get('calificacion_total', 0) + 1
+          ) || (
+            // Even Admin clients CANNOT mutate stock or disponible directly; use backend Admin SDK routes.
+            isAdmin()
+            && !incoming().diff(existing()).affectedKeys().hasAny(['stock', 'disponible'])
+            && incoming().get('stock', 0) == existing().get('stock', 0)
+            && incoming().get('disponible', false) == existing().get('disponible', false)
+          )
+        );
+      allow delete: if isSignedIn()
+        && isValidId(productId)
+        && (existing().vendedor_uid == request.auth.uid || isAdmin());
+    }
+
+    // 5. Master Purchases (compras_generales) — Phase 2: created exclusively by backend Admin SDK
+    match /compras_generales/{purchaseId} {
+      allow get: if isSignedIn() && isValidId(purchaseId) && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow create: if false;
+      allow update: if isSignedIn()
+        && isValidId(purchaseId)
+        && incoming().comprador_uid == existing().comprador_uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          existing().comprador_uid == request.auth.uid
+          && existing().estado_pago in ['pending_proof', 'rejected']
+          && incoming().estado_pago == 'submitted'
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'metodo_pago', 'banco_origen', 'referencia_pago', 'fecha_hora_pago',
+            'comprobante_url', 'estado_pago', 'motivo_rechazo_pago', 'updated_at'
+          ])
+          && (!('metodo_pago' in incoming()) || (incoming().metodo_pago is string && incoming().metodo_pago.size() <= 60))
+          && (!('banco_origen' in incoming()) || (incoming().banco_origen is string && incoming().banco_origen.size() <= 80))
+          && (!('referencia_pago' in incoming()) || (incoming().referencia_pago is string && incoming().referencia_pago.size() <= 80))
+          && (!('fecha_hora_pago' in incoming()) || (incoming().fecha_hora_pago is string && incoming().fecha_hora_pago.size() <= 60))
+          && (!('comprobante_url' in incoming()) || (incoming().comprobante_url is string && incoming().comprobante_url.size() <= 2000))
+          && (!('motivo_rechazo_pago' in incoming()) || (incoming().motivo_rechazo_pago is string && incoming().motivo_rechazo_pago.size() <= 400))
+        );
+      allow delete: if false;
+    }
+
+    // 5b. Server-side checkout idempotency & payment uniqueness keys (Admin SDK exclusive)
+    match /idempotencias_checkout/{idemId} {
+      allow read, write: if false;
+    }
+
+    match /referencias_pago_usadas/{refKey} {
+      allow read, write: if false;
+    }
+
+    match /comprobantes_pago_usados/{proofKey} {
+      allow read, write: if false;
+    }
+
+    // 6. Per-Store Sub-Orders (subpedidos_alexpress) — Phase 2: created exclusively by backend Admin SDK
+    match /subpedidos_alexpress/{subOrderId} {
+      allow get: if isSignedIn() && isValidId(subOrderId) && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if false;
+      allow update: if isSignedIn()
+        && isValidId(subOrderId)
+        && incoming().comprador_uid == existing().comprador_uid
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().compra_general_id == existing().compra_general_id
+        && incoming().subtotal_productos_usd == existing().subtotal_productos_usd
+        && incoming().costo_delivery_usd == existing().costo_delivery_usd
+        && incoming().comision_alexpress_usd == existing().comision_alexpress_usd
+        && incoming().ganancia_tienda_usd == existing().ganancia_tienda_usd
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          // Seller progresses fulfillment; marking Entregado requires mandatory photo/video evidence
+          // Payout status CANNOT be self-released by the seller: it remains locked until Admin validates evidence.
+          (
+            existing().vendedor_uid == request.auth.uid
+            && existing().estado_pago == 'approved'
+            && incoming().estado in ['Pedido recibido por la tienda', 'Preparando pedido', 'En camino', 'Entregado']
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'evidencia_entrega_url', 'evidencia_entrega_tipo',
+              'evidencia_entrega_at', 'evidencia_entrega_notas', 'updated_at'
+            ])
+            && (
+              (
+                incoming().estado == 'Entregado'
+                && existing().estado == 'En camino'
+                && existing().get('delivery_recipient_verified', false) == true
+                && hasValidEmbeddedDeliveryProof(incoming())
+              ) || (
+                incoming().estado != 'Entregado'
+              )
+            )
+          ) ||
+          // Buyer can submit proof update, request cancellation after prep, or mark reviewed once Entregado.
+          // Direct cancellations/rejections with stock restoration run exclusively via backend Admin SDK.
+          (
+            existing().comprador_uid == request.auth.uid
+            && (
+              (
+                existing().estado_pago in ['pending_proof', 'rejected']
+                && incoming().estado == 'Comprobante enviado'
+                && incoming().estado_pago == 'submitted'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['estado', 'estado_pago', 'updated_at'])
+              ) ||
+              (
+                existing().estado in ['Preparando pedido', 'En camino']
+                && incoming().solicitud_cancelacion == true
+                && incoming().estado_cancelacion == 'requested'
+                && (!('motivo_cancelacion' in incoming()) || (incoming().motivo_cancelacion is string && incoming().motivo_cancelacion.size() <= 400))
+                && incoming().diff(existing()).affectedKeys().hasOnly(['solicitud_cancelacion', 'motivo_cancelacion', 'estado_cancelacion', 'updated_at'])
+              ) ||
+              (
+                existing().estado in ['Entregado', 'Recepción confirmada']
+                && incoming().resenado == true
+                && incoming().diff(existing()).affectedKeys().hasOnly(['resenado', 'updated_at'])
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 7. Store Payouts (liquidaciones_tiendas) — Backend Admin SDK exclusive (no direct client writes)
+    match /liquidaciones_tiendas/{payoutId} {
+      allow get: if isSignedIn() && isValidId(payoutId) && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 8. Refunds (reembolsos_alexpress) — Backend Admin SDK exclusive (no direct client writes)
+    match /reembolsos_alexpress/{refundId} {
+      allow get: if isSignedIn() && isValidId(refundId) && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 9. Verified Reviews & No-Delivery Store Ratings (resenas_alexpress)
+    match /resenas_alexpress/{reviewId} {
+      allow get: if isValidId(reviewId);
+      allow list: if existing().vendedor_uid is string && existing().vendedor_uid.size() > 0;
+      allow create: if isSignedIn()
+        && isValidId(reviewId)
+        && isValidReview(incoming())
+        && incoming().comprador_uid == request.auth.uid
+        && incoming().created_at == request.time
+        && (
+          (
+            exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id))
+            && isDeliveredBuyerSubOrderData(get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data, request.auth.uid)
+          ) || (
+            reviewId == 'obs_' + incoming().vendedor_uid + '_' + request.auth.uid
+            && incoming().subpedido_id == 'obs_' + incoming().vendedor_uid
+            && incoming().get('slug_tienda', '') is string
+            && isValidSlug(incoming().slug_tienda)
+            && isNotSuspendedBuyer(request.auth.uid)
+            && exists(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda))
+            && isPublicNoDeliveryStoreData(get(/databases/$(database)/documents/tiendas_publicas/$(incoming().slug_tienda)).data, incoming().vendedor_uid)
+          )
+        );
+      allow update: if isValidId(reviewId) && (
+        isAdmin()
+        || (
+          isSignedIn()
+          && reviewId == 'obs_' + existing().vendedor_uid + '_' + request.auth.uid
+          && existing().comprador_uid == request.auth.uid
+          && incoming().comprador_uid == existing().comprador_uid
+          && incoming().vendedor_uid == existing().vendedor_uid
+          && incoming().subpedido_id == existing().subpedido_id
+          && incoming().created_at == existing().created_at
+          && isValidReview(incoming())
+        )
+      );
+      allow delete: if isAdmin() && isValidId(reviewId);
+    }
+
+    // 10. Legal Accounting Records (retained upon sub-order confirmation)
+    match /registros_contables/{recordId} {
+      allow get, list: if isSignedIn() && (existing().comprador_uid == request.auth.uid || existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(recordId)
+        && incoming().keys().hasAll([
+          'subpedido_id', 'compra_general_id', 'comprador_uid', 'vendedor_uid',
+          'subtotal_productos_usd', 'costo_delivery_usd', 'comision_alexpress_usd',
+          'ganancia_tienda_usd', 'confirmado_at', 'retencion_hasta', 'created_at'
+        ])
+        && incoming().keys().hasOnly([
+          'subpedido_id', 'compra_general_id', 'comprador_uid', 'vendedor_uid',
+          'nombre_tienda', 'subtotal_productos_usd', 'costo_delivery_usd', 'comision_alexpress_usd',
+          'ganancia_tienda_usd', 'tasa_bcv', 'referencia_pago',
+          'confirmado_at', 'retencion_hasta', 'created_at'
+        ])
+        && (
+          (
+            (incoming().vendedor_uid == request.auth.uid || incoming().comprador_uid == request.auth.uid)
+            && exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id))
+            && isDeliveredSubOrderPartyData(get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().subpedido_id)).data, incoming())
+          )
+          || isAdmin()
+        )
+        && incoming().created_at == request.time;
+      allow update, delete: if false;
+    }
+
+    // 11. Notifications
+    match /notificaciones_alexpress/{notifId} {
+      allow get, list: if isSignedIn() && (
+        existing().target_uid == request.auth.uid
+        || (existing().target_uid == 'ADMIN_BROADCAST' && isAdmin())
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(notifId)
+        && isValidNotification(incoming())
+        && incoming().leida == false
+        && incoming().created_at == request.time
+        && (!('remitente_uid' in incoming()) || incoming().remitente_uid == request.auth.uid)
+        && (
+          isAdmin()
+          || (
+            incoming().target_uid != 'ADMIN_BROADCAST'
+            && incoming().target_rol in ['comprador', 'vendedor']
+            && incoming().get('modulo', 'compradores') in ['compradores', 'comercios']
+            && !(incoming().evento in [
+              'pago_verificado_rechazado',
+              'verificacion_identidad',
+              'reembolso_procesado',
+              'transferencia_comercio',
+              'registro_aprobado_rechazado',
+              'sancion_mensajeria',
+              'alerta_antifraude',
+              'soporte_tickets'
+            ])
+            && (
+              (
+                incoming().target_uid == request.auth.uid
+                && incoming().evento in ['alerta_stock', 'pago_recibido']
+              )
+              || isOrderNotificationCounterparty(incoming(), request.auth.uid)
+            )
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(notifId)
+        && (existing().target_uid == request.auth.uid || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['leida'])
+        && incoming().leida is bool;
+      allow delete: if isSignedIn() && isValidId(notifId) && (existing().target_uid == request.auth.uid || isAdmin());
+    }
+
+    // 12. Immutable Audit Logs (backend Admin SDK exclusive writes; admin read-only)
+    match /audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 13. Support Live Chats (Buyers & Merchants + Admins)
+    match /soporte_chats/{chatId} {
+      allow get: if isSignedIn() && isValidId(chatId) && (
+        existing().get('user_uid', '') == request.auth.uid
+        || existing().get('vendedor_uid', '') == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().user_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(chatId)
+        && (
+          (
+            incoming().get('vendedor_uid', '') == ''
+            && incoming().get('user_uid', '') == request.auth.uid
+            && incoming().get('user_rol', 'comprador') == 'comprador'
+          ) || (
+            incoming().get('vendedor_uid', '') == request.auth.uid
+            && incoming().get('user_uid', request.auth.uid) == request.auth.uid
+            && incoming().get('user_rol', 'vendedor') == 'vendedor'
+            && exists(/databases/$(database)/documents/comercios_alexpress/$(request.auth.uid))
+          )
+        )
+        && incoming().estado == 'waiting_admin'
+        && (!('ultima_interaccion_cliente_at' in incoming()) || incoming().ultima_interaccion_cliente_at == request.time)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isSignedIn()
+        && isValidId(chatId)
+        && isNotUnderCleanupLease(existing())
+        && incoming().updated_at == request.time
+        && (
+          !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+          || incoming().ultima_interaccion_cliente_at == request.time
+        )
+        && (
+          isAdmin()
+          || (
+            (
+              existing().get('user_uid', '') == request.auth.uid
+              || existing().get('vendedor_uid', '') == request.auth.uid
+            )
+            && incoming().get('user_uid', '') == existing().get('user_uid', '')
+            && incoming().get('vendedor_uid', '') == existing().get('vendedor_uid', '')
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ultimo_mensaje', 'ultimo_remitente_rol', 'no_leidos_admin', 'no_leidos_usuario',
+              'ultima_interaccion_cliente_at', 'estado', 'cerrado_por', 'cerrado_at', 'updated_at'
+            ])
+            && (
+              !incoming().diff(existing()).affectedKeys().hasAny(['ultimo_remitente_rol'])
+              || (
+                (
+                  existing().get('user_uid', '') == request.auth.uid
+                  && existing().get('vendedor_uid', '') != request.auth.uid
+                  && incoming().get('ultimo_remitente_rol', '') == 'comprador'
+                ) || (
+                  existing().get('vendedor_uid', '') == request.auth.uid
+                  && incoming().get('ultimo_remitente_rol', '') == 'merchant'
+                )
+              )
+            )
+            && (
+              !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+              || (
+                incoming().diff(existing()).affectedKeys().hasAny(['ultimo_mensaje'])
+                && incoming().get('ultimo_remitente_rol', '') in ['comprador', 'merchant']
+              )
+            )
+            && (incoming().estado == existing().estado || incoming().estado == 'closed')
+          )
+        );
+      allow delete: if false;
+
+      match /mensajes/{msgId} {
+        allow get, list: if isSignedIn() && isValidId(chatId) && (
+          (
+            exists(/databases/$(database)/documents/soporte_chats/$(chatId))
+            && (
+              get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('user_uid', '') == request.auth.uid
+              || get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('vendedor_uid', '') == request.auth.uid
+            )
+          )
+          || isAdmin()
+        );
+        // System messages (remitente_rol == 'system') are strictly backend Admin SDK exclusive.
+        allow create: if isSignedIn()
+          && isValidId(chatId)
+          && isValidId(msgId)
+          && incoming().keys().hasOnly([
+            'chat_id', 'owner_uid', 'vendedor_uid', 'remitente_uid', 'remitente_rol',
+            'remitente_nombre', 'texto', 'imagen_url', 'archivo_nombre', 'created_at'
+          ])
+          && incoming().remitente_uid == request.auth.uid
+          && incoming().texto is string && incoming().texto.size() >= 1 && incoming().texto.size() <= 2100
+          && incoming().remitente_nombre is string && incoming().remitente_nombre.size() >= 1 && incoming().remitente_nombre.size() <= 120
+          && incoming().created_at == request.time
+          && exists(/databases/$(database)/documents/soporte_chats/$(chatId))
+          && isNotUnderCleanupLease(get(/databases/$(database)/documents/soporte_chats/$(chatId)).data)
+          && (
+            (
+              get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('user_uid', '') == request.auth.uid
+              && get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('vendedor_uid', '') != request.auth.uid
+              && incoming().remitente_rol == 'comprador'
+            ) || (
+              get(/databases/$(database)/documents/soporte_chats/$(chatId)).data.get('vendedor_uid', '') == request.auth.uid
+              && incoming().remitente_rol == 'merchant'
+            ) || (
+              isAdmin()
+              && incoming().remitente_rol == 'admin'
+            )
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    // 14. Structured Support Tickets
+    match /tickets_soporte/{ticketId} {
+      allow get, list: if isSignedIn() && (existing().owner_uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(ticketId)
+        && incoming().owner_uid == request.auth.uid
+        && incoming().asunto is string && incoming().asunto.size() >= 3 && incoming().asunto.size() <= 160
+        && incoming().estado == 'abierto'
+        && (!('ultima_interaccion_cliente_at' in incoming()) || incoming().ultima_interaccion_cliente_at == request.time)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isSignedIn()
+        && isValidId(ticketId)
+        && isNotUnderCleanupLease(existing())
+        && incoming().owner_uid == existing().owner_uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+          || incoming().ultima_interaccion_cliente_at == request.time
+        )
+        && (
+          isAdmin()
+          || (
+            existing().owner_uid == request.auth.uid
+            && incoming().estado == existing().estado
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ultimo_mensaje', 'no_leidos_admin', 'no_leidos_usuario', 'ultima_interaccion_cliente_at', 'updated_at'
+            ])
+            && (
+              !incoming().diff(existing()).affectedKeys().hasAny(['ultima_interaccion_cliente_at'])
+              || incoming().diff(existing()).affectedKeys().hasAny(['ultimo_mensaje'])
+            )
+          )
+        );
+      allow delete: if false;
+
+      match /respuestas/{replyId} {
+        allow get, list: if isSignedIn() && isValidId(ticketId) && (
+          (
+            exists(/databases/$(database)/documents/tickets_soporte/$(ticketId))
+            && get(/databases/$(database)/documents/tickets_soporte/$(ticketId)).data.owner_uid == request.auth.uid
+          )
+          || isAdmin()
+        );
+        allow create: if isSignedIn()
+          && isValidId(ticketId)
+          && isValidId(replyId)
+          && incoming().remitente_uid == request.auth.uid
+          && incoming().texto is string && incoming().texto.size() >= 1 && incoming().texto.size() <= 2100
+          && incoming().remitente_nombre is string && incoming().remitente_nombre.size() >= 1 && incoming().remitente_nombre.size() <= 120
+          && incoming().created_at == request.time
+          && exists(/databases/$(database)/documents/tickets_soporte/$(ticketId))
+          && isNotUnderCleanupLease(get(/databases/$(database)/documents/tickets_soporte/$(ticketId)).data)
+          && (
+            (
+              get(/databases/$(database)/documents/tickets_soporte/$(ticketId)).data.owner_uid == request.auth.uid
+              && incoming().remitente_rol in ['comprador', 'vendedor']
+            ) || (
+              isAdmin()
+              && incoming().remitente_rol == 'admin'
+            )
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    // 15. AI Questions Log (Buyers & Merchants + Admins)
+    match /preguntas_ia_alexpress/{questionId} {
+      allow get: if isSignedIn() && isValidId(questionId) && (
+        existing().get('user_uid', '') == request.auth.uid
+        || existing().get('vendedor_uid', '') == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().user_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(questionId)
+        && (
+          incoming().get('user_uid', '') == request.auth.uid
+          || incoming().get('vendedor_uid', '') == request.auth.uid
+        )
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isAdmin() && isValidId(questionId) && incoming().updated_at == request.time;
+      allow delete: if false;
+    }
+
+    // 16. Legacy Orders Read-Only Archive (non-breaking)
+    match /pedidos_alexpress/{orderId} {
+      allow get, list: if isSignedIn() && (existing().vendedor_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 17. Merchant Despensa/Almacén In-Store & Buyer Fiado Sales
+    match /ventas_despensa/{saleId} {
+      allow get: if isSignedIn() && isValidId(saleId) && (
+        existing().vendedor_uid == request.auth.uid
+        || existing().get('comprador_uid', '') == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().vendedor_uid == request.auth.uid
+        || existing().comprador_uid == request.auth.uid
+        || isAdmin()
+      );
+      // ALL Despensa POS & Buyer Fiado sales are created exclusively via backend Admin SDK
+      // (/api/despensa/sales and /api/orders/fiado/create). Direct client create/delete is forbidden.
+      allow create: if false;
+      // Direct client update is strictly limited to delivery tracking/evidence on delivery orders.
+      // Financial fields, pago_verificado, stock_descontado, estado, and items are backend Admin SDK exclusive.
+      allow update: if isSignedIn()
+        && isValidId(saleId)
+        && isValidDespensaSale(incoming())
+        && existing().vendedor_uid == request.auth.uid
+        && existing().get('requiere_entrega', false) == true
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().pago_verificado == existing().pago_verificado
+        && incoming().get('origen_verificacion_pago', '') == existing().get('origen_verificacion_pago', '')
+        && incoming().get('verificacion_bancaria', false) == existing().get('verificacion_bancaria', false)
+        && incoming().get('verificacion_admin', false) == existing().get('verificacion_admin', false)
+        && incoming().stock_descontado == existing().stock_descontado
+        && incoming().estado == existing().estado
+        && incoming().total_usd == existing().total_usd
+        && incoming().total_ves == existing().total_ves
+        && incoming().tasa_bcv == existing().tasa_bcv
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          (
+            incoming().entrega_estado == 'en_camino'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['entrega_estado', 'updated_at'])
+          )
+          || (
+            incoming().entrega_estado == 'entregado'
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'entrega_estado', 'evidencia_entrega_url', 'evidencia_entrega_tipo',
+              'evidencia_entrega_at', 'evidencia_entrega_notas', 'updated_at'
+            ])
+            && hasValidEmbeddedDeliveryProof(incoming())
+          )
+        );
+      allow delete: if false;
+    }
+
+    // 17b. Server-side Despensa idempotency keys (Admin SDK exclusive)
+    match /idempotencias_despensa/{idemId} {
+      allow read, write: if false;
+    }
+
+    // 18. Store <-> Buyer Direct Messaging (mensajes_tiendas)
+    // Message publication and thread creation run EXCLUSIVELY through backend Admin SDK
+    // (/api/chats/:chatId/messages) after moderation (Gemini -> local engine -> admin review).
+    // Direct client writes to mensajes or unmoderated thread previews are strictly forbidden.
+    match /mensajes_tiendas/{chatId} {
+      // Strictly participants only on client SDK; prevents bypassing audited backend inspection
+      // (parent doc holds ultimo_mensaje preview). Admin inspection uses Firebase Admin SDK on backend.
+      allow get: if isSignedIn() && isValidId(chatId) && (
+        isStoreChatParticipantId(chatId, request.auth.uid)
+        || (
+          resource != null
+          && (
+            existing().comprador_uid == request.auth.uid
+            || existing().vendedor_uid == request.auth.uid
+          )
+        )
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+      );
+      allow create: if false;
+      allow update: if isSignedIn()
+        && isValidId(chatId)
+        && isNotUnderCleanupLease(existing())
+        && isValidStoreChat(incoming(), chatId)
+        && incoming().chat_id == existing().chat_id
+        && incoming().comprador_uid == existing().comprador_uid
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().slug_tienda == existing().slug_tienda
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          (
+            existing().comprador_uid == request.auth.uid
+            && incoming().no_leidos_comprador == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly(['no_leidos_comprador', 'updated_at'])
+          )
+          || (
+            existing().vendedor_uid == request.auth.uid
+            && incoming().no_leidos_comercio == 0
+            && incoming().diff(existing()).affectedKeys().hasOnly(['no_leidos_comercio', 'updated_at'])
+          )
+        );
+      allow delete: if false;
+
+      match /mensajes/{msgId} {
+        // Strictly participants only on client SDK; admins & super admins MUST use the audited
+        // backend endpoint (/api/admin/moderation/chats/:chatId/inspect) via Firebase Admin SDK.
+        allow get, list: if isSignedIn() && isValidId(chatId) && (
+          isStoreChatParticipantId(chatId, request.auth.uid)
+          || (
+            exists(/databases/$(database)/documents/mensajes_tiendas/$(chatId))
+            && (
+              get(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.comprador_uid == request.auth.uid
+              || get(/databases/$(database)/documents/mensajes_tiendas/$(chatId)).data.vendedor_uid == request.auth.uid
+            )
+          )
+        );
+        // Strictly backend Admin SDK only: prevents bypassing moderation, infractions, and sanctions.
+        allow create, update, delete: if false;
+      }
+    }
+
+    // 18b. Held Chat Messages pending human admin review (backend Admin SDK exclusive writes)
+    match /mensajes_retenidos/{heldId} {
+      allow get: if isSignedIn() && isValidId(heldId) && (
+        isAdmin() || (resource != null && existing().remitente_uid == request.auth.uid)
+      );
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18c. Per-(user, chat) Confirmed Chat Infractions (backend Admin SDK exclusive writes)
+    match /infracciones_chat/{infId} {
+      allow get: if isSignedIn() && isValidId(infId) && (
+        isAdmin() || (resource != null && existing().usuario_uid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (existing().usuario_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 18d. Per-(user, chat) Atomic Infraction Counters (backend Admin SDK exclusive writes)
+    match /infracciones_chat_contadores/{cntId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18e. 30-Day Messaging Sanctions per offending user (backend Admin SDK exclusive writes)
+    match /sanciones_mensajeria/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18f. Chat moderation idempotency locks (100% backend Admin SDK exclusive)
+    match /idempotencias_chat/{idemId} {
+      allow read, write: if false;
+    }
+
+    // 18g. Moderation Appeals (submitted & resolved via backend Admin SDK only)
+    match /apelaciones_moderacion/{appealId} {
+      allow get: if isSignedIn() && isValidId(appealId) && (
+        isAdmin() || (resource != null && existing().usuario_uid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (existing().usuario_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 18g2. Chat Reports (submitted & resolved via backend Admin SDK only; reporter/admin read)
+    match /denuncias_chat/{reportId} {
+      allow get: if isSignedIn() && isValidId(reportId) && (
+        isAdmin() || (resource != null && existing().reportante_uid == request.auth.uid)
+      );
+      allow list: if isSignedIn() && (existing().reportante_uid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    // 18g3. Immutable Messaging Restriction History (backend Admin SDK exclusive writes; admin read)
+    match /sanciones_mensajeria_historial/{histId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18h. Unified Adaptive Local AI Knowledge Base (100% backend Admin SDK writes; admin read-only)
+    match /ia_conocimiento_ejemplos/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_reglas_aprendidas/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_evaluaciones_log/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_conocimiento_versiones/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /ia_ayuda_revisiones/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 18i. Inactive Chat Cleanup Logs, Tombstones & Lock (100% backend Admin SDK)
+    match /limpieza_chats_ejecuciones/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /limpieza_chats_registro/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /limpieza_archivos_pendientes/{docId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /limpieza_automatica_ejecuciones/{runId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /sistema_mantenimiento/{docId} {
+      allow read, write: if false;
+    }
+
+    // 19. Mandatory Delivery Evidence Proofs (Sellers -> Admin Console)
+    match /evidencias_entrega/{proofId} {
+      allow get: if isSignedIn() && isValidId(proofId) && (
+        existing().vendedor_uid == request.auth.uid
+        || existing().get('comprador_uid', '') == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().vendedor_uid == request.auth.uid
+        || existing().comprador_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(proofId)
+        && isValidDeliveryProof(incoming())
+        && incoming().vendedor_uid == request.auth.uid
+        && (incoming().tipo_origen != 'subpedido' || (
+          incoming().autorizacion_receptor_verificada == true
+          && incoming().receptor_nombre is string
+          && incoming().receptor_nombre.size() >= 2
+          && exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id))
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.vendedor_uid == request.auth.uid
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.estado == 'Entregado'
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_verified', false) == true
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_name', '') == incoming().receptor_nombre
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_relationship', '') == incoming().receptor_parentesco
+        ))
+        && incoming().revisada_admin == false
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isAdmin()
+        && isValidId(proofId)
+        && isValidDeliveryProof(incoming())
+        && incoming().vendedor_uid == existing().vendedor_uid
+        && incoming().referencia_id == existing().referencia_id
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'revisada_admin', 'revisada_por_uid', 'revisada_por_nombre', 'revisada_at', 'updated_at'
+        ]);
+      allow delete: if false;
+    }
+
+    // 20. Per-User 6-Digit App Security PIN Vault (owner-only salted PBKDF2 hash)
+    match /seguridad_pin_usuarios/{uid} {
+      allow get: if isOwner(uid) && isValidId(uid);
+      allow list: if false;
+      allow create: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserPinDoc(incoming(), uid)
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isOwner(uid)
+        && isValidId(uid)
+        && isValidUserPinDoc(incoming(), uid)
+        && incoming().uid == existing().uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time;
+      allow delete: if false;
+    }
+
+    // 21. Forgot PIN Recovery Chats & Dual 4-Digit Verification Codes (Users <-> Admins)
+    match /seguridad_pin_recuperacion/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        existing().owner_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().owner_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(requestId)
+        && isValidPinRecoveryRequest(incoming())
+        && incoming().owner_uid == request.auth.uid
+        && incoming().estado == 'abierto'
+        && incoming().codigos_configurados == false
+        && !('codigo_salt' in incoming())
+        && !('codigo_numero_hash' in incoming())
+        && !('codigo_correo_hash' in incoming())
+        && incoming().created_at == request.time
+        && incoming().updated_at == request.time;
+      allow update: if isSignedIn()
+        && isValidId(requestId)
+        && isValidPinRecoveryRequest(incoming())
+        && incoming().owner_uid == existing().owner_uid
+        && incoming().created_at == existing().created_at
+        && incoming().updated_at == request.time
+        && (
+          (
+            existing().owner_uid == request.auth.uid
+            && existing().codigos_configurados == true
+            && existing().estado == 'codigos_enviados'
+            && incoming().estado == 'verificado_cerrado'
+            && incoming().codigos_configurados == existing().codigos_configurados
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'verificado_at', 'cerrado_at', 'ultimo_mensaje', 'updated_at'
+            ])
+          ) || (
+            existing().owner_uid == request.auth.uid
+            && existing().estado in ['abierto', 'en_chat', 'codigos_enviados']
+            && incoming().estado == existing().estado
+            && incoming().codigos_configurados == existing().codigos_configurados
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'owner_telefono', 'ultimo_mensaje', 'updated_at'
+            ])
+          ) || (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'estado', 'codigos_configurados', 'codigo_salt', 'codigo_numero_hash',
+              'codigo_correo_hash', 'codigos_configurados_por_uid',
+              'codigos_configurados_por_nombre', 'codigos_configurados_at',
+              'cerrado_at', 'ultimo_mensaje', 'updated_at'
+            ])
+          )
+        );
+      allow delete: if false;
+
+      match /mensajes/{msgId} {
+        allow get, list: if isSignedIn() && isValidId(requestId) && (
+          (
+            exists(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId))
+            && get(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId)).data.owner_uid == request.auth.uid
+          )
+          || isAdmin()
+        );
+        // System messages (remitente_rol == 'system') are strictly backend Admin SDK exclusive.
+        allow create: if isSignedIn()
+          && isValidId(requestId)
+          && isValidId(msgId)
+          && isValidPinRecoveryMessage(incoming(), requestId)
+          && incoming().remitente_uid == request.auth.uid
+          && incoming().created_at == request.time
+          && exists(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId))
+          && incoming().owner_uid == get(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId)).data.owner_uid
+          && (
+            (
+              get(/databases/$(database)/documents/seguridad_pin_recuperacion/$(requestId)).data.owner_uid == request.auth.uid
+              && incoming().remitente_rol == 'usuario'
+            ) || (
+              isAdmin()
+              && incoming().remitente_rol == 'admin'
+            )
+          );
+        allow update, delete: if false;
+      }
+    }
+
+    // 18. Buyer Favorites (no PII)
+    match /favoritos_compradores/{favId} {
+      allow get: if isSignedIn() && isValidId(favId) && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || existing().vendedor_uid == request.auth.uid
+        || isAdmin()
+      );
+      allow create: if isSignedIn()
+        && isValidId(favId)
+        && incoming().keys().hasAll([
+          'comprador_uid', 'tipo', 'target_id', 'vendedor_uid', 'target_nombre', 'created_at'
+        ])
+        && incoming().keys().hasOnly([
+          'comprador_uid', 'tipo', 'target_id', 'vendedor_uid', 'target_nombre', 'target_slug', 'imagen_url', 'created_at'
+        ])
+        && incoming().comprador_uid == request.auth.uid
+        && incoming().tipo in ['producto', 'tienda']
+        && isValidId(incoming().target_id)
+        && isValidId(incoming().vendedor_uid)
+        && incoming().target_nombre is string && incoming().target_nombre.size() >= 1 && incoming().target_nombre.size() <= 140
+        && incoming().created_at == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(favId) && (existing().comprador_uid == request.auth.uid || isAdmin());
+    }
+
+    // (Legacy raffle collections removed from rules; default deny protects historical data without deletion.)
+
+    // 19b. Fiscal drafts & documents (written exclusively by backend Admin SDK; immutable once issued)
+    match /documentos_fiscales/{docId} {
+      allow get: if isSignedIn() && isValidId(docId) && (
+        existing().comprador_uid == request.auth.uid
+        || (existing().emisor_tipo == 'comercio' && existing().emisor_uid == request.auth.uid)
+        || isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        existing().comprador_uid == request.auth.uid
+        || (existing().emisor_tipo == 'comercio' && existing().emisor_uid == request.auth.uid)
+        || isAdmin()
+      );
+      allow create, update, delete: if false;
+    }
+
+    // 19c. RIF fiscal review audit log (append-only via backend Admin SDK; admin read-only)
+    match /auditoria_fiscal_rif/{auditId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 19d. Global HMAC-keyed unique identity registry (100% backend Admin SDK exclusive)
+    match /identidades_registradas/{identityId} {
+      allow read, write: if false;
+    }
+
+    // 19e. Shared Cloudflare Turnstile anti-replay store (100% backend Admin SDK exclusive)
+    match /turnstile_tokens_usados/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    // 19f. Identity release audit log (append-only via backend Admin SDK; admin read-only)
+    match /auditoria_identidades/{auditId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    // 20. Blocked IPs (Strictly Zero PII — point get allowed so client checks block state immediately)
+    match /seguridad_ips_bloqueadas/{ipId} {
+      allow get: if isValidId(ipId);
+      allow list: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(ipId)
+        && incoming().keys().hasAll(['ip_key', 'ip_mask', 'activo', 'motivo', 'created_at', 'updated_at'])
+        && incoming().keys().hasOnly([
+          'ip_key', 'ip_mask', 'activo', 'motivo',
+          'bloqueado_por_uid', 'bloqueado_por_nombre',
+          'desbloqueado_por_nombre', 'desbloqueado_at',
+          'created_at', 'updated_at'
+        ])
+        && incoming().ip_key == ipId
+        && incoming().ip_mask is string && incoming().ip_mask.size() >= 3 && incoming().ip_mask.size() <= 80
+        && incoming().activo is bool
+        && incoming().motivo is string && incoming().motivo.size() >= 3 && incoming().motivo.size() <= 350
+        && incoming().updated_at == request.time;
+      allow delete: if isAdmin() && isValidId(ipId);
+    }
+
+    // Per-buyer rejected-payment counters are maintained only by backend transactions.
+    match /contadores_antifraude/{uid} {
+      allow read, write: if false;
+    }
+
+    // 21. Antifraud Security Alerts (admin read-only; every write is backend-only via Firebase Admin SDK)
+    match /alertas_antifraude/{alertId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+  }
+}
+)))
+        && (!('ai_evidence_type' in data) || data.ai_evidence_type in ['image', 'video_frame'])
+        && (!('ai_requires_human_review' in data) || data.ai_requires_human_review == true)
+        && (!('ai_final_decision_allowed' in data) || data.ai_final_decision_allowed == false)
+        && (!('ai_money_release_allowed' in data) || data.ai_money_release_allowed == false)
+        && data.direccion_entrega is string && data.direccion_entrega.size() >= 3 && data.direccion_entrega.size() <= 300
         && data.evidencia_url is string && data.evidencia_url.size() >= 5 && data.evidencia_url.size() <= 500000
         && data.evidencia_tipo in ['image', 'video']
         && (!('notas' in data) || (data.notas is string && data.notas.size() <= 400))
