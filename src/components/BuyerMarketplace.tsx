@@ -117,6 +117,7 @@ import type {
   VerifiedReview,
 } from '../types';
 import { AccountSecurityPanel } from './AccountSecurityPanel';
+import { BuyerFamilyRecipientsPanel } from './BuyerFamilyRecipientsPanel';
 import { BuyerInvoicesPanel } from './FiscalPanels';
 import { loadPublicPaymentMethods, type PaymentMethodsConfig } from './PaymentSettingsPanel';
 import { QuantityAddModal } from './QuantityAddModal';
@@ -4962,6 +4963,8 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                     : 'Guardar cambios'}
               </button>
             </form>
+
+            {!isGuest && <BuyerFamilyRecipientsPanel buyer={buyer} />}
 
             {!isGuest && <AccountSecurityPanel roleLabel="comprador" />}
 
