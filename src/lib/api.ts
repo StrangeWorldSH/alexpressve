@@ -3372,6 +3372,7 @@ export async function submitMerchantVerificationToAdmin(payload: {
   faceFrames: string[];
   instructions: string[];
   videoDurationSec: number;
+  documentAiConsentAccepted?: boolean;
 }): Promise<{
   result: IdentityVerificationResult;
   merchant?: MerchantAccount;
@@ -3395,7 +3396,7 @@ export async function submitMerchantVerificationToAdmin(payload: {
   // Gemini performs document-only checks. Any uncertainty remains pending for a human administrator.
   const aiReviewSummaries: string[] = [];
   let aiUnavailable = false;
-  const documentsToAssess = payload.merchant.docType === 'RIF'
+  const documentsToAssess = payload.documentAiConsentAccepted === true && payload.merchant.docType === 'RIF'
     ? [
         {
           documentType: 'CEDULA',
@@ -3406,11 +3407,11 @@ export async function submitMerchantVerificationToAdmin(payload: {
           ? [{ documentType: 'RIF', documentImage: payload.rifImage, declaredNumber: payload.merchant.docNumber }]
           : []),
       ]
-    : [{
+    : payload.documentAiConsentAccepted === true ? [{
         documentType: 'CEDULA',
         documentImage: payload.cedulaImage,
         declaredNumber: payload.merchant.docNumber,
-      }];
+      }] : [];
   for (const item of documentsToAssess) {
     try {
       const aiResult = await apiFetch<{
@@ -3443,12 +3444,14 @@ export async function submitMerchantVerificationToAdmin(payload: {
   }
   const reviewSummary = aiReviewSummaries.length
     ? aiReviewSummaries.join(' · ').slice(0, 500)
-    : 'Documentos recibidos; la evaluación automática no produjo una conclusión y el expediente requiere revisión humana.';
+    : payload.documentAiConsentAccepted === true
+      ? 'Documentos recibidos; la evaluación automática no produjo una conclusión y el expediente requiere revisión humana.'
+      : 'El usuario no autorizó el análisis documental con IA. Expediente enviado a revisión manual.';
 
   const result: IdentityVerificationResult = {
     verified: false,
     requiresHumanReview: true,
-    provider: aiUnavailable ? 'human_admin_review' : 'gemini_document_review',
+    provider: payload.documentAiConsentAccepted !== true || aiUnavailable ? 'human_admin_review' : 'gemini_document_review',
     aiUnavailable,
     cedulaOk: hasCedula,
     rifOk: hasRif,
@@ -3486,7 +3489,9 @@ export async function submitMerchantVerificationToAdmin(payload: {
       estado: 'pending_review',
       proveedor: result.provider || 'human_admin_review',
       ai_precheck_aprobado: false,
-      ai_precheck_estado: aiUnavailable ? 'inconclusive' : 'pending_human_review',
+      ai_precheck_estado: payload.documentAiConsentAccepted !== true ? 'not_consented' : aiUnavailable ? 'inconclusive' : 'pending_human_review',
+      ai_document_consent: payload.documentAiConsentAccepted === true,
+      ai_document_consent_at: payload.documentAiConsentAccepted === true ? serverTimestamp() : null,
       precheck_resumen: reviewSummary,
       precheck_checklist: {
         cedulaOk: Boolean(result.cedulaOk),
