@@ -4018,7 +4018,7 @@ async function createApp() {
       ? body.catalogContext as Record<string, unknown>
       : {};
     const cleanCatalogText = (value: unknown, maxLength: number) =>
-      typeof value === 'string' ? value.replace(/[\\u0000-\\u001f\\u007f]/g, '').trim().slice(0, maxLength) : '';
+      typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxLength) : '';
     const catalogContext = {
       categories: Array.isArray(rawCatalog.categories)
         ? rawCatalog.categories.slice(0, 12).map((value) => cleanCatalogText(value, 60)).filter(Boolean)
