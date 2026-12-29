@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildPaymentProofAiPrompt, normalizePaymentProofAiOutput } from '../server/paymentProofAi.ts';
+import { buildPaymentProofAiPrompt, inspectPaymentImageMetadata, normalizePaymentProofAiOutput } from '../server/paymentProofAi.ts';
 
 const input = {
   paymentMethod: 'pago_movil' as const,
@@ -56,4 +56,25 @@ test('malformed and unreadable outputs fail closed', () => {
   assert.equal(result.assessment.status, 'pending_human_review');
   assert.equal(result.assessment.finalDecisionAllowed, false);
   assert.equal(result.proofReadable, false);
+});
+
+test('reference and amount comparisons are independently enforced', () => {
+  const result = normalizePaymentProofAiOutput({
+    status: 'clear', confidence: 0.99, flags: [], details: [],
+    summary: 'La IA afirma que coincide.',
+    proofReadable: true, extractedReference: '87654321',
+    extractedBank: 'Banco de Venezuela', extractedAmount: 2700,
+    referenceMatches: true, bankMatches: true, amountMatches: true,
+  }, input);
+  assert.equal(result.referenceMatches, false);
+  assert.equal(result.amountMatches, false);
+  assert.equal(result.assessment.status, 'pending_human_review');
+});
+
+test('metadata software signatures are review hints, not a fraud verdict', () => {
+  const bytes = Buffer.from('Exif\\0\\0Software\\0Adobe Photoshop', 'latin1').toString('base64');
+  const result = inspectPaymentImageMetadata(bytes, 'image/jpeg');
+  assert.equal(result.metadataPresent, true);
+  assert.ok(result.software.includes('Adobe Photoshop'));
+  assert.ok(result.flags.includes('metadata_editor_or_generator_signature'));
 });
