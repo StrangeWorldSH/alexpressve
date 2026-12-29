@@ -4524,13 +4524,17 @@ export function registerPhase2SecurityRoutes(deps: {
           if (!existing.some((item) => item.id === id)) throw Object.assign(new Error('No se encontró el familiar.'), { status: 404 });
           next = existing.map((item) => item.id === id ? { ...item, active: false, nombre: '', parentesco: '', telefono: '', authorization_status: 'revoked', revoked_at: now, personal_data_erased_at: now } : item);
         } else {
+          const activeRecipients = existing.filter((item) => item.active !== false);
+          if (activeRecipients.length >= 20) {
+            throw Object.assign(new Error('Alcanzaste el máximo de 20 familiares activos. Revoca uno antes de agregar otro.'), { status: 409 });
+          }
           changedId = crypto.randomUUID();
-          next = [...existing.filter((item) => item.active !== false), {
+          next = [...activeRecipients, {
             id: changedId, nombre: name, parentesco: relationship, telefono: phone,
             active: true, authorization_status: 'declared_unverified',
             consentimiento_declarado: true, consentimiento_fecha: now,
             created_at: now, updated_at: now,
-          }].slice(-20);
+          }];
         }
         tx.update(buyerRef, { family_recipients: next, updated_at: FieldValue.serverTimestamp() });
         writeServerAudit(tx, db, {
