@@ -29,7 +29,7 @@ import type { DeliveryProofPayload } from '../types';
 interface DeliveryProofModalProps {
   open: boolean;
   merchantUid: string;
-  subOrderId: string;
+  subOrderId?: string;
   orderLabel: string;
   customerName: string;
   deliveryAddress: string;
@@ -126,6 +126,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
   if (!open) return null;
 
   const handleVerifyAuthorization = async () => {
+    if (!subOrderId) return;
     if (!/^\d{6}$/.test(authorizationCode.trim())) {
       setError('Ingresa el código de recepción de seis dígitos.');
       return;
@@ -221,7 +222,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!verifiedRecipient) {
+    if (subOrderId && !verifiedRecipient) {
       setError('Primero debes verificar el código de autorización del comprador.');
       return;
     }
@@ -245,9 +246,11 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
         url: uploaded.url,
         mediaType: uploaded.mediaType,
         notes: notes.trim() || undefined,
-        recipientName: verifiedRecipient.recipientName,
-        recipientRelationship: verifiedRecipient.relationship,
-        recipientAuthorizationVerified: true,
+        ...(verifiedRecipient ? {
+          recipientName: verifiedRecipient.recipientName,
+          recipientRelationship: verifiedRecipient.relationship,
+          recipientAuthorizationVerified: true,
+        } : {}),
       });
       stopCamera();
       clearSelection();
@@ -298,7 +301,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
         </header>
 
         <div className="p-5 space-y-4 overflow-y-auto text-xs text-slate-700">
-          {verifiedRecipient ? (
+          {subOrderId && (verifiedRecipient ? (
             <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 flex items-start gap-2">
               <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
               <div><div className="font-extrabold">Código verificado</div><div>Recibe: {verifiedRecipient.recipientName} · {verifiedRecipient.relationship}. El código ya fue consumido y no puede reutilizarse.</div></div>
@@ -325,7 +328,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
                 </button>
               </div>
             </div>
-          )}
+          ))}
           <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 space-y-1">
             <p className="font-extrabold text-amber-950 flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
@@ -517,7 +520,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={submitting || !hasEvidence || !confirmedTerms || !verifiedRecipient}
+            disabled={submitting || !hasEvidence || !confirmedTerms || (Boolean(subOrderId) && !verifiedRecipient)}
             className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-2 cursor-pointer disabled:opacity-45"
           >
             {submitting ? (
