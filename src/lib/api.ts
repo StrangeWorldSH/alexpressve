@@ -5696,6 +5696,7 @@ export async function updateSubOrderFulfillment(
     }
 
     if (nextStatus === 'Entregado') {
+      if (!aiPrecheck) throw new Error('Falta el preanálisis de evidencia de entrega.');
       const buyerNameSafe = (subOrder.buyerName || '').trim().slice(0, 120);
       const storeNameSafe = (subOrder.storeName || '').trim().slice(0, 120);
       const addressSafe = (subOrder.deliveryAddress || '').trim().slice(0, 300);
