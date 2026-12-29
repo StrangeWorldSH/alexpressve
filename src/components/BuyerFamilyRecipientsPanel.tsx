@@ -14,10 +14,11 @@ export function BuyerFamilyRecipientsPanel({ buyer }: { buyer: BuyerAccount }) {
   const save = async (event: React.FormEvent) => {
     event.preventDefault();
     setMessage('');
+    if (!consent) { setMessage('Necesitas confirmar el consentimiento declarado antes de continuar.'); return; }
     setBusy(true);
     try {
       const updated = await manageBuyerFamilyRecipient({
-        operation: 'save', name, relationship, phone, consentAccepted: consent,
+        operation: 'save', name, relationship, phone, consentAccepted: true,
       });
       setRecipients(updated);
       setName(''); setRelationship(''); setPhone(''); setConsent(false);
