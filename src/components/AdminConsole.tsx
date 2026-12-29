@@ -173,7 +173,6 @@ import { AdminFiscalPanel } from './FiscalPanels';
 import { AdminAutoCleanupPanel } from './AdminAutoCleanupPanel';
 import { AdminPlatformRifPanel } from './AdminPlatformRifPanel';
 import { LocalAiConsolePanel } from './LocalAiConsolePanel';
-import { AdminTrailerGeneratorPanel } from './AdminTrailerGeneratorPanel';
 import { PaymentSettingsPanel } from './PaymentSettingsPanel';
 import { VerificationBadge } from './VerificationBadge';
 
@@ -208,7 +207,6 @@ type AdminSection =
   | 'antifraude'
   | 'ia_logs'
   | 'ia_local'
-  | 'trailer'
   | 'notificaciones'
   | 'pin'
   | 'fiscal'
@@ -753,7 +751,6 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'antifraude', label: '12b. Antifraude e IPs', icon: <ShieldAlert className="w-4 h-4 shrink-0" />, badge: unresolvedAlertsCount + activeBlockedIpsCount },
     { id: 'ia_logs', label: '13. Consultas Ayuda IA', icon: <Bot className="w-4 h-4 shrink-0" /> },
     { id: 'ia_local', label: '14. IA Local', icon: <Cpu className="w-4 h-4 shrink-0" /> },
-    { id: 'trailer', label: 'Generar tráiler', icon: <Video className="w-4 h-4 shrink-0" /> },
     { id: 'notificaciones', label: '15. Notificaciones', icon: <Bell className="w-4 h-4 shrink-0" /> },
     { id: 'pin', label: '16. PIN', icon: <KeyRound className="w-4 h-4 shrink-0" />, badge: pendingPinRecoveriesCount },
     { id: 'fiscal', label: '16b. Gestión fiscal', icon: <FileText className="w-4 h-4 shrink-0" /> },
@@ -3847,9 +3844,6 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
 
           {/* 14. IA LOCAL (CONSOLA DIRECTA CON CAMPO DE TEXTO) */}
           {section === 'ia_local' && <LocalAiConsolePanel onNotify={showToast} />}
-
-          {/* 15. GENERADOR VISUAL DE TRÁILER */}
-          {section === 'trailer' && <AdminTrailerGeneratorPanel products={products.filter((product) => product.available && product.adminApproved === true && !product.moderatedBlocked).slice(0, 24)} categories={categories.filter((category) => category.active).slice(0, 12)} stores={merchants.filter((merchant) => merchant.verified && !merchant.suspended).slice(0, 8).map((merchant) => ({ id: merchant.id, storeName: merchant.storeName, logoUrl: merchant.logoUrl, description: merchant.description }))} />}
 
           {/* 16. NOTIFICACIONES Y BANNER GLOBAL */}
           {section === 'notificaciones' && (
