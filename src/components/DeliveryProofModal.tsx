@@ -314,6 +314,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
 
     setSubmitting(true);
     setError(null);
+    setDeliveryAiResult(null);
     try {
       let aiPrecheck: Awaited<ReturnType<typeof assessMerchantDeliveryProof>> | undefined;
       if (subOrderId) {
