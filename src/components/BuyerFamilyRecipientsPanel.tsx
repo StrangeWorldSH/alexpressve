@@ -17,7 +17,7 @@ export function BuyerFamilyRecipientsPanel({ buyer }: { buyer: BuyerAccount }) {
     setBusy(true);
     try {
       const updated = await manageBuyerFamilyRecipient({
-        operation: 'save', name, relationship, phone, consentAccepted: true,
+        operation: 'save', name, relationship, phone, consentAccepted: consent,
       });
       setRecipients(updated);
       setName(''); setRelationship(''); setPhone(''); setConsent(false);
