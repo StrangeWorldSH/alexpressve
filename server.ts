@@ -4014,6 +4014,36 @@ async function createApp() {
       includeCaptions: body.includeCaptions !== false,
       includeEffects: body.includeEffects !== false,
     };
+    const rawCatalog = body.catalogContext && typeof body.catalogContext === 'object' && !Array.isArray(body.catalogContext)
+      ? body.catalogContext as Record<string, unknown>
+      : {};
+    const cleanCatalogText = (value: unknown, maxLength: number) =>
+      typeof value === 'string' ? value.replace(/[\\u0000-\\u001f\\u007f]/g, '').trim().slice(0, maxLength) : '';
+    const catalogContext = {
+      categories: Array.isArray(rawCatalog.categories)
+        ? rawCatalog.categories.slice(0, 12).map((value) => cleanCatalogText(value, 60)).filter(Boolean)
+        : [],
+      stores: Array.isArray(rawCatalog.stores)
+        ? rawCatalog.stores.slice(0, 8).map((entry) => {
+            const item = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry as Record<string, unknown> : {};
+            return { name: cleanCatalogText(item.name, 80), description: cleanCatalogText(item.description, 180) };
+          }).filter((item) => item.name)
+        : [],
+      products: Array.isArray(rawCatalog.products)
+        ? rawCatalog.products.slice(0, 18).map((entry) => {
+            const item = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry as Record<string, unknown> : {};
+            const price = typeof item.price === 'number' && Number.isFinite(item.price) && item.price >= 0 ? Math.round(item.price * 100) / 100 : null;
+            return {
+              name: cleanCatalogText(item.name, 100),
+              category: cleanCatalogText(item.category, 60),
+              store: cleanCatalogText(item.store, 80),
+              price,
+              currency: item.currency === 'VES' ? 'VES' : item.currency === 'USD' ? 'USD' : null,
+              isOffer: item.isOffer === true,
+            };
+          }).filter((item) => item.name)
+        : [],
+    };
 
     try {
       const rawPlan = await callGeminiChat({
@@ -4025,6 +4055,7 @@ async function createApp() {
           includeText: directorRequest.includeText,
           includeCaptions: directorRequest.includeCaptions,
           includeEffects: directorRequest.includeEffects,
+          catalogContext,
         }),
         jsonMode: true,
         timeoutMs: 25_000,
