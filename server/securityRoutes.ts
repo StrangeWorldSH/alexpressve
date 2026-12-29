@@ -4534,7 +4534,7 @@ export function registerPhase2SecurityRoutes(deps: {
         }
         tx.update(buyerRef, { family_recipients: next, updated_at: FieldValue.serverTimestamp() });
         writeServerAudit(tx, db, {
-          actorUid: uid, actorName: String(raw.nombre_completo || raw.nombre || 'Comprador'),
+          actorUid: uid, actorName: 'Comprador',
           actorRole: 'comprador', action: operation === 'revoke' ? 'BUYER_FAMILY_RECIPIENT_REVOKED' : 'BUYER_FAMILY_RECIPIENT_ADDED',
           targetType: 'comprador_familiar', targetId: changedId,
           details: operation === 'revoke' ? 'El comprador revocó un receptor familiar.' : 'El comprador registró un receptor familiar; identidad y consentimiento aún no verificados.',
@@ -4607,7 +4607,7 @@ export function registerPhase2SecurityRoutes(deps: {
           updated_at: FieldValue.serverTimestamp(),
         }, { merge: true });
         writeServerAudit(tx, db, {
-          actorUid: uid, actorName: String(buyer.nombre_completo || buyer.nombre || 'Comprador'),
+          actorUid: uid, actorName: 'Comprador',
           actorRole: 'comprador', action: 'DELIVERY_AUTHORIZATION_ISSUED',
           targetType: 'subpedido', targetId: subOrderId,
           details: 'Código de un solo uso emitido para autorizar la recepción de este pedido. No se registra el código en auditoría.',
