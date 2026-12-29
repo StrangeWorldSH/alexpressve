@@ -68,6 +68,7 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
   const [videoDurationSec, setVideoDurationSec] = useState(0);
 
   const [verifying, setVerifying] = useState(false);
+  const [documentAiConsent, setDocumentAiConsent] = useState(false);
   const [verifyError, setVerifyError] = useState<string | null>(null);
   const [submittedNotice, setSubmittedNotice] = useState<string | null>(null);
   const [aiResult, setAiResult] = useState<IdentityVerificationResult | null>(null);
@@ -352,6 +353,7 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
         faceFrames,
         instructions,
         videoDurationSec,
+        documentAiConsentAccepted: documentAiConsent,
       });
 
       setAiResult(result);
@@ -767,9 +769,20 @@ export const IdentityVerificationPanel: React.FC<IdentityVerificationPanelProps>
           </div>
         )}
 
+        <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={documentAiConsent}
+            onChange={(e) => setDocumentAiConsent(e.target.checked)}
+            className="mt-0.5 w-4 h-4 accent-amber-500 shrink-0"
+          />
+          <span>
+            Autorizo que las imágenes de mi Cédula y RIF sean analizadas por Gemini para revisar legibilidad y coherencia de los datos. Entiendo que es una evaluación preliminar, que no consulta ni certifica el SENIAT, que no realiza reconocimiento facial y que cualquier alerta o incertidumbre pasa a revisión humana. Si no acepto, mi expediente seguirá por revisión manual.
+          </span>
+        </label>
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <p className="text-xs text-slate-600 max-w-xl">
-            Tu comprobante RIF, Cédula y video facial se enviarán directamente a la Consola de Administración para aprobación oficial.
+            Tu Cédula, RIF y video se enviarán a Administración. Gemini solo realizará una revisión documental preliminar si autorizas su uso.
           </p>
           <button
             type="button"
