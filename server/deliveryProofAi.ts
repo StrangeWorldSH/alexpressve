@@ -74,14 +74,14 @@ export function normalizeDeliveryProofAiOutput(
   if (input.evidenceType === 'video_frame') {
     details.push('La IA solo revisó un fotograma; Administración debe revisar el video completo.');
   }
-  const safeClear = assessment.status === 'clear' && evidenceReadable && Boolean(visibleSceneSummary) && input.evidenceType === 'image';
+  const safeClear = assessment.status === 'clear' && assessment.confidence >= 0.85 && evidenceReadable && Boolean(visibleSceneSummary) && input.evidenceType === 'image';
   const status = safeClear ? 'clear' : 'pending_human_review';
   const summary = safeClear
     ? 'La imagen parece técnicamente legible y no mostró anomalías visuales claras. Esto no confirma la entrega; requiere revisión humana.'
     : cleanText(assessment.summary, 400) || 'La evidencia requiere revisión humana por legibilidad, limitaciones o señales que deben comprobarse.';
   const normalized = normalizeVerificationAiAssessment({
     status,
-    confidence: safeClear ? Math.min(assessment.confidence, 0.84) : Math.min(assessment.confidence, 0.84),
+    confidence: safeClear ? assessment.confidence : Math.min(assessment.confidence, 0.84),
     flags,
     details,
     summary,
