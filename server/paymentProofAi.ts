@@ -58,9 +58,21 @@ export function normalizePaymentProofAiOutput(
     ? value.extractedAmount : null;
   const extractedDate = clean(value.extractedDate, 80) || null;
   const proofReadable = value.proofReadable === true;
-  const referenceMatches = typeof value.referenceMatches === 'boolean' ? value.referenceMatches : null;
-  const bankMatches = typeof value.bankMatches === 'boolean' ? value.bankMatches : null;
-  const amountMatches = typeof value.amountMatches === 'boolean' ? value.amountMatches : null;
+  const norm = (v: string) => v.toLocaleLowerCase('en').replace(/[^a-z0-9]/g, '');
+  const declaredRef = norm(input.declaredReference);
+  const extractedRef = extractedReference ? norm(extractedReference) : '';
+  const calculatedReferenceMatch = declaredRef && extractedRef ? declaredRef === extractedRef : null;
+  const declaredBank = norm(input.declaredBank);
+  const extractedBankNorm = extractedBank ? norm(extractedBank) : '';
+  const calculatedBankMatch = declaredBank && extractedBankNorm
+    ? declaredBank === extractedBankNorm || declaredBank.includes(extractedBankNorm) || extractedBankNorm.includes(declaredBank)
+    : null;
+  const calculatedAmountMatch = Number.isFinite(input.declaredAmount) && input.declaredAmount! > 0 && extractedAmount !== null
+    ? Math.abs(input.declaredAmount! - extractedAmount) <= Math.max(1, input.declaredAmount! * 0.01)
+    : null;
+  const referenceMatches = value.referenceMatches === false || calculatedReferenceMatch === false ? false : calculatedReferenceMatch;
+  const bankMatches = value.bankMatches === false || calculatedBankMatch === false ? false : calculatedBankMatch;
+  const amountMatches = value.amountMatches === false || calculatedAmountMatch === false ? false : calculatedAmountMatch;
   const assessment = normalizeVerificationAiAssessment({
     status: value.status,
     confidence: value.confidence,
