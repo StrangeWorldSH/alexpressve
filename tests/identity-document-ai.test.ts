@@ -62,7 +62,7 @@ test('unreadable document does not become an automated rejection', () => {
   assert.equal(result.assessment.requiresHumanReview, true);
 });
 
-test('does not infer mismatch when model cannot compare a field', () => {
+test('incomplete field comparison requires human review instead of a clean result', () => {
   const result = normalizeIdentityDocumentAiOutput({
     status: 'clear',
     confidence: 0.95,
@@ -80,5 +80,27 @@ test('does not infer mismatch when model cannot compare a field', () => {
     declaredNumber: 'V-12345678',
   });
   assert.equal(result.numberMatches, null);
+  assert.equal(result.assessment.status, 'pending_human_review');
+});
+
+test('a clear result requires legibility and explicit matching document fields', () => {
+  const result = normalizeIdentityDocumentAiOutput({
+    status: 'clear',
+    confidence: 0.97,
+    flags: [],
+    details: [],
+    summary: 'Documento legible y campos comparables coincidentes.',
+    documentReadable: true,
+    extractedNumber: 'V-12345678',
+    extractedName: 'Nombre de Prueba',
+    numberMatches: true,
+    nameMatches: true,
+  }, {
+    domain: 'identity',
+    documentType: 'CEDULA',
+    declaredNumber: 'V-12345678',
+    declaredFullName: 'Nombre de Prueba',
+  });
   assert.equal(result.assessment.status, 'clear');
+  assert.equal(result.assessment.finalDecisionAllowed, false);
 });
