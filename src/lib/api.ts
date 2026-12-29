@@ -6100,7 +6100,7 @@ export function subscribeAccountingRecords(
 
 export async function adminVerifyMasterPayment(
   purchase: MasterPurchase,
-  linkedSubOrders: SubOrder[],
+  _linkedSubOrders: SubOrder[],
   approve: boolean,
   reason: string,
   _admin: { uid: string; name: string },
@@ -6120,31 +6120,9 @@ export async function adminVerifyMasterPayment(
     }),
   });
 
-  await sendNotification({
-    targetUid: purchase.buyerUid,
-    targetRole: 'comprador',
-    eventKey: 'pago_verificado_rechazado',
-    title: approve ? 'Pago aprobado por AlExpressVE' : 'Comprobante rechazado',
-    body: approve
-      ? `Tu pago Ref. ${purchase.paymentReference} fue validado. Las tiendas ya recibieron tus subpedidos.`
-      : `Tu comprobante fue rechazado: ${reason || 'Verifica la referencia e intenta de nuevo.'}`,
-    linkModule: 'compradores',
-    referenceId: purchase.id,
-  });
-
-  if (approve) {
-    for (const so of linkedSubOrders) {
-      await sendNotification({
-        targetUid: so.merchantId,
-        targetRole: 'vendedor',
-        eventKey: 'pedido_confirmado',
-        title: 'Nuevo subpedido pagado',
-        body: `AlExpressVE aprobó un pago para tu tienda ($${so.totalChargeUsd.toFixed(2)}). Ingresa al panel para aceptarlo y prepararlo.`,
-        linkModule: 'comercios',
-        referenceId: so.id,
-      });
-    }
-  } else if (reviewResult.antifraudAlertId) {
+  // Buyer and seller notifications are written atomically by the trusted backend
+  // in the same Firestore transaction as the payment decision.
+  if (!approve && reviewResult.antifraudAlertId) {
     void notifyAdminsBroadcast({
       eventKey: 'alerta_antifraude',
       title: 'Alerta antifraude: comprobantes rechazados',
