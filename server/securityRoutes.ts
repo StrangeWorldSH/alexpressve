@@ -38,6 +38,84 @@ function httpError(message: string, status: number): HttpStatusError {
   return Object.assign(new Error(message), { status });
 }
 
+/**
+ * Revoking a family recipient also invalidates every unused delivery code
+ * already issued to that recipient. The caller supplies refs discovered by
+ * a server-side query; all documents are re-read inside this transaction.
+ */
+export async function executeRevokeBuyerFamilyRecipientTransaction(
+  db: Firestore,
+  params: {
+    buyerUid: string;
+    recipientId: string;
+    pendingAuthorizationRefs: DocumentReference[];
+  },
+) {
+  const buyerRef = db.collection('compradores_alexpress').doc(params.buyerUid);
+  return db.runTransaction(async (tx) => {
+    const [buyerSnap, ...authorizationSnaps] = await Promise.all([
+      tx.get(buyerRef),
+      ...params.pendingAuthorizationRefs.map((ref) => tx.get(ref)),
+    ]);
+    if (!buyerSnap.exists) throw httpError('No se encontró el perfil del comprador.', 404);
+    const raw = buyerSnap.data() || {};
+    const existing = Array.isArray(raw.family_recipients)
+      ? raw.family_recipients as Record<string, unknown>[]
+      : [];
+    if (!existing.some((item) => item.id === params.recipientId)) {
+      throw httpError('No se encontró el familiar.', 404);
+    }
+    const now = new Date().toISOString();
+    const next = existing.map((item) => item.id === params.recipientId
+      ? {
+          ...item,
+          active: false,
+          nombre: '',
+          parentesco: '',
+          telefono: '',
+          authorization_status: 'revoked',
+          revoked_at: now,
+          personal_data_erased_at: now,
+        }
+      : item);
+
+    const invalidated: string[] = [];
+    authorizationSnaps.forEach((snap, index) => {
+      if (!snap.exists) return;
+      const data = snap.data() || {};
+      const authorization = data.delivery_authorization && typeof data.delivery_authorization === 'object'
+        ? data.delivery_authorization as Record<string, unknown>
+        : {};
+      if (
+        String(data.comprador_uid || '') === params.buyerUid &&
+        String(authorization.recipient_id || '') === params.recipientId &&
+        authorization.used !== true
+      ) {
+        tx.update(params.pendingAuthorizationRefs[index], {
+          delivery_authorization: FieldValue.delete(),
+          updated_at: FieldValue.serverTimestamp(),
+        });
+        invalidated.push(params.pendingAuthorizationRefs[index].id);
+      }
+    });
+
+    tx.update(buyerRef, {
+      family_recipients: next,
+      updated_at: FieldValue.serverTimestamp(),
+    });
+    writeServerAudit(tx, db, {
+      actorUid: params.buyerUid,
+      actorName: 'Comprador',
+      actorRole: 'comprador',
+      action: 'BUYER_FAMILY_RECIPIENT_REVOKED',
+      targetType: 'comprador_familiar',
+      targetId: params.recipientId,
+      details: `El comprador revocó un receptor familiar y se invalidaron ${invalidated.length} códigos de entrega pendientes.`,
+    });
+    return { recipients: next, invalidatedAuthorizationCount: invalidated.length };
+  });
+}
+
 export function parseStoreDeliveryConfigFromRaw(d: Record<string, unknown>): DeliveryConfig {
   const modeRaw = String(d.delivery_modo || (d.delivery_habilitado ? 'flat' : 'disabled'));
   const mode: DeliveryConfig['mode'] =
@@ -4513,39 +4591,49 @@ export function registerPhase2SecurityRoutes(deps: {
     }
     try {
       const buyerRef = db.collection('compradores_alexpress').doc(uid);
-      const result = await db.runTransaction(async (tx) => {
-        const snap = await tx.get(buyerRef);
-        if (!snap.exists) throw Object.assign(new Error('No se encontró el perfil del comprador.'), { status: 404 });
-        const raw = snap.data() || {};
-        const existing = Array.isArray(raw.family_recipients) ? raw.family_recipients as Record<string, unknown>[] : [];
-        const now = new Date().toISOString();
-        let next: Record<string, unknown>[];
-        let changedId = id;
-        if (operation === 'revoke') {
-          if (!existing.some((item) => item.id === id)) throw Object.assign(new Error('No se encontró el familiar.'), { status: 404 });
-          next = existing.map((item) => item.id === id ? { ...item, active: false, nombre: '', parentesco: '', telefono: '', authorization_status: 'revoked', revoked_at: now, personal_data_erased_at: now } : item);
-        } else {
+      let result: { recipients: Record<string, unknown>[]; changedId: string; invalidatedAuthorizationCount?: number };
+      if (operation === 'revoke') {
+        const pendingCodes = await db.collection('subpedidos_alexpress')
+          .where('comprador_uid', '==', uid)
+          .where('delivery_authorization.recipient_id', '==', id)
+          .get();
+        result = await executeRevokeBuyerFamilyRecipientTransaction(db, {
+          buyerUid: uid,
+          recipientId: id,
+          pendingAuthorizationRefs: pendingCodes.docs.map((doc) => doc.ref),
+        }).then((outcome) => ({
+          recipients: outcome.recipients,
+          changedId: id,
+          invalidatedAuthorizationCount: outcome.invalidatedAuthorizationCount,
+        }));
+      } else {
+        result = await db.runTransaction(async (tx) => {
+          const snap = await tx.get(buyerRef);
+          if (!snap.exists) throw Object.assign(new Error('No se encontró el perfil del comprador.'), { status: 404 });
+          const raw = snap.data() || {};
+          const existing = Array.isArray(raw.family_recipients) ? raw.family_recipients as Record<string, unknown>[] : [];
           const activeRecipients = existing.filter((item) => item.active !== false);
           if (activeRecipients.length >= 20) {
             throw Object.assign(new Error('Alcanzaste el máximo de 20 familiares activos. Revoca uno antes de agregar otro.'), { status: 409 });
           }
-          changedId = crypto.randomUUID();
-          next = [...activeRecipients, {
+          const now = new Date().toISOString();
+          const changedId = crypto.randomUUID();
+          const next = [...activeRecipients, {
             id: changedId, nombre: name, parentesco: relationship, telefono: phone,
             active: true, authorization_status: 'declared_unverified',
             consentimiento_declarado: true, consentimiento_fecha: now,
             created_at: now, updated_at: now,
           }];
-        }
-        tx.update(buyerRef, { family_recipients: next, updated_at: FieldValue.serverTimestamp() });
-        writeServerAudit(tx, db, {
-          actorUid: uid, actorName: 'Comprador',
-          actorRole: 'comprador', action: operation === 'revoke' ? 'BUYER_FAMILY_RECIPIENT_REVOKED' : 'BUYER_FAMILY_RECIPIENT_ADDED',
-          targetType: 'comprador_familiar', targetId: changedId,
-          details: operation === 'revoke' ? 'El comprador revocó un receptor familiar.' : 'El comprador registró un receptor familiar; identidad y consentimiento aún no verificados.',
+          tx.update(buyerRef, { family_recipients: next, updated_at: FieldValue.serverTimestamp() });
+          writeServerAudit(tx, db, {
+            actorUid: uid, actorName: 'Comprador',
+            actorRole: 'comprador', action: 'BUYER_FAMILY_RECIPIENT_ADDED',
+            targetType: 'comprador_familiar', targetId: changedId,
+            details: 'El comprador registró un receptor familiar; identidad y consentimiento aún no verificados.',
+          });
+          return { recipients: next, changedId };
         });
-        return { recipients: next, changedId };
-      });
+      }
       res.setHeader('Cache-Control', 'no-store');
       res.json({ ok: true, recipients: result.recipients, id: result.changedId });
     } catch (error) {
