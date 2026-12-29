@@ -2629,6 +2629,10 @@ export async function submitBuyerKycVerification(payload: {
     rostros_frames: payload.faceFrames.slice(0, 4).map((f) => f.slice(0, 140000)),
     instrucciones: payload.instructions.slice(0, 6),
     precheck_resumen: (result.summary || '').slice(0, 300),
+    ai_precheck_estado: result.aiStatus || (result.aiUnavailable ? 'inconclusive' : 'pending_human_review'),
+    ai_precheck_confianza: Number.isFinite(result.aiConfidence) ? result.aiConfidence : 0,
+    ai_precheck_flags: Array.isArray(result.aiFlags) ? result.aiFlags.slice(0, 12) : [],
+    ai_review_summary: (result.aiReviewSummary || result.summary || '').slice(0, 500),
     precheck_checklist: {
       cedulaLegible: Boolean(result.cedulaOk),
       faceDetected: Boolean(result.faceVideoOk),
@@ -3396,6 +3400,8 @@ export async function submitMerchantVerificationToAdmin(payload: {
 
   // Gemini performs document-only checks. Any uncertainty remains pending for a human administrator.
   const aiReviewSummaries: string[] = [];
+  const aiReviewFlags: string[] = [];
+  let aiReviewConfidence = 0;
   let aiUnavailable = false;
   const documentsToAssess = payload.documentAiConsentAccepted === true && payload.merchant.docType === 'RIF'
     ? [
@@ -3421,6 +3427,9 @@ export async function submitMerchantVerificationToAdmin(payload: {
         requiresHumanReview?: boolean;
         reviewSummary?: string;
         summary?: string;
+        flags?: string[];
+        confidence?: number;
+        status?: string;
       }>('/api/identity/assess-document', {
         method: 'POST',
         body: JSON.stringify({
@@ -3433,6 +3442,8 @@ export async function submitMerchantVerificationToAdmin(payload: {
             : payload.merchant.sellerName,
         }),
       });
+      aiReviewFlags.push(...(Array.isArray(aiResult.flags) ? aiResult.flags.slice(0, 12) : []));
+      aiReviewConfidence = Math.min(aiReviewConfidence || 1, Number.isFinite(aiResult.confidence) ? Number(aiResult.confidence) : 0);
       if (aiResult.reviewSummary || aiResult.summary) {
         aiReviewSummaries.push(String(aiResult.reviewSummary || aiResult.summary).slice(0, 500));
       }
@@ -3492,6 +3503,9 @@ export async function submitMerchantVerificationToAdmin(payload: {
       proveedor: result.provider || 'human_admin_review',
       ai_precheck_aprobado: false,
       ai_precheck_estado: payload.documentAiConsentAccepted !== true ? 'not_consented' : aiUnavailable ? 'inconclusive' : 'pending_human_review',
+      ai_precheck_confianza: aiReviewConfidence,
+      ai_precheck_flags: [...new Set(aiReviewFlags)].slice(0, 12),
+      ai_review_summary: reviewSummary,
       ai_document_consent: payload.documentAiConsentAccepted === true,
       ai_document_consent_at: payload.documentAiConsentAccepted === true ? serverTimestamp() : null,
       precheck_resumen: reviewSummary,
