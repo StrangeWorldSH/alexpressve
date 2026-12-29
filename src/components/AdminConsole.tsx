@@ -2638,7 +2638,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             </p>
                           )}
                           {proof.recipientName && (
-                            <p><strong>Receptor declarado:</strong> {proof.recipientName}{proof.recipientRelationship ? ` · {proof.recipientRelationship}` : ''}</p>
+                            <p><strong>Receptor declarado:</strong> {proof.recipientName}{proof.recipientRelationship ? ` · ${proof.recipientRelationship}` : ''}</p>
                           )}
                           {proof.sourceType === 'subpedido' && (
                             <div className="p-3 rounded-xl border border-violet-200 bg-violet-50 space-y-1.5 text-violet-950">
