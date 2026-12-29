@@ -2524,6 +2524,33 @@ export async function updateBuyerProfile(
   return updated;
 }
 
+export interface BuyerFamilyRecipient {
+  id: string;
+  name: string;
+  relationship: string;
+  phone: string;
+  active: boolean;
+  authorizationStatus: 'declared_unverified' | 'revoked';
+}
+
+export async function manageBuyerFamilyRecipient(payload:
+  | { operation: 'save'; name: string; relationship: string; phone: string; consentAccepted: true }
+  | { operation: 'revoke'; id: string }
+): Promise<BuyerFamilyRecipient[]> {
+  if (!auth.currentUser) throw new Error('Inicia sesión para administrar receptores familiares.');
+  const result = await apiFetch<{ ok: boolean; recipients: Record<string, unknown>[] }>('/api/buyer/family-recipients', {
+    method: 'POST', body: JSON.stringify(payload),
+  });
+  return (result.recipients || []).map((item) => ({
+    id: String(item.id || ''),
+    name: String(item.nombre || ''),
+    relationship: String(item.parentesco || ''),
+    phone: String(item.telefono || ''),
+    active: item.active !== false,
+    authorizationStatus: item.active === false ? 'revoked' : 'declared_unverified',
+  }));
+}
+
 export async function getKycProviderStatus(): Promise<{
   configured: boolean;
   providerName: string | null;
