@@ -1688,7 +1688,7 @@ export const BuyerAuthAndKyc: React.FC<BuyerAuthAndKycProps> = ({
                           className="mt-0.5 w-4 h-4 accent-amber-500 shrink-0"
                         />
                         <span>
-                          Acepto el tratamiento de mis datos biométricos (fotografía de cédula y capturas faciales de prueba de vida) exclusivamente para prevenir fraude y validar mi identidad en AlExpressVE. Puedo solicitar su eliminación en cualquier momento y se purgan en máximo 30 días.
+                          Autorizo el tratamiento de la fotografía de mi Cédula y mis capturas faciales para la verificación de identidad y prevención de fraude. También autorizo que Gemini analice la imagen de mi Cédula únicamente para revisar legibilidad y coherencia de los datos; no realizará reconocimiento facial ni aprobará mi identidad. Cualquier alerta pasará a revisión humana. Puedo solicitar la eliminación de mis evidencias, sujetas al plazo máximo de retención informado de 30 días.
                         </span>
                       </label>
 
