@@ -598,6 +598,7 @@ export async function executeCreateOrderTransaction(
     rate: number;
     rateSource: string;
     groups: CheckoutGroupInput[];
+    paymentAiAssessment?: Record<string, unknown>;
   }
 ) {
   const buyerLocation: StoreLocation = { lat: params.lat, lng: params.lng, country: 'VE', source: 'map_click' };
@@ -855,6 +856,11 @@ export async function executeCreateOrderTransaction(
       referencia_pago: params.cleanRef,
       fecha_hora_pago: params.paymentDateTime,
       comprobante_url: params.cleanProofUrl,
+      ai_precheck_estado: String(params.paymentAiAssessment?.status || 'inconclusive'),
+      ai_precheck_confianza: Number(params.paymentAiAssessment?.confidence || 0),
+      ai_precheck_flags: Array.isArray(params.paymentAiAssessment?.flags) ? params.paymentAiAssessment!.flags : ['ai_not_available'],
+      ai_review_summary: String(params.paymentAiAssessment?.summary || 'Análisis de comprobante no disponible; requiere revisión humana.').slice(0, 500),
+      ai_precheck_evaluated_at: FieldValue.serverTimestamp(),
       estado_pago: 'submitted',
       verificacion_bancaria_automatica: false,
       subtotal_productos_usd: productsSubtotalSum,
@@ -932,6 +938,7 @@ export async function executeResubmitMasterPaymentTransaction(
     paymentReference: string;
     paymentDateTime: string;
     proofUrl: string;
+    paymentAiAssessment?: Record<string, unknown>;
   }
 ) {
   const cleanBank = params.paymentBankOrigin.trim().slice(0, 80);
@@ -987,6 +994,11 @@ export async function executeResubmitMasterPaymentTransaction(
       verificacion_bancaria_automatica: false,
       verificacion_manual_admin: false,
       payment_reference_conflict: false,
+      ai_precheck_estado: String(params.paymentAiAssessment?.status || 'inconclusive'),
+      ai_precheck_confianza: Number(params.paymentAiAssessment?.confidence || 0),
+      ai_precheck_flags: Array.isArray(params.paymentAiAssessment?.flags) ? params.paymentAiAssessment!.flags : ['ai_not_available'],
+      ai_review_summary: String(params.paymentAiAssessment?.summary || 'Análisis de comprobante no disponible; requiere revisión humana.').slice(0, 500),
+      ai_precheck_evaluated_at: FieldValue.serverTimestamp(),
       updated_at: FieldValue.serverTimestamp(),
     });
     for (const subDoc of subSnap.docs) {
@@ -4325,8 +4337,9 @@ export function registerPhase2SecurityRoutes(deps: {
   app: Express;
   requireFirebaseAuth: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void>;
   fetchExchangeRate: (forceFresh: boolean) => Promise<{ rate: number; source: string }>;
+  assessPaymentProof?: (input: { proofImageDataUrl: string; paymentMethod: 'pago_movil' | 'transferencia'; declaredBank: string; declaredReference: string; declaredAmount?: number; declaredDateTime?: string }) => Promise<Record<string, unknown>>;
 }) {
-  const { app, requireFirebaseAuth, fetchExchangeRate } = deps;
+  const { app, requireFirebaseAuth, fetchExchangeRate, assessPaymentProof } = deps;
 
   const requireAdminClaimAuth = async (req: AuthedRequest, res: Response, next: NextFunction) => {
     await requireFirebaseAuth(req, res, async () => {
@@ -4418,6 +4431,7 @@ export function registerPhase2SecurityRoutes(deps: {
       paymentReference?: string;
       paymentDateTime?: string;
       proofUrl?: string;
+      proofImageDataUrl?: string;
       groups?: CheckoutGroupInput[];
     };
 
@@ -4463,6 +4477,25 @@ export function registerPhase2SecurityRoutes(deps: {
     const rate = rateInfo.rate;
     const rateSource = rateInfo.source || 'bcv_auto';
 
+    let paymentAiAssessment: Record<string, unknown> = {
+      status: 'inconclusive', confidence: 0, flags: ['ai_not_available'],
+      summary: 'No fue posible analizar el comprobante; Administración debe revisarlo.',
+      requiresHumanReview: true, finalDecisionAllowed: false, moneyReleaseAllowed: false,
+    };
+    if (assessPaymentProof && typeof body.proofImageDataUrl === 'string') {
+      try {
+        paymentAiAssessment = await assessPaymentProof({
+          proofImageDataUrl: body.proofImageDataUrl,
+          paymentMethod: paymentMethod as 'pago_movil' | 'transferencia',
+          declaredBank: String(body.paymentBankOrigin || '').slice(0, 80),
+          declaredReference: cleanRef,
+          declaredDateTime: String(body.paymentDateTime || '').slice(0, 60),
+        });
+      } catch {
+        // Fail closed: payment still goes to mandatory human review.
+      }
+    }
+
     try {
       const result = await executeCreateOrderTransaction(db, {
         uid,
@@ -4475,6 +4508,7 @@ export function registerPhase2SecurityRoutes(deps: {
         cleanRef,
         paymentDateTime: String(body.paymentDateTime || '').trim().slice(0, 60),
         cleanProofUrl,
+        paymentAiAssessment,
         rate,
         rateSource,
         groups: body.groups,
@@ -4498,6 +4532,7 @@ export function registerPhase2SecurityRoutes(deps: {
       paymentReference?: string;
       paymentDateTime?: string;
       proofUrl?: string;
+      proofImageDataUrl?: string;
     };
     const masterPurchaseId = String(body.masterPurchaseId || '').trim();
     if (!/^[a-zA-Z0-9_-]{8,128}$/.test(masterPurchaseId)) {
@@ -4508,6 +4543,24 @@ export function registerPhase2SecurityRoutes(deps: {
       res.status(400).json({ error: 'Método de pago inválido.' });
       return;
     }
+    let paymentAiAssessment: Record<string, unknown> = {
+      status: 'inconclusive', confidence: 0, flags: ['ai_not_available'],
+      summary: 'No fue posible analizar el comprobante; Administración debe revisarlo.',
+      requiresHumanReview: true, finalDecisionAllowed: false, moneyReleaseAllowed: false,
+    };
+    if (assessPaymentProof && typeof body.proofImageDataUrl === 'string') {
+      try {
+        paymentAiAssessment = await assessPaymentProof({
+          proofImageDataUrl: body.proofImageDataUrl,
+          paymentMethod: body.paymentMethod,
+          declaredBank: String(body.paymentBankOrigin || '').slice(0, 80),
+          declaredReference: String(body.paymentReference || '').slice(0, 60),
+          declaredDateTime: String(body.paymentDateTime || '').slice(0, 60),
+        });
+      } catch {
+        // Fail closed: payment still goes to mandatory human review.
+      }
+    }
     try {
       const result = await executeResubmitMasterPaymentTransaction(db, {
         masterPurchaseId,
@@ -4517,6 +4570,7 @@ export function registerPhase2SecurityRoutes(deps: {
         paymentReference: String(body.paymentReference || ''),
         paymentDateTime: String(body.paymentDateTime || ''),
         proofUrl: String(body.proofUrl || ''),
+        paymentAiAssessment,
       });
       res.json(result);
     } catch (err) {
