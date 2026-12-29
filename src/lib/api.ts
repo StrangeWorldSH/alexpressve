@@ -5378,6 +5378,7 @@ export async function resubmitRejectedMasterPayment(payload: {
   if (payload.purchase.paymentStatus !== 'rejected' && payload.purchase.paymentStatus !== 'pending_proof') {
     throw new Error('Este pago no admite reenvío en su estado actual.');
   }
+  if (payload.paymentAiConsentAccepted !== true) throw new Error('Debes aceptar el análisis asistido del comprobante para reenviarlo.');
   const cleanRef = payload.paymentReference.trim().slice(0, 60);
   if (cleanRef.length < 4) throw new Error('Ingresa el número de referencia bancaria.');
   if (!payload.paymentBankOrigin.trim()) throw new Error('Selecciona el banco emisor.');
