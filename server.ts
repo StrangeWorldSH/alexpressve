@@ -62,7 +62,7 @@ import {
 } from './server/moderationEngine.ts';
 import { registerModerationRoutes } from './server/moderationService.ts';
 import { buildIdentityDocumentAiPrompt, normalizeIdentityDocumentAiOutput } from './server/identityDocumentAi.ts';
-import { buildPaymentProofAiPrompt, normalizePaymentProofAiOutput } from './server/paymentProofAi.ts';
+import { buildPaymentProofAiPrompt, inspectPaymentImageMetadata, normalizePaymentProofAiOutput } from './server/paymentProofAi.ts';
 import { createInconclusiveVerificationAssessment, buildVerificationReviewSummary } from './server/verificationAiCore.ts';
 import { registerPlatformAdminRoutes, startAutoCleanupScheduler } from './server/platformAdminRoutes.ts';
 import {
@@ -8493,12 +8493,23 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
           parsed = null;
         }
         const normalized = normalizePaymentProofAiOutput(parsed, promptInput);
+        const metadata = inspectPaymentImageMetadata(image.data, image.mimeType);
+        const metadataNeedsReview = metadata.flags.length > 0;
+        const mergedFlags = [...new Set([...normalized.assessment.flags, ...metadata.flags])].slice(0, 12);
+        const mergedDetails = [
+          ...normalized.assessment.details,
+          ...(metadata.software.length ? [`Metadatos indican software de edición o generación: ${metadata.software.join(', ')}. Es un indicio técnico, no prueba de manipulación.`] : []),
+        ].slice(0, 8);
         return {
-          status: normalized.assessment.status,
+          status: metadataNeedsReview ? 'pending_human_review' : normalized.assessment.status,
           confidence: normalized.assessment.confidence,
-          flags: normalized.assessment.flags,
-          summary: normalized.assessment.summary,
-          details: normalized.assessment.details,
+          flags: mergedFlags,
+          summary: metadataNeedsReview
+            ? 'Se encontró una firma de software en los metadatos. Requiere revisión humana; no demuestra fraude.'
+            : normalized.assessment.summary,
+          details: mergedDetails,
+          metadataPresent: metadata.metadataPresent,
+          metadataSoftware: metadata.software,
           proofReadable: normalized.proofReadable,
           extractedReference: normalized.extractedReference,
           extractedBank: normalized.extractedBank,
