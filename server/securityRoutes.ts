@@ -4522,7 +4522,7 @@ export function registerPhase2SecurityRoutes(deps: {
         let changedId = id;
         if (operation === 'revoke') {
           if (!existing.some((item) => item.id === id)) throw Object.assign(new Error('No se encontró el familiar.'), { status: 404 });
-          next = existing.map((item) => item.id === id ? { ...item, active: false, revoked_at: now } : item);
+          next = existing.map((item) => item.id === id ? { ...item, active: false, nombre: '', parentesco: '', telefono: '', authorization_status: 'revoked', revoked_at: now, personal_data_erased_at: now } : item);
         } else {
           changedId = crypto.randomUUID();
           next = [...existing.filter((item) => item.active !== false), {
@@ -4562,8 +4562,10 @@ export function registerPhase2SecurityRoutes(deps: {
     try {
       const subRef = db.collection('subpedidos_alexpress').doc(subOrderId);
       const buyerRef = db.collection('compradores_alexpress').doc(uid);
+      const hmacSecret = String(process.env.DELIVERY_AUTH_HMAC_SECRET || process.env.IDENTITY_HMAC_SECRET || '').trim();
+      if (hmacSecret.length < 32) { res.status(503).json({ error: 'La autorización segura de entrega no está configurada.' }); return; }
       const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
-      const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+      const codeHash = crypto.createHmac('sha256', hmacSecret).update(`${subOrderId}:${uid}:${code}`).digest('hex');
       const now = Date.now();
       const expiresAt = now + 15 * 60 * 1000;
       const recipientName = await db.runTransaction(async (tx) => {
@@ -4641,8 +4643,10 @@ export function registerPhase2SecurityRoutes(deps: {
         if (auth.used === true || Number(auth.expires_at || 0) < Date.now()) throw httpError('El código venció o ya fue utilizado.', 409);
         const attempts = Number(auth.attempts || 0);
         if (attempts >= 5) throw httpError('Se agotaron los intentos. Solicita un código nuevo al comprador.', 429);
+        const hmacSecret = String(process.env.DELIVERY_AUTH_HMAC_SECRET || process.env.IDENTITY_HMAC_SECRET || '').trim();
+        if (hmacSecret.length < 32) throw httpError('La autorización segura de entrega no está configurada.', 503);
         const expected = String(auth.code_hash || '');
-        const actual = crypto.createHash('sha256').update(code).digest('hex');
+        const actual = crypto.createHmac('sha256', hmacSecret).update(`${subOrderId}:${String(sub.comprador_uid || '')}:${code}`).digest('hex');
         const match = expected.length === actual.length && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(actual));
         if (!match) {
           tx.update(subRef, { 'delivery_authorization.attempts': attempts + 1, updated_at: FieldValue.serverTimestamp() });
