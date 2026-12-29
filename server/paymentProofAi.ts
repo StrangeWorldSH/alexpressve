@@ -107,3 +107,32 @@ export function normalizePaymentProofAiOutput(
     referenceMatches, bankMatches, amountMatches, proofReadable,
   };
 }
+
+export interface PaymentImageMetadataHints {
+  metadataPresent: boolean;
+  software: string[];
+  flags: string[];
+}
+
+/**
+ * Reads only visible ASCII metadata markers from the original image bytes.
+ * A software marker is a review signal, never proof of fraud or AI generation.
+ */
+export function inspectPaymentImageMetadata(base64: string, mimeType: string): PaymentImageMetadataHints {
+  if (!/^image\/(jpeg|png|webp)$/i.test(mimeType) || !/^[A-Za-z0-9+/=]+$/.test(base64)) {
+    return { metadataPresent: false, software: [], flags: [] };
+  }
+  let bytes: Buffer;
+  try { bytes = Buffer.from(base64, 'base64'); } catch {
+    return { metadataPresent: false, software: [], flags: [] };
+  }
+  const text = bytes.toString('latin1');
+  const metadataPresent = /Exif\0\0|xmp:|<x:xmpmeta|iTXt|tEXt|Software\0|CreatorTool/i.test(text);
+  const knownTools = [
+    'Adobe Photoshop', 'Adobe Lightroom', 'Canva', 'Picsart', 'Snapseed',
+    'GIMP', 'Pixelmator', 'Firefly', 'Midjourney', 'DALL-E', 'Stable Diffusion',
+  ];
+  const software = knownTools.filter((tool) => text.toLowerCase().includes(tool.toLowerCase()));
+  const flags = software.length ? ['metadata_editor_or_generator_signature'] : [];
+  return { metadataPresent, software, flags };
+}
