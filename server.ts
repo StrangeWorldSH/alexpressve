@@ -62,6 +62,7 @@ import {
 } from './server/moderationEngine.ts';
 import { registerModerationRoutes } from './server/moderationService.ts';
 import { buildIdentityDocumentAiPrompt, normalizeIdentityDocumentAiOutput } from './server/identityDocumentAi.ts';
+import { buildPaymentProofAiPrompt, normalizePaymentProofAiOutput } from './server/paymentProofAi.ts';
 import { createInconclusiveVerificationAssessment, buildVerificationReviewSummary } from './server/verificationAiCore.ts';
 import { registerPlatformAdminRoutes, startAutoCleanupScheduler } from './server/platformAdminRoutes.ts';
 import {
@@ -8456,6 +8457,68 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
     app,
     requireFirebaseAuth,
     fetchExchangeRate,
+    assessPaymentProof: async (input) => {
+      const image = parseFlexibleImageDataUrl(input.proofImageDataUrl);
+      if (!image) {
+        return {
+          status: 'inconclusive', confidence: 0, flags: ['invalid_or_missing_proof_image'],
+          summary: 'No se pudo leer la imagen del comprobante; requiere revisión humana.',
+          requiresHumanReview: true, finalDecisionAllowed: false, moneyReleaseAllowed: false,
+        };
+      }
+      const promptInput = {
+        paymentMethod: input.paymentMethod,
+        declaredBank: input.declaredBank,
+        declaredReference: input.declaredReference,
+        declaredAmount: input.declaredAmount,
+        declaredDateTime: input.declaredDateTime,
+      };
+      try {
+        const rawText = await callGeminiChat({
+          systemInstruction: 'Responde únicamente JSON válido. Eres un asistente de revisión; no confirmas transferencias ni apruebas pagos.',
+          contents: [{
+            role: 'user',
+            parts: [
+              { text: buildPaymentProofAiPrompt(promptInput) },
+              { inlineData: { mimeType: image.mimeType, data: image.data } },
+            ],
+          }],
+          jsonMode: true,
+          timeoutMs: 20_000,
+        });
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText.replace(/^\x60\x60\x60(?:json)?\s*/i, '').replace(/\s*\x60\x60\x60$/, ''));
+        } catch {
+          parsed = null;
+        }
+        const normalized = normalizePaymentProofAiOutput(parsed, promptInput);
+        return {
+          status: normalized.assessment.status,
+          confidence: normalized.assessment.confidence,
+          flags: normalized.assessment.flags,
+          summary: normalized.assessment.summary,
+          details: normalized.assessment.details,
+          proofReadable: normalized.proofReadable,
+          extractedReference: normalized.extractedReference,
+          extractedBank: normalized.extractedBank,
+          extractedAmount: normalized.extractedAmount,
+          extractedDate: normalized.extractedDate,
+          referenceMatches: normalized.referenceMatches,
+          bankMatches: normalized.bankMatches,
+          amountMatches: normalized.amountMatches,
+          requiresHumanReview: true,
+          finalDecisionAllowed: false,
+          moneyReleaseAllowed: false,
+        };
+      } catch {
+        return {
+          status: 'inconclusive', confidence: 0, flags: ['ai_unavailable'],
+          summary: 'Gemini no estuvo disponible; Administración debe revisar el comprobante manualmente.',
+          requiresHumanReview: true, finalDecisionAllowed: false, moneyReleaseAllowed: false,
+        };
+      }
+    },
   });
 
   // Configurable auto-cleanup, server-side ticket/PIN resolution timestamps, and platform RIF/versioning
