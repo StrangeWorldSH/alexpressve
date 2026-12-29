@@ -5346,36 +5346,20 @@ export async function resubmitRejectedMasterPayment(payload: {
   }
   const cleanRef = payload.paymentReference.trim().slice(0, 60);
   if (cleanRef.length < 4) throw new Error('Ingresa el número de referencia bancaria.');
+  if (!payload.paymentBankOrigin.trim()) throw new Error('Selecciona el banco emisor.');
   const proofUrl = await uploadAsset(payload.proofFile, user.uid, 'comprobante');
 
-  const batch = writeBatch(db);
-  batch.update(doc(db, COLLECTIONS.MASTER_PURCHASES, payload.purchase.id), {
-    metodo_pago: payload.paymentMethod,
-    banco_origen: payload.paymentBankOrigin.trim().slice(0, 80),
-    referencia_pago: cleanRef,
-    fecha_hora_pago: payload.paymentDateTime.trim().slice(0, 60) || new Date().toISOString().slice(0, 16),
-    comprobante_url: proofUrl,
-    estado_pago: 'submitted',
-    motivo_rechazo_pago: '',
-    updated_at: serverTimestamp(),
+  await apiFetch<{ ok: boolean; paymentStatus: string }>('/api/orders/payment/resubmit', {
+    method: 'POST',
+    body: JSON.stringify({
+      masterPurchaseId: payload.purchase.id,
+      paymentMethod: payload.paymentMethod,
+      paymentBankOrigin: payload.paymentBankOrigin.trim().slice(0, 80),
+      paymentReference: cleanRef,
+      paymentDateTime: payload.paymentDateTime.trim().slice(0, 60),
+      proofUrl,
+    }),
   });
-  for (const so of payload.linkedSubOrders) {
-    if (so.paymentStatus === 'rejected' || so.paymentStatus === 'pending_proof') {
-      batch.update(doc(db, COLLECTIONS.SUBORDERS, so.id), {
-        estado: 'Comprobante enviado',
-        estado_pago: 'submitted',
-        updated_at: serverTimestamp(),
-      });
-    }
-  }
-  try {
-    await withTimeout(batch.commit(), 'reenviar comprobante de pago', 20000);
-  } catch (err) {
-    if (isPermissionDenied(err)) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.MASTER_PURCHASES}/${payload.purchase.id}`);
-    }
-    throw err;
-  }
 
   await sendNotification({
     targetUid: user.uid,
