@@ -525,6 +525,17 @@ export interface MasterPurchase {
   paymentDateTime: string;
   paymentProofUrl: string;
   paymentStatus: PaymentVerificationStatus;
+  paymentAiStatus?: 'clear' | 'pending_human_review' | 'inconclusive';
+  paymentAiConfidence?: number;
+  paymentAiFlags?: string[];
+  paymentAiSummary?: string;
+  paymentAiDetails?: string[];
+  paymentAiExtractedReference?: string;
+  paymentAiExtractedBank?: string;
+  paymentAiExtractedAmount?: number;
+  paymentAiReferenceMatches?: boolean | null;
+  paymentAiBankMatches?: boolean | null;
+  paymentAiAmountMatches?: boolean | null;
   paymentRejectionReason?: string;
   productsSubtotalUsd: number;
   deliveryTotalUsd: number;
