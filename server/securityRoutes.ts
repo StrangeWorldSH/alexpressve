@@ -4496,6 +4496,104 @@ export function registerPhase2SecurityRoutes(deps: {
     }
   });
 
+  // One-time delivery authorization: buyer creates a short-lived code for a specific suborder.
+  app.post('/api/buyer/delivery-authorizations', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const uid = String(req.uid || '');
+    const subOrderId = String((req.body || {}).subOrderId || '').trim();
+    const recipientId = String((req.body || {}).recipientId || 'buyer').trim();
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(subOrderId)) {
+      res.status(400).json({ error: 'Pedido inválido.' }); return;
+    }
+    try {
+      const subRef = db.collection('subpedidos_alexpress').doc(subOrderId);
+      const buyerRef = db.collection('compradores_alexpress').doc(uid);
+      const [subSnap, buyerSnap] = await Promise.all([subRef.get(), buyerRef.get()]);
+      if (!subSnap.exists || !buyerSnap.exists) { res.status(404).json({ error: 'Pedido o perfil no encontrado.' }); return; }
+      const sub = subSnap.data() || {};
+      if (String(sub.comprador_uid || '') !== uid) { res.status(403).json({ error: 'No eres titular de este pedido.' }); return; }
+      if (!['En camino', 'Pedido recibido por la tienda', 'Preparando pedido'].includes(String(sub.estado || sub.status || ''))) {
+        res.status(409).json({ error: 'El pedido no está en una etapa válida para autorizar la recepción.' }); return;
+      }
+      const buyer = buyerSnap.data() || {};
+      let recipient: Record<string, unknown> = { id: 'buyer', nombre: String(buyer.nombre_completo || buyer.nombre || ''), parentesco: 'Titular' };
+      if (recipientId !== 'buyer') {
+        const list = Array.isArray(buyer.family_recipients) ? buyer.family_recipients as Record<string, unknown>[] : [];
+        const found = list.find((item) => item.id === recipientId && item.active !== false);
+        if (!found) { res.status(400).json({ error: 'El familiar no está activo en tu lista.' }); return; }
+        recipient = found;
+      }
+      const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+      const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+      const expiresAt = Date.now() + 15 * 60 * 1000;
+      await subRef.set({
+        delivery_authorization: {
+          code_hash: codeHash, expires_at: expiresAt, attempts: 0, used: false,
+          recipient_id: recipientId,
+          recipient_name: String(recipient.nombre || '').slice(0, 100),
+          recipient_relationship: String(recipient.parentesco || 'Titular').slice(0, 40),
+          created_at: FieldValue.serverTimestamp(),
+        },
+        updated_at: FieldValue.serverTimestamp(),
+      }, { merge: true });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, code, expiresInSeconds: 900, recipientName: String(recipient.nombre || 'Titular') });
+    } catch {
+      res.status(500).json({ error: 'No se pudo generar la autorización de entrega.' });
+    }
+  });
+
+  // Merchant consumes the one-time code; no proof approval or funds release happens here.
+  app.post('/api/merchant/delivery-authorizations/verify', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+    const db = ensureAdminSdk(res);
+    if (!db) return;
+    const uid = String(req.uid || '');
+    const subOrderId = String((req.body || {}).subOrderId || '').trim();
+    const code = String((req.body || {}).code || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(subOrderId) || !/^\\d{6}$/.test(code)) {
+      res.status(400).json({ error: 'Pedido o código inválido.' }); return;
+    }
+    try {
+      const subRef = db.collection('subpedidos_alexpress').doc(subOrderId);
+      const result = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(subRef);
+        if (!snap.exists) throw httpError('Pedido no encontrado.', 404);
+        const sub = snap.data() || {};
+        if (String(sub.vendedor_uid || '') !== uid) throw httpError('No eres el vendedor de este pedido.', 403);
+        const auth = (sub.delivery_authorization || {}) as Record<string, unknown>;
+        if (auth.used === true || Number(auth.expires_at || 0) < Date.now()) throw httpError('El código venció o ya fue utilizado.', 409);
+        const attempts = Number(auth.attempts || 0);
+        if (attempts >= 5) throw httpError('Se agotaron los intentos. Solicita un código nuevo al comprador.', 429);
+        const expected = String(auth.code_hash || '');
+        const actual = crypto.createHash('sha256').update(code).digest('hex');
+        const match = expected.length === actual.length && crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(actual));
+        if (!match) {
+          tx.update(subRef, { 'delivery_authorization.attempts': attempts + 1, updated_at: FieldValue.serverTimestamp() });
+          return { ok: false as const };
+        }
+        tx.update(subRef, {
+          'delivery_authorization.used': true,
+          'delivery_authorization.verified_at': FieldValue.serverTimestamp(),
+          'delivery_authorization.verified_by': uid,
+          'delivery_authorization.code_hash': FieldValue.delete(),
+          delivery_recipient_name: String(auth.recipient_name || '').slice(0, 100),
+          delivery_recipient_relationship: String(auth.recipient_relationship || '').slice(0, 40),
+          delivery_recipient_id: String(auth.recipient_id || ''),
+          delivery_recipient_verified: true,
+          updated_at: FieldValue.serverTimestamp(),
+        });
+        return { ok: true as const, recipientName: String(auth.recipient_name || 'Titular'), relationship: String(auth.recipient_relationship || 'Titular') };
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      if (!result.ok) { res.status(401).json({ error: 'Código incorrecto.' }); return; }
+      res.json(result);
+    } catch (error) {
+      const e = error as HttpStatusError;
+      res.status(e.status || 500).json({ error: e.message || 'No se pudo verificar el código.' });
+    }
+  });
+
   // 1) Authoritative server-side order creation
   app.post('/api/orders/create', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
     const db = ensureAdminSdk(res);
