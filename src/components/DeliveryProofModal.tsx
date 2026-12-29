@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import {
   mapFirebaseError,
+  verifyMerchantDeliveryAuthorization,
   uploadDeliveryProofAsset,
   uploadDeliveryProofDataUrl,
 } from '../lib/api';
@@ -28,6 +29,7 @@ import type { DeliveryProofPayload } from '../types';
 interface DeliveryProofModalProps {
   open: boolean;
   merchantUid: string;
+  subOrderId: string;
   orderLabel: string;
   customerName: string;
   deliveryAddress: string;
@@ -38,6 +40,7 @@ interface DeliveryProofModalProps {
 export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
   open,
   merchantUid,
+  subOrderId,
   orderLabel,
   customerName,
   deliveryAddress,
@@ -61,6 +64,9 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
   const [confirmedTerms, setConfirmedTerms] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [authorizationCode, setAuthorizationCode] = useState('');
+  const [verifyingAuthorization, setVerifyingAuthorization] = useState(false);
+  const [verifiedRecipient, setVerifiedRecipient] = useState<{ recipientName: string; relationship: string } | null>(null);
 
   const stopCamera = () => {
     if (streamRef.current) {
@@ -92,6 +98,9 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
       setConfirmedTerms(false);
       setError(null);
       setSubmitting(false);
+      setAuthorizationCode('');
+      setVerifyingAuthorization(false);
+      setVerifiedRecipient(null);
       return;
     }
     void listVideoCameras().then((devs) => {
@@ -115,6 +124,24 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
   }, [filePreviewUrl]);
 
   if (!open) return null;
+
+  const handleVerifyAuthorization = async () => {
+    if (!/^\\d{6}$/.test(authorizationCode.trim())) {
+      setError('Ingresa el código de recepción de seis dígitos.');
+      return;
+    }
+    setVerifyingAuthorization(true);
+    setError(null);
+    try {
+      const result = await verifyMerchantDeliveryAuthorization(subOrderId, authorizationCode.trim());
+      setVerifiedRecipient(result);
+      setAuthorizationCode('');
+    } catch (err) {
+      setError(mapFirebaseError(err));
+    } finally {
+      setVerifyingAuthorization(false);
+    }
+  };
 
   const handleOpenCamera = async (deviceIdOverride?: string) => {
     setError(null);
@@ -194,6 +221,10 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!verifiedRecipient) {
+      setError('Primero debes verificar el código de autorización del comprador.');
+      return;
+    }
     if (!hasEvidence) {
       setError('Debes tomar una foto o adjuntar una imagen/video obligatorio de la entrega.');
       return;
@@ -214,6 +245,9 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
         url: uploaded.url,
         mediaType: uploaded.mediaType,
         notes: notes.trim() || undefined,
+        recipientName: verifiedRecipient.recipientName,
+        recipientRelationship: verifiedRecipient.relationship,
+        recipientAuthorizationVerified: true,
       });
       stopCamera();
       clearSelection();
@@ -264,6 +298,34 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
         </header>
 
         <div className="p-5 space-y-4 overflow-y-auto text-xs text-slate-700">
+          {verifiedRecipient ? (
+            <div className="p-3 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <div><div className="font-extrabold">Código verificado</div><div>Recibe: {verifiedRecipient.recipientName} · {verifiedRecipient.relationship}. El código ya fue consumido y no puede reutilizarse.</div></div>
+            </div>
+          ) : (
+            <div className="p-3 rounded-xl border border-sky-200 bg-sky-50 space-y-2">
+              <div className="font-extrabold text-sky-950">Verificar autorización de recepción</div>
+              <p className="text-sky-900">Solicita al comprador el código de seis dígitos generado desde «Mis pedidos». Debes verificarlo antes de completar la entrega.</p>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  pattern="[0-9]{6}"
+                  value={authorizationCode}
+                  onChange={(event) => setAuthorizationCode(event.target.value.replace(/\\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  className="min-w-0 flex-1 rounded-lg border border-sky-200 bg-white px-3 py-2 font-mono text-lg tracking-[0.25em]"
+                  disabled={verifyingAuthorization || submitting}
+                />
+                <button type="button" onClick={() => void handleVerifyAuthorization()} disabled={verifyingAuthorization || authorizationCode.length !== 6 || submitting} className="rounded-lg bg-sky-900 px-3 py-2 font-bold text-white disabled:opacity-50">
+                  {verifyingAuthorization ? 'Verificando...' : 'Verificar código'}
+                </button>
+              </div>
+            </div>
+          )}
           <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 space-y-1">
             <p className="font-extrabold text-amber-950 flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
@@ -455,7 +517,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={submitting || !hasEvidence || !confirmedTerms}
+            disabled={submitting || !hasEvidence || !confirmedTerms || !verifiedRecipient}
             className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-2 cursor-pointer disabled:opacity-45"
           >
             {submitting ? (
