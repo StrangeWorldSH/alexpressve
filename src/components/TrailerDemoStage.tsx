@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Pause, Play, SkipForward, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertCircle, Download, Pause, Play, SkipForward, Square, Video, X } from 'lucide-react';
 import type { TrailerDirectorPlan, TrailerScene } from '../../server/trailerDirector';
 
 interface TrailerDemoStageProps {
@@ -137,6 +137,14 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
   const [sceneIndex, setSceneIndex] = useState(0);
   const [playing, setPlaying] = useState(true);
   const [remainingMs, setRemainingMs] = useState(plan.scenes[0]?.durationMs ?? 1000);
+  const [recording, setRecording] = useState(false);
+  const [recordingError, setRecordingError] = useState('');
+  const [recordedVideoUrl, setRecordedVideoUrl] = useState('');
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const captureStreamRef = useRef<MediaStream | null>(null);
+  const recordingChunksRef = useRef<Blob[]>([]);
+  const cancelledRecordingRef = useRef(false);
+  const recordedUrlRef = useRef('');
   const scene = plan.scenes[sceneIndex];
   const totalMs = useMemo(() => plan.scenes.reduce((sum, item) => sum + item.durationMs, 0), [plan.scenes]);
   const elapsedMs = useMemo(() => plan.scenes.slice(0, sceneIndex).reduce((sum, item) => sum + item.durationMs, 0) + (scene ? scene.durationMs - remainingMs : 0), [plan.scenes, sceneIndex, scene, remainingMs]);
@@ -178,6 +186,99 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
     setPlaying(true);
   };
 
+  const releaseCapture = () => {
+    captureStreamRef.current?.getTracks().forEach((track) => track.stop());
+    captureStreamRef.current = null;
+    recorderRef.current = null;
+    setRecording(false);
+  };
+
+  const startRecording = async () => {
+    setRecordingError('');
+    if (!navigator.mediaDevices?.getDisplayMedia || typeof MediaRecorder === 'undefined') {
+      setRecordingError('Este navegador no permite grabar la pantalla. Prueba con una versión reciente de Chrome o Edge.');
+      return;
+    }
+    if (recording) return;
+    try {
+      cancelledRecordingRef.current = false;
+      recordingChunksRef.current = [];
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 30, max: 30 } },
+        audio: false,
+      });
+      captureStreamRef.current = stream;
+      const mimeType = [
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm',
+      ].find((type) => MediaRecorder.isTypeSupported(type));
+      const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+      recorderRef.current = recorder;
+      recorder.ondataavailable = (event) => {
+        if (event.data.size > 0) recordingChunksRef.current.push(event.data);
+      };
+      recorder.onerror = () => {
+        setRecordingError('La grabación tuvo un problema. Inténtalo de nuevo.');
+        setPlaying(false);
+        releaseCapture();
+      };
+      recorder.onstop = () => {
+        const tracks = captureStreamRef.current?.getTracks() ?? [];
+        tracks.forEach((track) => track.stop());
+        captureStreamRef.current = null;
+        recorderRef.current = null;
+        setRecording(false);
+        if (!cancelledRecordingRef.current && recordingChunksRef.current.length > 0) {
+          const blob = new Blob(recordingChunksRef.current, { type: recorder.mimeType || 'video/webm' });
+          const url = URL.createObjectURL(blob);
+          if (recordedUrlRef.current) URL.revokeObjectURL(recordedUrlRef.current);
+          recordedUrlRef.current = url;
+          setRecordedVideoUrl(url);
+        }
+      };
+      stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+        if (recorder.state !== 'inactive') recorder.stop();
+        setPlaying(false);
+      }, { once: true });
+      recorder.start(250);
+      setSceneIndex(0);
+      setRemainingMs(plan.scenes[0]?.durationMs ?? 1000);
+      setPlaying(true);
+    } catch (error) {
+      const name = error instanceof Error ? error.name : '';
+      setRecordingError(name === 'NotAllowedError'
+        ? 'No se concedió permiso para compartir la pestaña o pantalla.'
+        : 'No se pudo iniciar la grabación. Verifica los permisos del navegador.');
+      releaseCapture();
+    }
+  };
+
+  const stopRecording = () => {
+    setPlaying(false);
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+  };
+
+  const cancelRecording = () => {
+    cancelledRecordingRef.current = true;
+    setPlaying(false);
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+    else releaseCapture();
+    recordingChunksRef.current = [];
+    if (recordedUrlRef.current) URL.revokeObjectURL(recordedUrlRef.current);
+    recordedUrlRef.current = '';
+    setRecordedVideoUrl('');
+    setRecordingError('');
+  };
+
+  useEffect(() => {
+    if (!playing && sceneIndex === plan.scenes.length - 1 && recording && recorderRef.current?.state === 'recording') {
+      recorderRef.current.stop();
+    }
+  }, [playing, sceneIndex, plan.scenes.length, recording]);
+
   if (!scene) return null;
 
   return (
@@ -185,7 +286,7 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
       <style>{'@keyframes trailerFade{from{opacity:0}to{opacity:1}}@keyframes trailerSlide{from{opacity:0;transform:translateX(3%)}to{opacity:1;transform:translateX(0)}}@keyframes trailerZoom{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:scale(1)}}'}</style>
       <header className="mx-auto flex w-full max-w-6xl items-center justify-between gap-3 pb-4">
         <div className="min-w-0"><p className="truncate text-sm font-extrabold">{plan.title}</p><p className="text-xs text-slate-400">Escenario aislado · datos ficticios · sin operaciones reales</p></div>
-        <button type="button" onClick={onClose} className="rounded-xl border border-white/15 p-2 text-slate-300 transition hover:bg-white/10" aria-label="Cerrar escenario"><X className="h-5 w-5" /></button>
+        <button type="button" onClick={() => { if (recording) cancelRecording(); onClose(); }} className="rounded-xl border border-white/15 p-2 text-slate-300 transition hover:bg-white/10" aria-label="Cerrar escenario"><X className="h-5 w-5" /></button>
       </header>
 
       <main className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col justify-center">
@@ -194,14 +295,20 @@ export const TrailerDemoStage: React.FC<TrailerDemoStageProps> = ({ plan, onClos
           <SceneContent scene={scene} />
         </div>
         <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-white/15"><div className="h-full rounded-full bg-amber-400 transition-[width] duration-100" style={{ width: \`\${progress}%\` }} /></div>
-        <div className="mt-4 flex items-center justify-between gap-3">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0"><p className="truncate text-sm font-bold">{scene.title || 'Demostración visual'}</p><p className="text-xs text-slate-400">{scene.transition} · {scene.emphasis}</p></div>
-          <div className="flex shrink-0 items-center gap-2">
-            <button type="button" onClick={() => setPlaying((value) => !value)} className="flex items-center gap-2 rounded-xl bg-white/10 px-3 py-2 text-sm font-bold hover:bg-white/15">{playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}{playing ? 'Pausar' : 'Reanudar'}</button>
-            <button type="button" onClick={skip} className="flex items-center gap-2 rounded-xl bg-amber-400 px-3 py-2 text-sm font-bold text-slate-950 hover:bg-amber-300"><SkipForward className="h-4 w-4" />Siguiente</button>
+          <div className="flex flex-wrap items-center gap-2">
+            {!recording && <button type="button" onClick={() => void startRecording()} className="flex items-center gap-2 rounded-xl bg-amber-400 px-3 py-2 text-sm font-bold text-slate-950 hover:bg-amber-300"><Video className="h-4 w-4" />Grabar tráiler</button>}
+            {recording && <button type="button" onClick={stopRecording} className="flex items-center gap-2 rounded-xl bg-rose-500 px-3 py-2 text-sm font-bold text-white hover:bg-rose-400"><Square className="h-4 w-4" />Detener y guardar</button>}
+            {recording && <button type="button" onClick={cancelRecording} className="rounded-xl bg-white/10 px-3 py-2 text-sm font-bold hover:bg-white/15">Cancelar</button>}
+            <button type="button" disabled={recording} onClick={() => setPlaying((value) => !value)} className="flex items-center gap-2 rounded-xl bg-white/10 px-3 py-2 text-sm font-bold hover:bg-white/15 disabled:opacity-40">{playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}{playing ? 'Pausar' : 'Reanudar'}</button>
+            <button type="button" disabled={recording} onClick={skip} className="flex items-center gap-2 rounded-xl bg-white/10 px-3 py-2 text-sm font-bold hover:bg-white/15 disabled:opacity-40"><SkipForward className="h-4 w-4" />Siguiente</button>
           </div>
         </div>
-        {!playing && sceneIndex === plan.scenes.length - 1 && <p className="mt-3 text-center text-xs font-semibold text-emerald-300">Demostración finalizada. Puedes cerrar el escenario.</p>}
+        <p className="mt-2 text-center text-[11px] text-slate-400">Al grabar, selecciona la pestaña de AlExpressVEN en el selector del navegador y permite compartirla. Se exporta en WebM.</p>
+        {recordingError && <p role="alert" className="mt-3 flex items-center justify-center gap-2 text-xs font-semibold text-rose-300"><AlertCircle className="h-4 w-4" />{recordingError}</p>}
+        {recordedVideoUrl && <div className="mt-4 flex flex-wrap items-center justify-center gap-3 rounded-xl border border-emerald-400/20 bg-emerald-400/10 p-3"><span className="text-xs font-semibold text-emerald-200">Grabación lista.</span><a href={recordedVideoUrl} download="alexpressve-trailer.webm" className="flex items-center gap-2 rounded-lg bg-emerald-400 px-3 py-2 text-xs font-extrabold text-slate-950"><Download className="h-4 w-4" />Descargar tráiler</a></div>}
+        {!playing && sceneIndex === plan.scenes.length - 1 && !recording && <p className="mt-3 text-center text-xs font-semibold text-emerald-300">Demostración finalizada.</p>}
       </main>
     </div>
   );
