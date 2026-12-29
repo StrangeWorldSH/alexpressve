@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import {
   mapFirebaseError,
+  assessMerchantDeliveryProof,
   verifyMerchantDeliveryAuthorization,
   uploadDeliveryProofAsset,
   uploadDeliveryProofDataUrl,
@@ -25,6 +26,72 @@ import {
   type VideoCameraDevice,
 } from '../lib/camera';
 import type { DeliveryProofPayload } from '../types';
+
+async function createDeliveryAiSample(
+  file: File | null,
+  capturedDataUrl: string | null,
+  mediaType: 'image' | 'video',
+): Promise<string> {
+  const canvas = document.createElement('canvas');
+  const drawToCanvas = (source: CanvasImageSource, width: number, height: number) => {
+    const scale = Math.min(1, 900 / Math.max(width, height));
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('No se pudo preparar la muestra visual para el análisis.');
+    context.drawImage(source, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.62);
+    if (dataUrl.length > 500_000) throw new Error('La muestra visual es demasiado pesada. Toma una foto con menor resolución.');
+    return dataUrl;
+  };
+
+  if (capturedDataUrl) {
+    const image = new Image();
+    image.src = capturedDataUrl;
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error('No se pudo leer la fotografía capturada.'));
+    });
+    return drawToCanvas(image, image.naturalWidth, image.naturalHeight);
+  }
+  if (!file) throw new Error('No se encontró la evidencia para analizar.');
+  if (mediaType === 'image') {
+    const bitmap = await createImageBitmap(file);
+    try {
+      return drawToCanvas(bitmap, bitmap.width, bitmap.height);
+    } finally {
+      bitmap.close();
+    }
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  const video = document.createElement('video');
+  video.preload = 'auto';
+  video.muted = true;
+  video.playsInline = true;
+  video.src = objectUrl;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timeout = window.setTimeout(() => reject(new Error('No se pudo cargar un fotograma del video.')), 10_000);
+      video.onloadeddata = () => { window.clearTimeout(timeout); resolve(); };
+      video.onerror = () => { window.clearTimeout(timeout); reject(new Error('No se pudo leer el video para el preanálisis.')); };
+    });
+    if (Number.isFinite(video.duration) && video.duration > 1) {
+      await new Promise<void>((resolve) => {
+        const target = Math.min(1, video.duration / 2);
+        if (Math.abs(video.currentTime - target) < 0.05) return resolve();
+        video.onseeked = () => resolve();
+        video.currentTime = target;
+      });
+    }
+    return drawToCanvas(video, video.videoWidth, video.videoHeight);
+  } finally {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    URL.revokeObjectURL(objectUrl);
+  }
+}
 
 interface DeliveryProofModalProps {
   open: boolean;
@@ -67,6 +134,9 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
   const [authorizationCode, setAuthorizationCode] = useState('');
   const [verifyingAuthorization, setVerifyingAuthorization] = useState(false);
   const [verifiedRecipient, setVerifiedRecipient] = useState<{ recipientName: string; relationship: string } | null>(null);
+  const [deliveryAiConsentAccepted, setDeliveryAiConsentAccepted] = useState(false);
+  const [deliveryAiBusy, setDeliveryAiBusy] = useState(false);
+  const [deliveryAiResult, setDeliveryAiResult] = useState<{ status: string; summary: string; flags: string[] } | null>(null);
 
   const stopCamera = () => {
     if (streamRef.current) {
@@ -101,6 +171,9 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
       setAuthorizationCode('');
       setVerifyingAuthorization(false);
       setVerifiedRecipient(null);
+      setDeliveryAiConsentAccepted(false);
+      setDeliveryAiBusy(false);
+      setDeliveryAiResult(null);
       return;
     }
     void listVideoCameras().then((devs) => {
@@ -234,10 +307,27 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
       setError('Confirma la declaración de entrega para enviar la evidencia a Administración.');
       return;
     }
+    if (subOrderId && !deliveryAiConsentAccepted) {
+      setError('Debes aceptar el preanálisis de calidad con IA o no podrás enviar esta evidencia desde este flujo.');
+      return;
+    }
 
     setSubmitting(true);
     setError(null);
     try {
+      let aiPrecheck: Awaited<ReturnType<typeof assessMerchantDeliveryProof>> | undefined;
+      if (subOrderId) {
+        setDeliveryAiBusy(true);
+        const sampleDataUrl = await createDeliveryAiSample(selectedFile, capturedPhotoDataUrl, fileMediaType);
+        aiPrecheck = await assessMerchantDeliveryProof(
+          subOrderId,
+          sampleDataUrl,
+          fileMediaType === 'video' ? 'video_frame' : 'image',
+          deliveryAiConsentAccepted,
+        );
+        setDeliveryAiResult({ status: aiPrecheck.status, summary: aiPrecheck.summary, flags: aiPrecheck.flags });
+        setDeliveryAiBusy(false);
+      }
       const uploaded = capturedPhotoDataUrl
         ? await uploadDeliveryProofDataUrl(capturedPhotoDataUrl, merchantUid)
         : await uploadDeliveryProofAsset(selectedFile as File, merchantUid);
@@ -251,6 +341,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
           recipientRelationship: verifiedRecipient.relationship,
           recipientAuthorizationVerified: true,
         } : {}),
+        ...(aiPrecheck ? { aiPrecheck } : {}),
       });
       stopCamera();
       clearSelection();
@@ -258,6 +349,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
     } catch (err) {
       setError(mapFirebaseError(err));
     } finally {
+      setDeliveryAiBusy(false);
       setSubmitting(false);
     }
   };
@@ -329,6 +421,31 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
               </div>
             </div>
           ))}
+          {subOrderId && (
+            <div className="p-3 rounded-xl border border-violet-200 bg-violet-50 space-y-2">
+              <label className="flex items-start gap-2 text-violet-950">
+                <input
+                  type="checkbox"
+                  checked={deliveryAiConsentAccepted}
+                  onChange={(event) => setDeliveryAiConsentAccepted(event.target.checked)}
+                  disabled={submitting || deliveryAiBusy}
+                  className="mt-0.5"
+                />
+                <span>
+                  <span className="font-extrabold">Acepto el preanálisis de calidad con IA.</span>
+                  <span className="block text-[11px] leading-relaxed mt-1">Gemini revisará legibilidad, encuadre y anomalías visuales. No reconocerá rostros ni decidirá si la entrega ocurrió. La evidencia completa seguirá siendo revisada por Administración. En videos, la IA solo revisa un fotograma.</span>
+                </span>
+              </label>
+              {deliveryAiResult && (
+                <div className="rounded-lg bg-white border border-violet-200 p-2 text-[11px]">
+                  <div className="font-bold">Preanálisis: {deliveryAiResult.status === 'clear' ? 'Sin anomalías técnicas claras' : deliveryAiResult.status === 'pending_human_review' ? 'Requiere revisión humana' : 'Inconcluso'}</div>
+                  <p>{deliveryAiResult.summary}</p>
+                  {deliveryAiResult.flags.length > 0 && <p className="mt-1 text-slate-600">Señales: {deliveryAiResult.flags.join(', ')}</p>}
+                  <p className="mt-1 font-semibold">La IA no aprueba la entrega ni libera fondos.</p>
+                </div>
+              )}
+            </div>
+          )}
           <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 space-y-1">
             <p className="font-extrabold text-amber-950 flex items-center gap-1.5">
               <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
@@ -520,7 +637,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
           </button>
           <button
             type="submit"
-            disabled={submitting || !hasEvidence || !confirmedTerms || (Boolean(subOrderId) && !verifiedRecipient)}
+            disabled={submitting || deliveryAiBusy || !hasEvidence || !confirmedTerms || (Boolean(subOrderId) && (!verifiedRecipient || !deliveryAiConsentAccepted))}
             className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center gap-2 cursor-pointer disabled:opacity-45"
           >
             {submitting ? (
