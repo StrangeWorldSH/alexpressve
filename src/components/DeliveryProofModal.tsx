@@ -126,7 +126,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
   if (!open) return null;
 
   const handleVerifyAuthorization = async () => {
-    if (!/^\\d{6}$/.test(authorizationCode.trim())) {
+    if (!/^\d{6}$/.test(authorizationCode.trim())) {
       setError('Ingresa el código de recepción de seis dígitos.');
       return;
     }
@@ -315,7 +315,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
                   maxLength={6}
                   pattern="[0-9]{6}"
                   value={authorizationCode}
-                  onChange={(event) => setAuthorizationCode(event.target.value.replace(/\\D/g, '').slice(0, 6))}
+                  onChange={(event) => setAuthorizationCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
                   placeholder="000000"
                   className="min-w-0 flex-1 rounded-lg border border-sky-200 bg-white px-3 py-2 font-mono text-lg tracking-[0.25em]"
                   disabled={verifyingAuthorization || submitting}
