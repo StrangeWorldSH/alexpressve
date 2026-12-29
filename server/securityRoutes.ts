@@ -4564,6 +4564,12 @@ export function registerPhase2SecurityRoutes(deps: {
       res.status(400).json({ error: 'Método de pago inválido.' });
       return;
     }
+    const existingPurchaseSnap = await db.collection('compras_generales').doc(masterPurchaseId).get();
+    if (!existingPurchaseSnap.exists || String(existingPurchaseSnap.data()?.comprador_uid || '') !== req.uid) {
+      res.status(404).json({ error: 'Compra no encontrada.' });
+      return;
+    }
+    const existingPurchaseData = existingPurchaseSnap.data() || {};
     let paymentAiAssessment: Record<string, unknown> = {
       status: 'inconclusive', confidence: 0, flags: ['ai_not_available'],
       summary: 'No fue posible analizar el comprobante; Administración debe revisarlo.',
@@ -4576,6 +4582,7 @@ export function registerPhase2SecurityRoutes(deps: {
           paymentMethod: body.paymentMethod,
           declaredBank: String(body.paymentBankOrigin || '').slice(0, 80),
           declaredReference: String(body.paymentReference || '').slice(0, 60),
+          declaredAmount: Number(existingPurchaseData.total_general_ves || 0),
           declaredDateTime: String(body.paymentDateTime || '').slice(0, 60),
         });
       } catch {
