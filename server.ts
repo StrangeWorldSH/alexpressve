@@ -7888,7 +7888,12 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       documentImage?: string;
       declaredNumber?: string;
       declaredFullName?: string;
+      documentAiConsentAccepted?: boolean;
     };
+    if (body.documentAiConsentAccepted !== true) {
+      res.status(403).json({ ok: false, error: 'Se requiere consentimiento explícito para enviar documentos a análisis con IA.' });
+      return;
+    }
     if (body.documentType !== 'CEDULA' && body.documentType !== 'RIF') {
       res.status(400).json({ ok: false, error: 'Tipo documental no permitido.' });
       return;
