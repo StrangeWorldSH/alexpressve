@@ -10,6 +10,7 @@ import {
   executeCreateFiadoTransaction,
   executeCreateOrderTransaction,
   executeResolveCancellationTransaction,
+  executeRevokeBuyerFamilyRecipientTransaction,
   executeUpdateProductStockTransaction,
 } from '../server/securityRoutes.ts';
 import { validateServiceAccountJson } from '../server/firebaseAdmin.ts';
@@ -1046,4 +1047,65 @@ test('Scenario 14: concurrent/duplicate payment references & receipts are blocke
     /recepción ya confirmada/i
   );
   assert.equal(mock.getDocData('productos_alexpress/prodU1')?.stock, 9);
+});
+
+
+test('Scenario 15: revoking a family recipient erases profile details and invalidates unused delivery codes', async () => {
+  const mock = new StrictMockFirestore();
+  mock.seed('compradores_alexpress/buyer_family_15', {
+    family_recipients: [{
+      id: 'family_member_15',
+      nombre: 'Persona Familiar',
+      parentesco: 'Hermana',
+      telefono: '+584121234567',
+      active: true,
+      consentimiento_declarado: true,
+      authorization_status: 'declared_unverified',
+    }],
+  });
+  mock.seed('subpedidos_alexpress/sub_family_code_15', {
+    comprador_uid: 'buyer_family_15',
+    delivery_authorization: {
+      code_hash: 'sensitive-hmac-hash',
+      recipient_id: 'family_member_15',
+      recipient_name: 'Persona Familiar',
+      used: false,
+      expires_at: Date.now() + 600000,
+    },
+  });
+  mock.seed('subpedidos_alexpress/sub_other_family_code_15', {
+    comprador_uid: 'buyer_family_15',
+    delivery_authorization: {
+      code_hash: 'other-recipient-hmac-hash',
+      recipient_id: 'another_member',
+      used: false,
+    },
+  });
+  const db = mock.asFirestore();
+  const refs = [
+    db.collection('subpedidos_alexpress').doc('sub_family_code_15'),
+  ] as unknown as import('firebase-admin/firestore').DocumentReference[];
+
+  const result = await executeRevokeBuyerFamilyRecipientTransaction(db, {
+    buyerUid: 'buyer_family_15',
+    recipientId: 'family_member_15',
+    pendingAuthorizationRefs: refs,
+  });
+
+  assert.equal(result.invalidatedAuthorizationCount, 1);
+  const buyer = mock.getDocData('compradores_alexpress/buyer_family_15')!;
+  const revoked = (buyer.family_recipients as Record<string, unknown>[])[0];
+  assert.equal(revoked.active, false);
+  assert.equal(revoked.nombre, '');
+  assert.equal(revoked.parentesco, '');
+  assert.equal(revoked.telefono, '');
+  assert.equal(revoked.authorization_status, 'revoked');
+
+  const invalidated = mock.getDocData('subpedidos_alexpress/sub_family_code_15')!;
+  const auth = invalidated.delivery_authorization as Record<string, unknown>;
+  assert.notEqual(auth.code_hash, 'sensitive-hmac-hash');
+  assert.notEqual(auth.recipient_id, 'family_member_15');
+
+  const untouched = mock.getDocData('subpedidos_alexpress/sub_other_family_code_15')!;
+  assert.equal((untouched.delivery_authorization as Record<string, unknown>).code_hash, 'other-recipient-hmac-hash');
 });
