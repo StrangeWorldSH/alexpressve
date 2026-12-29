@@ -2637,6 +2637,28 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                               <strong>Nota del vendedor:</strong> {proof.notes}
                             </p>
                           )}
+                          {proof.recipientName && (
+                            <p><strong>Receptor declarado:</strong> {proof.recipientName}{proof.recipientRelationship ? ` · {proof.recipientRelationship}` : ''}</p>
+                          )}
+                          {proof.sourceType === 'subpedido' && (
+                            <div className="p-3 rounded-xl border border-violet-200 bg-violet-50 space-y-1.5 text-violet-950">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <strong>Preanálisis de evidencia con IA</strong>
+                                <span className="rounded-md bg-white px-2 py-0.5 font-bold text-[10px]">
+                                  {proof.aiPrecheckStatus === 'clear' ? 'Sin anomalías técnicas claras' : proof.aiPrecheckStatus === 'pending_human_review' ? 'Revisión humana requerida' : proof.aiPrecheckStatus === 'inconclusive' ? 'Inconcluso' : 'Sin resultado registrado'}
+                                </span>
+                              </div>
+                              {proof.aiPrecheckConfidence !== undefined && <p className="text-[11px]">Confianza estimada: {Math.round(proof.aiPrecheckConfidence * 100)}% · Muestra analizada: {proof.aiEvidenceType === 'video_frame' ? 'fotograma del video' : 'fotografía'}</p>}
+                              <p>{proof.aiReviewSummary || 'No se registró un resumen de IA; revisa manualmente la evidencia completa.'}</p>
+                              {proof.aiPrecheckFlags && proof.aiPrecheckFlags.length > 0 && <p className="text-[11px]"><strong>Señales:</strong> {proof.aiPrecheckFlags.join(', ')}</p>}
+                              {proof.aiPrecheckDetails && proof.aiPrecheckDetails.length > 0 && (
+                                <ul className="list-disc pl-4 text-[11px] space-y-0.5">
+                                  {proof.aiPrecheckDetails.map((detail, index) => <li key={index}>{detail}</li>)}
+                                </ul>
+                              )}
+                              <p className="font-extrabold text-[11px]">La IA no confirma la entrega ni autoriza pagos. Revisa la evidencia completa antes de decidir.</p>
+                            </div>
+                          )}
                           {proof.adminReviewed && proof.reviewedByName && (
                             <p className="text-[11px] text-emerald-800 font-semibold">
                               Revisada por {proof.reviewedByName}
