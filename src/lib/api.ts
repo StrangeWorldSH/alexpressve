@@ -3426,6 +3426,7 @@ export async function submitMerchantVerificationToAdmin(payload: {
         body: JSON.stringify({
           documentType: item.documentType,
           documentImage: item.documentImage,
+          documentAiConsentAccepted: true,
           declaredNumber: item.declaredNumber,
           declaredFullName: payload.merchant.docType === 'RIF'
             ? (payload.merchant.seniatTaxpayerName || payload.merchant.storeName)
