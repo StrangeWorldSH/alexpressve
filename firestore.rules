@@ -2241,7 +2241,16 @@ service cloud.firestore {
         && isValidId(proofId)
         && isValidDeliveryProof(incoming())
         && incoming().vendedor_uid == request.auth.uid
-        && (incoming().tipo_origen != 'subpedido' || (incoming().autorizacion_receptor_verificada == true && incoming().receptor_nombre is string && incoming().receptor_nombre.size() >= 2))
+        && (incoming().tipo_origen != 'subpedido' || (
+          incoming().autorizacion_receptor_verificada == true
+          && incoming().receptor_nombre is string
+          && incoming().receptor_nombre.size() >= 2
+          && exists(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id))
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.vendedor_uid == request.auth.uid
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.estado == 'Entregado'
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_verified', false) == true
+          && get(/databases/$(database)/documents/subpedidos_alexpress/$(incoming().referencia_id)).data.get('delivery_recipient_name', '') == incoming().receptor_nombre
+        ))
         && incoming().revisada_admin == false
         && incoming().created_at == request.time
         && incoming().updated_at == request.time;
