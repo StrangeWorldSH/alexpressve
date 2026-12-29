@@ -2532,6 +2532,19 @@ export async function updateBuyerProfile(
   return updated;
 }
 
+export async function createBuyerDeliveryAuthorization(subOrderId: string, recipientId = 'buyer'): Promise<{ code: string; expiresInSeconds: number; recipientName: string }> {
+  const result = await apiFetch<{ ok: boolean; code: string; expiresInSeconds: number; recipientName: string }>('/api/buyer/delivery-authorizations', {
+    method: 'POST', body: JSON.stringify({ subOrderId, recipientId }),
+  });
+  return result;
+}
+
+export async function verifyMerchantDeliveryAuthorization(subOrderId: string, code: string): Promise<{ recipientName: string; relationship: string }> {
+  return apiFetch<{ ok: boolean; recipientName: string; relationship: string }>('/api/merchant/delivery-authorizations/verify', {
+    method: 'POST', body: JSON.stringify({ subOrderId, code }),
+  });
+}
+
 export interface BuyerFamilyRecipient {
   id: string;
   name: string;
