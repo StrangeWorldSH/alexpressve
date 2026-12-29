@@ -2747,6 +2747,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             {mp.paymentAiFlags && mp.paymentAiFlags.length > 0 && (
                               <p className="text-amber-900">Indicadores: {mp.paymentAiFlags.join(' · ')}</p>
                             )}
+                            {mp.paymentAiMetadataPresent && (
+                              <p className="text-slate-700">
+                                Metadatos disponibles: {mp.paymentAiMetadataSoftware && mp.paymentAiMetadataSoftware.length > 0
+                                  ? mp.paymentAiMetadataSoftware.join(', ')
+                                  : 'se detectaron etiquetas técnicas, sin identificar software concreto'}.
+                                Esto no demuestra edición fraudulenta ni generación por IA.
+                              </p>
+                            )}
                             {(mp.paymentAiExtractedReference || mp.paymentAiExtractedBank || typeof mp.paymentAiExtractedAmount === 'number') && (
                               <p className="text-slate-700">
                                 Extraído: {mp.paymentAiExtractedBank || 'Banco no legible'} · Ref. {mp.paymentAiExtractedReference || 'no legible'}
