@@ -4218,6 +4218,12 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
                                 className="sr-only"
                               />
                             </label>
+                            {!isGuest && (
+                              <label className="mt-2 flex items-start gap-2 rounded-xl border border-indigo-200 bg-indigo-50 p-3 text-[11px] text-indigo-950 cursor-pointer">
+                                <input type="checkbox" checked={paymentAiConsentAccepted} onChange={(e) => setPaymentAiConsentAccepted(e.target.checked)} className="mt-0.5 accent-indigo-600" />
+                                <span>Autorizo el análisis asistido por Gemini de este comprobante para comparar banco, referencia, importe y fecha y revisar metadatos disponibles. No confirma el abono ni aprueba el pago; Administración conserva la decisión final.</span>
+                              </label>
+                            )}
                           </div>
                         </>
                       )}
@@ -5172,7 +5178,7 @@ export const BuyerMarketplace: React.FC<BuyerMarketplaceProps> = ({
               <span>Autorizo el análisis asistido por Gemini de este comprobante y la revisión de metadatos disponibles. No es una confirmación bancaria ni una aprobación automática; Administración decide.</span>
             </label>
             <div className="flex justify-end gap-2 pt-1">
-              <button type="button" onClick={() => setResubmitTarget(null)} className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer">
+              <button type="button" onClick={() => { setResubmitTarget(null); setResubmitAiConsentAccepted(false); }} className="px-3 py-2 rounded-xl bg-slate-100 font-bold cursor-pointer">
                 Cancelar
               </button>
               <button type="submit" disabled={actionBusy} className="px-4 py-2 aev-btn-primary">
