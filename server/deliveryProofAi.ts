@@ -16,7 +16,7 @@ export interface DeliveryProofAiOutput {
 
 function cleanText(value: unknown, max = 240): string {
   if (typeof value !== 'string') return '';
-  return value.replace(/[<>\\u0000-\\u001f\\u007f]/g, ' ').replace(/\\s+/g, ' ').trim().slice(0, max);
+  return value.replace(/[<>\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
 /** The model checks only evidence quality and visible technical inconsistencies, never delivery truth or identity. */
