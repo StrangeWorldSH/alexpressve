@@ -867,6 +867,8 @@ export async function executeCreateOrderTransaction(
       ai_reference_matches: typeof params.paymentAiAssessment?.referenceMatches === 'boolean' ? params.paymentAiAssessment.referenceMatches : null,
       ai_bank_matches: typeof params.paymentAiAssessment?.bankMatches === 'boolean' ? params.paymentAiAssessment.bankMatches : null,
       ai_amount_matches: typeof params.paymentAiAssessment?.amountMatches === 'boolean' ? params.paymentAiAssessment.amountMatches : null,
+      ai_metadata_present: params.paymentAiAssessment?.metadataPresent === true,
+      ai_metadata_software: Array.isArray(params.paymentAiAssessment?.metadataSoftware) ? params.paymentAiAssessment!.metadataSoftware : [],
       ai_precheck_evaluated_at: FieldValue.serverTimestamp(),
       estado_pago: 'submitted',
       verificacion_bancaria_automatica: false,
@@ -4528,6 +4530,8 @@ export function registerPhase2SecurityRoutes(deps: {
             ai_reference_matches: typeof completedAssessment.referenceMatches === 'boolean' ? completedAssessment.referenceMatches : null,
             ai_bank_matches: typeof completedAssessment.bankMatches === 'boolean' ? completedAssessment.bankMatches : null,
             ai_amount_matches: typeof completedAssessment.amountMatches === 'boolean' ? completedAssessment.amountMatches : null,
+            ai_metadata_present: completedAssessment.metadataPresent === true,
+            ai_metadata_software: Array.isArray(completedAssessment.metadataSoftware) ? completedAssessment.metadataSoftware : [],
             ai_precheck_evaluated_at: FieldValue.serverTimestamp(),
           }, { merge: true });
         } catch {
