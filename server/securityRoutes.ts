@@ -4608,6 +4608,16 @@ export function registerPhase2SecurityRoutes(deps: {
     } catch (err) {
       const e = err as HttpStatusError;
       const status = e.status && e.status >= 400 && e.status < 600 ? e.status : 500;
+      if (status === 409 && /ya está asociada|ya fue utilizado|no se puede reutilizar/i.test(String(e.message || ''))) {
+        await db.collection('compras_generales').doc(masterPurchaseId).set({
+          payment_reference_conflict: true,
+          ai_precheck_estado: 'pending_human_review',
+          ai_precheck_flags: FieldValue.arrayUnion('duplicate_payment_reference_or_proof'),
+          ai_review_summary: 'Se detectó una referencia bancaria o un archivo de comprobante ya reservado por otra compra. No se reutilizó ni sobrescribió el registro original; requiere revisión humana.',
+          ai_precheck_evaluated_at: FieldValue.serverTimestamp(),
+          updated_at: FieldValue.serverTimestamp(),
+        }, { merge: true }).catch(() => undefined);
+      }
       res.status(status).json({ error: e.message || 'No se pudo reenviar el comprobante.' });
     }
   });
