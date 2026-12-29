@@ -1874,6 +1874,14 @@ function mapFirestoreBuyer(uid: string, d: Record<string, unknown>): BuyerAccoun
     kycRejectionReason: typeof d.kyc_motivo_rechazo === 'string' ? d.kyc_motivo_rechazo : undefined,
     kycAttempts: Number(d.kyc_intentos || 0),
     kycUpdatedAt: typeof d.kyc_updated_at === 'string' ? d.kyc_updated_at : undefined,
+    familyRecipients: Array.isArray(d.family_recipients) ? (d.family_recipients as Record<string, unknown>[]).map((item) => ({
+      id: String(item.id || ''),
+      name: String(item.nombre || ''),
+      relationship: String(item.parentesco || ''),
+      phone: String(item.telefono || ''),
+      active: item.active !== false,
+      authorizationStatus: item.active === false ? 'revoked' as const : 'declared_unverified' as const,
+    })) : [],
     biometricConsentAccepted: Boolean(d.consentimiento_biometrico),
     biometricConsentAt: typeof d.consentimiento_fecha === 'string' ? d.consentimiento_fecha : undefined,
     biometricRetentionUntil:
