@@ -749,8 +749,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
     { id: 'cancelaciones', label: '11. Cancelaciones', icon: <XCircle className="w-4 h-4 shrink-0" />, badge: cancelRequests.length },
     { id: 'soporte', label: '12. Soporte y Tickets', icon: <Headset className="w-4 h-4 shrink-0" />, badge: waitingChatsCount + openTicketsCount },
     { id: 'antifraude', label: '12b. Antifraude e IPs', icon: <ShieldAlert className="w-4 h-4 shrink-0" />, badge: unresolvedAlertsCount + activeBlockedIpsCount },
-    { id: 'ia_logs', label: '13. Consultas Ayuda IA', icon: <Bot className="w-4 h-4 shrink-0" /> },
-    { id: 'ia_local', label: '14. IA Local', icon: <Cpu className="w-4 h-4 shrink-0" /> },
+    { id: 'ia_logs', label: '13. Consultas de Ayuda', icon: <Bot className="w-4 h-4 shrink-0" /> },
+    { id: 'ia_local', label: '14. Motor Local', icon: <Cpu className="w-4 h-4 shrink-0" /> },
     { id: 'notificaciones', label: '15. Notificaciones', icon: <Bell className="w-4 h-4 shrink-0" /> },
     { id: 'pin', label: '16. PIN', icon: <KeyRound className="w-4 h-4 shrink-0" />, badge: pendingPinRecoveriesCount },
     { id: 'fiscal', label: '16b. Gestión fiscal', icon: <FileText className="w-4 h-4 shrink-0" /> },
@@ -2027,7 +2027,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     Moderación inteligente y catálogo global ({products.length})
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Supervisa productos (Gemini → motor local → revisión humana), mensajes retenidos, infracciones, sanciones de 30 días y apelaciones.
+                    Supervisa productos (motor principal → motor local → revisión humana), mensajes retenidos, infracciones, sanciones de 30 días y apelaciones.
                   </p>
                 </div>
                 {moderationSubView === 'catalog' && (
@@ -2048,8 +2048,8 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                     { id: 'held', label: `Mensajes retenidos (${moderationCounts.pendingHeld})` },
                     { id: 'infractions', label: `Infracciones y sanciones (${moderationCounts.activeSanctions} act.)` },
                     { id: 'appeals', label: `Apelaciones (${moderationCounts.pendingAppeals})` },
-                    { id: 'adaptive_ai', label: 'IA Adaptativa' },
-                    { id: 'help_ai_reviews', label: 'IA de Ayuda' },
+                    { id: 'adaptive_ai', label: 'Motor Adaptativo' },
+                    { id: 'help_ai_reviews', label: 'Asistente de Ayuda' },
                     { id: 'chat_cleanup', label: 'Limpieza 7 días' },
                   ] as const
                 ).map((tab) => (
@@ -2196,7 +2196,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                             <p className="text-[11px] text-slate-700 bg-white px-2.5 py-1.5 rounded-lg border border-slate-200">
                               <strong className="text-slate-900">
                                 {p.moderatedByAi === 'gemini'
-                                  ? 'Gemini'
+                                  ? 'Motor principal'
                                   : p.moderatedByAi === 'local_engine'
                                     ? 'Motor local'
                                     : p.moderatedByAi === 'admin_fallback'
@@ -2640,20 +2640,20 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           {proof.sourceType === 'subpedido' && (
                             <div className="p-3 rounded-xl border border-violet-200 bg-violet-50 space-y-1.5 text-violet-950">
                               <div className="flex flex-wrap items-center justify-between gap-2">
-                                <strong>Preanálisis de evidencia con IA</strong>
+                                <strong>Revisión preliminar de evidencia</strong>
                                 <span className="rounded-md bg-white px-2 py-0.5 font-bold text-[10px]">
                                   {proof.aiPrecheckStatus === 'clear' ? 'Sin anomalías técnicas claras' : proof.aiPrecheckStatus === 'pending_human_review' ? 'Revisión humana requerida' : proof.aiPrecheckStatus === 'inconclusive' ? 'Inconcluso' : 'Sin resultado registrado'}
                                 </span>
                               </div>
                               {proof.aiPrecheckConfidence !== undefined && <p className="text-[11px]">Confianza estimada: {Math.round(proof.aiPrecheckConfidence * 100)}% · Muestra analizada: {proof.aiEvidenceType === 'video_frame' ? 'fotograma del video' : 'fotografía'}</p>}
-                              <p>{proof.aiReviewSummary || 'No se registró un resumen de IA; revisa manualmente la evidencia completa.'}</p>
+                              <p>{proof.aiReviewSummary || 'No se registró un resumen automático; revisa manualmente la evidencia completa.'}</p>
                               {proof.aiPrecheckFlags && proof.aiPrecheckFlags.length > 0 && <p className="text-[11px]"><strong>Señales:</strong> {proof.aiPrecheckFlags.join(', ')}</p>}
                               {proof.aiPrecheckDetails && proof.aiPrecheckDetails.length > 0 && (
                                 <ul className="list-disc pl-4 text-[11px] space-y-0.5">
                                   {proof.aiPrecheckDetails.map((detail, index) => <li key={index}>{detail}</li>)}
                                 </ul>
                               )}
-                              <p className="font-extrabold text-[11px]">La IA no confirma la entrega ni autoriza pagos. Revisa la evidencia completa antes de decidir.</p>
+                              <p className="font-extrabold text-[11px]">La revisión automática no confirma la entrega ni autoriza pagos. Revisa la evidencia completa antes de decidir.</p>
                             </div>
                           )}
                           {proof.adminReviewed && proof.reviewedByName && (
@@ -2754,7 +2754,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                           </p>
                           <div className="mt-2 rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 space-y-1.5">
                             <div className="flex flex-wrap items-center gap-2">
-                              <strong className="text-indigo-950">Preanálisis IA (orientativo)</strong>
+                              <strong className="text-indigo-950">Revisión preliminar (orientativa)</strong>
                               <span className="rounded-md bg-white px-2 py-0.5 font-bold text-indigo-800">
                                 {mp.paymentAiStatus || 'inconclusive'}
                               </span>
@@ -2771,7 +2771,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                                 Metadatos disponibles: {mp.paymentAiMetadataSoftware && mp.paymentAiMetadataSoftware.length > 0
                                   ? mp.paymentAiMetadataSoftware.join(', ')
                                   : 'se detectaron etiquetas técnicas, sin identificar software concreto'}.
-                                Esto no demuestra edición fraudulenta ni generación por IA.
+                                Esto no demuestra edición fraudulenta ni generación automatizada.
                               </p>
                             )}
                             {(mp.paymentAiExtractedReference || mp.paymentAiExtractedBank || typeof mp.paymentAiExtractedAmount === 'number') && (
@@ -2781,7 +2781,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                               </p>
                             )}
                             <p className="text-[10px] font-semibold text-indigo-900">
-                              La IA no confirma el abono, no aprueba pagos y no autoriza liberación de fondos. Verifica el movimiento directamente en el banco.
+                              La revisión automática no confirma el abono, no aprueba pagos y no autoriza liberación de fondos. Verifica el movimiento directamente en el banco.
                             </p>
                           </div>
                         </div>
@@ -3225,14 +3225,14 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                                 onClick={async () => {
                                   try {
                                     await claimSupportChatAsAdmin(selectedChat.id, selectedChat.userUid, adminActor);
-                                    showToast('success', 'Chat atendido. IA desconectada para este usuario.');
+                                    showToast('success', 'Chat atendido. Asistente desconectado para este usuario.');
                                   } catch (err) {
                                     showToast('error', err instanceof Error ? err.message : 'No se pudo reclamar el chat.');
                                   }
                                 }}
                                 className="px-3 py-1.5 rounded-xl bg-emerald-600 text-white font-bold cursor-pointer"
                               >
-                                Atender (desconectar IA)
+                                Atender (desconectar asistente)
                               </button>
                             )}
                             {selectedChat.status !== 'closed' && (
@@ -3773,9 +3773,9 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
               <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2.5">
                 <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                 <div>
-                  <p className="font-bold">Alcance limitado de la IA</p>
+                  <p className="font-bold">Alcance limitado del asistente</p>
                   <p className="mt-0.5">
-                    El asistente IA solo ayuda a responder dudas en el widget &laquo;¿Necesitas ayuda?&raquo;. No verifica identidades, cédulas, RIF ni recaudos; toda validación sensible la realizan exclusivamente los administradores humanos en la sección Verificaciones.
+                    El asistente virtual solo ayuda a responder dudas en el widget &laquo;¿Necesitas ayuda?&raquo;. No verifica identidades, cédulas, RIF ni recaudos; toda validación sensible la realizan exclusivamente los administradores humanos en la sección Verificaciones.
                   </p>
                 </div>
               </div>
@@ -3797,7 +3797,7 @@ export const AdminConsole: React.FC<AdminConsoleProps> = ({
                       </div>
                       <p className="font-semibold text-slate-800">Pregunta: {qItem.question}</p>
                       <p className="text-slate-600 bg-white p-2 rounded-xl border border-slate-200">
-                        IA: {qItem.aiReply}
+                        Asistente: {qItem.aiReply}
                       </p>
                       {qItem.adminReply ? (
                         <p className="text-emerald-800 font-semibold">

@@ -308,7 +308,7 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
       return;
     }
     if (subOrderId && !deliveryAiConsentAccepted) {
-      setError('Debes aceptar el preanálisis de calidad con IA o no podrás enviar esta evidencia desde este flujo.');
+      setError('Debes aceptar la revisión preliminar de calidad o no podrás enviar esta evidencia desde este flujo.');
       return;
     }
 
@@ -433,16 +433,16 @@ export const DeliveryProofModal: React.FC<DeliveryProofModalProps> = ({
                   className="mt-0.5"
                 />
                 <span>
-                  <span className="font-extrabold">Acepto el preanálisis de calidad con IA.</span>
-                  <span className="block text-[11px] leading-relaxed mt-1">Gemini revisará legibilidad, encuadre y anomalías visuales. No reconocerá rostros ni decidirá si la entrega ocurrió. La evidencia completa seguirá siendo revisada por Administración. En videos, la IA solo revisa un fotograma.</span>
+                  <span className="font-extrabold">Acepto la revisión preliminar de calidad.</span>
+                  <span className="block text-[11px] leading-relaxed mt-1">El sistema revisará legibilidad, encuadre y anomalías visuales. No reconocerá rostros ni decidirá si la entrega ocurrió. La evidencia completa seguirá siendo revisada por Administración. En videos, solo se revisa un fotograma.</span>
                 </span>
               </label>
               {deliveryAiResult && (
                 <div className="rounded-lg bg-white border border-violet-200 p-2 text-[11px]">
-                  <div className="font-bold">Preanálisis: {deliveryAiResult.status === 'clear' ? 'Sin anomalías técnicas claras' : deliveryAiResult.status === 'pending_human_review' ? 'Requiere revisión humana' : 'Inconcluso'}</div>
+                  <div className="font-bold">Revisión preliminar: {deliveryAiResult.status === 'clear' ? 'Sin anomalías técnicas claras' : deliveryAiResult.status === 'pending_human_review' ? 'Requiere revisión humana' : 'Inconcluso'}</div>
                   <p>{deliveryAiResult.summary}</p>
                   {deliveryAiResult.flags.length > 0 && <p className="mt-1 text-slate-600">Señales: {deliveryAiResult.flags.join(', ')}</p>}
-                  <p className="mt-1 font-semibold">La IA no aprueba la entrega ni libera fondos.</p>
+                  <p className="mt-1 font-semibold">La revisión automática no aprueba la entrega ni libera fondos.</p>
                 </div>
               )}
             </div>

@@ -475,7 +475,7 @@ test('HelpAssistant supports user drag-and-drop and audio/video/doc media withou
   const envCode = fs.readFileSync('src/lib/environment.ts', 'utf8');
   assert.equal(envCode.includes('findSafeFloatingPosition'), false);
   assert.equal(envCode.includes('captureAppEnvironmentContext'), false);
-  assert.equal(envCode.includes('No se admiten archivos de imagen en el asistente IA'), true);
+  assert.equal(envCode.includes('No se admiten archivos de imagen en el asistente virtual'), true);
 
   const serverCode = fs.readFileSync('server.ts', 'utf8');
   assert.equal(serverCode.includes('parseFlexibleMediaDataUrl'), true);
@@ -699,7 +699,7 @@ test('Mandatory product barcode validation, camera scanner, and admin-only sensi
   assert.equal(studioCode.includes('Html5QrcodeSupportedFormats'), true);
   assert.equal(studioCode.includes('lector-codigo-barras-producto'), true);
   assert.equal(studioCode.includes('Abrir cámara para escanear código de barras'), true);
-  assert.equal(studioCode.includes('Validación automática con Gemini IA (respaldo humano):'), true);
+  assert.equal(studioCode.includes('Validación automática (respaldo humano):'), true);
 
   const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
   assert.equal(adminCode.includes('adminReviewProduct'), true);
@@ -832,9 +832,9 @@ test('Local AI runs without paid APIs on Firestore and cascades to Groq, Gemini,
   const helpCode = fs.readFileSync('src/components/HelpAssistant.tsx', 'utf8');
   assert.equal(helpCode.includes('BD Firestore en vivo'), true);
   assert.equal(helpCode.includes('res.dbGrounded'), true);
-  assert.equal(helpCode.includes('OpenRouter, Mistral o Cerebras'), true);
-  for (const removedLabel of ['NVIDIA', 'SambaNova', 'Cloudflare', 'Cohere']) {
-    assert.equal(helpCode.includes(removedLabel), false, `HelpAssistant.tsx still mentions ${removedLabel}`);
+  assert.equal(helpCode.includes('configurar un proveedor externo'), true);
+  for (const removedLabel of ['NVIDIA', 'SambaNova', 'Cloudflare', 'Cohere', 'Gemini', 'Groq', 'OpenRouter', 'Mistral', 'Cerebras']) {
+    assert.equal(new RegExp(`\\b${removedLabel}\\b`).test(helpCode), false, `HelpAssistant.tsx still mentions ${removedLabel}`);
   }
 });
 
@@ -905,15 +905,15 @@ test('Configuracion API Keys subcollection and Local AI config store ia_local + 
 
   const panelCode = fs.readFileSync('src/components/ApiKeysSettingsPanel.tsx', 'utf8');
   for (const label of [
-    'IA Local AlExpressVE',
-    'Probar IA Local',
+    'Motor Local AlExpressVE',
+    'Probar motor local',
     'Establecer cambios',
     'API de Base de Datos',
-    'API de Groq',
-    'API de Gemini AI',
-    'API de OpenRouter',
-    'API de Mistral AI',
-    'API de Cerebras',
+    'Proveedor externo #1',
+    'Proveedor externo #2',
+    'Proveedor externo #3',
+    'Proveedor externo #4',
+    'Proveedor externo #5',
     'API de Google Maps',
   ]) {
     assert.equal(panelCode.includes(label), true, `ApiKeysSettingsPanel missing ${label}`);
@@ -925,13 +925,13 @@ test('Configuracion API Keys subcollection and Local AI config store ia_local + 
 
   const adminCode = fs.readFileSync('src/components/AdminConsole.tsx', 'utf8');
   assert.equal(adminCode.includes('<ApiKeysSettingsPanel'), true);
-  assert.equal(adminCode.includes("id: 'ia_local', label: '14. IA Local'"), true);
+  assert.equal(adminCode.includes("id: 'ia_local', label: '14. Motor Local'"), true);
   assert.equal(adminCode.includes('<LocalAiConsolePanel'), true);
 
   const localPanelCode = fs.readFileSync('src/components/LocalAiConsolePanel.tsx', 'utf8');
   assert.equal(localPanelCode.includes('id="local-ai-console-input"'), true);
   assert.equal(localPanelCode.includes('sendLocalAiConsoleMessage'), true);
-  assert.equal(localPanelCode.includes('Probar IA Local'), true);
+  assert.equal(localPanelCode.includes('Probar motor local'), true);
   assert.equal(localPanelCode.includes('{testResult?.ok && ('), true);
   assert.equal(localPanelCode.includes('Establecer cambios'), true);
 

@@ -96,7 +96,7 @@ export function normalizeVerificationAiAssessment(
     return inconclusive({ ...context, domain: 'identity' }, 'Dominio de evaluación inválido.');
   }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return inconclusive(context, 'La IA devolvió una respuesta vacía o inválida.');
+    return inconclusive(context, 'La evaluación automatizada devolvió una respuesta vacía o inválida.');
   }
 
   const value = raw as Record<string, unknown>;
@@ -110,7 +110,7 @@ export function normalizeVerificationAiAssessment(
     : 'unknown';
 
   if (!Number.isFinite(confidence) || confidence < 0 || confidence > 1 || !summary) {
-    return inconclusive(context, 'La respuesta de IA no cumple el formato de evaluación requerido.');
+    return inconclusive(context, 'La respuesta automatizada no cumple el formato de evaluación requerido.');
   }
 
   // Any indicator, uncertainty, or non-clear model status is routed to a person.
@@ -118,7 +118,7 @@ export function normalizeVerificationAiAssessment(
   const clear = requestedStatus === 'clear' && !suspicious && confidence >= 0.85;
 
   if (requestedStatus !== 'clear' && requestedStatus !== 'pending_human_review' && requestedStatus !== 'inconclusive') {
-    return inconclusive(context, 'La IA devolvió un estado no reconocido.');
+    return inconclusive(context, 'La evaluación automatizada devolvió un estado no reconocido.');
   }
 
   const status: VerificationAiStatus = clear ? 'clear' : 'pending_human_review';

@@ -243,9 +243,9 @@ const EXTRA_PROVIDER_IDS: ExtraProviderId[] = [
 ];
 
 const EXTRA_PROVIDER_LABELS: Record<ExtraProviderId, string> = {
-  openrouter: 'OpenRouter',
-  mistral: 'Mistral AI',
-  cerebras: 'Cerebras',
+  openrouter: 'Proveedor externo #3',
+  mistral: 'Proveedor externo #4',
+  cerebras: 'Proveedor externo #5',
 };
 
 let runtimeLocalAiState: LocalAiStateSummary & { syncedAt: number } = {
@@ -1449,7 +1449,7 @@ async function probeAllAiProvidersStatus(shouldProbe: boolean): Promise<{
   const localAi = await localAiPromise;
   aiProviders.ia_local = {
     id: 'ia_local',
-    label: 'IA Local AlExpressVE (Firestore · Sin APIs)',
+    label: 'Motor Local AlExpressVE (Firestore)',
     configured: localAi.testedOk || localAi.enabled,
     keyCount: localAi.activePrimary ? 1 : 0,
     healthyCount: localAi.activePrimary ? 1 : 0,
@@ -1458,7 +1458,7 @@ async function probeAllAiProvidersStatus(shouldProbe: boolean): Promise<{
 
   aiProviders.groq = {
     id: 'groq',
-    label: 'Groq',
+    label: 'Proveedor externo #1',
     configured: groqKeys.length > 0,
     keyCount: groqKeys.length,
     healthyCount: groqHealthyCount,
@@ -1468,7 +1468,7 @@ async function probeAllAiProvidersStatus(shouldProbe: boolean): Promise<{
 
   aiProviders.gemini = {
     id: 'gemini',
-    label: 'Gemini AI',
+    label: 'Proveedor externo #2',
     configured: geminiKeys.length > 0,
     keyCount: geminiKeys.length,
     healthyCount: geminiHealthyCount,
@@ -3952,7 +3952,7 @@ async function createApp() {
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     const role = await verifyAdminAndRole(idToken, uid);
     if (!role.isAdmin) {
-      res.status(403).json({ error: 'Solo administradores autorizados pueden probar la IA Local.' });
+      res.status(403).json({ error: 'Solo administradores autorizados pueden probar el motor local.' });
       return;
     }
 
@@ -3970,7 +3970,7 @@ async function createApp() {
       bindIfMissing: false,
     });
     if (!callerAccess.allowed) {
-      res.status(403).json({ error: 'Solo un dispositivo autorizado puede probar la IA Local.' });
+      res.status(403).json({ error: 'Solo un dispositivo autorizado puede probar el motor local.' });
       return;
     }
 
@@ -3991,7 +3991,7 @@ async function createApp() {
           summary: `No se pudo conectar a Firestore (${grounded.stats.dbError || 'sin respuesta'}).`,
           sampleQuery: '¿Qué tiendas y productos hay disponibles y cuál es la tasa BCV?',
           sampleReply: '',
-          errorMessage: grounded.stats.dbError || 'Firestore no respondió al diagnóstico de IA Local.',
+          errorMessage: grounded.stats.dbError || 'Firestore no respondió al diagnóstico del motor local.',
         });
         return;
       }
@@ -4020,10 +4020,10 @@ async function createApp() {
       const latencyMs = Date.now() - startedAt;
       const testedAt = new Date().toISOString();
       const summary = ok
-        ? `Motor local operativo sin APIs externas (${latencyMs} ms). Firestore conectado: ${grounded.stats.storesCount} tiendas, ${grounded.stats.productsCount} productos, ${grounded.stats.categoriesCount} categorías${
+        ? `Motor local operativo sin servicios externos (${latencyMs} ms). Firestore conectado: ${grounded.stats.storesCount} tiendas, ${grounded.stats.productsCount} productos, ${grounded.stats.categoriesCount} categorías${
             grounded.stats.exchangeRateUsd ? `, BCV Bs. ${grounded.stats.exchangeRateUsd.toFixed(2)}` : ''
           }.`
-        : 'La IA Local devolvió una respuesta incompleta en la prueba.';
+        : 'El motor local devolvió una respuesta incompleta en la prueba.';
 
       runtimeLocalAiState = {
         ...runtimeLocalAiState,
@@ -4060,7 +4060,7 @@ async function createApp() {
         exchangeRateUsd: null,
         latencyMs: Date.now() - startedAt,
         testedAt: new Date().toISOString(),
-        summary: `Error al probar IA Local: ${msg}`,
+        summary: `Error al probar motor local: ${msg}`,
         sampleQuery: '¿Qué tiendas y productos hay disponibles y cuál es la tasa BCV?',
         sampleReply: '',
         errorMessage: msg,
@@ -4073,7 +4073,7 @@ async function createApp() {
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     const role = await verifyAdminAndRole(idToken, uid);
     if (!role.isAdmin) {
-      res.status(403).json({ error: 'Solo administradores autorizados pueden establecer la IA Local.' });
+      res.status(403).json({ error: 'Solo administradores autorizados pueden establecer el motor local.' });
       return;
     }
 
@@ -4091,7 +4091,7 @@ async function createApp() {
       bindIfMissing: false,
     });
     if (!callerAccess.allowed) {
-      res.status(403).json({ error: 'Solo un dispositivo autorizado puede establecer cambios de IA Local.' });
+      res.status(403).json({ error: 'Solo un dispositivo autorizado puede establecer cambios del motor local.' });
       return;
     }
 
@@ -4105,7 +4105,7 @@ async function createApp() {
     const nextTestedOk = Boolean(testedOk || runtimeLocalAiState.testedOk || !nextEnabled);
 
     if (nextEnabled && !nextTestedOk) {
-      res.status(400).json({ error: 'Debes probar primero la IA Local con éxito antes de establecer los cambios.' });
+      res.status(400).json({ error: 'Debes probar primero el motor local con éxito antes de establecer los cambios.' });
       return;
     }
 
@@ -4154,7 +4154,7 @@ async function createApp() {
     const idToken = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     const role = await verifyAdminAndRole(idToken, uid);
     if (!role.isAdmin) {
-      res.status(403).json({ error: 'Solo administradores autorizados pueden consultar la IA Local.' });
+      res.status(403).json({ error: 'Solo administradores autorizados pueden consultar el motor local.' });
       return;
     }
 
@@ -4172,7 +4172,7 @@ async function createApp() {
       bindIfMissing: false,
     });
     if (!callerAccess.allowed) {
-      res.status(403).json({ error: 'Solo un dispositivo autorizado puede usar la consola de IA Local.' });
+      res.status(403).json({ error: 'Solo un dispositivo autorizado puede usar la consola del motor local.' });
       return;
     }
 
@@ -4182,7 +4182,7 @@ async function createApp() {
     };
     const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 2000) : '';
     if (!cleanMessage) {
-      res.status(400).json({ error: 'Escribe una consulta o mensaje para la IA Local.' });
+      res.status(400).json({ error: 'Escribe una consulta o mensaje para el motor local.' });
       return;
     }
 
@@ -6675,7 +6675,7 @@ ARQUITECTURA REAL DE ALEXPRESSVE (visible solo para Administradores autorizados)
 
     const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 1600) : '';
     if (!cleanMessage && parsedMediaItems.length === 0) {
-      res.status(400).json({ error: 'Escribe tu pregunta o adjunta un audio, video o documento para la IA de ayuda.' });
+      res.status(400).json({ error: 'Escribe tu pregunta o adjunta un audio, video o documento para el asistente de ayuda.' });
       return;
     }
     const effectiveMessage =
@@ -7797,7 +7797,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       documentAiConsentAccepted?: boolean;
     };
     if (body.documentAiConsentAccepted !== true) {
-      res.status(403).json({ ok: false, error: 'Se requiere consentimiento explícito para enviar documentos a análisis con IA.' });
+      res.status(403).json({ ok: false, error: 'Se requiere consentimiento explícito para enviar documentos a análisis automatizado.' });
       return;
     }
     if (body.documentType !== 'CEDULA' && body.documentType !== 'RIF') {
@@ -7991,7 +7991,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       summary: aiEvaluated
         ? buildVerificationReviewSummary(documentAssessment)
         : 'La evaluación automática no estuvo disponible; expediente enviado a revisión humana.',
-      reason: 'La IA solo revisó legibilidad y coherencia documental. La identidad y las evidencias faciales serán decididas por un administrador humano.',
+      reason: 'La revisión automatizada solo evaluó legibilidad y coherencia documental. La identidad y las evidencias faciales serán decididas por un administrador humano.',
       checklist: {
         cedulaMatch: true,
         rifMatch: true,
@@ -8412,7 +8412,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
         return {
           ...fallback,
           flags: ['ai_unavailable'],
-          summary: 'Gemini no estuvo disponible. Administración debe revisar manualmente la evidencia completa.',
+          summary: 'La revisión automatizada no estuvo disponible. Administración debe revisar manualmente la evidencia completa.',
           requiresHumanReview: true,
           finalDecisionAllowed: false,
           moneyReleaseAllowed: false,
@@ -8487,7 +8487,7 @@ REGLAS ESTRICTAS DE VERACIDAD Y BASE DE DATOS:
       } catch {
         return {
           status: 'inconclusive', confidence: 0, flags: ['ai_unavailable'],
-          summary: 'Gemini no estuvo disponible; Administración debe revisar el comprobante manualmente.',
+          summary: 'La revisión automatizada no estuvo disponible; Administración debe revisar el comprobante manualmente.',
           requiresHumanReview: true, finalDecisionAllowed: false, moneyReleaseAllowed: false,
         };
       }

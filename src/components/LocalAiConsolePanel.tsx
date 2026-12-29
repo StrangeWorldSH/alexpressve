@@ -61,9 +61,9 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
     {
       id: 'welcome-local-ai',
       role: 'assistant',
-      text: 'IA Local lista y conectada a Firestore sin consumir APIs pagas. Escríbeme abajo cualquier consulta sobre tiendas, productos, códigos de barra, tasa BCV, cuentas de pago, fiados, comisiones o colas administrativas.',
+      text: 'Motor local listo y conectado a Firestore sin consumir APIs pagas. Escríbeme abajo cualquier consulta sobre tiendas, productos, códigos de barra, tasa BCV, cuentas de pago, fiados, comisiones o colas administrativas.',
       createdAt: new Date().toISOString(),
-      providerLabel: 'IA Local · Firestore Sin APIs',
+      providerLabel: 'Motor local · Firestore',
     },
   ]);
 
@@ -124,12 +124,12 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
         );
       }
       if (res.ok) {
-        onNotify?.('success', 'Prueba de IA Local exitosa. Ya puedes pulsar "Establecer cambios".');
+        onNotify?.('success', 'Prueba del motor local exitosa. Ya puedes pulsar "Establecer cambios".');
       } else {
         onNotify?.('error', res.errorMessage || res.summary);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Error probando la IA Local.';
+      const msg = err instanceof Error ? err.message : 'Error probando el motor local.';
       setTestResult({
         ok: false,
         dbConnected: false,
@@ -154,25 +154,25 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
   const handleEstablish = async (enable: boolean) => {
     if (establishing) return;
     if (enable && !testResult?.ok) {
-      onNotify?.('error', 'Primero pulsa "Probar IA Local" y verifica que todo funcione.');
+      onNotify?.('error', 'Primero pulsa "Probar motor local" y verifica que todo funcione.');
       return;
     }
     setEstablishing(true);
     try {
       const res = await establishLocalAiPrimary({
         enabled: enable,
-        testedSummary: testResult?.summary || localAiState.lastSummary || 'IA Local verificada con Firestore',
+        testedSummary: testResult?.summary || localAiState.lastSummary || 'Motor Local verificado con Firestore',
         testedAt: testResult?.testedAt || localAiState.lastTestedAt || new Date().toISOString(),
       });
       setLocalAiState(res.localAi);
       onNotify?.(
         'success',
         enable
-          ? 'IA Local establecida como IA principal en Firebase y servidor.'
-          : 'IA Local desactivada como principal. Se usarán las APIs externas configuradas.'
+          ? 'Motor Local establecido como motor principal en Firebase y servidor.'
+          : 'Motor Local desactivado como principal. Se usarán los proveedores externos configurados.'
       );
     } catch (err) {
-      onNotify?.('error', err instanceof Error ? err.message : 'No se pudo actualizar IA Local.');
+      onNotify?.('error', err instanceof Error ? err.message : 'No se pudo actualizar el motor local.');
     } finally {
       setEstablishing(false);
     }
@@ -213,15 +213,15 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
           text: res.reply,
           createdAt: new Date().toISOString(),
           providerLabel: res.usedFallback
-            ? `Respaldo automático (${res.provider})`
-            : 'IA Local · Firestore Sin APIs',
+            ? 'Respaldo automático'
+            : 'Motor Local · Firestore directo',
           usedFallback: res.usedFallback,
           latencyMs: res.latencyMs,
           dbSummary: `${res.storesCount} tiendas · ${res.productsCount} productos`,
         },
       ]);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'No se pudo obtener respuesta de la IA Local.';
+      const msg = err instanceof Error ? err.message : 'No se pudo obtener respuesta del motor local.';
       setMessages((prev) => [
         ...prev,
         {
@@ -260,7 +260,7 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
             <div className="flex flex-wrap items-center gap-2">
               <Cpu className="w-5 h-5 text-emerald-700" />
               <h2 className="font-display text-lg font-extrabold text-slate-950">
-                IA Local (Sin APIs · Firestore en vivo)
+                Motor Local (Firestore en vivo)
               </h2>
               <span
                 className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
@@ -274,7 +274,7 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
                 {loadingState
                   ? 'Verificando...'
                   : localAiState.activePrimary
-                    ? 'Activa como IA Principal'
+                    ? 'Activo como motor principal'
                     : 'Modo consola / sin establecer'}
               </span>
             </div>
@@ -298,7 +298,7 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
               className="px-3.5 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
             >
               {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 text-emerald-400" />}
-              Probar IA Local
+              Probar motor local
             </button>
 
             {testResult?.ok && (
@@ -351,7 +351,7 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="font-display text-base font-extrabold text-slate-950">
-              Escribir a la IA Local
+              Escribir al motor local
             </h3>
             <p className="text-[11px] text-slate-600">
               Pregúntale en lenguaje natural sobre tu catálogo, tasa BCV, colas admin, pagos o reglas de negocio.
@@ -366,7 +366,7 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
                   role: 'assistant',
                   text: 'Conversación reiniciada. Escríbeme tu consulta abajo para consultar Firestore en vivo.',
                   createdAt: new Date().toISOString(),
-                  providerLabel: 'IA Local · Firestore Sin APIs',
+                  providerLabel: 'Motor Local · Firestore directo',
                 },
               ])
             }
@@ -411,7 +411,7 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
                 {m.text}
               </div>
               <div className="mt-1 px-1 flex items-center gap-2 text-[10px] text-slate-500 font-mono">
-                <span>{m.role === 'user' ? 'Administrador' : m.providerLabel || 'IA Local'}</span>
+                <span>{m.role === 'user' ? 'Administrador' : m.providerLabel || 'Motor Local'}</span>
                 {typeof m.latencyMs === 'number' && <span>· {m.latencyMs} ms</span>}
                 {m.dbSummary && <span>· {m.dbSummary}</span>}
               </div>
@@ -421,7 +421,7 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
           {sending && (
             <div className="flex items-center gap-2 text-xs text-slate-600 py-1">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-700" />
-              <span>Consultando base de datos Firestore con IA Local...</span>
+              <span>Consultando base de datos Firestore con el motor local...</span>
             </div>
           )}
           <div ref={bottomRef} />
@@ -430,7 +430,7 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
         {/* Campo de texto para escribirle */}
         <form onSubmit={handleFormSubmit} className="space-y-2">
           <label htmlFor="local-ai-console-input" className="block text-xs font-bold text-slate-800">
-            Mensaje para IA Local
+            Mensaje para el motor local
           </label>
           <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-end">
             <textarea
@@ -439,7 +439,7 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
               value={promptInput}
               onChange={(e) => setPromptInput(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Escríbele aquí a la IA Local (ej: resumen de colas pendientes, precio de harina, tasa BCV, cuentas de pago...)"
+              placeholder="Escríbele aquí al motor local (ej: resumen de colas pendientes, precio de harina, tasa BCV, cuentas de pago...)"
               className="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white text-xs text-slate-950 focus:outline-none focus:ring-2 focus:ring-emerald-500 resize-y min-h-[48px]"
             />
             <button
@@ -448,7 +448,7 @@ export const LocalAiConsolePanel: React.FC<LocalAiConsolePanelProps> = ({ onNoti
               className="px-5 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 shrink-0"
             >
               {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-              Enviar a IA Local
+              Enviar al motor local
             </button>
           </div>
           <p className="text-[10px] text-slate-500">

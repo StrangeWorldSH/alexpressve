@@ -2454,7 +2454,7 @@ export function registerModerationRoutes(
         ...snapshot,
       });
     } catch {
-      res.status(500).json({ error: 'No se pudo cargar el estado de la IA local adaptativa.' });
+      res.status(500).json({ error: 'No se pudo cargar el estado del motor local adaptativo.' });
     }
   });
 
@@ -2565,7 +2565,7 @@ export function registerModerationRoutes(
       });
       res.json({ ok: true, item });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'No se pudo resolver la revisión de IA de ayuda.';
+      const msg = err instanceof Error ? err.message : 'No se pudo resolver la revisión del asistente de ayuda.';
       res.status(404).json({ error: msg });
     }
   });

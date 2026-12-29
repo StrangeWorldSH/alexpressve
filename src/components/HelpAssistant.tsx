@@ -170,7 +170,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
   const [messages, setMessages] = useState<Array<HelpChatMessage & { isSystem?: boolean }>>([
     {
       role: 'model',
-      text: '¡Hola! Soy el asistente IA de AlExpressVE. Estoy conectado en tiempo real a la base de datos de tiendas, productos, tasa BCV y tus pedidos, y también puedo analizar audios, videos o documentos (PDF/TXT/CSV) que adjuntes.',
+      text: '¡Hola! Soy el asistente virtual de AlExpressVE. Estoy conectado en tiempo real a la base de datos de tiendas, productos, tasa BCV y tus pedidos, y también puedo analizar audios, videos o documentos (PDF/TXT/CSV) que adjuntes.',
       createdAt: new Date().toISOString(),
     },
   ]);
@@ -377,14 +377,14 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 return `${p.label || p.id}: ${statusTxt || 'sin respuesta'}${p.errorMessage ? ` (${p.errorMessage})` : ''}`;
               });
               setAiStatusHint(
-                `${dbSummary}. ${parts.join(' · ')}. Activa IA Local o revisa tus claves (Groq, Gemini, OpenRouter, Mistral, Cerebras) en Consola Admin → API Keys. Soporte humano y Tickets están activos.`
+                `${dbSummary}. ${parts.join(' · ')}. Activa el motor local o revisa tus claves en Consola Admin → API Keys. Soporte humano y Tickets están activos.`
               );
             } else {
               const noGroq = !s.groqConfigured || s.groqKeyCount === 0;
               const noGemini = !s.geminiConfigured || (s.geminiKeyCount ?? 0) === 0;
               if (noGroq && noGemini) {
                 setAiStatusHint(
-                  `${dbSummary}, pero falta activar IA Local o configurar al menos un proveedor de IA (Groq, Gemini, OpenRouter, Mistral o Cerebras) en Secrets o Consola Admin → API Keys. Soporte humano y Tickets están activos.`
+                  `${dbSummary}, pero falta activar el motor local o configurar un proveedor externo en Secrets o Consola Admin → API Keys. Soporte humano y Tickets están activos.`
                 );
               } else {
                 const parts: string[] = [];
@@ -395,7 +395,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                         .join(', ')
                     : '';
                   parts.push(
-                    `Groq: ${groqSummary || 'sin respuesta'}${s.groqErrorMessage ? ` (${s.groqErrorMessage})` : ''}`
+                    `Proveedor #1: ${groqSummary || 'sin respuesta'}${s.groqErrorMessage ? ` (${s.groqErrorMessage})` : ''}`
                   );
                 }
                 if (!noGemini) {
@@ -405,11 +405,11 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                         .join(', ')
                     : '';
                   parts.push(
-                    `Gemini AI respaldo: ${geminiSummary || 'sin respuesta'}${s.geminiErrorMessage ? ` (${s.geminiErrorMessage})` : ''}`
+                    `Proveedor #2: ${geminiSummary || 'sin respuesta'}${s.geminiErrorMessage ? ` (${s.geminiErrorMessage})` : ''}`
                   );
                 }
                 setAiStatusHint(
-                  `${dbSummary}. ${parts.join(' · ')}. Activa IA Local o revisa tus claves en Settings > Secrets o Admin → API Keys. Soporte humano y Tickets están activos.`
+                  `${dbSummary}. ${parts.join(' · ')}. Activa el motor local o revisa tus claves en Settings > Secrets o Admin → API Keys. Soporte humano y Tickets están activos.`
                 );
               }
             }
@@ -420,7 +420,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         .catch(() => {
           setAiOnline(false);
           setAiStatusHint(
-            'No se pudo verificar el estado de los proveedores de IA. Soporte humano y Tickets siguen activos.'
+            'No se pudo verificar el estado del asistente. Soporte humano y Tickets siguen activos.'
           );
         });
     }
@@ -540,7 +540,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
         {
           role: 'model',
           isSystem: true,
-          text: `Soporte humano conectado. Espera estimada: ~${session.estimatedWaitMinutes} min. La IA se desconectó hasta finalizar la atención.`,
+          text: `Soporte humano conectado. Espera estimada: ~${session.estimatedWaitMinutes} min. El asistente se desconectó hasta finalizar la atención.`,
           createdAt: new Date().toISOString(),
         },
       ]);
@@ -788,7 +788,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
             setOpen(true);
           }}
           title="Arrastra para mover o pulsa para abrir"
-          aria-label="Abrir Asistente IA ¿Necesitas ayuda?"
+          aria-label="Abrir asistente ¿Necesitas ayuda?"
           style={{
             transition: isDragging
               ? 'none'
@@ -841,7 +841,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
               </span>
               <div className="min-w-0">
                 <h3 className="font-display text-sm font-bold truncate">
-                  {aiDisconnected ? 'Soporte Humano · AlExpressVE' : 'Centro de Ayuda · IA AlExpressVE'}
+                  {aiDisconnected ? 'Soporte Humano · AlExpressVE' : 'Centro de Ayuda · AlExpressVE'}
                 </h3>
                 <p className="text-[11px] text-amber-300 truncate">
                   {aiDisconnected
@@ -875,7 +875,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                   activeTab === 'chat' ? 'bg-white text-slate-950 shadow-2xs' : 'text-slate-600'
                 }`}
               >
-                {aiDisconnected ? 'Chat en vivo' : 'Chat IA'}
+                {aiDisconnected ? 'Chat en vivo' : 'Chat de ayuda'}
               </button>
               <button
                 type="button"
@@ -1011,7 +1011,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                 {loading && (
                   <div className="flex items-center gap-2 text-xs text-slate-500">
                     <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
-                    <span>Consultando base de datos e IA...</span>
+                    <span>Consultando base de datos...</span>
                   </div>
                 )}
               </div>
@@ -1044,7 +1044,7 @@ export const HelpAssistant: React.FC<HelpAssistantProps> = ({
                     {attachingImage && (
                       <div className="flex items-center gap-2 p-2 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
                         <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-600" />
-                        <span>Procesando medio para la IA...</span>
+                        <span>Procesando archivo adjunto...</span>
                       </div>
                     )}
                     {mediaAttachments.length > 0 ? (

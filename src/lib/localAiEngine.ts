@@ -337,7 +337,7 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
       const greetings = [
         `¡Hola! Conectado en vivo a Firestore (${structured.stores.length} tienda(s) activa(s), ${structured.products.length} producto(s) aprobados${rateTxt}). ${pendingTotal > 0 ? `Tienes ${pendingTotal} revisión(es) pendiente(s).` : 'Sin pendientes críticos.'} ¿Qué revisamos hoy?`,
         `¡Buenas! Todo listo en Consola Admin sobre Firestore en vivo (${structured.stores.length} tienda(s)${rateTxt}). Pídeme un reporte, cálculo en Bs., detalle de colas o cualquier duda.`,
-        `¡Hola! IA Local activa sin APIs externas (${structured.stores.length} tienda(s), ${structured.products.length} producto(s)${rateTxt}). Dime en qué te ayudo.`,
+        `¡Hola! Motor Local activo sin servicios externos (${structured.stores.length} tienda(s), ${structured.products.length} producto(s)${rateTxt}). Dime en qué te ayudo.`,
       ];
       return { reply: greetings[turnVariant], matchedIntent: true };
     }
@@ -355,9 +355,9 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
 
   if (isCritiqueFeedback && responses.length === 0) {
     const variants = [
-      `Tienes razón en señalarlo: ahora respondo directo según lo que escribas y cruzo tus consultas en tiempo real contra Firestore (${structured.stores.length} tienda(s), ${structured.products.length} producto(s)${rate > 0 ? `, BCV Bs. ${rate.toFixed(2)}/USD` : ''}). Cuando hay claves activas de Groq, Gemini, OpenRouter, Mistral o Cerebras en el servidor, las consultas abiertas pasan automáticamente a esas IAs.`,
-      `Entendido. Para funcionar gratis sin APIs externas, primero intento resolver tu duda directamente con los datos reales de Firestore (${databaseId}). Si hay API keys configuradas (Groq, Gemini, OpenRouter, Mistral o Cerebras), tus preguntas abiertas se escalan automáticamente a ellas.`,
-      `Recibido, gracias por probarlo directo. Si necesitas respuestas generativas libres más allá de los datos de AlExpressVE, asegúrate de tener una clave activa (Groq o Gemini) en Consola Admin → API Keys o en las variables de entorno del servidor.`,
+      `Tienes razón en señalarlo: ahora respondo directo según lo que escribas y cruzo tus consultas en tiempo real contra Firestore (${structured.stores.length} tienda(s), ${structured.products.length} producto(s)${rate > 0 ? `, BCV Bs. ${rate.toFixed(2)}/USD` : ''}). Cuando hay claves activas de proveedores externos en el servidor, las consultas abiertas pasan automáticamente a esos motores.`,
+      `Entendido. Para funcionar gratis sin servicios externos, primero intento resolver tu duda directamente con los datos reales de Firestore (${databaseId}). Si hay proveedores externos configurados, tus preguntas abiertas se escalan automáticamente a ellos.`,
+      `Recibido, gracias por probarlo directo. Si necesitas respuestas libres más allá de los datos de AlExpressVE, asegúrate de tener una clave de proveedor externo activa en Consola Admin → Claves y motores o en las variables de entorno del servidor.`,
     ];
     return { reply: variants[turnVariant], matchedIntent: true };
   }
@@ -403,7 +403,7 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
     }
     if (/(cobras|cuesta\s+dinero|tengo\s+que\s+pagar|gasta(s)?\s+(saldo|tokens|dinero)|usa(s)?\s+api(\s+paga)?|necesita(s)?\s+api)/.test(norm) && !/api\s*key/.test(norm)) {
       return {
-        reply: 'No. Como IA Local corro directamente en el servidor de tu aplicación consultando Firestore sin usar claves pagas ni consumir créditos de APIs externas.',
+        reply: 'No. Como Motor Local corro directamente en el servidor de tu aplicación consultando Firestore sin usar claves pagas ni consumir créditos externos.',
         matchedIntent: true,
       };
     }
@@ -470,13 +470,13 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
     skipAntiRepetitionSuffix = true;
     const openings = [
       'Puedes publicar tranquilo: nunca revelaré claves, métricas internas ni datos confidenciales.',
-      'Sí, garantizado: al publicar la app ningún visitante podrá ver ni extraer información confidencial desde la IA.',
+      'Sí, garantizado: al publicar la app ningún visitante podrá ver ni extraer información confidencial desde el asistente.',
       'Por supuesto: si me publicas, mantengo estrictamente aislados los datos privados y las claves del sistema.',
     ];
     const detail = isAdminUser
       ? 'Aquí en Consola Admin ves tus métricas porque iniciaste sesión en un dispositivo autorizado; cuando un comprador entra en la app pública, esas colecciones ni siquiera se cargan y firestore.rules bloquea API Keys, KYC, cédulas, RIFs y pagos de terceros.'
       : 'En sesiones públicas solo leo tiendas activas, productos aprobados, tasa BCV y cuentas oficiales de pago; las reglas de Firestore bloquean claves privadas, KYC y datos de otros usuarios.';
-    responses.push(`${openings[turnVariant]} ${detail} Además, mientras esté activa la IA Local, tus consultas se procesan en tu servidor sin enviarse a APIs externas.`);
+    responses.push(`${openings[turnVariant]} ${detail} Además, mientras esté activo el Motor Local, tus consultas se procesan en tu servidor sin enviarse a servicios externos.`);
   }
 
   if (isAckOrPraiseIntent && responses.length === 0) {
@@ -498,7 +498,7 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
     skipAntiRepetitionSuffix = true;
     if (isAdminUser) {
       responses.push(
-        `Estás conectado como Administrador verificado en un dispositivo autorizado sobre la base ${databaseId}, con acceso completo a métricas, colas de revisión y pruebas de IA Local.`
+        `Estás conectado como Administrador verificado en un dispositivo autorizado sobre la base ${databaseId}, con acceso completo a métricas, colas de revisión y pruebas del Motor Local.`
       );
     } else if (structured.merchantProfile) {
       responses.push(
@@ -746,7 +746,7 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
     )
   ) {
     responses.push(
-      `Reglas de validación y publicación: todo producto nuevo exige escanear su código de barras con la cámara y pasa a revisión humana en Consola Admin (igual que cédulas +18, biometría KYC y RIF SENIAT). Ni la IA ni el navegador observan pantallas.`
+      `Reglas de validación y publicación: todo producto nuevo exige escanear su código de barras con la cámara y pasa a revisión humana en Consola Admin (igual que cédulas +18, biometría KYC y RIF SENIAT). Ni el asistente ni el navegador observan pantallas.`
     );
   }
 
@@ -760,7 +760,7 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
   // Arquitectura de IA, API Keys y dispositivos admin
   if (/(api\s*key|api\s*keys|ia\s*local|\bgroq\b|\bgemini\b|\bopenrouter\b|\bmistral\b|\bcerebras\b|google\s*maps|\bdispositivos?\b)/.test(norm)) {
     responses.push(
-      `IA y claves: IA Local consulta Firestore (${databaseId}) sin costo; si falla o adjuntas imagen/audio/video actúan en cascada Groq → Gemini AI → OpenRouter → Mistral → Cerebras usando las claves en configuracion_alexpress/plataforma/API Keys. Cada admin tiene un tope de 3 dispositivos autorizados.`
+      `Motores y claves: el Motor Local consulta Firestore (${databaseId}) sin costo; si falla o adjuntas imagen/audio/video actúan en cascada los proveedores externos (#1 al #5) usando las claves en configuracion_alexpress/plataforma/API Keys. Cada admin tiene un tope de 3 dispositivos autorizados.`
     );
   }
 
@@ -993,9 +993,9 @@ export function generateLocalAiResult(params: LocalAiEngineInput): LocalAiEngine
     const liveQuick = `${stats.storesCount} tienda(s), ${stats.productsCount} producto(s) aprobados${extraCounts.length ? ` (${extraCounts.join(', ')})` : ''}${rate > 0 ? `, BCV Bs. ${rate.toFixed(2)}/USD` : ''}`;
     const openReplies = isAdminUser
       ? [
-          `No encontré una coincidencia exacta en Firestore para "${rawClean.slice(0, 60)}" (${liveQuick}). Puedes preguntarme por colas pendientes, métricas de ventas, tiendas, conversiones en Bs. o reglas de la app. Para conversación libre sin límite, activa una clave de respaldo (Groq o Gemini) en API Keys.`,
-          `Ahora mismo no hay una IA generativa externa activa para responder de forma abierta a "${rawClean.slice(0, 60)}", así que consulto solo Firestore (${liveQuick}). Prueba preguntarme por un reporte, una tienda, un monto en dólares/bolívares o pendientes por aprobar.`,
-          `Esa consulta queda fuera de las reglas locales (${liveQuick}). Si deseas respuestas conversacionales amplias, configura Groq o Gemini en Consola Admin → API Keys o en las variables del servidor.`,
+          `No encontré una coincidencia exacta en Firestore para "${rawClean.slice(0, 60)}" (${liveQuick}). Puedes preguntarme por colas pendientes, métricas de ventas, tiendas, conversiones en Bs. o reglas de la app. Para conversación libre sin límite, activa una clave de proveedor externo en API Keys.`,
+          `Ahora mismo no hay un motor externo activo para responder de forma abierta a "${rawClean.slice(0, 60)}", así que consulto solo Firestore (${liveQuick}). Prueba preguntarme por un reporte, una tienda, un monto en dólares/bolívares o pendientes por aprobar.`,
+          `Esa consulta queda fuera de las reglas locales (${liveQuick}). Si deseas respuestas conversacionales amplias, configura un proveedor externo en Consola Admin → API Keys o en las variables del servidor.`,
         ]
       : [
           `No encontré una consulta directa en "${rawClean.slice(0, 60)}" (${liveQuick}). Puedo responderte ahora mismo sobre: tiendas activas, precios y conversión a tasa BCV, Pago Móvil/Transferencia, Fiado, cómo comprar, modo invitado, cambiar contraseña/PIN o estado de tus pedidos.`,

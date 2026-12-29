@@ -3536,7 +3536,7 @@ export async function submitMerchantVerificationToAdmin(payload: {
     ? aiReviewSummaries.join(' · ').slice(0, 500)
     : payload.documentAiConsentAccepted === true
       ? 'Documentos recibidos; la evaluación automática no produjo una conclusión y el expediente requiere revisión humana.'
-      : 'El usuario no autorizó el análisis documental con IA. Expediente enviado a revisión manual.';
+      : 'El usuario no autorizó el análisis documental automatizado. Expediente enviado a revisión manual.';
 
   const result: IdentityVerificationResult = {
     verified: false,
@@ -3555,7 +3555,7 @@ export async function submitMerchantVerificationToAdmin(payload: {
     faceVideoOk: hasFrames,
     instructionsFollowed: followedInstructions,
     summary: reviewSummary,
-    reason: 'La IA revisó únicamente legibilidad y coherencia documental. La decisión final corresponde a Administración.',
+    reason: 'La revisión automatizada evaluó únicamente legibilidad y coherencia documental. La decisión final corresponde a Administración.',
     checklist: {
       cedulaMatch: false,
       rifMatch: false,
@@ -5669,7 +5669,7 @@ export async function updateSubOrderFulfillment(
         throw new Error('Debes verificar el código de autorización del receptor antes de confirmar la entrega.');
       }
       if (!aiPrecheck || !['clear', 'pending_human_review', 'inconclusive'].includes(aiPrecheck.status) || !/^[a-f0-9]{64}$/.test(aiPrecheck.evidenceHash)) {
-        throw new Error('Debes completar el preanálisis de evidencia con IA o registrar su resultado inconcluso antes de confirmar la entrega.');
+        throw new Error('Debes completar el preanálisis automatizado de evidencia o registrar su resultado inconcluso antes de confirmar la entrega.');
       }
       if (cleanProofUrl.length < 5) {
         throw new Error('Debes capturar una foto o adjuntar una imagen/video obligatorio para confirmar la entrega.');
@@ -7577,7 +7577,7 @@ export async function getAiStatus(probe = false): Promise<{
       activePrimary: clientDb.dbConnected,
       mode: 'local_sin_api' as const,
       lastSummary: clientDb.dbConnected
-        ? `IA Local conectada directamente a Firestore (${clientDb.storesCount} tiendas).`
+        ? `Motor Local conectado directamente a Firestore (${clientDb.storesCount} tiendas).`
         : undefined,
     },
     groqConfigured: false,
@@ -8074,7 +8074,7 @@ export async function closeSupportChat(payload: {
   if (!user) return;
   const closingText =
     payload.closedBy === 'admin'
-      ? `Chat cerrado por ${payload.actorName}. La IA de ayuda se reactivó.`
+      ? `Chat cerrado por ${payload.actorName}. El asistente de ayuda se reactivó.`
       : `Chat cerrado por ${payload.actorName}.`;
   await updateDoc(doc(db, COLLECTIONS.SUPPORT_CHATS, payload.chatId), {
     estado: 'closed',
@@ -9049,12 +9049,12 @@ export const AI_PROVIDER_IDS: ExternalAiProviderId[] = [
 ];
 
 export const AI_PROVIDER_DEFAULT_LABELS: Record<AiProviderId, string> = {
-  ia_local: 'IA Local AlExpressVE (Base de Datos Firestore · Sin APIs)',
-  groq: 'API de Groq IA (Respaldo #1)',
-  gemini: 'API de Gemini AI (Respaldo #2)',
-  openrouter: 'API de OpenRouter',
-  mistral: 'API de Mistral AI',
-  cerebras: 'API de Cerebras',
+  ia_local: 'Motor Local AlExpressVE (Base de Datos Firestore)',
+  groq: 'Proveedor externo #1 (Respaldo)',
+  gemini: 'Proveedor externo #2 (Respaldo)',
+  openrouter: 'Proveedor externo #3',
+  mistral: 'Proveedor externo #4',
+  cerebras: 'Proveedor externo #5',
 };
 
 function isExternalAiProviderId(id: PlatformApiKeyId): id is ExternalAiProviderId {

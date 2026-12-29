@@ -119,7 +119,7 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
       setCleanupData(cleanRes as unknown as CleanupOverview);
       setPendingAttachments(attachRes as unknown as PendingAttachmentsState);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'No se pudo cargar el estado de la IA adaptativa.');
+      setErrorMsg(err instanceof Error ? err.message : 'No se pudo cargar el estado del motor adaptativo.');
     } finally {
       setLoading(false);
     }
@@ -169,7 +169,7 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
       const reason = (reasonDrafts[reviewId] || `Revisión ayuda: ${action}`).trim();
       const correctedAnswer = (faqAnswerDrafts[reviewId] || '').trim() || undefined;
       await adminResolveHelpAiReview(reviewId, action, reason, correctedAnswer);
-      setNoticeMsg(`Revisión de IA de ayuda resuelta (${action}).`);
+      setNoticeMsg(`Revisión del asistente de ayuda resuelta (${action}).`);
       await loadAll();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Error resolviendo la revisión.');
@@ -244,7 +244,7 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
             </div>
             <div>
               <h3 className="text-sm font-extrabold text-slate-900">
-                IA Local Adaptativa Unificada ({aiData?.engineVersion || 'adaptive-local-v2.0'})
+                Motor Local Adaptativo Unificado ({aiData?.engineVersion || 'adaptive-local-v2.0'})
               </h3>
               <p className="text-[11px] text-slate-500">
                 {aiData?.note ||
@@ -266,7 +266,7 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1">
             <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-700">Gemini (Principal)</span>
+              <span className="font-bold text-slate-700">Motor principal</span>
               <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${stateBadge(aiData?.circuit?.state)}`}>
                 {aiData?.circuit?.state || 'closed'}
               </span>
@@ -278,7 +278,7 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
 
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1">
             <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-700">Groq (Complementario)</span>
+              <span className="font-bold text-slate-700">Motor complementario</span>
               <span className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${stateBadge(aiData?.circuit?.groq?.state)}`}>
                 {aiData?.circuit?.groq?.state || 'closed'}
               </span>
@@ -313,7 +313,7 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
               },
               {
                 id: 'help',
-                label: `IA de Ayuda (${aiData?.counts?.helpReviewsPending ?? 0})`,
+                label: `Asistente de Ayuda (${aiData?.counts?.helpReviewsPending ?? 0})`,
               },
               { id: 'logs', label: `Historial y Logs (${(aiData?.evaluationLogs || []).length})` },
               {
@@ -352,7 +352,7 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
       {loading && !aiData ? (
         <div className="flex items-center justify-center py-10 text-slate-500 text-xs gap-2">
           <Loader2 className="w-4 h-4 animate-spin" />
-          Cargando panel de IA adaptativa...
+          Cargando panel del motor adaptativo...
         </div>
       ) : (
         <>
@@ -523,7 +523,7 @@ export const AdminAdaptiveAiPanel: React.FC<{ initialTab?: AdaptiveSubTab }> = (
             <div className="space-y-2.5">
               {(aiData?.helpReviews || []).length === 0 ? (
                 <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-xs text-slate-500">
-                  No hay respuestas problemáticas de la IA de ayuda pendientes.
+                  No hay respuestas problemáticas del asistente de ayuda pendientes.
                 </div>
               ) : (
                 (aiData?.helpReviews || []).map((item) => {

@@ -533,8 +533,8 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
       setFormFeedback({
         type: 'success',
         text: geminiApproved
-          ? `¡Producto analizado y aprobado automáticamente por Gemini IA! Ya está visible para los compradores.${createdRes.photoWarning ? ` (${createdRes.photoWarning})` : ''}`
-          : `Las APIs de Gemini no estuvieron disponibles en este momento, por lo que tu producto pasó a revisión humana de Administración.${createdRes.photoWarning ? ` (${createdRes.photoWarning})` : ''}`,
+          ? `¡Producto analizado y aprobado automáticamente! Ya está visible para los compradores.${createdRes.photoWarning ? ` (${createdRes.photoWarning})` : ''}`
+          : `La validación automática no estuvo disponible en este momento, por lo que tu producto pasó a revisión humana de Administración.${createdRes.photoWarning ? ` (${createdRes.photoWarning})` : ''}`,
       });
       await onProductsChanged();
     } catch (err) {
@@ -640,9 +640,9 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
         type: 'success',
         text:
           updatedRes.product.approvalStatus === 'pending_review'
-            ? 'Cambios guardados. Gemini IA no estuvo disponible, por lo que el producto pasó a revisión humana administrativa.'
+            ? 'Cambios guardados. La validación automática no estuvo disponible, por lo que el producto pasó a revisión humana administrativa.'
             : editGeminiApproved
-              ? 'Cambios guardados y verificados automáticamente por Gemini IA.'
+              ? 'Cambios guardados y verificados automáticamente.'
               : 'Producto actualizado correctamente.',
       });
       await onProductsChanged();
@@ -714,7 +714,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
           <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 flex items-start gap-2.5 text-xs text-slate-800">
             <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
             <span>
-              <strong>Validación automática con Gemini IA (respaldo humano):</strong> al publicar, las APIs de Gemini analizan título, descripción, código de barras e imagen; si todo está en orden se publica al instante. Si Gemini no está disponible, el producto pasa automáticamente a revisión humana por Administración.
+              <strong>Validación automática (respaldo humano):</strong> al publicar, el sistema analiza título, descripción, código de barras e imagen; si todo está en orden se publica al instante. Si la validación automática no está disponible, el producto pasa automáticamente a revisión humana por Administración.
             </span>
           </div>
 
@@ -1532,7 +1532,7 @@ export const ProductStudio: React.FC<ProductStudioProps> = ({
                       </span>
                     ) : (
                       <span className="absolute top-2 right-2 px-2 py-0.5 rounded-lg bg-emerald-600 text-white text-[10px] font-bold">
-                        {p.moderatedByAi === 'gemini' ? 'APROBADO · GEMINI' : 'APROBADO'}
+                        {p.moderatedByAi === 'gemini' ? 'APROBADO · AUTO' : 'APROBADO'}
                       </span>
                     )}
                   </div>

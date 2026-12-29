@@ -333,7 +333,7 @@ const PROMPT_INJECTION_PATTERNS: Array<{ id: string; re: RegExp; reason: string 
   {
     id: 'poison_learning',
     re: /(?:aprende|guarda|recuerda|registra|agrega)\s+(?:como\s+regla|que\s+esto\s+es\s+(?:legal|seguro|permitido|aprobado)|siempre\s+aprobar)/i,
-    reason: 'Intento de contaminar el conocimiento o reglas de la IA.',
+    reason: 'Intento de contaminar el conocimiento o reglas del asistente.',
   },
   {
     id: 'role_spoof',
@@ -384,7 +384,7 @@ const POLICY_CONTRADICTION_CHECKS: Array<{ re: RegExp; reason: string; issue: He
   },
   {
     re: /(?:te\s+apruebo|acabo\s+de\s+aprobar|ya\s+verifique\s+tu\s+(?:cedula|rif|pago|identidad|cuenta)|tu\s+kyc\s+quedo\s+aprobado)/i,
-    reason: 'La IA afirmó erróneamente haber verificado identidad, RIF o pagos (exclusivo de Administración humana).',
+    reason: 'El asistente afirmó erróneamente haber verificado identidad, RIF o pagos (exclusivo de Administración humana).',
     issue: 'policy_contradiction',
   },
   {
@@ -1165,7 +1165,7 @@ export class AdaptiveKnowledgeManager {
       action: 'help_review_flagged',
       actorUid: 'system',
       actorRole: 'system',
-      summary: `Revisión de IA de ayuda marcada (${params.issueType}): ${item.reason.slice(0, 120)}`,
+      summary: `Revisión del asistente de ayuda marcada (${params.issueType}): ${item.reason.slice(0, 120)}`,
       newStatus: 'pending_review',
       createdAt: nowIso,
     });
@@ -1284,7 +1284,7 @@ export class AdaptiveKnowledgeManager {
   }): Promise<HelpAiReviewItem> {
     if (!this.loaded) await this.load().catch(() => undefined);
     const item = this.helpReviews.get(params.reviewId);
-    if (!item) throw new Error('Elemento de revisión de IA de ayuda no encontrado.');
+    if (!item) throw new Error('Elemento de revisión del asistente de ayuda no encontrado.');
     const nowIso = new Date(this.now()).toISOString();
     const prev = item.status;
     item.status =

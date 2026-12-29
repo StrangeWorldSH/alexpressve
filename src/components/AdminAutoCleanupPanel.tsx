@@ -168,7 +168,7 @@ export const AdminAutoCleanupPanel: React.FC<Props> = ({ adminRole, onNotify }) 
   }> = [
     {
       key: 'aiConversations',
-      title: 'Conversaciones y mensajes de IA',
+      title: 'Conversaciones y mensajes del asistente',
       description:
         'Elimina registros inactivos en preguntas_ia_alexpress y sus mensajes asociados tras las horas configuradas. Omite conversaciones activas o pendientes.',
     },

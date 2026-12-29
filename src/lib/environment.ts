@@ -115,7 +115,7 @@ export async function processMediaFileForAi(file: File): Promise<AiMediaAttachme
 
   if (isImage) {
     throw new Error(
-      'No se admiten archivos de imagen en el asistente IA. Puedes adjuntar audios (MP3/WAV/OGG/M4A), videos o documentos (PDF/TXT/CSV).'
+      'No se admiten archivos de imagen en el asistente virtual. Puedes adjuntar audios (MP3/WAV/OGG/M4A), videos o documentos (PDF/TXT/CSV).'
     );
   }
 

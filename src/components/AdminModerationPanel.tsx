@@ -51,7 +51,7 @@ interface AdminModerationPanelProps {
 }
 
 function providerLabel(provider: string): string {
-  if (provider === 'gemini') return 'Gemini (principal)';
+  if (provider === 'gemini') return 'Motor principal';
   if (provider === 'local_engine') return 'Motor local (respaldo)';
   if (provider === 'human_admin') return 'Revisión humana';
   return 'Respaldo admin';
@@ -234,9 +234,9 @@ export const AdminModerationPanel: React.FC<AdminModerationPanelProps> = ({
           <span className="font-bold text-slate-900">
             Estado del motor de moderación:{' '}
             {circuitState === 'closed'
-              ? 'Gemini activo (primario)'
+              ? 'Motor principal activo'
               : circuitState === 'half_open'
-                ? 'Verificando recuperación de Gemini'
+                ? 'Verificando recuperación del motor principal'
                 : circuitState === 'open'
                   ? 'Respaldo determinístico local activo'
                   : 'Cargando...'}

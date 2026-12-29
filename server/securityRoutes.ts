@@ -4798,7 +4798,7 @@ export function registerPhase2SecurityRoutes(deps: {
       res.status(400).json({ error: 'Pedido o muestra de evidencia inválida.' }); return;
     }
     if (body.aiConsentAccepted !== true) {
-      res.status(403).json({ error: 'Se requiere consentimiento explícito para analizar la evidencia con IA.' }); return;
+      res.status(403).json({ error: 'Se requiere consentimiento explícito para analizar la evidencia de forma automatizada.' }); return;
     }
     const now = Date.now();
     const rate = deliveryAiRateBuckets.get(uid);

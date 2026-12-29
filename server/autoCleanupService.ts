@@ -410,7 +410,7 @@ export async function updateAutoCleanupConfig(
             : current.categories.aiConversations.enabled,
         retentionHours: validateHours(
           input.categories?.aiConversations?.retentionHours,
-          'conversaciones IA',
+          'conversaciones del asistente',
           current.categories.aiConversations.retentionHours
         ),
       },
